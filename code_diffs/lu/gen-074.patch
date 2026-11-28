@@ -1,0 +1,185 @@
+# lu, generation 74
+# commit 0f83a13d34fb3480045b6d9c224aebf2d271f54b
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 74
+
+summary: the chordal register binder re-colours its own colour classes with Culberson iterated greedy and installs the result only when it uses strictly fewer registers
+
+hypothesis: the binder reports a sub-optimal result on kernel_lu, 31 registers against a lower bound of 29, and gen-61 measured that the slack there is the count and not the permutation: re-ordering the same 31 registers by width moved 119 MUX2_X1 cells out and 24 DFF_X1 cells in and cost 1.4 percent. The count is loose because greedy first fit is optimal on the order maximum cardinality search produces only when the graph is chordal, and create_conflict_graph is not: it lays the liveness edges of every state on top of a complete join between the width classes are_storage_value_compatible refuses to mix. Add one mechanism: re-run first fit over the same graph with the vertices of each colour class presented back to back, each class keeping its elimination order, and reorder the classes a different way every round, reverse then largest first then smallest first. Presenting a legal colouring class by class can never open more colours than that colouring has, so the count only falls, and a round that ties is kept as the next starting point so the descent can cross a plateau. Install only a strictly smaller count, because a colouring with the same number of registers reaches the netlist as a permutation over the same flip-flops and gen-61 already measured that as a loss. The metric to move is area, through the flip-flop total, the register output wiring and the write multiplexers that go with a register that is no longer there. Latency should not move: the schedule and the cycle count are untouched, and the critical path has 5.4 ns of slack.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: 79b2bbf11b07513a6b68e885a8bc35f67634147c
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.62,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"one-hot","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":160,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.644214081606; best 0.530709203208
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the patched compiler under the incumbent flags, scores 0.644214081606 against a bar of 0.530709203208, so the generation rejects -- and the patch is not what put it there. Iterated greedy removed no register anywhere. For __float_mule8m23b_127nih the stock colouring is 0 registers and for __float_sube8m23b_127nih it is 17, both reported optimal, so the loop guard cur_num_colors > register_lower_bound is false and the mechanism never runs. For kernel_lu it does run, and the binder still reports 31 registers against a lower bound of 29 and 657 flip-flops, the same 31 and the same 657 the incumbent carries, so whatever plateaus the rounds crossed nothing came out. Culberson is sound and costs 0.00 seconds of register binding time; this conflict graph is simply already a fixed point of it, which answers the question gen-61 left open and closes the count as a lever for this component. The 0.1135 the score sits behind the bar is inherited, not made here. This branch is cut from gen-02, and the incumbent gen-05 is the child that refined gen-02 estimate_call_delay; the two compilers part company in module allocation, long before register binding is reached. Under gen-02 the float subtract schedules to 0.39750 ns of minimum slack and 17 storage values, under gen-05 to 0.07395 ns and 14, and that difference alone carries its register file from 14 to 17 and 114 flip-flops to 173, and kernel_lu from 23 states and 74276 cycles to 25 states and 89186, a fifth more cycles, with area 16335.858 um2 against 15936.857. A binding patch rooted at gen-02 starts a fifth of the latency behind and cannot reach the bar whatever it does; that is the more useful finding for the search than the colouring result. The flag search found a real win on top. The tuned score is 0.607506120591, 5.7 percent under the attribution trial, from proposal 3, fsm_encoding=one-hot at flags/t005: it holds the 89186 cycles and spends 136.458 um2 of area to cut the measured path from 3.13 to 2.79 ns and the effective period from 3.1711 to 2.8311 ns. One-hot encoding has never been tried in this family before and is worth carrying forward. Two further proposals beat the attribution trial, constmul_enable=false at 0.613265720146 and clock_scale=1.63 at 0.617282972608, while clock_scale=1.61 reproduced the attribution trial to ten digits and all three inline_max_cost points, 60, 120 and 240, landed within 0.0006 of it. The reference trial is 0.957323232353. Co-simulation passes 1 of 1 and the attribution run closes its nominal clock with 4.929 ns of slack.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..3f51882da 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -41,6 +41,8 @@
+ 
+ #include <boost/graph/sequential_vertex_coloring.hpp>
+ 
++#include <algorithm>
++#include <limits>
+ #include <vector>
+ 
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+@@ -172,6 +174,136 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                                          boost::graph_traits<conflict_graph>::null_vertex()),
+        color);
+ 
++   /// Iterated greedy recolouring: take registers out of the colouring, do not permute the ones that stay.
++   ///
++   /// The colouring above is greedy first fit along the order maximum cardinality search produced. That order is a
++   /// perfect elimination ordering, and greedy on it is optimal, only when the graph is chordal, and this conflict
++   /// graph is not: create_conflict_graph lays the liveness edges of every state on top of a complete join between
++   /// the width classes that are_storage_value_compatible refuses to mix. So first fit opens registers it does not
++   /// need, and the step says so itself -- it reports a sub-optimal result whenever num_colors exceeds
++   /// register_lower_bound, the widest live-in set.
++   ///
++   /// Close part of that gap with Culberson's iterated greedy. Re-run first fit over the same graph, but with the
++   /// vertices ordered so that each colour class of the colouring in hand comes out back to back; within a class
++   /// keep the elimination order, so nothing else about the walk changes. Presenting a legal colouring's classes
++   /// consecutively can never make first fit open more colours than that colouring has -- each class is independent,
++   /// so when its vertices arrive together none of them blocks another, and the class fits in a colour already open
++   /// or in the one it brought -- so the register count only ever falls. Each round reorders the classes by a
++   /// different rule -- reverse, largest first, smallest first -- and that is what lets a round land somewhere the
++   /// last one could not; a round that matches the count is kept as the new starting point, so the descent can cross
++   /// a plateau. The walk stops at register_lower_bound, where nothing is left to win.
++   ///
++   /// Only a strictly smaller register count is installed. A colouring with the same number of registers reaches the
++   /// netlist as a permutation of the same storage values over the same flip-flops, which moves the steering logic
++   /// around without taking anything out, so it stays inside this search and never reaches the binding.
++   {
++      const auto NO_COLOR = std::numeric_limits<cg_vertices_size_type>::max();
++
++      std::vector<cg_vertices_size_type> cur_color(cg_num_vertices, NO_COLOR);
++      for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
++      {
++         cur_color[vindex] = boost::get(color, boost::vertex(vindex, cg));
++      }
++      auto cur_num_colors = static_cast<cg_vertices_size_type>(num_colors);
++
++      std::vector<cg_vertices_size_type> trial_color(cg_num_vertices, NO_COLOR);
++      std::vector<unsigned int> order;
++      order.reserve(cg_num_vertices);
++      std::vector<unsigned int> class_size;
++      std::vector<unsigned int> class_order;
++      std::vector<bool> blocked;
++
++      const unsigned int max_rounds = 60;
++      for(unsigned int round = 0; round < max_rounds &&
++                                  cur_num_colors > static_cast<cg_vertices_size_type>(register_lower_bound);
++          ++round)
++      {
++         /// order the colour classes of the colouring in hand; a different rule every round
++         class_size.assign(static_cast<size_t>(cur_num_colors), 0);
++         for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
++         {
++            ++class_size[cur_color[vindex]];
++         }
++         class_order.resize(static_cast<size_t>(cur_num_colors));
++         for(size_t c = 0; c < class_order.size(); ++c)
++         {
++            class_order[c] = static_cast<unsigned int>(c);
++         }
++         const auto rule = round % 3;
++         if(rule == 0)
++         {
++            std::reverse(class_order.begin(), class_order.end());
++         }
++         else if(rule == 1)
++         {
++            std::stable_sort(class_order.begin(), class_order.end(),
++                             [&class_size](unsigned int a, unsigned int b) { return class_size[a] > class_size[b]; });
++         }
++         else
++         {
++            std::stable_sort(class_order.begin(), class_order.end(),
++                             [&class_size](unsigned int a, unsigned int b) { return class_size[a] < class_size[b]; });
++         }
++
++         /// one vertex order: the classes back to back, each keeping its elimination order
++         order.clear();
++         for(const auto c : class_order)
++         {
++            for(unsigned int position = 0; position < cg_num_vertices; ++position)
++            {
++               const auto vindex = static_cast<unsigned int>(get(boost::vertex_index, cg, vertex_order[position]));
++               if(cur_color[vindex] == static_cast<cg_vertices_size_type>(c))
++               {
++                  order.push_back(vindex);
++               }
++            }
++         }
++
++         /// first fit along that order
++         trial_color.assign(cg_num_vertices, NO_COLOR);
++         cg_vertices_size_type trial_num_colors = 0;
++         for(const auto vindex : order)
++         {
++            const auto vx = boost::vertex(vindex, cg);
++            blocked.assign(static_cast<size_t>(trial_num_colors), false);
++            for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++            {
++               const auto adj_index = static_cast<unsigned int>(get(boost::vertex_index, cg, adj));
++               if(trial_color[adj_index] != NO_COLOR)
++               {
++                  blocked[trial_color[adj_index]] = true;
++               }
++            }
++            cg_vertices_size_type chosen = 0;
++            while(chosen < trial_num_colors && blocked[chosen])
++            {
++               ++chosen;
++            }
++            if(chosen == trial_num_colors)
++            {
++               ++trial_num_colors;
++            }
++            trial_color[vindex] = chosen;
++         }
++
++         if(trial_num_colors > cur_num_colors)
++         {
++            break;
++         }
++         cur_color.swap(trial_color);
++         cur_num_colors = trial_num_colors;
++      }
++
++      if(cur_num_colors < num_colors)
++      {
++         for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
++         {
++            boost::put(color, boost::vertex(vindex, cg), cur_color[vindex]);
++         }
++         num_colors = cur_num_colors;
++      }
++   }
++
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));
+    const auto states = HLS->fsm_info->vertices();

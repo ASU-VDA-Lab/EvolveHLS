@@ -1,0 +1,85 @@
+# durbin, generation 17
+# commit c0a10822b87decc294f29200ed5106f4b651051c
+
+experiment: polybench-lane-c__nangate45__durbin
+
+itr-count: 17
+
+summary: a function reached from one caller is shared explicitly in that caller, behind its proxy wrapper, once it has at least two direct call points there
+
+hypothesis: the dominator rule reaches its sharing decision for all four of durbin softfloat leaves and skips every one at the "called only by one other function" gate, so each stays a plain work-library unit that module binding instantiates once and the caller multiplexes every call point onto. That gate reads one caller as nothing to share, which is only true when there is also one call point. num_instances already counts those call points, and every one past the first is an operand pair the caller datapath has to select, in a mux tree the controller has to decode into: the parent measured 46075 of 210608 estimated area in MUX21 and all ten worst paths ending in a register inside the float adder. MIN_SHARED_CALL_POINTS caps that at two: at or above it the function is mapped as a shared function in its only scope, which allocation builds as a __WRAPPED_PROXY_ proxy-library unit pinned to one instance, so the module cannot be replicated and the selection sits in the wrapper with one port set rather than in the caller datapath. The proxy loop adds nothing, there being no second scope. It should cut the mux area and shorten the controller-to-adder path at equal cycles, so area falls and latency holds.
+
+suite fingerprint: e6db299bd98b6775f8756a094385c2d1f6df0c64fd64ee84b2863713a08d8962
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: fc8dc035567d99300169ce5e3e6d0a9555c411f9
+
+parent commit: f6aca047c9d2f99f8105080c88ec39e8cd268542
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.85,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.8,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.842594518655; best 0.773849072981
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial flags/t001, the candidate under the incumbent flags, scored 0.842594 against the incumbent bar of 0.773849 and the parent 0.798208, and the tuned score is the same 0.842594 because no proposal beat it: the winner of the search is the attribution trial itself and the flag search added nothing on top. The reference trial on stock low-level values scored 0.974802. The mechanism is not inert, unlike the parent: it fires on __float_add, __float_sub and __float_mul, each of which has three call points in kernel_durbin, and the netlist shows the wrapper, the adder now sitting at Datapath_i.p_float_adde8m23b_127nih_instance.p_float_adde8m23b_127nih_i instead of as a bare fu. Both halves of the hypothesis are measured and they point opposite ways. The area half held: estimated mux area fell 46075 to 44232 and estimated area 210608 to 208765, the worst path shortened 3.45 to 3.36 ns, and only three of the ten worst paths still end inside the adder where all ten did before. The latency half broke, and it is the half that decides: the wrapper handshake costs the shared module one cycle per call, so BB9 II rose from 2 to 3 against an unchanged min_ii of 2, control steps 31 to 32, and cycles 5443 to 6146, up 12.9 per cent. Realized area moved almost none of that back, 34710.070 to 34609.262, down 0.29 per cent, because the mux tree the wrapper absorbed is a small share of a design whose cost is two float adders and a divider; against latency 0.6 and area 0.4 the cycles decide and the score is worse by 0.044. That is the lesson for this component: on a single-caller call graph the wrapper does take selection pressure out of the caller datapath, and it is measurably cheaper in muxes and in the controller path, but it is not worth a cycle inside a loop whose II is already pinned by the adder own two-cycle latency. The next step here should keep the plain fu and look for an allocation change that costs no call cycle, or raise MIN_SHARED_CALL_POINTS past three so the rule fires only where the selection saved is larger than one loop cycle. The flag search also pinned three knobs as inert on durbin: inline_max_cost 30 at flags/t006 scored 0.8425945186552137, bit-identical to the attribution trial, so the knob is flat below 60 as well as monotone above it, and flags/t007 at 30 with clock_scale 2.0 repeats clock_scale 2.0 alone exactly; constmul_kcm_enable false at flags/t009 and constmultdiv_score delay at flags/t010 are both bit-identical to the attribution trial as well. The two knobs that do move cost more: clock_scale 2.0 at flags/t003 0.887068, enable_fsmx true at flags/t004 0.887579, and the two together at flags/t005 0.843101, which nearly ties the attribution trial but does not beat it, so clock_scale 1.85 and enable_fsmx false both stand.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..d60d89ed0 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,21 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// How many call points a function needs in its only caller before it is worth sharing explicitly.
++///
++/// A function reached from exactly one caller has no second scope to reach the module from, so it
++/// needs no proxy and the dominator rule skips it: it is left a plain work-library unit and module
++/// binding is free to give each of its call points an instance or to fold them all onto one. That
++/// reads one caller as nothing to share, which is only true when there is also one call point.
++/// With several call points the caller multiplexes them onto whatever instances binding leaves,
++/// and every call point past the first is one more operand pair the caller's own datapath has to
++/// select, in a mux tree the caller grows and the controller has to decode into. Mapping the
++/// function as a shared function in that one scope instead builds it once behind its wrapper, with
++/// one port set the wrapper owns and a single-instance constraint on it, so the module cannot be
++/// replicated and the selection is the wrapper's rather than the caller datapath's. At one call
++/// point there is nothing to select and the wrapper would only add ports, so the stock skip stands.
++static const unsigned int MIN_SHARED_CALL_POINTS = 2;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -517,9 +532,21 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                          fu_name + " not used anywhere");
+             if(where_used.at(fu_name).size() == 1 && funID == *where_used.at(fu_name).begin())
+             {
++               /// one caller, so the proxy loop below adds nothing and the only question is whether
++               /// the module is worth sharing explicitly inside that caller. num_instances already
++               /// holds how many instances this function's call points ask for, which for a single
++               /// caller of one instance is exactly its direct call point count: at or above
++               /// MIN_SHARED_CALL_POINTS there is a selection to move out of the caller's datapath
++               /// and into the wrapper, below it there is not
++               const auto instances = num_instances.find(fu_name);
++               if(instances == num_instances.end() || instances->second < MIN_SHARED_CALL_POINTS)
++               {
++                  INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                                 "---Skipped because called only by one other function");
++                  continue;
++               }
+                INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
+-                              "---Skipped because called only by one other function");
+-               continue;
++                              "---Shared in its only caller: " + STR(instances->second) + " call points");
+             }
+             const auto fnode = HLSMgr->get_ir_manager()->GetFunction(fu_name);
+             if(fnode && HLSMgr->hasToBeInterfaced(fnode->index))

@@ -1,0 +1,202 @@
+# correlation, generation 74
+# commit f604836cbf6d40f0fcf4baef71e120e226b0a645
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 74
+
+summary: drive the operand port assignment nothing in the tree ever set: give every commutative two-operand operation the orientation that adds the fewest new sources to the two interchangeable input ports of its shared functional unit instance
+
+hypothesis: module binding decides which operations share a functional unit instance, and interconnection binding then builds one multiplexer tree per instance input port over the distinct sources that reach it across the states. Which source reaches port 0 and which reaches port 1 is taken straight from the IR operand order, even where the operation is commutative and the two ports are interchangeable, so the operand multiplexer network is sized by whatever order the frontend emitted. fu_binding already carries the predicate for exchanging the two, read in mux_connection_binding exactly where it dispatches operand i to port i, and set_ports_are_swapped has no caller anywhere in the tree: the lever exists and is dead. Set it with one greedy pass per instance, operations taken in IR node order, each commutative one taking the orientation that adds the fewest sources to the two ports, counting the sources pinned there by the operations that cannot be exchanged. On correlation the soft-float operators lower to long chains of bit-level commutative operations, module_binding=UNIQUE costs 28 percent more than the shared binding, and the netlist carries 1754 MUX2 cells against 764 flip-flops, so the operand multiplexer network is where the area and part of the critical path sit; a smaller network should cut area and shorten the path at frozen cycles, since binding runs after scheduling and latency can only move through the effective period. An operation is exchanged only when its two operands are the same kind of value, both real IR nodes, neither a vector, equal bit size and equal signedness: fu_binding::specialise_fu sizes input port i from the widest operand i over the operations mapped on the unit and never consults the predicate, and that guard is what makes the port sizing invariant under any exchange this pass chooses.
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 29470f68aecaf5acf126b10aa5383fada0f9b43d
+
+parent commit: 66632f2c16a51a02e4edd0d783930cc2804f8c4f
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":120,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.602662041565; best 0.569659947974
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert on this pair. The attribution trial, the candidate under the incumbent flags, scores 0.602662 against the bar of 0.569660, and it is the parent gen-02 reproduced exactly: rtl.sha ae7c8e68db4f3f0d is the same hash gen-55 measured for the parent RTL, and area 32376.189, effective period 4.4525 ns, cycles 29648, 36 control steps, 53 states, 78 mux objects, 18 registers and 1754 MUX2 cells all repeat it to the digit. No exchange ever paid, and the fu_counts say why: module binding gives this design one instance per bit-level operation, 166 ui_and_node_FU, 105 ui_or_node_FU, 73 ui_eq_node_FU, 36 ui_xor_node_FU and 21 ui_add_node_FU instances, so each of those ports sees a single source and both orientations add the same two, which the greedy resolves to keep. That also explains the pre-run row where every clique solver but UNIQUE gave the same RTL: the sharing UNIQUE refuses is in the few wide units, not in the bit-level ones, and those few hold no exchangeable pair whose orientation matters. The flag search adds a little on top of a frozen netlist: inline_max_cost=120, trial t008, wins with tuned 0.598082, area 32607.1 and effective period 4.3644 ns, trading 0.7 percent more area for 2 percent less period, and it was the only proposal to beat the attribution trial. Of the rest, shared_input_registers=false and its pair with registered_inputs=no both land on 0.604161, registered_inputs=no alone reproduces the attribution trial exactly at 0.602662, and the two clock_scale=1.9 trials cost a control step for 0.605232. The reference trial scores 0.918922. The lesson for this component is that an operand multiplexer lever needs instances that actually carry several operations; on correlation that means acting where the muxes are, the register input network and the 85 MUX2_GATE and 85 ui_select_node_FU instances, not the functional unit ports.
+
+targeted files: src/HLS/binding/interconnection/mux_connection_binding.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/interconnection/mux_connection_binding.cpp b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+index bcaf78c71..86a451432 100644
+--- a/src/HLS/binding/interconnection/mux_connection_binding.cpp
++++ b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+@@ -68,6 +68,13 @@
+ #include "technology_node.hpp"
+ #include "utility.hpp"
+ 
++#include <algorithm>
++#include <map>
++#include <set>
++#include <tuple>
++#include <utility>
++#include <vector>
++
+ #define USE_ALIGNMENT_INFO 1
+ 
+ namespace
+@@ -128,6 +135,134 @@ namespace
+       THROW_ASSERT(fu_module, "expected");
+       return fu_module->find_member(START_PORT_NAME, port_o_K, top) != nullptr;
+    }
++
++   /// A binary IR node whose two operands may be exchanged without changing its result, so the two
++   /// data input ports of the functional unit that implements it are interchangeable.
++   bool hasInterchangeableOperands(const ir_nodeConstRef& rhs)
++   {
++      const auto kind = rhs->get_kind();
++      return kind == and_node_K || kind == or_node_K || kind == xor_node_K || kind == add_node_K ||
++             kind == mul_node_K || kind == min_node_K || kind == max_node_K || kind == eq_node_K ||
++             kind == ne_node_K;
++   }
++
++   /// Operand port assignment for the commutative operations sharing a functional unit instance.
++   ///
++   /// Module binding decides which operations share an instance; this step then builds one
++   /// multiplexer tree per instance input port, over the distinct sources that reach that port
++   /// across the states. Which of a two-operand operation's sources reaches port 0 and which
++   /// reaches port 1 is taken straight from the IR operand order, even where the operation is
++   /// commutative and the two ports are interchangeable -- so the mux network is sized by whatever
++   /// order the frontend happened to emit. fu_binding carries the predicate for exchanging them,
++   /// read where this step dispatches operand i to port i, and nothing ever sets it.
++   ///
++   /// Set it: walk each instance's operations and give every commutative one the orientation that
++   /// adds the fewest new sources to the two ports, counting the sources the operations that
++   /// cannot be exchanged already pin there. One greedy pass, operations taken in IR node order so
++   /// the result does not depend on graph iteration order, and no operation's functional unit,
++   /// state or schedule is touched: only which port of its own instance each of its two operands
++   /// arrives on.
++   ///
++   /// An operation is exchanged only when its two operands are the same kind of value -- both real
++   /// IR nodes, neither a vector, equal bit size and equal signedness. fu_binding::specialise_fu
++   /// sizes input port i from the widest operand i over the operations mapped on the unit and
++   /// never consults this predicate, so that guard is what keeps the port sizing invariant: such an
++   /// operation contributes the same width to both ports, whichever way round it is wired.
++   /// Returns how many operations had their operands exchanged.
++   unsigned int assignCommutativePorts(const HLS_managerRef& HLSMgr, const hlsRef& HLS, const OpGraph& data,
++                                       const BehavioralHelperConstRef& BH)
++   {
++      const auto IRM = HLSMgr->get_ir_manager();
++      /// the functional unit type and the instance index module binding chose for it
++      using instance_key = std::pair<unsigned int, unsigned int>;
++      /// an exchangeable operation: its IR node id, which orders the walk, the operation itself,
++      /// and the identity of the source on each of its two operands
++      using candidate = std::tuple<unsigned int, OpGraph::vertex_descriptor, unsigned int, unsigned int>;
++      std::map<instance_key, std::vector<candidate>> candidates;
++      /// the sources the operations that cannot be exchanged pin on port 0 and on port 1 of an
++      /// instance: a candidate that matches one of them pays no new mux input for it
++      std::map<instance_key, std::pair<std::set<unsigned int>, std::set<unsigned int>>> pinned;
++
++      for(const auto op : data.vertices())
++      {
++         const auto& node_info = data.CGetNodeInfo(op);
++         if(node_info.node_type & (TYPE_VPHI | TYPE_EXIT | TYPE_ENTRY | TYPE_PHI))
++         {
++            continue;
++         }
++         const auto idx = HLS->Rfu->get_index(op);
++         if(idx == INFINITE_UINT)
++         {
++            continue;
++         }
++         const instance_key key(HLS->Rfu->get_assign(op), idx);
++         const auto var_read = HLSMgr->get_required_values(HLS->functionId, op);
++         /// exactly the operations this step wires through its generic two-operand path: a
++         /// predicate or a memory access adds a third required value or moves the operands, and
++         /// the exchange is defined only for a plain pair
++         auto exchangeable =
++             var_read.size() == 2 && !(node_info.node_type & (TYPE_LOAD | TYPE_STORE | TYPE_EXTERNAL));
++         if(exchangeable)
++         {
++            const auto node_id = node_info.GetNodeId();
++            const auto node = (node_id && node_id != INFINITE_UINT) ? IRM->GetIRNode(node_id) : ir_nodeConstRef();
++            const auto* ga = node ? GetPointer<const assign_stmt>(node) : nullptr;
++            exchangeable = ga && ga->op1 && hasInterchangeableOperands(ga->op1);
++         }
++         if(exchangeable)
++         {
++            const auto first = std::get<0>(var_read[0]);
++            const auto second = std::get<0>(var_read[1]);
++            /// one source on both ports has nothing to gain from an exchange, so leave it to pin
++            /// that source on both of them
++            exchangeable = first && second && first != second;
++            if(exchangeable)
++            {
++               const auto first_node = IRM->GetIRNode(first);
++               const auto second_node = IRM->GetIRNode(second);
++               exchangeable = !ir_helper::IsVectorType(first_node) && !ir_helper::IsVectorType(second_node) &&
++                              ir_helper::Size(first_node) == ir_helper::Size(second_node) &&
++                              BH->is_int(first) == BH->is_int(second);
++            }
++            if(exchangeable)
++            {
++               candidates[key].emplace_back(node_info.GetNodeId(), op, first, second);
++               continue;
++            }
++         }
++         if(!var_read.empty() && std::get<0>(var_read[0]))
++         {
++            pinned[key].first.insert(std::get<0>(var_read[0]));
++         }
++         if(var_read.size() > 1 && std::get<0>(var_read[1]))
++         {
++            pinned[key].second.insert(std::get<0>(var_read[1]));
++         }
++      }
++
++      unsigned int exchanged = 0;
++      for(auto& instance : candidates)
++      {
++         auto& group = instance.second;
++         std::sort(group.begin(), group.end());
++         auto port0 = pinned[instance.first].first;
++         auto port1 = pinned[instance.first].second;
++         for(const auto& entry : group)
++         {
++            const auto op = std::get<1>(entry);
++            const auto first = std::get<2>(entry);
++            const auto second = std::get<3>(entry);
++            const auto keep = (port0.count(first) ? 0 : 1) + (port1.count(second) ? 0 : 1);
++            const auto exchange = (port0.count(second) ? 0 : 1) + (port1.count(first) ? 0 : 1);
++            const auto do_exchange = exchange < keep;
++            HLS->Rfu->set_ports_are_swapped(op, do_exchange);
++            port0.insert(do_exchange ? second : first);
++            port1.insert(do_exchange ? first : second);
++            exchanged += do_exchange ? 1U : 0U;
++         }
++      }
++      return exchanged;
++   }
+ } // namespace
+ 
+ mux_connection_binding::mux_connection_binding(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+@@ -826,6 +961,13 @@ void mux_connection_binding::create_connections()
+ 
+    INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level, "-->Starting execution of interconnection binding");
+ 
++   /// decide, before any connection is created, which commutative operation reads which of its
++   /// instance's two interchangeable input ports
++   const auto exchanged_operands = assignCommutativePorts(HLSMgr, HLS, data, BH);
++   INDENT_OUT_MEX(OUTPUT_LEVEL_PEDANTIC, output_level,
++                  "---Commutative operand port assignment: exchanged the operands of " + STR(exchanged_operands) +
++                      " operations");
++
+    for(const auto& state2mu : HLS->fsm_info->getMuCtrls())
+    {
+       const auto& mu = state2mu.second;

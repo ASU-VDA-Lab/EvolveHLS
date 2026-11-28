@@ -1,0 +1,74 @@
+# cholesky, generation 6
+# commit dee1955608685f0f1ca476391926ecf78342942f
+
+experiment: polybench-lane-c__nangate45__cholesky
+
+itr-count: 06
+
+summary: the list scheduler offers each control step to the slowest functional-unit type first instead of the fastest
+
+hypothesis: exec walks the ready functional-unit types in resource_ordering_functor order, and every operation it places updates ending_time, which makes the successors of that operation ready and lets the do_again loop chain them into the same control step. So this order decides how the clock budget of a step gets spent, and the budget is the binding constraint on this pair: kernel_cholesky reports minimum slack 0 on all 27 control steps against its 5.0 ns budget while the netlist closes at 2.11 ns. The delay key of the functor is we_a less than we_b, the fastest type first, which is the worst-fit order: the short operations take the budget, the long one then no longer fits and is pushed to the next step together with the chain hanging off it, while the short operations it could have fed are already spent. Reversing that one key to we_a greater than we_b is longest-processing-time-first: a long operation always fits when it starts at the step boundary, and the tail of the budget is left for the short successors that depend on it. The memory precedence wm and the area tie-break keep their place, so only the delay key moves and the comparator is still a strict weak ordering. This should cut control steps and with them cycles, and it cannot miss the nominal clock, because the budget and the chaining test are untouched: every state still satisfies the same 5.0 ns constraint, which over-estimates the netlist by 2.4x.
+
+suite fingerprint: 260acf2d92ac68bf3667aff87dc9c14d6d01b9cfc753a51ffbd2dc0a6ed9e964
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 27bb7ca320825ac2c19fb193aa8aec1d3fa40fa7
+
+parent commit: f120694eae3db0cdb6417efdfb20b81d32540161
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.05,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":32,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.65838126938; best 0.647159677115
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert. Attribution 0.65838126938 is, to all sixteen digits, the 0.65838126938 that gen-05 was judged against, the compiler of the parent measured under exactly this configuration, so area, cycles and period are unchanged and the netlist is the same one the stock offer order produces. The hypothesis was wrong about where the order bites. The budget never excludes a unit type: every combinational unit type here is allocated INFINITE instances, so all ready operations of a type are placed whatever position it holds, and the do_again loop re-offers every type until nothing more fits, which makes the outcome of a step independent of the offer order. The only limited resources are the three BRAM arrays, and they keep their precedence through the unchanged wm key, so nothing moved at all. The lesson for scheduling on this pair: the offer order is not a lever, and neither is the budget. Latency is scored at the achieved period, so the packing of a step is a trade, not a gain, and the gains gen-02 and gen-05 took came from correcting specific library over-estimates, not from relaxing or repacking the step. Also recorded: this base reaches 27 control steps and 51812 cycles under the incumbent flags alone, the same figures the adder bound of gen-05 bought at clock_scale 0.887, so the two moves overlap more than the reason of gen-05 credited. The flag search added 1.4 percent: proposal 7, clock_scale 1.05, won at 0.648977677778 by cutting area 28329.533 to 24365.068, down 14.0 percent, at unchanged cycles 51812 and 27 control steps, for period 2.2324 to 2.5942, up 16.2 percent. A longer HLS budget here buys area, not cycles, which is the opposite of what gen-05 measured at 1.15 and worth one more probe near 1.05. It still does not reach the bar, so this rejects. Everything else lost: inline_max_cost=400 reproduced the attribution RTL exactly, so 200 already inlines every soft-float body; 120 collapsed to 0.863889296022 by leaving them out of line; fsm_encoding=one-hot 0.670297150704; cprf=0.95 0.684044801787; no_chain_memories 0.865978051626 and mux_margins=0.2 0.927975427891, both of which make the chaining test stricter and cost far more in cycles than they return in period. The reference trial, stock low-level values, scored 0.864714120653.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..508f2215e 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -135,7 +135,7 @@ struct resource_ordering_functor
+     * functor function used to compare two resources with respect to their performances
+     * @param a is the first resource
+     * @param b is the second resource
+-    * @return true when a is faster than b
++    * @return true when a has to be offered the current control step before b
+     */
+    bool operator()(const unsigned int& a, const unsigned int& b) const
+    {
+@@ -157,7 +157,23 @@ struct resource_ordering_functor
+       double we_b = all->get_worst_execution_time(b);
+       double wa_a = all->get_area(a);
+       double wa_b = all->get_area(b);
+-      return ((wm_a > wm_b) || (wm_a == wm_b && we_a < we_b) || (wm_a == wm_b && we_a == we_b && wa_a < wa_b) ||
++      /// The delay key runs on the long side. Every control step is a budget of
++      /// clock_cycle, and exec() walks the ready unit types in this order: each
++      /// operation it places updates ending_time, which makes that operation's
++      /// successors ready and lets the do_again loop chain them into the *same*
++      /// step. So this order decides how the step's budget is spent, and
++      /// offering the fastest type first is the worst-fit order -- the short
++      /// operations take the budget, the long one no longer fits and is pushed
++      /// to the next step together with the chain hanging off it, while the
++      /// short operations it could have fed are already spent.
++      ///
++      /// Offering the slowest type first is longest-processing-time-first: a
++      /// long operation always fits when it starts at the step boundary, and
++      /// the tail of the budget is left for the short successors that depend on
++      /// it. Memory units keep their precedence (wm) and area keeps its place
++      /// as the next tie-break, so only the delay key is reversed; the result
++      /// is still a strict weak ordering over the unit types.
++      return ((wm_a > wm_b) || (wm_a == wm_b && we_a > we_b) || (wm_a == wm_b && we_a == we_b && wa_a < wa_b) ||
+               (wm_a == wm_b && we_a == we_b && wa_a == wa_b && aFunName < bFunName));
+    }
+ };

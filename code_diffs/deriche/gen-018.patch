@@ -1,0 +1,80 @@
+# deriche, generation 18
+# commit f31bc74da9ae5cb8a8f617848cf5fad0400204b7
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 18
+
+summary: the control fan-out band of the controller delay is tuned below one, so the charge is a discount on the state-count delay instead of a surcharge on it
+
+hypothesis: EstimateControllerDelay is the one number in module_allocation that both the list scheduler and module binding read. The scheduler adds it to every operation's timing, so it reserves part of each control step for the controller, and weight_computation raises the effective starting time of a sharing pair to it when the share installs a mux, which shrinks both slacks and deletes the compatibility edge. The parent is the only measurement on this axis: it multiplied the delay by a fan-out factor of one to two over the number of allocated functional unit types, and the present_state path it meant to protect got 2.4 percent longer, 3.79 to 3.88 ns, while area fell 1.2 percent, a net 0.98 percent loss at the 0.6 to 0.4 weights. The axis is live and the parent proved it points the wrong way, so tune the same factor's band from one-to-two down to 0.45-to-0.75, base 0.45 and weight 0.30 with the normalization left at 32 unit types. The width of a function still orders the charge, but the charge is now between two and two and a half times smaller than the parent's at every unit count, and strictly under the stock state-count delay. The scheduler should then keep more of each control step for the datapath, and the slack test should keep the compatibility edges that sit just under today's bar. Both ends of the band are below one on purpose, so the factor cannot collapse to the stock value and leave the node inert the way gen-02 and gen-05 did. It should move the critical path down and area up, the reverse of the parent's trade, which the weights reward.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: bd1890c34db05e9673d42de4e4ff4da8b16e5856
+
+parent commit: da09a773d5d60a0d1f9bcd078a65b10b60e8f210
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.45,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.558882099856; best 0.539762466244
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The node is inert. The attribution trial is 0.558882099856 against a bar of 0.539762466244, 3.5 percent worse, and the reason it is worse is that it reproduces the parent exactly: three trials match the parent's own numbers to twelve digits, flags/t001 at clock_scale 1.52 is the parent's 0.558882099856, flags/t005 at clock_scale 1.45 is the parent's attribution 0.560613440978, and flags/t009 with rom_duplication is the parent's 0.551954895310. Equal cost means equal area and equal latency, so the retuned band changes no netlist decision on deriche: 60880 cycles, 92 states, 78 control steps, 195 muxes, 272 modules, zero performance conflicts, area 57491.910 and a 3.86 ns path out of Controller_i.present_state into Datapath_i.reg_1, which is the parent's netlist. The finding worth carrying is why, because it says the axis is one-sided. The clamp in weight_computation fires only when the controller delay exceeds the pair's starting time, so raising the delay, as the parent did, switches it on for more pairs and changes binding, while lowering it below the stock value switches on nothing new. On the scheduler side the delay is a fraction of a 16-bit multiplier at 92 states against a normalization of 1000, roughly a tenth of a nanosecond against an effective period of 3.894 ns, far too small to move a control step boundary. No node should spend another generation lowering this delay. The bar is also not this branch's own ceiling: the incumbent carries gen-17's function_allocation patch, which this branch does not, and that patch is worth 60880 cycles down to 50325 against 57492 of area up to 70627. The tuned score is 0.545408275663, from proposal 8, timing_model SIMPLE with clock_scale 1.45, flags/t010, which is 2.4 percent below the attribution trial and still 1.05 percent above the bar, so no proposal beat it either. SIMPLE pays area 57491.910 to 61760.145 and states 92 to 121 for cycles 60880 to 57608 and a path of 3.86 to 3.71 ns. Under SIMPLE the clock_scale optimum moves down, 1.45 at 0.545408275663 against 1.52 at 0.558539033757, while under EC it stays at 1.52, with 1.45 at 0.560613440978 and 1.58 at 0.565914338721. Two knobs are now known to be dead on this pair and should never take another trial: distram_threshold 1024 and inline_max_cost 30 both returned 0.558882099856, the attribution trial's own number, so neither moved the RTL at all. rom_duplication alone is worse here, 0.568484093779. The reference trial is 0.798573863414.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 427e10f78..c1bcf5d54 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -66,10 +66,13 @@
+ #include <limits>
+ #include <tuple>
+ 
+-/// Weight of the control fan-out term of the controller delay: the most the number of allocated functional
+-/// unit types may add to the delay the state count alone accounts for, as a fraction of it. At 1.0 the
+-/// widest function is charged twice the state-count delay and no more.
+-#define CST_allocation_control_fanout_weight 1.0
++/// Band the control fan-out term of the controller delay works in, as a fraction of the delay the state
++/// count alone accounts for. The base is what a function with no allocated functional unit types is
++/// charged, the weight the most the unit count may add on top of it. The band is [base, base + weight] and
++/// both ends sit below 1.0, so the control fan-out still orders two functions of equal state count by their
++/// width while the whole charge stays under the state-count delay at every unit count.
++#define CST_allocation_control_fanout_base 0.45
++#define CST_allocation_control_fanout_weight 0.30
+ /// Number of allocated functional unit types at which the control fan-out term reaches 1 - 1/e of its
+ /// weight. Below it the term grows almost linearly with the unit count, above it it saturates.
+ #define CST_allocation_control_fanout_norm 32.0
+@@ -2312,12 +2315,17 @@ double AllocationInformation::EstimateControllerDelay() const
+    /// binding reads this number as the yardstick its slack test is measured against, so undercharging it
+    /// lets binding merge operations whose share lengthens precisely the present_state to register path.
+    /// Scale the delay by a factor that rises with the number of unit types and saturates, so a large
+-   /// function cannot be charged more than twice the state-count delay however many units it holds. The
+-   /// factor is applied after the setup and hold floor above, not before it, because a floor that swallows
+-   /// the new term would leave the whole mechanism inert.
++   /// function cannot be charged more than the band's ceiling of the state-count delay however many units
++   /// it holds. The factor is applied after the setup and hold floor above, not before it, because a floor
++   /// that swallows the term would leave the whole mechanism inert. The band is tuned below 1.0 at both
++   /// ends: the one measurement on this axis charged the controller more than the state count alone said
++   /// and lengthened precisely the present_state path it was meant to protect, so the width of a function
++   /// still orders the charge but the charge itself is now a discount on the state-count delay, which
++   /// leaves the scheduler more of each control step and the sharing slack test a looser bar.
+    const auto n_fu_types = static_cast<double>(list_of_FU.size());
+    const double fanout_factor =
+-       1.0 + CST_allocation_control_fanout_weight * (1.0 - exp(-n_fu_types / CST_allocation_control_fanout_norm));
++       CST_allocation_control_fanout_base +
++       CST_allocation_control_fanout_weight * (1.0 - exp(-n_fu_types / CST_allocation_control_fanout_norm));
+    delay = delay * fanout_factor;
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                   "---Controller delay is " + STR(delay) + " while n_states is " + STR(n_states) +

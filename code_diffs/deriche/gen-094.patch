@@ -1,0 +1,100 @@
+# deriche, generation 94
+# commit 84246e3d6d6c0089fa7e69038dc0eff04fa1205c
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 94
+
+summary: the dominator climb stops at the first scope whose instance estimate is within sixteen, instead of demanding exactly one
+
+hypothesis: fun_dominator_allocation places a shared callee at the lowest dominator scope whose estimated instance count is exactly one, and it estimates that count as calling instances times direct call points. Call points are not instances: a call is an operation bound to a functional unit, and module binding gives one unit per callee per calling function however many call sites start it. The estimate is therefore a bound on the number of calls, it multiplies down the call chain, and its error is one sided: it only ever pushes a shared function further up the dominator tree than the hierarchy needs, where it pays a wrapper, a proxy per user, a controller selector and a place in the proxy conflict set. On deriche kernel_deriche holds seven expf call sites, so every function below __internal_expf inherits an estimate of seven and is climbed to the top. The knob is the threshold the climb tests the estimate against: at one the estimate is trusted to the unit, at sixteen it is trusted only as an order of magnitude, which covers a chain head of up to eight call sites with a doubled call one level in. The same bound replaces the same test in the common dominator walk, where the top vertex short circuit still fires first for a function with users on two branches. The metric this should move is area, by the proxy and wrapper plumbing of every chain callee that stops being lifted, at no cost in cycles because no unit count and no schedule changes.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f9298638d44c932576125046d040840707d11391
+
+parent commit: 3f141221af6bd3677ab9b5435ca4ce0b5a2c89d4
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.37,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.559958145858; best 0.539392698421
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial scores 0.559958145858 against a bar of 0.539392698421, 3.8 percent short, so it rejects, but it is 1.6 percent better than the parent 0.569089148289 and it refutes its own hypothesis while doing it. The placement did not move. rtl.diff in flags/t001 holds no added or removed module, the function list is the same eleven functions, both WRAPPED_PROXY_PREF soft float units and the p_internal_expf proxy are still there, and the HLS figures are identical to the parent at these same flags: 60880 cycles, 78 control steps, 92 states, 195 muxes, 272 modules, 35 registers against a lower bound of 34, 222 storage values, zero performance conflicts. So no chain callee came home, the estimates on this call graph are above sixteen, and the threshold alone cannot reach what gen-27 reached by capping the per caller charge, which is the one move in this component with a measured ten percent of area behind it. What the threshold did reach is the order of the walk. The whole diff is the source order inside the MUX_173 and MUX_174 trees of reg_0 and reg_1, the proxy outputs of float_sube8m23b, float_mule8m23b and float_divSRT4e8m23b trading places with out_internal_expf_213 and out_internal_exp2f_212, three two input muxes swapping in1 and in2, and the matching selector rows in the FSM. That is the parent mechanism feeding back on itself: gen-42 sorts mux sources by the size of their source state set with the transfer count as the tie break, and wherever that key ties the incoming order decides, so a reordering upstream of interconnection binding lands straight on the mux tree the parent built. The reordering is worth 0.117 ns of slack, 3.6049884098 to 3.7214787860, the top path 3.96 to 3.84, at 211 more area units, 57902.348 to 58113.555, and 129 fewer instances, 38365 to 38236. The parent lost 0.27 ns by changing that key deliberately; this generation got 0.12 ns of it back by accident, which says the key is tied over most of this design and the tie break is doing the work. The flag search added 2.6 percent on top: clock_scale 1.37 at flags/t004 won with 0.545560845557 at 59017.688 of area and 60889 cycles, 1.1 percent above the bar, and it is a spike and not a well. The curve is 0.555567249658 at 1.33, 0.545560845557 at 1.37, 0.564590474180 at 1.41, 0.572070352195 at 1.45, 0.550741402216 at 1.48, 0.559958145858 at 1.52 and 0.574843981030 at 1.56, so it swings two to three percent between neighbouring steps of 0.04 with no monotone structure, and it is not safe for a later node to interpolate it: 1.33 and 1.37 schedule 60889 cycles with 207 muxes while 1.41 and above schedule 60880 with 195, and the cost ordering does not follow that split. inline_max_cost 120 is a small consistent positive here and never a winner, 0.567564602465 against 0.572070352195 at 1.45 and 0.554772261811 against 0.555567249658 at 1.33. The reference trial is 0.775687783874.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..1a130d5b1 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,36 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// How large an instance estimate a scope may carry and still be accepted as the place a shared function is
++/// allocated in.
++///
++/// `num_instances` below estimates how many copies of a function module the hierarchy will hold, and that
++/// estimate is the only test the allocation of a shared function is decided by: the dominator climb walks up
++/// until it reaches a scope the estimate calls single, because a scope that really exists more than once
++/// would duplicate the one instance every proxy points at. The threshold the climb tests against is one, so
++/// the estimate is trusted to the unit.
++///
++/// The estimate does not deserve that. It charges one calling instance for every direct call point of the
++/// callee and multiplies the charge down the call chain, so it is a bound on the number of *calls*, not on
++/// the number of modules: a call is an operation bound to a functional unit, and module binding gives one
++/// unit per callee per calling function however many call sites start it. A head of the chain with k call
++/// sites therefore hands an estimate of k to every function below it, and each of them is climbed out of its
++/// own caller and up to a scope the estimate happens to call single, where it costs a wrapper, a proxy per
++/// user, a controller selector and a place in the proxy conflict set the list scheduler keeps per control
++/// step.
++///
++/// The error is one sided, and it grows as a product, so the fix available to a threshold is to stop reading
++/// the estimate to the unit and read it as an order of magnitude: a scope is accepted while the estimate
++/// stays within this bound. Sixteen covers a chain head of up to eight call sites with a doubled call one
++/// level further in, which is the shape the estimate inflates here, and still refuses a scope the estimate
++/// multiplies far past that, where the caller may genuinely be replicated. A value of one is the stock rule
++/// exactly.
++///
++/// Nothing in the multi-dominator branch below reaches this threshold before the top vertex short-circuit,
++/// so a function with users on two branches of the call graph is still allocated at their common dominator
++/// and still shared through proxies.
++static const unsigned int MAX_SCOPE_INSTANCE_ESTIMATE = 16;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -429,7 +459,11 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+          if(dom_map.second.size() == 1)
+          {
+             auto cur = *dom_map.second.begin();
+-            while(num_instances.at(functions::GetFUName(CGM.get_function(cur), HLSMgr)) != 1)
++            /// climb out of a scope only while its instance estimate is above MAX_SCOPE_INSTANCE_ESTIMATE:
++            /// the estimate multiplies the call points of every caller on the chain, so an estimate a little
++            /// above one is a call multiplicity and not a replicated module
++            while(num_instances.at(functions::GetFUName(CGM.get_function(cur), HLSMgr)) >
++                  MAX_SCOPE_INSTANCE_ESTIMATE)
+             {
+                cur = cg_dominators.getImmediateDominator(cur);
+             }
+@@ -469,7 +503,8 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                   auto dl1_it = dominator_list1.begin(), dl2_it = dominator_list2.begin(),
+                        dl2_it_end = dominator_list2.end(), cur_last = dominator_list1.begin();
+                   while(dl1_it != last && dl2_it != dl2_it_end && *dl1_it == *dl2_it &&
+-                        (num_instances.at(functions::GetFUName(CGM.get_function(*dl1_it), HLSMgr)) == 1))
++                        (num_instances.at(functions::GetFUName(CGM.get_function(*dl1_it), HLSMgr)) <=
++                         MAX_SCOPE_INSTANCE_ESTIMATE))
+                   {
+                      cur = *dl1_it;
+                      ++dl1_it;

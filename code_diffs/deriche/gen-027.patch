@@ -1,0 +1,88 @@
+# deriche, generation 27
+# commit 1063f4f2209c0f07a0606a1a700e3148ae3eb897
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 27
+
+summary: the dominator allocation charges one calling instance with one instance of a callee, not one per call point, so a shared function is no longer pushed above the caller that owns it
+
+hypothesis: fun_dominator_allocation places a shared function at the lowest dominator whose estimated instance count is 1, and it estimates that count as calling instances times direct call points. Call points are not instances: a call is an operation bound to a functional unit and module binding gives one unit per callee per calling function, however many call sites it has. This netlist proves it -- kernel_deriche calls expf seven times and holds exactly one p_internal_expf. The error is one sided and it only ever pushes a shared function further up the tree than the hierarchy needs, where it pays for a wrapper, a proxy, a controller selector and a tech constraint of one instance. Capping what one calling instance contributes at one callee instance leaves every multi-user function exactly where it is, so the five soft-float units stay shared at the top where the area win is, and lets a single-user callee come home to its caller, where the skip rule then makes it a plain submodule. Area should fall by the proxy plumbing that disappears, cycles should not move because no unit count and no schedule changes.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: bd1890c34db05e9673d42de4e4ff4da8b16e5856
+
+parent commit: 91ef8a6d50e5e4b8e7c947984ad7cb37b681bd54
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.38,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":120,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.549426145142; best 0.539762466244
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.549426 against a bar of 0.539763, so it misses by 1.79 percent and rejects, but it is the best number any node outside the incumbent lineage has produced and the mechanism is clean. The parent was never measured under these flags; gen-26 was, on the same parent plus a register binding change, and it scored 0.577457 with area 63907.562, cycles 60885, period 3.816636, instances 43327, nets 48740 and 222 muxes. This patch at the identical flags scores 0.549426 with area 57360.508, down 10.24 percent, cycles 60885, exactly unchanged, period 3.789639, down 0.71 percent, instances 38233, nets 43425 and 192 muxes; MUX2_X1 cells fall 4672 to 3440. Control steps stay 76, states 90, modules 272, performance conflicts 420, storage values 220, so nothing about the schedule moved and the whole gain is the plumbing the hypothesis named. Two functions came home, one more than predicted: __ieee754_expf to its only caller __internal_expf, and __int32_to_floate8m23b_127nih to its only caller __ieee754_expf, which the old estimate had dragged to the top through expfs seven call points. Both WRAPPED_PROXY_PREF and both PROXY_PREF modules are gone from the netlist and the four soft-float units that really do have two callers are still wrapped and shared at the top, which is the part that pays for itself. The reference trial moves the same way without any low-level flag help, 0.847643 on gen-26 against 0.814008 here. The tuned score is 0.541760, 1.40 percent better than the attribution trial and still 0.37 percent above the bar: the winner is proposal 6, flags/t008, inline_max_cost 120 with clock_scale 1.38, area 56481.91 and period 3.739807. inline_max_cost is a plateau, not a point -- 90, 120 and 150 all give the identical 0.563946 at clock_scale 1.33 -- and it interacts hard with the budget, 0.563946 at 1.33, 0.541760 at 1.38 and 0.569302 at 1.52. clock_scale 1.33 alone is 0.542493. Two knobs got their first trial on this pair and neither is worth another: constmul_kcm_enable false scores exactly 0.542493, the same RTL as 1.33 alone, and enable_fsmx true is worse at 0.544369. The useful finding for the tree is that this change is independent of everything the incumbent lineage did -- it touches only where a function module sits in the hierarchy, not the schedule or the binding -- so it is worth carrying onto gen-17 by crossover, where 10 percent of area against a 1.79 percent gap is the arithmetic that matters.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..b58320b8c 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -57,6 +57,8 @@
+ #include "utility.hpp"
+ #include <boost/range/adaptor/reversed.hpp>
+ 
++#include <algorithm>
++
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+                                                    const HLSFlowStep_Type _hls_flow_step_type)
+@@ -112,6 +114,25 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// How many instances of a called function one calling instance is charged with, at most.
++///
++/// num_instances estimates how many copies of a function module the hierarchy will hold, and the estimate
++/// decides where a shared function is allocated: the dominator climb below walks up until it reaches a scope
++/// whose estimate is 1, because a scope that exists more than once would duplicate the single instance the
++/// proxies point at. The estimate charges one calling instance for every direct call point of the callee.
++///
++/// Call points are not instances. A call is an operation bound to a functional unit, and module binding
++/// gives one unit per callee per calling function however many times it is called; the number of call points
++/// only decides how often that unit is started. Charging per call point therefore over-counts by the call
++/// multiplicity of every caller, and the error is one sided: it only ever pushes the allocation of a shared
++/// function further up the dominator tree than the hierarchy requires, where it costs a wrapper, a proxy, a
++/// controller selector and a place in the proxy conflict set the list scheduler keeps per control step.
++///
++/// This caps what one calling instance contributes at one instance of the callee. A callee reached from
++/// several callers still accumulates one per caller, so a function that really is instantiated more than
++/// once is still counted more than once and still stops the climb.
++static const unsigned int MAX_INSTANCES_PER_CALLER = 1;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -406,8 +427,11 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+             {
+                const auto tgt = subgraph.target(eo);
+                const auto tgt_fu_name = functions::GetFUName(CGM.get_function(tgt), HLSMgr);
++               /// one calling instance is charged with at most MAX_INSTANCES_PER_CALLER instances of the callee:
++               /// the call points of one caller share a single functional unit, they do not each get one
+                const auto n_call_points =
+-                   static_cast<unsigned int>(subgraph.CGetEdgeInfo(eo).direct_call_points.size());
++                   std::min(static_cast<unsigned int>(subgraph.CGetEdgeInfo(eo).direct_call_points.size()),
++                            MAX_INSTANCES_PER_CALLER);
+                if(num_instances.find(tgt_fu_name) == num_instances.end())
+                {
+                   num_instances[tgt_fu_name] = cur_instances * n_call_points;

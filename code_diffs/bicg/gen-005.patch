@@ -1,0 +1,96 @@
+# bicg, generation 5
+# commit e6a615c8d689200c95f78fae963230f5c9eff1b7
+
+experiment: polybench-lane-c__nangate45__bicg
+
+itr-count: 05
+
+summary: module_allocation: a bounded functional unit is charged its sharing multiplexer on the edges that feed it, not on the edges that leave it
+
+hypothesis: bambu charges a bounded functional unit its sharing multiplexer on the wrong side. GetConnectionTime already gets it right twice: the shared memory controller is charged estimate_muxNto1_delay over get_maximum_references on the edges feeding it, keyed on second_operation, and a call whose inputs are registered returns the mux tree levels of call_sites_number times mux_time_unit 32 and nothing else, also on the edge feeding it. Every other bounded unit instead pays estimate_muxNto1_delay of prec and max_number_of_operations over n_resources on every edge leaving it, which is a multiplexer that is not there: an instance serving k operations selects which operation feeds it, while its result needs no selection and simply fans out to the destination of each. On bicg both softfloat callees are constrained to 1 resource with 2 call sites each, and the incumbent runs registered_inputs=no, so is_operation_PI_registered is false and their real input multiplexer is charged on no edge at all while a phantom 2-to-1 output multiplexer is charged on every consumer edge. Move the charge to the input edges. The incumbent sits at 0.0818 ns of scheduler slack with 17 control steps and BB8 at II=5 against minII=3, so freeing the adder consumer edges should let the modulo scheduler close II=4 and cut about a fifth of the 7293 cycles at no area; latency is worth 0.1053 per ns of achieved period against 2.5e-5 per um2, and the charge is only relocated, not removed, so the input side stays as conservative as before
+
+suite fingerprint: 1ca8cf37056496bea1aff7042ff151f279befce3cb9a6bc0f71a963d4c7765ad
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 662a2f1bf49b049a56a9585c4bc675be0323ea06
+
+parent commit: 662a2f1bf49b049a56a9585c4bc675be0323ea06
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.75,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.769026956147; best 0.66421865708
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired and ran backwards on every count. Relocating the charge made the model reserve more, not less: scheduler slack rose 0.0818 to 0.4101 ns and scheduler fmax 124.52 to 129.83 MHz, so fewer operations fit a step. Control steps went 17 to 18, states 20 to 22, and BB8 went the opposite way from the hypothesis, II 5 to 6 and iteration latency 6 to 7 with minII still 3, so cycles rose 7293 to 8697, by 19.3 percent. The extra step cost registers too, 12 to 13, storage values 38 to 45, flip-flops 322 to 354, and it re-grew exactly the multiplexer mass gen-04 had removed: MUX2_X1 cells 446 to 672, up 50.7 percent, even though allocated 2-to-1 multiplexers fell 27 to 25. Area rose 12533.65 to 12923.61 um2, by 3.1 percent, and the synthesised critical path rose 3.349 to 3.540 ns, by 5.7 percent, still from Controller present_state into reg_5 and reg_6 inside the float adder. Latency rose 24420 to 30788 ns, by 26.1 percent. The attribution score is 0.769027 against the incumbent bar of 0.664219, so the compiler change hurt by 15.8 percent. The flag search recovered most of it but not enough: the tuned score is 0.709026 at flags/t006, proposal 4 with clock_scale=1.75, which buys back the whole schedule, 7293 cycles, 17 control steps, II 5, 12 registers, 38 storage values, at a path of 3.694 ns and 628 MUX2_X1 cells, still 182 cells and 0.35 ns worse than the incumbent at the same cycle count. clock_scale 1.52 scored 0.747061, so the patched compiler wants a longer budget, not a shorter one, which is the signature of a model that now reserves too much before each shared unit. Four proposals mark the walls. constmultdiv_score=area scored 0.769027 and inline_max_cost=150 scored 0.769027, both identical to the attribution trial to every digit, so the untried area-first value of that knob does not reach this kernel and 150 inlines nothing that 60 did not. fsm_encoding=one-hot scored 0.777750 alone, 0.777750 again when paired with constmultdiv_score=area, confirming that second knob inert, and 0.762165 when paired with clock_scale 1.52 against 0.747061 for that scale alone: one-hot loses about 1.1 percent everywhere, so the first 0.51 ns of this path is buffering and not state decode, and 15 more state flip-flops are not paid back. The reference trial, stock low-level values at clock_scale 1.0, scored 0.889701. The lesson for this component is that the output multiplexer bambu charges on the consumers of a bounded unit is not a modelling error to correct on this pair: it is what holds the consumers of the float adder apart inside one control step and keeps the register and multiplexer count at the 12 and 446 gen-04 reached. Reserving the same budget before the unit instead pushes a step boundary into the middle of the adder dataflow, which buys a register, a wider write multiplexer and an II, and a later generation wanting the input side must add the input charge without releasing the output one
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..6a6d050df 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3022,6 +3022,30 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+                         "<--Computed connection time for load and store " + STR(first_operation) + "-->" +
+                             STR(second_operation) + ": 0.0");
+       }
++      /// The multiplexer that sharing a bounded functional unit really builds sits on the operands of the
++      /// instance, not on its result: an instance serving k operations has to select which operation's operands
++      /// it is fed, while its result needs no selection at all and simply fans out to the destination of each of
++      /// them. The shared memory controller is already charged this way, on the edges that feed it (the
++      /// is_load_store case above), and so is a call whose inputs are registered (is_operation_PI_registered,
++      /// which returns the input multiplexer of the call sites and nothing else). Charge every other bounded
++      /// unit the same way, on the edges that feed it; the charge on the edges leaving it is dropped below.
++      if(second_operation != ENTRY_ID && second_operation != EXIT_ID && !is_load_store &&
++         CanImplementSetNotEmpty(second_operation))
++      {
++         const auto fu_type = GetFuType(second_operation);
++         const auto n_resources = get_number_fu(fu_type);
++         if(n_resources != INFINITE_UINT)
++         {
++            const auto ret = estimate_muxNto1_delay(get_prec(fu_type), max_number_of_operations(fu_type) / n_resources);
++            if(ret != 0.0)
++            {
++               INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                              "---Connection time due to the input multiplexer of bounded unit " +
++                                  get_string_name(fu_type) + ": " + STR(ret));
++               connection_time += ret;
++            }
++         }
++      }
+       if(first_operation != ENTRY_ID)
+       {
+          const auto first_operation_tn = IRM->GetIRNode(first_operation);
+@@ -3063,19 +3087,12 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+          }
+          else if(GetPointerS<const node_stmt>(first_operation_tn)->operation != "STORE")
+          {
+-            if(CanImplementSetNotEmpty(first_operation))
+-            {
+-               const auto fu_type = GetFuType(first_operation);
+-               const auto n_resources = get_number_fu(fu_type);
+-               if(n_resources != INFINITE_UINT)
+-               {
+-                  auto ret = estimate_muxNto1_delay(get_prec(fu_type), max_number_of_operations(fu_type) / n_resources);
+-                  if(ret != 0.0)
+-                  {
+-                     connection_time += ret;
+-                  }
+-               }
+-            }
++            /// A bounded functional unit's sharing multiplexer is charged on the edges that feed it, above, and
++            /// no longer here on the edges that leave it: the instance selects its operands, it does not select
++            /// its result.
++            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                           "---No output multiplexer for a bounded unit: its sharing multiplexer is charged on "
++                           "the edges that feed it");
+          }
+       }
+       if(first_operation != ENTRY_ID && IRM->GetIRNode(first_operation)->get_kind() == assign_stmt_K)

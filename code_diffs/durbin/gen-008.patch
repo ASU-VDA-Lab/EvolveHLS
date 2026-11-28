@@ -1,0 +1,86 @@
+# durbin, generation 8
+# commit aaa0ca46dbf6b9a1b64ab11accf1e98cbcf60886
+
+experiment: polybench-lane-c__nangate45__durbin
+
+itr-count: 08
+
+summary: the dominator allocation counts call points, not callers, so a library operator called from several points of the single top function is allocated once behind its wrapped proxy instead of being dropped as called only by one other function
+
+hypothesis: the two nodes on this path both won by taking the FSM state decode off a long combinational path into a register input, and the incumbent worst path is the same shape one level down: kernel_durbin Controller present_state bit 0 to state decode to MUX2 to MUX2 to the float adder half-adders to p_float_adde8m23b_127nih_60_i0 Datapath_i reg_5, 3.30 ns of a 3.30 ns period. The caller FSM and the adder operand multiplexer sit in front of the adder own logic on one path because the adder has no module boundary of its own, and the dominator function allocation is what decides that boundary. It drops all four of durbin soft-float operators for a reason that does not hold: the skip counts entries of where_used, which are callers, so a function called from many points of the one top function is called only by one other function and gets no shared allocation at all, while num_instances right above already multiplies by the call points and so has the multiplicity the skip throws away. The new mechanism sums direct_call_points per called function and keeps the skip only for a single call from a single caller, where a boundary buys no sharing and the duplicate is free. From two call points up the function is allocated once in its dominator behind the wrapped proxy, which pins the instance count at one instead of leaving it to the module binder and gives the operator a path of its own; the inliner has already applied the size test the old rule lacked, since a call that survives to HLS is one it judged too expensive to duplicate. It should cut the interconnect and the achieved period at equal cycles, and it also makes registered_inputs=auto mean something for the first time on this pair, because the FSM builder registers the inputs of a proxied function only.
+
+suite fingerprint: e6db299bd98b6775f8756a094385c2d1f6df0c64fd64ee84b2863713a08d8962
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: fc8dc035567d99300169ce5e3e6d0a9555c411f9
+
+parent commit: 6a90ad64f73452d481061492f4a2fec7378c61fb
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.7,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.8,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.869097717175; best 0.773849076495
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial flags/t001, the candidate under the incumbent flags, scored 0.869098 against the incumbent bar of 0.773849, and the tuned score 0.858232 came from proposal 3, clock_scale 1.7 at flags/t005; no proposal came near the bar either. The patch is live and the structural half of the mechanism worked: the boundary went up, and against the parent attribution trial gen-04/flags/t001 the interconnect and the area both shrank, MUX2_X1 4600 to 4464, area 34494.082 to 34395.660, states 48 to 44, with register_SE held at 71 and DFF_X1 at 2182, while the achieved period fell 3.6826 to 3.6050 ns and the worst path left the adder, ending at kernel_durbin reg_14 at 3.57 ns instead of inside the float adder reg_5. The cost is in the scheduler, not the netlist. Mapping a shared function makes it a proxied function, and the list scheduler schedulability check then raises its proxy condition, which forbids more than one call to a proxied function in a control step. BB9 could no longer hold II=2 and went to II=3, so cycles rose 5443 to 6146, 12.9 percent, control steps 31 to 32, storage values 67 to 70. Latency is cycles times period, so the 0.6 weight gave back far more than the 0.4 area weight won: 0.820988 to 0.869098. One instance was never the thing to buy here, the RTL already had exactly one float adder, one float multiplier and one each of sub and div before the patch, so the single-instance guarantee was free and only the serialisation rule was new. The flag search did confirm the second half of the mechanism. registered_inputs=auto was a dead option on this pair, gen-06/flags/t010 scored 0.820988 bit-identical to its attribution trial, and with the operators proxied it is live and does exactly what the FSM builder promises: flags/t007 cut the period 3.6050 to 2.7807 ns, 22.9 percent, the largest period move seen on this pair, and scored 0.860117, better than the attribution trial, but the input register costs a cycle per call and cycles went 6146 to 7700 with the IIs at 3, 2 and 4, so the period win did not survive the latency product. clock_scale 2.0 lost at 0.870351 alone (t006) and 0.901244 with auto (t008), 1.6 at 0.868390 (t004), 1.4 at 0.881608 (t003), enable_fsmx at 0.892493 (t009) and with 1.4 at 0.862056 (t010). The reference trial on stock low-level values scored 0.963501. The direction to carry forward is the period the boundary and the registered input deliver without the one-call-per-step rule, since the proxy condition in the scheduler, not the wrapper, is what cost the II.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..dca102436 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -278,6 +278,9 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       CustomMap<std::string, CustomOrderedSet<CallGraph::vertex_descriptor>> fun_dom_map;
+       CustomMap<std::string, CustomOrderedSet<unsigned int>> where_used;
+       CustomMap<std::string, bool> indirectlyCalled;
++      /// how many direct call points reach each called function, summed over every caller. where_used
++      /// counts callers; this counts calls, which is what sharing is actually about
++      CustomMap<std::string, unsigned int> direct_call_points;
+ 
+       std::list<CallGraph::vertex_descriptor> topology_sorted_vertex;
+       subgraph.TopologicalSort(topology_sorted_vertex);
+@@ -360,6 +363,8 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                   fun_dom_map[called_fu_name].insert(vert_dominator);
+                   const auto& info = subgraph.CGetEdgeInfo(eo);
+ 
++                  direct_call_points[called_fu_name] += static_cast<unsigned int>(info.direct_call_points.size());
++
+                   if(info.direct_call_points.size())
+                   {
+                      where_used[called_fu_name].insert(current_id);
+@@ -515,10 +520,25 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                                HLSMgr->CGetFunctionBehavior(funID)->CGetBehavioralHelper()->GetFunctionName());
+             THROW_ASSERT(where_used.at(fu_name).size() > 0 || indirectlyCalled.at(fu_name),
+                          fu_name + " not used anywhere");
+-            if(where_used.at(fu_name).size() == 1 && funID == *where_used.at(fu_name).begin())
++            /// One caller is not the same thing as one call. where_used counts callers, so a function
++            /// called from many points of a single caller used to land here and be dropped: no shared
++            /// allocation, no single-instance constraint, and no module boundary of its own. Its ports
++            /// are then wired straight into the caller's datapath, so the caller's state decode and the
++            /// operand multiplexer in front of the unit sit on the same combinational path as the unit's
++            /// own logic, all the way to the first register inside it. num_instances above already
++            /// multiplies by the call points, so the multiplicity is known here and was being thrown
++            /// away. Keep the skip only when there is genuinely nothing to share, a single call from a
++            /// single caller, where a boundary buys no sharing and the duplicate is free. From two call
++            /// points up, allocate the function once behind its wrapped proxy: the instance count is
++            /// pinned at one instead of left to the binder, and the boundary gives the unit a path of
++            /// its own. The inliner has already applied the size test the old rule lacked, since a call
++            /// that survives to this point is one it judged too expensive to duplicate.
++            const auto call_points_it = direct_call_points.find(fu_name);
++            const auto call_points = call_points_it != direct_call_points.end() ? call_points_it->second : 0U;
++            if(where_used.at(fu_name).size() == 1 && funID == *where_used.at(fu_name).begin() && call_points < 2)
+             {
+                INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
+-                              "---Skipped because called only by one other function");
++                              "---Skipped because called from a single point of one other function");
+                continue;
+             }
+             const auto fnode = HLSMgr->get_ir_manager()->GetFunction(fu_name);

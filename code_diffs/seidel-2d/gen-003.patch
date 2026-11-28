@@ -1,0 +1,247 @@
+# seidel-2d, generation 3
+# commit 59778e1e75f6ef2015a2781e528fa7b52bcc6668
+
+experiment: polybench-lane-e__nangate45__seidel-2d
+
+itr-count: 03
+
+summary: the list scheduler holds back an operation whose result no consumer is waiting for, as long as it costs no control step
+
+hypothesis: parametric_list_based places every ready operation as early as the clock and the resources allow, and never asks whether it should. For an operation some other operation is waiting for that is right. For one whose result nothing can consume yet it writes the value into a register and holds it there until the last of its consumer the other operands arrives, and seidel-2d is the extreme case: the nine float loads of the stencil all become ready at once while the eight adds that consume them are a serial chain forty-five control steps long, so eight of the nine values sit in registers for most of the body. Registers and the multiplexers that feed shared input ports are the two largest cell groups here, 978 DFF_X1 and 1127 MUX2_X1 of 16077 area units. exec() now holds back an operation when no operation it feeds a value to could be assembled in this control step -- when every such consumer still waits on a predecessor that is neither scheduled nor even ready -- gated on the step having already committed something, which is what makes the rule terminate without a bound on how long one operation may wait. Because a later control step is paid for by the whole loop trip count while a register is not, exec_min_lifetimes() schedules each basic block both ways and keeps the held-back schedule only when its control step count is no larger. So this should cut area, the 0.4-weighted metric, at exactly zero cycles.
+
+suite fingerprint: 364f892acbac615df15a3573e87481332829878a3c9f7e07e38c2c5342a7d72a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.74,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"yes","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.800093386296; best 0.756528314524
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the control step guard held exactly and the patch still lost, because what it moved was the achieved critical path and not the registers it aimed at. The rule fired and was kept in every basic block of all three functions -- the log reads "Shorter value lifetimes kept" for BB0, BB1, BB2, BB3, BB4, BB6 and BB9 of kernel_seidel_2d, BB2 at 45 control steps -- so control steps stay 53, states 53 and cycles 120759.0, identical to the incumbent run flags/t001 of gen-02 to the last digit. The two soft-float leaves come out bit-identical as well: 6 and 7 control steps, 23 and 26 storage values, 15 registers(LB:14) and 20 registers(LB:15), 8 and 7 multiplexers in both runs. Everything that changed is in kernel_seidel_2d, and it changed the wrong way: storage values 53 -> 64, multiplexers 47 -> 55, and register allocation goes from "an optimal result: 24 registers" to "a sub-optimal result: 28 registers(LB:24)". The lower bound, which is the overlap the patch set out to shrink, did not move at all -- so holding a producer back did not reduce how many values are live at once, it only pushed producers out of the control step where their consumer could have chained them, turning 11 chained values into stored ones and making the conflict graph harder for CHORDAL_COLORING to colour. Area therefore rose 16077.57 -> 16237.704, worth +0.0032 of cost, and the achieved path rose 1.31 -> 1.44 ns, 1.3532 -> 1.4791 ns effective, worth +0.0404: attribution 0.800093386296 against the bar 0.756528314524, with 97 per cent of the regression in the period. The decisive measurement is that the same patch has the opposite sign at the loose clock. On the reference trial flags/t002 -- stock low-level values, clock_scale 1.0 -- cycles are again identical at 114818.0 and 51 control steps, area again rises 14304.682 -> 14752.892, and the achieved path falls 2.0728 -> 1.8361 ns, so the reference score improves 0.918886 -> 0.855737. bambu cannot tell these two apart: it reports Minimum slack 0 and 286.06 MHz for the kernel in both the incumbent and the candidate attribution runs, against real paths of 1.31 and 1.44 ns, so at this configuration its timing model is blind to the whole 1.3 to 1.5 ns band the score is decided in. A control-step-neutral scheduling change is therefore a coin toss on a metric carrying weight 0.6, and a later generation that wants to spend one has to move the delay model in allocation_information first, or target the chained path deliberately rather than the register count. Of the seven proposals the flag search measured, only clock_scale=0.74 beat the attribution trial, tuned 0.773071959177 at flags/t009 with 53 control steps, 1.4019 ns and area 16124.122 -- still above the bar, so it buys nothing here, and it sits in the one gap left between the incumbent 0.699 and the 0.8 gen-01 measured. The six others all lost: enable_fsmx 0.825594, no_chain_memories 0.861522, registered_inputs=no 0.875931, cprf=0.9 0.904057, mux_margins=0.2 1.155218 and no_chaining 2.163360, the last two confirming that charging more for chaining on top of an already tight clock is the worst direction available on this design.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp, src/HLS/scheduling/parametric_list_based.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..84a14ef6b 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -865,9 +865,7 @@ bool parametric_list_based::compute_minmaxII(
+    minII = std::max(minII, static_cast<unsigned>(std::max(resMII, recMII)));
+    INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level, "---  minII=" + STR(minII));
+ 
+-   std::vector<std::pair<OpGraph::vertex_descriptor, OpGraph::vertex_descriptor>> emptyVector;
+-   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> tabu_table_dummy;
+-   exec<false>(Operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
++   exec_min_lifetimes(Operations, ctrl_steps, bb_index);
+    auto last_cs = HLS->Rsch->get_csteps();
+    maxII = last_cs - ctrl_steps;
+ 
+@@ -886,6 +884,48 @@ bool parametric_list_based::compute_minmaxII(
+    return true;
+ }
+ 
++bool parametric_list_based::exec_min_lifetimes(const OpVertexSet& Operations, unsigned int current_cycle,
++                                               unsigned int bb_index)
++{
++   std::vector<std::pair<OpGraph::vertex_descriptor, OpGraph::vertex_descriptor>> emptyVector;
++   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> tabu_table_dummy;
++   const auto run = [&](bool hold_back) -> bool {
++      postpone_dead_results = hold_back;
++      const auto result = exec<false>(Operations, current_cycle, 0, emptyVector, 0, tabu_table_dummy);
++      postpone_dead_results = false;
++      return result;
++   };
++   const auto clean = [&]() {
++      for(const auto& op : Operations)
++      {
++         HLS->Rsch->remove_sched(op);
++      }
++   };
++
++   /// The earliest-first schedule first, because it is the one whose control step count has
++   /// to be matched: a value held in a register costs area, and a control step costs the
++   /// whole loop trip count in cycles, so the second is never traded for the first.
++   if(!run(false))
++   {
++      return false;
++   }
++   const auto earliest_csteps = HLS->Rsch->get_csteps();
++   clean();
++   if(run(true) && HLS->Rsch->get_csteps() <= earliest_csteps)
++   {
++      INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                     "---  Shorter value lifetimes kept for BB" + STR(bb_index) + ": " +
++                         STR(HLS->Rsch->get_csteps() - current_cycle) +
++                         " control steps, as many as the earliest-first schedule");
++      return true;
++   }
++   INDENT_OUT_MEX(OUTPUT_LEVEL_PEDANTIC, output_level,
++                  "---  Shorter value lifetimes dropped for BB" + STR(bb_index) +
++                      ": they cost a control step over the earliest-first schedule");
++   clean();
++   return run(false);
++}
++
+ template <bool LPBB_predicate>
+ bool parametric_list_based::exec(
+     const OpVertexSet& Operations, unsigned int current_cycle, unsigned LP_II,
+@@ -1753,6 +1793,82 @@ bool parametric_list_based::exec(
+                   continue;
+                }
+ 
++               /// Everything above has decided that this operation *can* go in this control
++               /// step. Whether it *should* is a separate question, and the greedy loop never
++               /// asks it: it places every ready operation as early as the clock and the
++               /// resources allow. That is right for an operation some other operation is
++               /// waiting for. It is wasteful for one whose result nothing can consume yet,
++               /// because the value is then written into a register and held there through
++               /// every control step until the last of its consumer's other operands arrives.
++               /// Two such values that are live at the same time need a register each, and
++               /// each extra source on a shared input port needs a multiplexer -- the two
++               /// largest cell groups of a soft-float datapath. Holding the operation back
++               /// costs no cycle of its own: its consumer could not have started any earlier
++               /// either way. It can still cost a cycle indirectly, by occupying the unit
++               /// later when something else needs it, so exec_min_lifetimes() measures the
++               /// control step count with and without this rule and keeps the shorter one.
++               /// n_scheduled_ops > 0 is what makes the rule safe to apply without a bound on
++               /// how long one operation may wait: a control step that has already placed
++               /// something can hold back everything else without stalling, so every step
++               /// still commits at least one operation whenever one is schedulable and the
++               /// loop below terminates exactly as it did before.
++               if(postpone_dead_results && !LPBB_predicate && n_scheduled_ops > 0 &&
++                  (schedule.num_scheduled() - already_sch) != operations_number - 1 &&
++                  !(curr_vertex_type & (TYPE_RET | TYPE_GOTO | TYPE_MULTIIF | TYPE_PHI | TYPE_VPHI | TYPE_LAST_OP |
++                                        TYPE_LABEL | TYPE_STORE)))
++               {
++                  /// A consumer can run once every one of its operands is in hand. So ask, of
++                  /// each operation this one feeds a value to, whether it could be assembled
++                  /// in this very control step: whether each of its other predecessors in this
++                  /// basic block is already scheduled, or at least ready and so a candidate of
++                  /// this step too. If one of them can, this operation is wanted now. If none
++                  /// can, its result would only be parked in a register, and the operation is
++                  /// better left for a later step -- by which time the register may not be
++                  /// needed at all, and the consumer's input port may not need a multiplexer
++                  /// to choose between this value and the one of another iteration.
++                  bool has_data_successor = false;
++                  bool wanted_now = false;
++                  for(const auto& eo : flow_graph.out_edges(current_vertex))
++                  {
++                     const auto target = flow_graph.target(eo);
++                     if(operations.find(target) == operations.end() ||
++                        !(flow_graph.GetSelector(eo) & DFG_SELECTOR))
++                     {
++                        continue;
++                     }
++                     has_data_successor = true;
++                     bool target_can_follow = true;
++                     for(const auto& ei : flow_graph.in_edges(target))
++                     {
++                        const auto source = flow_graph.source(ei);
++                        if(source == current_vertex || operations.find(source) == operations.end() ||
++                           schedule.is_scheduled(source) || ready_vertices.find(source) != ready_vertices.end())
++                        {
++                           continue;
++                        }
++                        target_can_follow = false;
++                        break;
++                     }
++                     if(target_can_follow)
++                     {
++                        wanted_now = true;
++                        break;
++                     }
++                  }
++                  if(has_data_successor && !wanted_now)
++                  {
++                     if(black_list.find(fu_type) == black_list.end())
++                     {
++                        black_list.emplace(fu_type, OpVertexSet(&FB->GetOpGraphsCollection()));
++                     }
++                     black_list.at(fu_type).insert(current_vertex);
++                     PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                   "                  Held back " + current_info.vertex_name +
++                                       ": no consumer is waiting for its result yet");
++                     continue;
++                  }
++               }
++
+                /// scheduling is now possible
+                ++n_scheduled_ops;
+                /// update resource usage
+@@ -2600,8 +2716,6 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+    auto ctrl_steps = 0u;
+    /// compute single basic loop pipelinable
+    CustomUnorderedSet<OpGraph::vertex_descriptor> LPBB;
+-   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> tabu_table_dummy;
+-   std::vector<std::pair<OpGraph::vertex_descriptor, OpGraph::vertex_descriptor>> emptyVector;
+ 
+    if(output_level <= OUTPUT_LEVEL_PEDANTIC)
+    {
+@@ -2764,19 +2878,19 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+                }
+                INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                               "---  Loop pipelining not possible for loop (BB" + STR(BBI.block->number) + ")");
+-               exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
++               exec_min_lifetimes(operations, ctrl_steps, BBI.block->number);
+             }
+          }
+          else if(FB->is_function_pipelined())
+          {
+             clean_sched();
+-            exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
++            exec_min_lifetimes(operations, ctrl_steps, BBI.block->number);
+             FB->disable_function_pipelining();
+          }
+       }
+       else
+       {
+-         exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
++         exec_min_lifetimes(operations, ctrl_steps, BBI.block->number);
+       }
+ 
+       ctrl_steps = HLS->Rsch->get_csteps();
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..c26b0e09f 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -144,6 +144,10 @@ class parametric_list_based : public SchedulingStep
+    /// The clock cycle
+    double clock_cycle;
+ 
++   /// True while exec() is asked to hold back an operation whose result no consumer is
++   /// waiting for yet. Set only by exec_min_lifetimes(), which measures the effect.
++   bool postpone_dead_results{false};
++
+    /// memoization table used for connection estimation
+    CustomUnorderedMapUnstable<std::pair<OpGraph::vertex_descriptor, unsigned int>, bool> is_complex;
+ 
+@@ -240,6 +244,17 @@ class parametric_list_based : public SchedulingStep
+                          const unsigned int& ctrl_steps, unsigned int bb_index, unsigned& minII, unsigned& maxII,
+                          std::vector<std::pair<OpGraph::vertex_descriptor, OpGraph::vertex_descriptor>>& toBeScheduled);
+ 
++   /**
++    * Schedule a basic block without loop pipelining, preferring the shorter value lifetimes.
++    * Runs the earliest-first schedule, then the one that holds back operations no consumer is
++    * waiting for, and keeps the second only when it did not cost a control step.
++    * @param Operations is the set of operations of the basic block
++    * @param current_cycle is the first control step available to the basic block
++    * @param bb_index is the number of the basic block, for the log only
++    * @return true in case a solution exists
++    */
++   bool exec_min_lifetimes(const OpVertexSet& Operations, unsigned int current_cycle, unsigned int bb_index);
++
+  public:
+    parametric_list_based(const ParameterConstRef parameters, const HLS_managerRef HLSMgr, unsigned int _funId,
+                          const DesignFlowManager& design_flow_manager,

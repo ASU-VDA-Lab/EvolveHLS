@@ -1,0 +1,136 @@
+# lu, generation 9
+# commit a5c0733792c65ac4535498f4bb530adf002e9383
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 09
+
+summary: a chained operation whose own delay is below one setup+hold time is admitted into the control step and accounted as finishing at that step boundary, so admitting it cannot make the step multicycle
+
+hypothesis: CheckSchedulabilityConditions refuses a chained single-cycle operation that overruns the control step unless its own combinational delay is below ten times EPSILON, 1e-8 ns, which is a floating point guard and not a timing threshold, so every piece of glue logic opens a control step of its own. gen-06 raised that tolerance to one setup+hold time, the threshold complex_op already uses to decide that an operation carries real logic, and measured the result: the RTL changed and the slack improved to 5.47 ns, but the cycle count rose 20 percent, because an admitted operation whose computed ending time landed past the boundary was then reported live in the next step by check_if_is_live_in_next_cycle, which sets seeMulticycle, and MultiCond0 bars every unbounded operation from a step that sees one, so each float call took a step of its own. The missing half is accounting, not admission. The commit site already clamps an unbounded operation that overruns to current_cycle_ending_time minus setup_hold_time, because the done handshake and not the datapath decides when that operation really ends. This patch reports the admitted negligible operation out of CheckSchedulabilityConditions as chainedNegligibleOp and gives it the same clamp, so it is never live, never marks the step multicycle, and the combinational path it adds past the boundary is bounded by one setup+hold time. The metric to move is latency through the control step count: glue logic in the address and counter chains should pack into steps that already exist instead of opening new ones, while area moves little because no functional unit changes. kernel_lu closes nangate45 with 5.54 ns of slack on the incumbent, so the admitted overrun is far inside the margin the design already has.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.659048430921938,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":160,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.621947340739; best 0.547438634581
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.621947340739 against an incumbent of 0.547438634581, so the compiler change is live and loses. It is not inert: score reports RTL changed, with the diff in flags/t001. Latency is the whole loss and area is not. Against the incumbent measured under the same configuration, gen-08 flags/on-incumbent, the candidate runs 89816 cycles in 25 control steps and 25 states where the incumbent runs 74906 in 23 and 23, 19.9 percent more cycles, and its effective period grows from 2.7514 to 2.9635 ns, 7.7 percent, so latency goes from 206087 to 266171 ns, 29.2 percent. Area moves the other way and barely: 16287.446 against 16454.229, 1.0 percent less, with 33 multiplexers against 32, 13 registers and 354 flip flops and 124 modules in both, so the structure is unchanged and only the schedule moved. The clamp did its first job: slack stays positive at 5.332 ns against the 8.295 ns scheduling constraint and the design closes its 5.0 ns nominal clock, and co-simulation passes. It did not do its second. The reading of the code that fits two extra control steps is that the clamp is written as std::max(current_cycle_ending_time - setup_hold_time, starting_time), copied from the unbounded branch, and std::max moves an ending time later as readily as earlier: an operation admitted because phi_extra_time, not its own delay, pushed the fit test over the boundary has its recorded ending time raised to the boundary, and compute_starting_ending_time_asap starts every successor from that recorded time, so the packing this was meant to buy is paid back as a later start for everything downstream. The next generation in this component should clamp downward only, std::max(std::min(current_ending_time, current_cycle_ending_time - setup_hold_time), starting_time), which keeps an operation from becoming live without ever reporting it slower than it is. The flag search did beat the attribution trial: the winner is flags/t006, proposal 4, inline_max_cost 160, at 0.599605925307 against 0.621947340739, 3.6 percent, and it is still well above the incumbent, so the generation rejects on the attribution trial as it must. The reference trial is 0.768496212948. Nine trials were measured, none dropped and none failed, and the clock_scale rows are the result worth keeping: 1.5 scores 0.617421041675 and 1.6 scores 0.625206461518, relative to this attribution trial 0.993 and 1.005, where on the incumbent compiler 1.6 cost 1.102 and every probe below 1.659 lost by ten percent or more through added control steps. A tighter scheduling budget stopped being expensive, which is the mechanism working at the boundary even though the level is worse; 1.75 is still bad at 0.660516650340, one-hot encoding is 0.628796729911, and no_chain_memories is 0.816544750115.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp src/HLS/scheduling/parametric_list_based.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..ef3247572 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -375,7 +375,7 @@ void parametric_list_based::CheckSchedulabilityConditions(
+     bool& cannotBeChained0, bool& chainingRetCond, bool& cannotBeChained1, bool& asyncCond, bool& cannotBeChained2,
+     bool& cannotBeChained3, bool& MultiCond0, bool& MultiCond1, bool& LoadStoreFunctionConflict,
+     bool& FunctionLoadStoreConflict, bool& proxyFunCond, bool unbounded_RW, bool seeMulticycle,
+-    bool is_current_vertex_bounded)
++    bool is_current_vertex_bounded, bool& chainedNegligibleOp)
+ {
+    predecessorsCond = current_ASAP.find(current_vertex) != current_ASAP.end() &&
+                       current_ASAP.find(current_vertex)->second > current_cycle;
+@@ -401,16 +401,34 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    }
+    const auto& curr_node = flow_graph.CGetNodeInfo(current_vertex);
+    const auto curr_vertex_type = curr_node.node_type;
++   /// Tolerance under which the operation's own combinational delay counts as negligible. The stock tolerance, ten
++   /// times the floating point epsilon, is a numerical guard and not a timing threshold, so only an exactly zero
++   /// delay operation ever reaches it and every piece of glue logic - a cast, a bit select, a constant offset - is
++   /// pushed into a control step of its own. One setup+hold time is the threshold complex_op above already uses to
++   /// decide that an operation carries real logic, and it bounds the combinational path this admits past the
++   /// boundary by that same setup+hold time.
++   const auto negligible_op_delay = setup_hold_time;
++   /// A single-cycle operation chained into a step already in progress, which is the only kind the tolerance decides.
++   const auto chained_single_cycle_op =
++       (!is_pipelined && !(curr_vertex_type & TYPE_RET) && n_cycles == 0 && (current_starting_time > ccst));
++   /// Its result lands on, or just past, the step's register boundary once setup+hold is paid for.
++   const auto overruns_step =
++       (current_ending_time + setup_hold_time + phi_extra_time + (complex_op ? scheduling_mux_margins : 0) >
++        current_cycle_ending_time);
+    cannotBeChained0 =
+        (current_starting_time >= current_cycle_ending_time) ||
+-       ((!is_pipelined && !(curr_vertex_type & TYPE_RET) && n_cycles == 0 && (current_starting_time > ccst)) &&
+-        (current_ending_time + setup_hold_time + phi_extra_time + (complex_op ? scheduling_mux_margins : 0) >
+-         current_cycle_ending_time) &&
+-        (current_ending_time - current_starting_time) > (10 * EPSILON));
++       (chained_single_cycle_op && overruns_step &&
++        (current_ending_time - current_starting_time) > negligible_op_delay);
+    if(cannotBeChained0)
+    {
+       return;
+    }
++   /// Reaching here with both flags set means the operation is admitted into the step only because its own delay is
++   /// negligible, and that its computed ending time sits at the boundary. Report it so that the caller accounts it
++   /// as finishing at the boundary, the way it already accounts an unbounded operation that overruns: an ending time
++   /// past the boundary would otherwise make the operation live in the next step, which marks the step multicycle
++   /// and bars every unbounded operation from it.
++   chainedNegligibleOp = chained_single_cycle_op && overruns_step;
+    chainingRetCond = (unbounded_chaining || cstep_has_RET_conflict) && (curr_vertex_type & TYPE_RET);
+    if(chainingRetCond)
+    {
+@@ -1510,7 +1528,7 @@ bool parametric_list_based::exec(
+                bool predecessorsCond = false, pipeliningCond = false, cannotBeChained0 = false, chainingRetCond = false,
+                     cannotBeChained1 = false, asyncCond = false, cannotBeChained2 = false, cannotBeChained3 = false,
+                     MultiCond0 = false, MultiCond1 = false, LoadStoreFunctionConflict = false,
+-                    FunctionLoadStoreConflict = false, proxyFunCond = false;
++                    FunctionLoadStoreConflict = false, proxyFunCond = false, chainedNegligibleOp = false;
+ 
+                const auto attrib = used_resources.getRefAttribute();
+                const bool RWFunctions = attrib & ResourceAttribute::RW_F;
+@@ -1537,7 +1555,7 @@ bool parametric_list_based::exec(
+                    schedule, predecessorsCond, pipeliningCond, cannotBeChained0, chainingRetCond, cannotBeChained1,
+                    asyncCond, cannotBeChained2, cannotBeChained3, MultiCond0, MultiCond1, LoadStoreFunctionConflict,
+                    FunctionLoadStoreConflict, proxyFunCond, local_unbounded_RW, seeMulticycle,
+-                   is_current_vertex_bounded);
++                   is_current_vertex_bounded, chainedNegligibleOp);
+ 
+                /// checking if predecessors have finished
+                if(predecessorsCond)
+@@ -1857,9 +1875,14 @@ bool parametric_list_based::exec(
+                               "---" + current_info.vertex_name + " scheduled at " + STR(current_cycle_starting_time));
+                schedule.set_execution(current_vertex, current_cycle);
+                starting_time[current_vertex] = current_starting_time;
+-               if(!is_current_vertex_bounded &&
+-                  (current_ending_time + setup_hold_time + phi_extra_time + scheduling_mux_margins >
+-                   current_cycle_ending_time))
++               /// An operation that was admitted into this step although it reaches the register boundary is
++               /// accounted as finishing at that boundary. This already held for an unbounded operation, whose real
++               /// end is decided by the done handshake; it now holds as well for a chained operation whose own delay
++               /// is below what the boundary can resolve, so that admitting it cannot make it live in the next step.
++               if(chainedNegligibleOp ||
++                  (!is_current_vertex_bounded &&
++                   (current_ending_time + setup_hold_time + phi_extra_time + scheduling_mux_margins >
++                    current_cycle_ending_time)))
+                {
+                   ending_time[current_vertex] =
+                       std::max(current_cycle_ending_time - setup_hold_time, starting_time[current_vertex]);
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..6e42a6e38 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -227,7 +227,7 @@ class parametric_list_based : public SchedulingStep
+        bool& predecessorsCond, bool& pipeliningCond, bool& cannotBeChained0, bool& chainingRetCond,
+        bool& cannotBeChained1, bool& asyncCond, bool& cannotBeChained2, bool& cannotBeChained3, bool& MultiCond0,
+        bool& MultiCond1, bool& LoadStoreFunctionConflict, bool& FunctionLoadStoreConflict, bool& proxyFunCond,
+-       bool unbounded_RW, bool seeMulticycle, bool is_current_vertex_bounded);
++       bool unbounded_RW, bool seeMulticycle, bool is_current_vertex_bounded, bool& chainedNegligibleOp);
+ 
+    HLSRelationships ComputeHLSRelationships(const DesignFlowStep::RelationshipType relationship_type) const override;
+ 

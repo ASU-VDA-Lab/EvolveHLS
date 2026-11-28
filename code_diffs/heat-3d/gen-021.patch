@@ -1,0 +1,144 @@
+# heat-3d, generation 21
+# commit d5cc8ba21823c4a1765959ef1ef2b5805c864e12
+
+experiment: polybench-lane-c__nangate45__heat-3d
+
+itr-count: 21
+
+summary: the instance budget of a multi-cycle shared unit is read off the work it owes the busiest basic block, one instance per two owed operations, instead of the blanket count the function constraint gave it
+
+hypothesis: the two soft-float helpers set both loops initiation interval, and the budget that does it was fixed without ever reading the schedule it binds. The body of BB2 and BB12 owes 6 float adds and 3 float subs, each holding its instance for 2 cycles, against 2 adder and 1 subtractor instances: ceil(6x2/2)=6 and ceil(3x2/1)=6 is exactly the measured ii of 6, while minII is 4, the memory bound of 8 accesses over 2 channels. Module allocation is the first step that holds both halves of that bound, the operations that must run on a unit and the cycles each one holds it, so count the work owed in the busiest basic block and grant ceil(owed/2) instances: the adder gets 3 and the subtractor 2, whose bounds fall to 4 and 3, and both loops should reach ii 4. The metric to move is latency, the term worth 0.6: at 1000 k-loop invocations of (5-1)xii+16 cycles, ii 6 to 4 is worth about 8000 of the 42642 cycles, a 19 percent cut. Area should rise by one copy of each helper module and nothing else, since only the budget moves: every operation still passes the same legality checks, and more instances can only make a schedule legal, never illegal.
+
+suite fingerprint: a620ab047ce83d55db7247ee97fffb166b92d1d40e969bca044d44b0fe286139
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 1388b92899e191e6e03445f31ef949b0e32ddbdf
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: e1 6ae282df8cb0a6cea0abdf6663ce4dc19ee4d00d c0df7b37f007af8a14d21c18d378006a94533fc0 fb2656815ed6f0821f1bbeea2f93e6be1e0775a5
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.14,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.684487912424; best 0.521102888571
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired exactly as designed and the design priced it far above what it was worth. The netlist carries the three adders and two subtractors the grant asked for, p_float_adde8m23b_i0 to i2 and p_float_sube8m23b_i0 to i1, and the resource bound moved with them: BB12 reached ii 4, its minII, and BB2 ii 5. Both halves of the prediction then failed. First, iteration latency rose 16 to 19 and 20, because the list scheduler given more units spread the body over more steps, control steps 48 to 55 and states 90 to 160, so cycles per invocation went 4x6+16=40 to 4x5+19=39 and 4x4+20=36, and cycles fell only 42642 to 40142, 5.9 percent against the 19 percent predicted. Second, one helper instance costs far more than the 0.4-weighted area budget could carry: area went 27797.8 to 44827.1, plus 17029 um2 for two cores, 8500 each, 31 percent of the whole incumbent chip. Every unit inside those cores is counted again in fu_counts, HA_X1 1001 to 1631, ui_shl 179 to 236, UUdata_converter 189 to 243, and the wider sharing cost period too, 3.1924 to 3.4548 ns with muxes 144 to 212 and MUX2_X1 2814 to 4642. Latency therefore rose, 136135 to 138665 ns, so the attribution trial lost on both terms at once: 0.684488 against the bar of 0.521103, 31 percent short. For the next node in this component: taken with gen-15, which budgeted an unconstrained multi-cycle unit down from infinity and scored 0.534635, the instance budget is now closed from both sides on this design, because a soft-float helper costs about 8500 um2 and the ii it buys is handed back by a longer iteration latency, so the incumbent 2+1+1 sits at the optimum and the lever is spent. The flag search did add 5.8 percent on top, tuned 0.644935 won by proposal 6, registered_inputs=auto at flags/t008, and that one is worth carrying: registering the unit inputs moves the critical path off the controller-to-core route at 3.4548 ns to one inside the cores at 2.6743 ns and area to 39027.5, paying for it with cycles 54642 at ii 6 and iteration latency 28. The clock_scale ridge gen-19 mapped dissolved on this compiler, 1.10 at 0.746751, 1.12 at 0.675969, 1.14 at 0.684488, 1.16 at 0.692029 and 1.18 at 0.669872, so the sharp 1.14 optimum belongs to the ii 6 schedule and not to the pair. timing_model=SIMPLE with clock_scale 0.95 came third at 0.656613 and constmultdiv_score=delay lost again at 0.690406. The reference trial, the incumbent high-level values with stock low-level values, cost 0.672308, so the tuned low-level configuration is worth only 4 percent on this compiler against 23 percent on the incumbent.
+
+targeted files: src/HLS/module_allocation/allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation.cpp b/src/HLS/module_allocation/allocation.cpp
+index d4464fd7d..7a5a86164 100644
+--- a/src/HLS/module_allocation/allocation.cpp
++++ b/src/HLS/module_allocation/allocation.cpp
+@@ -83,6 +83,14 @@
+ #define VAL(str) #str
+ #define TOSTRING(str) VAL(str)
+ 
++/// How much of the work a multi-cycle unit owes one basic block a single instance of it is
++/// allowed to carry, and how many instances the grant may ever reach. One instance per two owed
++/// operations leaves the unit holding that block for about twice its own latency, which is where
++/// it stops being what sets the block's initiation interval; the cap is there because every
++/// extra instance of a bambu-provided helper is a copy of its whole module.
++#define MULTICYCLE_OWED_OPS_PER_INSTANCE 2U
++#define MULTICYCLE_MAX_INSTANCES 4U
++
+ static bool is_other_port(const structural_objectRef& port)
+ {
+    const auto p = GetPointer<port_o>(port);
+@@ -2243,6 +2251,89 @@ DesignFlowStep_Status allocation::InternalExec()
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Considered library " + lib_name);
+    }
+ 
++   /// The instance budget of a multi-cycle shared unit, read off the work the unit owes.
++   ///
++   /// A bambu-provided helper arrives here with a blanket budget: the function constraint that
++   /// made it counted static call points in the call graph and knew nothing about the schedule
++   /// the budget would bind. Module allocation is the first step holding both halves of that
++   /// bound -- the operations that must run on the unit, and the cycles each one holds it -- and
++   /// their product is the work the unit owes. A unit owing m operations of c cycles inside one
++   /// basic block forces at least ceil(m * c / k) cycles on that block with k instances, so a
++   /// budget fixed without reading m and c is what sets the initiation interval of every loop
++   /// the helper appears in, however much slack the schedule has elsewhere.
++   ///
++   /// So count the work owed in the busiest basic block -- the region the scheduler has to pack
++   /// -- and grant the instances that spread it, one per MULTICYCLE_OWED_OPS_PER_INSTANCE owed
++   /// operations. The budget is only ever raised, so a unit the constraint already sized keeps
++   /// what it was given, and nothing an explicit constraint banned is revived.
++   {
++      /// which operations owe their work to which unit, per basic block
++      CustomUnorderedMap<unsigned int, CustomUnorderedMap<unsigned int, CustomOrderedSet<unsigned int>>> owed_work;
++      for(const auto& node_fus : allocation_information->node_id_to_fus)
++      {
++         /// an operation with a choice of units owes none of them its work for certain
++         if(node_fus.second.size() != 1)
++         {
++            continue;
++         }
++         const auto owing_node = node_fus.first.first;
++         if(owing_node == ENTRY_ID || owing_node == EXIT_ID)
++         {
++            continue;
++         }
++         const auto owing_stmt = GetPointer<const node_stmt>(TM->GetIRNode(owing_node));
++         if(!owing_stmt)
++         {
++            continue;
++         }
++         owed_work[*node_fus.second.begin()][owing_stmt->bb_index].insert(owing_node);
++      }
++      for(const auto& fu_work : owed_work)
++      {
++         const auto fu_id = fu_work.first;
++         const auto budget = allocation_information->tech_constraints[fu_id];
++         /// an unconstrained unit has no budget to raise, and a budget of zero is a ban
++         if(budget == INFINITE_UINT || budget == 0)
++         {
++            continue;
++         }
++         /// a memory controller budget is its port count, and a proxy is one by construction
++         if(allocation_information->get_number_channels(fu_id) >= 1 ||
++            allocation_information->is_indirect_access_memory_unit(fu_id) ||
++            allocation_information->is_proxy_unit(fu_id))
++         {
++            continue;
++         }
++         /// only a module built with this function's own hierarchy is replicated by its budget
++         if(allocation_information->id_to_fu_names.at(fu_id).second != WORK_LIBRARY)
++         {
++            continue;
++         }
++         const auto occupancy = allocation_information->get_worst_number_of_cycles(fu_id);
++         /// a single-cycle unit frees its instance in the step that used it: its budget bounds
++         /// how many operations may share a step, not how long a block owes it
++         if(occupancy <= 1)
++         {
++            continue;
++         }
++         unsigned int owed = 0;
++         for(const auto& bb_work : fu_work.second)
++         {
++            owed = std::max(owed, static_cast<unsigned int>(bb_work.second.size()));
++         }
++         const auto needed = std::min(MULTICYCLE_MAX_INSTANCES,
++                                      (owed + MULTICYCLE_OWED_OPS_PER_INSTANCE - 1) / MULTICYCLE_OWED_OPS_PER_INSTANCE);
++         if(needed > budget)
++         {
++            INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                           "Budget of " + allocation_information->id_to_fu_names.at(fu_id).first + " raised " +
++                               STR(budget) + "->" + STR(needed) + ": " + STR(owed) +
++                               " operations owed in one basic block, " + STR(occupancy) + " cycles each");
++            allocation_information->tech_constraints[fu_id] = needed;
++         }
++      }
++   }
++
+ #ifndef NDEBUG
+    // For debug purpose
+    allocation_information->print_allocated_resources();

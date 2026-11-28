@@ -1,0 +1,126 @@
+# correlation, generation 38
+# commit 361eef092cab0dcc0dfa0d1de5ac215eea645628
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 38
+
+summary: a chained edge pays the operand multiplexer tree it crosses, the consumer one, and not the producer one its path never enters
+
+hypothesis: gen-30 found that the operand multiplexer a sharing decision builds is charged to nobody until the schedule is already fixed, and that charging it to a whole caller budget is indistinguishable from scaling the clock. The parent measured the other half: sharing pressure, operations per instance, is the only scheduling lever on this pair that moves the netlist at all, and reordering every control step by it bought 0.029 ns of period and cost one control step. So bring the gen-30 price into the parent component at the one place a multiplexer already has a price. GetConnectionTime charges a chained edge estimate_muxNto1_delay of the producer type, max_number_of_operations over get_number_fu inputs, although a unit result leaves on its output and never re-enters its own operand multiplexer, while an edge into a heavily shared unit is charged none of the tree it does cross. Take the producer tree off the connection time of a chained data edge and put the consumer tree on, keep every other term of it, the memory multiplexers of a load, the phi delays and the registered-input call multiplexers, and charge nothing to a type with an instance per operation, whose operands arrive on ports of its own. The correction touches only chained edges, so no operation that starts at a step boundary can be made to look chained and then refused its step. It should shorten the chains into the shared soft-float modules and lengthen those into the unconstrained integer units, moving the control steps and the register input multiplexer widths that set the effective period.
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+parent commit: e8c2a92a804cb4d1b30716c9a089a2817e0ff197
+
+operator: e2 ccf20d426ab62a04982f153fdf789e97ac02f780
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.25,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.603685774124; best 0.59560305933
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, scores 0.603686 against the bar of 0.595603, so this rejects, and the tuned score is 0.600480 from proposal 3, mux_margins 0.25. The compiler change is inert at the incumbent flags, and the proof is exact: rtl_fingerprint 9290ff1ae171511d, 30402 cycles, 37 control steps, 54 states, 4.334066 ns, area 32569.836 and 1950 MUX2_X1 cells reproduce the parent digit for digit, and the score is the parent 0.603685774124 to twelve digits. At 10 ns a step the re-aimed charge never crosses a step boundary: one or two multiplexer levels, a few tenths of a nanosecond, moved between the producer and the consumer of a chained edge are absorbed by a budget the netlist beats by half. It is not inert on a tighter budget, and that is the reading for the tree: clock_scale 1.9 is exactly inert on gen-36 and gen-37, both 0.604 at 30402 cycles and 37 steps, while on this compiler 1.9 costs 5.1 per cent at 0.634724, 1.8 the same at 0.634724, and 1.9 with mux_margins 0.25 again 0.634724, so the charge binds as soon as the budget is 9.5 ns and then it pays in steps. The search also gives the first live reading of mux_margins on this pair: 0.1 was inert on gen-35, while 0.25 and 0.5 give one and the same netlist at 0.600480, 0.53 per cent better than the attribution and behind only gen-30 and gen-33 in this tree. It buys area and not period: 38 control steps and 58 states for 30428 cycles, 26 more, the period up from 4.334066 to 4.389781 ns, but real area down 2.8 per cent from 32569.836 to 31654.0, with 572 fewer instances and 9 fewer MUX2_X1 cells. A uniform multiplexer reservation on every operation therefore does buy something where this patch, charging the same multiplexer selectively, buys nothing at this budget. enable_fsmx false costs 1.8 per cent at 0.614637, which keeps FSMX in the incumbent. The reference trial scores 0.697658. The lesson for this component is that the price of an operand multiplexer inside a control step is not a lever on correlation at clock_scale 2.0, because every term of it is smaller than the slack the doubled clock leaves; a scheduling node that wants the multiplexer network has to change which operations share a step, as the parent did, not what an edge inside a step is charged.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp src/HLS/scheduling/parametric_list_based.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index bb3b88ad1..fe73f1b98 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2347,6 +2347,19 @@ unsigned parametric_list_based::computeLatestStep(
+    return latest_cs;
+ }
+ 
++double parametric_list_based::operand_mux_delay(const unsigned int fu_type) const
++{
++   const auto instances = HLS->allocation_information->get_number_fu(fu_type);
++   if(instances == 0 || instances == INFINITE_UINT)
++   {
++      return 0.0;
++   }
++   /// the same sharing ratio the resource ordering functor ranks a unit type by: the operations that
++   /// must queue on one instance are the inputs of that instance's operand multiplexer tree
++   const auto queued = HLS->allocation_information->max_number_of_operations(fu_type) / instances;
++   return HLS->allocation_information->estimate_muxNto1_delay(HLS->allocation_information->get_prec(fu_type), queued);
++}
++
+ void parametric_list_based::compute_starting_ending_time_asap(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor v,
+     const unsigned int fu_type, const unsigned int cs, double& current_starting_time, double& current_ending_time,
+@@ -2414,6 +2427,42 @@ void parametric_list_based::compute_starting_ending_time_asap(
+       double connection_time = (isDfgEdge && schedule.get_cstep_end(from_vertex).second == cs) ?
+                                    HLS->allocation_information->GetConnectionTime(from_statement, v_statement, false) :
+                                    0.0;
++      /// Pay for the operand multiplexer this edge crosses, not for the one it does not.
++      ///
++      /// Sharing a functional unit type between more operations than it has instances puts a
++      /// multiplexer tree in front of that type's operands, and the only path that enters the tree is a
++      /// path into one of its own operations: a unit's result leaves on its output and never re-enters
++      /// its own operand multiplexer. The connection time charged here is built the other way round. It
++      /// prices the tree of the *producer's* type, the operations queuing on the unit the value comes
++      /// out of, so a chained edge out of a heavily shared unit is charged levels of multiplexer its
++      /// path never crosses, while an edge into a heavily shared unit is charged none of the tree it
++      /// does cross. So move the charge to the operation that crosses it: take the producer's tree out
++      /// of the connection time and put the consumer's tree in, leaving every other term of the
++      /// connection time -- the memory multiplexers of a load, the phi delays, the registered-input
++      /// call multiplexers -- exactly as it was. A type with an instance per operation is charged
++      /// nothing, because its operands arrive on ports of its own.
++      ///
++      /// The correction is applied only where the connection time really carries the producer's tree:
++      /// on a chained data edge, and not when the consumer has registered inputs, where the charge is a
++      /// call site multiplexer instead, nor when the producer is a load or a store, whose own memory
++      /// multiplexer is charged in its place.
++      if(isDfgEdge && schedule.get_cstep_end(from_vertex).second == cs &&
++         !HLS->allocation_information->is_operation_PI_registered(v_statement))
++      {
++         const auto charged = (!(from_info.node_type & (TYPE_LOAD | TYPE_STORE)) &&
++                               HLS->allocation_information->CanImplementSetNotEmpty(from_statement)) ?
++                                  operand_mux_delay(HLS->allocation_information->GetFuType(from_statement)) :
++                                  0.0;
++         const auto crossed = operand_mux_delay(fu_type);
++         if(charged != crossed)
++         {
++            connection_time = std::max(0.0, connection_time - charged) + crossed;
++            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                           "---Operand multiplexer charge moved to the operation crossing it: " + STR(charged) +
++                               " taken off, " + STR(crossed) + " put on, connection time is now " +
++                               STR(connection_time));
++         }
++      }
+       /// ending time is equal to the connection time plus the controller time and
+       /// the operation ending time
+       double local_ending_time = connection_time + fsm_correction + ending_time.find(from_vertex)->second;
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..05b896942 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -120,6 +120,18 @@ class parametric_list_based : public SchedulingStep
+                                 const OpGraph& op_graph, OpGraph::vertex_descriptor v, double& op_execution_time,
+                                 double& phi_extra_time, double current_starting_time, double setup_hold_time);
+ 
++   /**
++    * Delay of the operand multiplexer tree that sharing builds in front of a functional unit type.
++    *
++    * A type with a finite number of instances and more operations than instances has its operands
++    * gathered by a multiplexer tree: every operation reaching it crosses that tree, whatever control
++    * step its operands were produced in. A type with an instance for every operation, or with no
++    * instance bound, has no such tree and the value is zero.
++    * @param fu_type is the functional unit type
++    * @return the delay of the operand multiplexer tree of fu_type, or 0 when it has none
++    */
++   double operand_mux_delay(const unsigned int fu_type) const;
++
+    unsigned computeLatestStep(unsigned cs_vertex, const OpGraph& opDFG, OpGraph::vertex_descriptor first_vertex,
+                               const OpVertexSet& Operations, Schedule& schedule, unsigned int level,
+                               std::list<OpGraph::vertex_descriptor>& phi_list, double connectionOffset,

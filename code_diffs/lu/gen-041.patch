@@ -1,0 +1,152 @@
+# lu, generation 41
+# commit bd81ad8e322c8d277f77ff8f29d4d684888e6c41
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 41
+
+summary: a consumer of an unbounded call is admitted into the call own control step and timed from the start of the done cycle plus one controller delay, instead of from the step boundary the call fills
+
+hypothesis: on kernel_lu every soft float operation is an unbounded call, as gen-02 established from the RTL, and the control step each one holds is a state the controller does not leave until done rises. Scheduling puts nothing behind such a call for two reasons, both of them this component use of the model. compute_starting_ending_time_asap asks CanBeChained, which refuses every pair whose first operation is unbounded. And the call recorded ending time is clamped to the step boundary minus one setup+hold, because estimate_call_delay keeps the whole clock budget when the caller has no measured slack, which gen-02 measured at 0 for kernel_lu. Either way the step is full and every consumer of a call opens a step of its own. The controller says the model is wrong in a knowable way: fsm_controller already bypasses the write enable of the register a call writes with the done signal, so bambu samples the callee output combinationally in the done cycle and the callee presents it from its own final register. The room a consumer really has in that cycle is the clock cycle less the done decode, not what is left of a step the call has filled. This generation brings the parent idea, that a call is priced by what is really on the path and not by the caller whole budget, into the component that pays for it: one predicate on the producer side and one on the consumer side decide when the refusal is not raised and when the starting time is re-based to the start of the done cycle plus EstimateControllerDelay. Whether the consumer fits is left to cannotBeChained0 and MultiCond1, unchanged. The consumer class is narrow because the hold is: a held state asserts every control signal it drives for every cycle of the wait, so only an operation that survives being repeated is admitted - a bounded combinational or single cycle unit writing a register, whose destination takes meaningless data early and the right data on the edge that leaves the state, and a direct access store, which repeats one write to one held address where the last write is the one that remains. A second call, a read/write interface operation, a pipelined or multi cycle unit, a unit with registered inputs, a load, and the return, goto, multi-way if, label and phi operations the controller reads are all refused. The metric to move is latency through the control step count: in the inner loop of kernel_lu the store of A i j is the consumer of the float subtract, and it would stop opening a step of its own. Area should be near neutral. The risk is correctness of the repeated write, and co-simulation is the check; the second risk is the achieved critical path, with 5.5 ns of slack against an effective period near 2.8 ns to absorb it.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: 79b2bbf11b07513a6b68e885a8bc35f67634147c
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.659048430921938,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":120,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: FAIL
+
+verification: FAIL lu, nangate45: co-simulation mismatch on the output array. The attribution trial, flags/t001, left an exit_code of 1 and no result.json; its testbench.log reports MDPI driver memory parameter 1 mismatches against the gold reference, and the simulation aborted.
+
+decision: reject
+
+reason: the attribution trial did not produce a number, so there is nothing to score and the generation is that reject. The failure is informative and it is exactly the risk the hypothesis named. The mismatched addresses are not scattered: with N of 40 they run from column 1 to column 36 of every row from row 1 on, and the last four columns of each row are correct, which is the set of elements the innermost loop writes through the chained store and not the set the second j loop leaves alone. So the store this patch admitted into the float subtract own state wrote data that was not yet valid, and the held state made it visible in memory. The repeated write is therefore not harmless: the premise that the last write of the hold is the one that survives does not hold at the gate level, because the write enable and the data path do not line up with the edge on which done rises and the state is left. The flag search is the second measurement and it draws the same line. Ten trials ran, six failed and four passed, and the split is on one knob: every trial carrying inline_max_cost 120 or 60 failed - t001, t002, t003, t004, t005 and t010 - while every trial carrying 160 or 200 passed, t006 at 0.60210054711206, t009 at 0.6070133911294641, t007 at 0.6134122321806409 and t008 at 0.6442552020819479. At 160 and above the float helpers are inlined and the kernel has no unbounded call with a consumer to chain, so the patch is inert there and the compiler is the parent one; those four scores are parent level numbers and none of them approaches the bar of 0.560331. The four that passed are the control that shows the patch alone caused the six that did not. The lesson for this component is narrow and worth having: the done cycle is readable, since fsm_controller gates the call own result register with done, but it is not shareable by an operation whose control signals the state holds for the whole wait. A later generation that wants the step the call fills has to gate the admitted operation with done as well, and that gate lives in the controller, not here; a scheduling only version of this idea should be considered closed.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..aff315aa7 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -290,6 +290,72 @@ check_if_is_live_in_next_cycle(const std::set<OpGraph::vertex_descriptor, cs_ord
+    return false;
+ }
+ 
++/// True when the operation already scheduled in this control step is an unbounded call: a function call with a start
++/// port and a done port, and not a read/write memory interface operation, which has a protocol of its own.
++///
++/// The control step such an operation holds is not one clock cycle. The controller stays in that state until the done
++/// port is raised, and the cycle in which it is raised is the cycle the callee presents its result. fsm_controller
++/// already relies on exactly that: it bypasses the write enable of the register the call writes with the done signal,
++/// so the callee output is sampled combinationally in the done cycle and comes out of the final register of the
++/// callee, not out of a path through it.
++static bool is_unbounded_call_producer(const OpGraph& flow_graph, const OpGraph::vertex_descriptor from_vertex,
++                                       const unsigned int from_fu_type, const hlsRef HLS)
++{
++   const auto& from_info = flow_graph.CGetNodeInfo(from_vertex);
++   if(!(from_info.node_type & TYPE_EXTERNAL) || (from_info.node_type & (TYPE_RW | TYPE_LOAD | TYPE_STORE)))
++   {
++      return false;
++   }
++   return !HLS->allocation_information->is_operation_bounded(flow_graph, from_vertex, from_fu_type);
++}
++
++/// True when an operation may be put into the control step an unbounded call holds, behind that call, and so read its
++/// result in the done cycle instead of opening a control step of its own.
++///
++/// The class is narrow, and the hold is the reason. A held state asserts every control signal it drives for every
++/// cycle of the wait, so only an operation that survives being repeated may be admitted. A combinational or single
++/// cycle bounded unit writing a register does survive it: its destination register takes meaningless data on the
++/// early cycles of the wait and the right data on the clock edge that raises done and leaves the state, which is the
++/// sample that stands. A direct access store survives it too: the address it drives is held by the state, so the
++/// wait repeats one write to one address and the last of those writes is the one that remains in the memory.
++///
++/// Everything that does not survive the repeat is refused here. Another call or a read/write interface operation
++/// would ask one state for a second done port. A pipelined or a multi cycle unit would be restarted on every cycle of
++/// the wait. A unit with registered inputs would latch the operand before the callee has produced it. A load is left
++/// out because CanBeChained refuses it on grounds of its own, about the memory it reads. The return, goto, multi-way
++/// if, label and phi operations are left out because the controller itself reads them to leave the state.
++static bool is_chainable_after_done(const OpGraph& flow_graph, const OpGraph::vertex_descriptor v,
++                                    const unsigned int fu_type, const hlsRef HLS)
++{
++   const auto& info = flow_graph.CGetNodeInfo(v);
++   if(info.node_type & (TYPE_EXTERNAL | TYPE_RW | TYPE_RET | TYPE_GOTO | TYPE_MULTIIF | TYPE_LABEL | TYPE_PHI |
++                        TYPE_VPHI | TYPE_ENTRY | TYPE_EXIT | TYPE_MEMCPY | TYPE_ATOMIC | TYPE_LOAD))
++   {
++      return false;
++   }
++   if(!HLS->allocation_information->is_operation_bounded(flow_graph, v, fu_type))
++   {
++      return false;
++   }
++   if(HLS->allocation_information->get_initiation_time(fu_type, v) != 0)
++   {
++      return false;
++   }
++   if(HLS->allocation_information->get_cycles(fu_type, v, flow_graph) > 1)
++   {
++      return false;
++   }
++   if(HLS->allocation_information->is_operation_PI_registered(flow_graph, v, fu_type))
++   {
++      return false;
++   }
++   if(info.node_type & TYPE_STORE)
++   {
++      return HLS->allocation_information->is_direct_access_memory_unit(fu_type);
++   }
++   return !HLS->allocation_information->is_indirect_access_memory_unit(fu_type);
++}
++
+ ParametricListBasedSpecialization::ParametricListBasedSpecialization(
+     const ParametricListBased_Metric _parametric_list_based_metric)
+     : parametric_list_based_metric(_parametric_list_based_metric)
+@@ -2373,9 +2439,22 @@ void parametric_list_based::compute_starting_ending_time_asap(
+       double connection_time = (isDfgEdge && schedule.get_cstep_end(from_vertex).second == cs) ?
+                                    HLS->allocation_information->GetConnectionTime(from_statement, v_statement, false) :
+                                    0.0;
++      /// True when this predecessor is an unbounded call ending in this control step and this operation is one the
++      /// hold of that call does not disturb. The result of such a call does not arrive at the end of the step: the
++      /// controller holds the state until done is raised, and the callee presents the result from its own final
++      /// register in the cycle it raises done. So this operation starts at the beginning of that cycle, after the
++      /// done decode, and the room it has is the clock cycle, not what is left of a step the call has already
++      /// filled. The ending time the call carries is of no use here, because it is the whole clock budget
++      /// estimate_call_delay charges a caller with no measured slack, clamped to the step boundary.
++      const bool chained_after_done = schedule.get_cstep_end(from_vertex).second == cs &&
++                                      is_unbounded_call_producer(flow_graph, from_vertex, from_fu_type, HLS) &&
++                                      is_chainable_after_done(flow_graph, v, fu_type, HLS);
+       /// ending time is equal to the connection time plus the controller time and
+       /// the operation ending time
+-      double local_ending_time = connection_time + fsm_correction + ending_time.find(from_vertex)->second;
++      double local_ending_time =
++          chained_after_done ?
++              (double(cs) * clock_cycle + HLS->allocation_information->EstimateControllerDelay() + connection_time) :
++              (connection_time + fsm_correction + ending_time.find(from_vertex)->second);
+       current_starting_time = std::max(current_starting_time, local_ending_time);
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "---current_starting_time of " + op_info.vertex_name + " updated to " +
+@@ -2391,7 +2470,13 @@ void parametric_list_based::compute_starting_ending_time_asap(
+                                STR(schedule.get_cstep_end(from_vertex).second));
+             cannot_be_chained = true;
+          }
+-         if(!HLS->allocation_information->CanBeChained(from_vertex, v))
++         /// CanBeChained answers no for every pair whose first operation is unbounded, because the result of such an
++         /// operation is not there until it says so. In the done cycle it is there, and chained_after_done is the
++         /// case in which this operation reads it in that cycle and the hold leaves it unharmed. The refusal is
++         /// then the one thing standing between the operation and the step it could share, so it is not raised.
++         /// Whether the operation actually fits in the cycle is not decided here: cannotBeChained0 and MultiCond1
++         /// test the starting time this function returns against the end of the step, exactly as before.
++         if(!chained_after_done && !HLS->allocation_information->CanBeChained(from_vertex, v))
+          {
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---cannot_be_chained " + from_info.vertex_name);
+             cannot_be_chained = true;

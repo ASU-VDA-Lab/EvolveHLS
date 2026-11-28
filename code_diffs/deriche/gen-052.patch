@@ -1,0 +1,87 @@
+# deriche, generation 52
+# commit fdfd8623ec17ee8460ecd270ce87d3f7f214d8e4
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 52
+
+summary: one clustered operation is credited with at most one instance of a consumer functional unit, however many edges reach it, so the sharing credit counts shared consumers and not uses
+
+hypothesis: estimate_muxes credits a candidate share with n_shared, the number of out-edges of the clustered operations that land on a consumer functional unit instance another out-edge already reached. The credit is meant to pay for the mux input two operations save at a consumer they have in common, but it is counted once per edge and edges are not instances: one operation reaches the same consumer unit over several edges whenever its value feeds more than one operand of that consumer, or feeds more than one operation already bound to that unit, and each extra edge raises the credit although nothing is shared between the two candidates. This is the shape gen-27 and gen-40 found and fixed in fun_dominator_allocation, where one calling instance was charged one callee instance per call point; carried into binding, the rule is that one clustered operation contributes at most one instance of a given consumer. The error is one sided and n_shared only ever argues for the share: in weight_computation it lifts _w above threshold1, so a pair whose slack is already below the multiplexer delay keeps its compatibility edge instead of being zeroed, and in select_candidate_to_remove it lifts the mux area a clique is allowed to spend. This changes which compatibility edges exist, not what they cost, which is what TS_CLIQUE_COVERING reads. The metric it should move is latency at weight 0.6 through the period, not through cycles, since binding never moves the schedule: gen-10 showed this design pays 2.4 percent of period for 1.2 percent of area when sharing increases, so removing phantom credit and sharing less should shorten the controller-to-datapath path. Area should rise a little.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f9298638d44c932576125046d040840707d11391
+
+parent commit: ad9fd268dbe2d628b88da3432690532c1b304995
+
+operator: e2 1063f4f2209c0f07a0606a1a700e3148ae3eb897
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.45,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":120,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.558882099856; best 0.539392698421
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The patch is inert on this design. The attribution trial scores 0.558882099856 against a bar of 0.539392698421 and rejects by 3.61 percent, but the number is not this patch speaking: flags/t001 here is byte identical to gen-10 flags/t005, the same flag configuration measured on a different compiler, down to area 57491.910, instances 38289, nets 43487, muxes 195, cycles 60880, control steps 78, states 92, storage values 222 and cost 0.5588820998559891 to sixteen digits, and gen-10 is marked same RTL as its parent. The winning trial repeats the identity: flags/t004 equals gen-10 flags/t009 field for field, area 57180.160, instances 38019, nets 43210, cost 0.5421415881599756. Two unrelated binding patches and the stock binding produce one netlist here, so the credit this patch corrects never reaches the netlist on deriche. Two things explain that and both are worth recording. n_shared cancels exactly in the cond2 test, where threshold2 is threshold1 plus n_shared and _w carries the same term, so only the cond1 test and the clique area filter could have shown the change; and performance conflicts are 0 at every trial of this generation, so the sharing gate the correction feeds is never the binding constraint at clock_scale 1.52 or 1.45. The likely mechanism is that estimate_muxes only counts a consumer whose fu index is already bound, and at weight computation time inside cdfc module binding almost no consumer is, so the credit loop is near empty whatever the counting rule. The flag search is where the generation earned its information. The tuned score is 0.542141588160, 2.99 percent better than the attribution trial and still 0.51 percent above the bar, from proposal 2, flags/t004, inline_max_cost 120 with clock_scale 1.45. inline_max_cost 120 pays at every clock scale tried, 0.547476 at 1.52 against 0.558882, 0.542142 at 1.45 against 0.560613, 0.547814 at 1.38 against 0.551608, and the 120 to 200 plateau gen-40 reported holds exactly: flags/t008 at inline_max_cost 200 scores 0.5421415881599756, the same sixteen digits as 120, so no function on this design has a body cost in that band. The clock_scale ladder under inline_max_cost 120 peaks at 1.45 and falls off on both sides, 1.38 at 0.547814, 1.52 at 0.547476 and 1.62 at 0.566320, which refutes the prediction that a shorter critical path would make the longer scheduled period pay; the path never shortened because the patch never fired. constmultdiv_score=delay at flags/t010 scores 0.5588820998559891, the attribution number to every digit, so delay joins area and atp as a no-op on this pair and that knob is now settled on all four values and should not take another trial. The reference trial is 0.798573863414. For the tree: this node carries the gen-27 and gen-40 principle correctly into binding but the binding sharing credit is dead weight in this flow, so a later node should attack which edges the cond1 slack test itself admits rather than the credit that feeds it.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..0f4f0503e 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -447,6 +447,23 @@ void estimate_muxes(const connection_relation& con_rel, unsigned long long mux_p
+          }
+       }
+ #endif
++      /// Consumer functional unit instances this one operation already reached.
++      ///
++      /// n_tot_shared credits the cluster for every consumer the clustered operations have in common: two
++      /// operations that feed the same consumer unit need one mux input there instead of two, so merging
++      /// them onto one unit saves interconnect downstream. The loop below counts that credit once per
++      /// outgoing edge, and edges are not instances. One operation reaches the same consumer unit over
++      /// several edges whenever its value feeds more than one operand of that consumer, or feeds more than
++      /// one operation already bound to that same unit; every extra edge raises the credit although no
++      /// consumer is shared between the two candidates at all.
++      ///
++      /// The error is one sided. It only ever inflates n_shared, and n_shared only ever argues for the
++      /// share: in weight_computation it lifts _w above threshold1, so a pair whose slack is already below
++      /// the multiplexer delay keeps its compatibility edge, and in select_candidate_to_remove it lifts the
++      /// area a clique is allowed to spend on multiplexers. Charge one operation with at most one instance
++      /// of a given consumer. A consumer two distinct clustered operations really do share is still counted,
++      /// because the second operation meets it in module_out, so the genuine credit is untouched.
++      CustomUnorderedSet<std::pair<unsigned int, unsigned int>> module_out_current;
+       for(const auto& oe : data.CGetOutEdges(current_v))
+       {
+          if((data.GetSelector(oe) & (DFG_SCA_SELECTOR | FB_DFG_SCA_SELECTOR)))
+@@ -457,13 +474,20 @@ void estimate_muxes(const connection_relation& con_rel, unsigned long long mux_p
+             auto tgt = boost::target(oe, data);
+             if(fu->get_index(tgt) != INFINITE_UINT)
+             {
+-               if(module_out.find(std::make_pair(fu->get_assign(tgt), fu->get_index(tgt))) != module_out.end())
++               const auto tgt_module = std::make_pair(fu->get_assign(tgt), fu->get_index(tgt));
++               if(!module_out_current.insert(tgt_module).second)
++               {
++                  /// the same operation reaching the same consumer unit again: one use more, not one
++                  /// instance more, and nothing is shared with the rest of the cluster by it
++                  continue;
++               }
++               if(module_out.find(tgt_module) != module_out.end())
+                {
+                   ++n_tot_shared;
+                }
+                else
+                {
+-                  module_out.insert(std::make_pair(fu->get_assign(tgt), fu->get_index(tgt)));
++                  module_out.insert(tgt_module);
+                }
+             }
+             else

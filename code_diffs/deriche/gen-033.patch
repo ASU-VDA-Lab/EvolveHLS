@@ -1,0 +1,148 @@
+# deriche, generation 33
+# commit e1a0b27180325c96c3843d05cb07eedeacac5934
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 33
+
+summary: function allocation refuses to share a function whose busiest caller issues it four or more times and which has at most two users, so that unit goes back to an unconstrained instance count
+
+hypothesis: the only thing that has moved the score on this path is cycles. gen-21 relaxed a per-operation pessimism in the delay model and took cycles 60879 to 57605; gen-23 then tried to widen module binding and was inert, and its own finding was that the slack test is dead because every candidate unit here has an FU count that is not INFINITE_UINT. What still stretches the schedule is the shared function. map_shared_function puts a function in the proxied set, which the list scheduler reads as a structural conflict in proxyFunCond, one start per control step for the whole design with the refusal extended to every proxied function reachable below the one being started, and the allocator pins the unit at one instance with set_number_fu PROXY_LIBRARY 1. Both recurrence loops sit at ii 13 against a min_ii of 8, which is a resource bound, and the four soft-float operators are exactly the units that bound it. So refuse the sharing where it is most expensive and least needed: when one caller holds SHARED_FUNCTION_CALL_PRESSURE_LIMIT 4 or more direct call points on the callee, the conflict and not the data flow sets the length of that caller, and when the callee has at most SHARED_FUNCTION_RELEASE_MAX_USERS 2 users the release creates one extra copy and no more, so its price is known in advance. Indirectly called functions and interface parameter functions are left to the stock decision. The metric this should move is latency at weight 0.6, through min_ii and the control step count; the price is area at weight 0.4, bounded by the one extra copy. Releasing the unit also returns it to an unconstrained count, which is the one state in which the parent CLOCK_MARGIN change is allowed to look at it at all.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: bd1890c34db05e9673d42de4e4ff4da8b16e5856
+
+parent commit: 892a97dfb257bdfd3fbc0f2ae308999dc363ecef
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.25,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.71264995059; best 0.539762466244
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.712650 against a bar of 0.539762 and rejects; the tuned score is 0.596166, also above the bar, so nothing is adopted. The latency half of the hypothesis is confirmed and is the largest cycle move this pair has seen from one patch: cycles 57605 to 43462, down 24.6 percent, control steps 80 to 65, states 120 to 97, and both recurrence loops go from ii 13 with min_ii 8 to ii 9 with min_ii 4. The area half is what loses, and it loses by three times what latency wins. Area 63811.801 to 115004.828, up 80.2 percent, instances 43010 to 75511, nets 48277 to 87844, FA_X1 2139 to 6199 and HA_X1 2017 to 3790. In the weighted cost that is a latency term falling 0.3292 to 0.2608 against an area term rising 0.2507 to 0.4519, a net 0.1327 worse, and the patched area is above the origin own 101807. The netlist says where the copies came from: kernel_deriche holds p_float_adde8m23b_127nih_211_i1 and the expf subtree holds its own p_float_adde8m23b_127nih_152_i1, so the released operators were built roughly three times over, which is what halved min_ii. The bound in the patch counts users and does not count what module binding does with an unconstrained count, so SHARED_FUNCTION_RELEASE_MAX_USERS 2 did not bound the copies to one. The clock scale ladder on this compiler is flat and uniformly bad because area and not the period is the problem: 1.10 at 0.696865, 1.20 at 0.691268, 1.25 at 0.685277, 1.30 at 0.687401, 1.38 at 0.706560, 1.45 at 0.712265 and the incumbent 1.52 at 0.712650, with inline_max_cost 120 at 1.25 worse again at 0.699545. The winner is proposal 8, flags/t010, function_proxy false with clock_scale 1.25 at 0.596166, 16.3 percent below the attribution trial, and it is the trial that corrects the hypothesis. Disabling proxies outright takes the io_proxies_only path before this new test is ever reached, so t010 measures the stock decision with no sharing at all, and it returns cycles 57605, ii 13 and min_ii 8, the parent numbers exactly, at area 71928. Removing the proxy conflict therefore changes neither ii nor cycles; the lever that moved them is the unconstrained instance count the release hands to module binding, not proxyFunCond. The reference trial is 0.761159. For the tree: the ii bound on this design is the one-instance constraint on the soft-float operators, worth 24.6 percent of cycles, and the next move in this direction has to buy a second instance without buying a third, which means constraining the released unit rather than leaving it unconstrained.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..a8bdf1445 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -57,6 +57,8 @@
+ #include "utility.hpp"
+ #include <boost/range/adaptor/reversed.hpp>
+ 
++#include <algorithm>
++
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+                                                    const HLSFlowStep_Type _hls_flow_step_type)
+@@ -112,6 +114,31 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// How many times one caller may issue a function before sharing that function costs more schedule than it is worth.
++///
++/// Sharing a function is not only an area decision. map_shared_function puts the function in the proxied set, and
++/// the list scheduler reads that set as a hard structural conflict: proxyFunCond refuses to start an operation in a
++/// control step that has already started the same proxied function, and reachable_proxy_functions extends the
++/// refusal to every proxied function reachable below the one being started. One shared function is therefore one
++/// start per control step for the whole design, however wide the datapath is and however much slack the delay model
++/// leaves in the step.
++///
++/// The price of that is paid in control steps by the caller that issues the function most often. A caller with this
++/// many direct call points in its body cannot finish them in fewer than this many control steps, whatever the
++/// schedule would otherwise allow, so the conflict and not the data dependence is what sets the length of the
++/// region. At that point the cheaper hierarchy is the one that gives the few users their own copy: the proxy
++/// conflict disappears with the proxy, the unit returns to an unconstrained count that module binding is free to
++/// share back by its own clique covering, and the plumbing that carried the single instance is deleted.
++static const size_t SHARED_FUNCTION_CALL_PRESSURE_LIMIT = 4;
++
++/// How many users a function may have before it is too widely used to be released by the rule above.
++///
++/// Releasing a function replaces one instance with one per user, so the copies it creates are its user count less
++/// one. At two users that is a single extra copy, bounded and known in advance, and it is the case where the
++/// wrapper, the proxy and their selector are the larger half of what the sharing is buying. Above it the copies
++/// multiply and the conflict is the cheaper of the two costs, so the function stays shared.
++static const size_t SHARED_FUNCTION_RELEASE_MAX_USERS = 2;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -278,6 +305,10 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       CustomMap<std::string, CustomOrderedSet<CallGraph::vertex_descriptor>> fun_dom_map;
+       CustomMap<std::string, CustomOrderedSet<unsigned int>> where_used;
+       CustomMap<std::string, bool> indirectlyCalled;
++      /// the largest number of direct call points any single caller has on a candidate callee: how many starts of
++      /// that callee one pass through its busiest user needs, hence how many control steps the proxy conflict
++      /// charges that user if the callee is shared
++      CustomMap<std::string, size_t> max_call_points;
+ 
+       std::list<CallGraph::vertex_descriptor> topology_sorted_vertex;
+       subgraph.TopologicalSort(topology_sorted_vertex);
+@@ -363,10 +394,15 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                   if(info.direct_call_points.size())
+                   {
+                      where_used[called_fu_name].insert(current_id);
++                     /// this caller needs one start of the callee per call point, and the proxy conflict allows one
++                     /// start per control step, so the busiest caller is the one that measures the cost of sharing
++                     auto& busiest = max_call_points[called_fu_name];
++                     busiest = std::max(busiest, info.direct_call_points.size());
+                   }
+                   else
+                   {
+                      where_used[called_fu_name];
++                     max_call_points[called_fu_name];
+                   }
+ 
+                   if(info.indirect_call_points.size() || info.function_addresses.size())
+@@ -543,6 +579,39 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                }
+             }
+ 
++            /// Give up on sharing a function whose busiest caller issues it so often that the structural conflict
++            /// the sharing creates, and not the data flow, decides how long that caller takes.
++            ///
++            /// map_shared_function is what puts a function in the proxied set, and the list scheduler treats that
++            /// set as one start per control step for the whole design: proxyFunCond refuses an operation whose
++            /// proxied function has already been started in the step, and the reachable set extends the refusal to
++            /// every proxied function underneath it, so one call to a proxied wrapper also closes the step to the
++            /// operators proxied inside it. A caller holding SHARED_FUNCTION_CALL_PRESSURE_LIMIT or more call
++            /// points on one shared callee therefore spends at least that many control steps on it, whatever slack
++            /// the delay model leaves in each step and whatever the schedule would otherwise overlap.
++            ///
++            /// What the release buys is two things at once. The conflict goes away with the proxy, so those calls
++            /// may share a control step again; and the unit goes back to an unconstrained count, which is the only
++            /// state in which module binding's own slack test is allowed to look at it, so the sharing decision
++            /// moves from this fixed rule to the clique covering that can weigh it per operation.
++            ///
++            /// It is bounded on three sides. It needs at most SHARED_FUNCTION_RELEASE_MAX_USERS users, so the
++            /// copies it creates are counted in advance. A function reached through its address is left alone,
++            /// because the proxies are what its callers point at. An interface parameter function is left alone,
++            /// being the one kind that stays shared even when proxies are disabled outright.
++            const auto call_pressure = max_call_points.count(fu_name) ? max_call_points.at(fu_name) : 0u;
++            if(call_pressure >= SHARED_FUNCTION_CALL_PRESSURE_LIMIT &&
++               where_used.at(fu_name).size() <= SHARED_FUNCTION_RELEASE_MAX_USERS &&
++               !indirectlyCalled.at(fu_name) &&
++               fu_name.find(STR_CST_interface_parameter_keyword) == std::string::npos)
++            {
++               INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                              "---Skipped because one caller issues it " + STR(call_pressure) +
++                                  " times and the proxy conflict would serialize those calls over " +
++                                  STR(where_used.at(fu_name).size()) + " users");
++               continue;
++            }
++
+             HLSMgr->Rfuns->map_shared_function(funID, fu_name);
+ 
+             const auto cur_function_behavior = HLSMgr->CGetFunctionBehavior(funID);

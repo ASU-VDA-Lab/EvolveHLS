@@ -1,0 +1,177 @@
+# trisolv, generation 52
+# commit 92149067ec1933081975d91b8445f3b8fa9b2d09
+
+experiment: polybench-lane-c__nangate45__trisolv
+
+itr-count: 52
+
+summary: module binding refuses to share a cheap functional unit only when the multiplexer area the merge really adds costs at least as much as the unit instance it really saves, both read off this library, instead of whenever the unit precision is at or under 8 bits or its normalized area is under a constant 2.0
+
+hypothesis: cond2 is the area veto of the compatibility graph: it zeroes the weight of every pair on a unit it calls cheap, precision at or under 8 bits or normalized area under the constant 2.0, as soon as the merge needs one multiplexer. That reasoning is a comparison of two prices, but the code makes neither lookup: the constant stands in for the price of a multiplexer. Make the comparison instead, in the currency the clique filter downstream already uses for exactly this trade at the clique level, estimate_muxNto1_area against get_area: the multiplexer area the merge really adds, measured by running the same estimator on the pair and on each operation alone and taking the difference, so that a multiplexer an operation already carries because it runs in more than one state is not charged to the merge, weighed against the area of the one unit instance the merge saves. Where the multiplexer costs at least the unit the veto stands; where the unit costs more, the edge survives and the solver may take the merge, with cond1 and slack_based_filtering still holding the timing side. The direction is set by measurement, not by taste: module_binding=UNIQUE, which shares nothing, was flipped in gen-23 and gen-36 and cost 0.546828 against 0.528324, so sharing pays on this design, while 726 modules for 732 operations says that almost none of it is happening. It should cut area by merging the units whose instance is dearer than the multiplexer in front of it, and leave latency alone, since the schedule is already fixed when module binding runs.
+
+suite fingerprint: ce0513ef687833d8b17e3d6c015517e3d14dda96980bd9e1f0f031d4c8a657bc
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 2fad945455de801510eba3bc0f027f943f205527
+
+parent commit: 1899f66a02cf5c94ea5943255e3a617500c77937
+
+operator: e2 85f386d15fab3ffee877bccbb55ac5b13b67dae9
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"binary","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":600,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.528324137879; best 0.528324137879
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch changes the netlist but not one cell of it, and the generation is a reject on an exact tie. The attribution score is 0.528324137879, equal to the incumbent to the last digit, and the tuned score is the same 0.528324137879: the attribution trial won the search outright, no proposal beat it, so the flag search added nothing on top. The reference trial scored 0.975424974521. The evidence that the new test admitted no merge is complete: the attribution trial reproduces every binding figure of the incumbent, 726 modules over 732 operations with 239 easy bound, 486 performance conflicts, estimated mux area 9215 of 387199, 32 MUX2_GATE, 29 registers of 52 storage values, 12 states, 14 control steps and scheduler slack 0.14485 ns, and every synthesized cell count with it, MUX2_X1 377, DFF_X1 417, FA_X1 518, HA_X1 586, area 14005.166, 9406 instances, 10658 nets, 2576 cycles, effective period 1.88305 ns. The rtl_fingerprint 065bec2e62e7fb15 differs from the 8dd632edab4378d4 of the incumbent for one reason only, and rtl.diff shows it: the six ui_gep_node_FU instances are renumbered, i1 to i4, i2 to i1, i3 to i5 and back, so an edge the new test admitted changed the order in which COLORING enumerated an unchanged partition, and nothing else. What that measures is that on this design the constant and the comparison it stands for agree on every pair: for each candidate pair of a cheap unit with slack enough to pass cond1, the multiplexer nangate45 builds in front of the merged unit costs at least the unit, which is the expected reading for the units that dominate here, ui_and 111, ui_shr 106, ui_shl 99, UUdata_converter 93, ui_select 54 and ui_eq 48 instances of bitwise and conversion cells that are cheaper per bit than a MUX2_X1. The threshold of 2.0 was already drawing the line where the library puts it, and the area veto of this component is closed on trisolv. The proposals add three measurements, one of them new to this pair. shared_input_registers=true is the new one and it is dead: 0.528324137879, the number of the incumbent to the last digit, so the preliminary register binding changes neither the drivers the new test reads nor the 52 storage values. constmul_enable=false costs 4.4 per cent at 0.551562100698, and with shared_input_registers=true it gives the same 0.551562100698; that figure matches the measurement of the same flag in gen-14 on a different compiler to the last digit, which pins down that the four extra ui_mul_node_FU instances that expansion-off creates do not merge on this compiler either, so the expensive-unit case this test was aimed at never arises on trisolv.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp, src/HLS/binding/module/cdfc_module_binding.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..c174703d9 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -1362,6 +1362,9 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+          const auto fu_prec = allocation_information->get_prec(fu_s1);
+          const auto cond1 = compute_condition1(lib_name, allocation_information, local_mux_time, fu_s1);
+          const auto cond2 = compute_condition2(cond1, fu_prec, resource_area, small_normalized_resource_area);
++         /// the area one instance of this unit costs in this library: what a merge saves, and what
++         /// the multiplexer area it adds is weighed against in weight_computation
++         const auto unit_area = allocation_information->get_area(fu_s1);
+ 
+          const auto cv_it_end = fu_cv.second.end();
+          for(auto cv_it = fu_cv.second.begin(); cv_it != cv_it_end;)
+@@ -1424,7 +1427,7 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+                   continue;
+                }
+ 
+-               _w = weight_computation(cond1, cond2, *cv1_it, *cv2_it, local_mux_time, dfg, fu, slack_time,
++               _w = weight_computation(cond1, cond2, unit_area, *cv1_it, *cv2_it, local_mux_time, dfg, fu, slack_time,
+                                        starting_time,
+ #ifdef HC_APPROACH
+                                        hc,
+@@ -1863,6 +1866,8 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+                 (disabling_slack_based_binding ? -std::numeric_limits<double>::infinity() : mux_time);
+             const auto cond1 = compute_condition1(lib_name, allocation_information, local_mux_time, partition.first);
+             const auto cond2 = compute_condition2(cond1, fu_prec, resource_area, small_normalized_resource_area);
++            /// the area one instance of this unit costs in this library, as above
++            const auto unit_area = allocation_information->get_area(partition.first);
+ 
+             /// add the edges
+             const cdfc_graph CG_subgraph(
+@@ -1881,7 +1886,8 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+ #endif
+                   continue; /// only one edge is needed to build the undirected compatibility graph
+                }
+-               _w = weight_computation(cond1, cond2, src, tgt, local_mux_time, dfg, fu, slack_time, starting_time,
++               _w = weight_computation(cond1, cond2, unit_area, src, tgt, local_mux_time, dfg, fu, slack_time,
++                                       starting_time,
+ #ifdef HC_APPROACH
+                                        hc,
+ #endif
+@@ -2014,7 +2020,8 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+                      {
+                         continue; /// only one edge is needed to build the undirected compatibility graph
+                      }
+-                     _w = weight_computation(cond1, cond2, src, tgt, local_mux_time, dfg, fu, slack_time, starting_time,
++                     _w = weight_computation(cond1, cond2, unit_area, src, tgt, local_mux_time, dfg, fu, slack_time,
++                                             starting_time,
+ #ifdef HC_APPROACH
+                                              hc,
+ #endif
+@@ -2469,9 +2476,9 @@ bool cdfc_module_binding::can_be_clustered(OpGraph::vertex_descriptor v, const O
+    return true;
+ }
+ 
+-int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::vertex_descriptor v1,
+-                                            OpGraph::vertex_descriptor v2, const double mux_time,
+-                                            const OpGraph&
++int cdfc_module_binding::weight_computation(bool cond1, bool cond2, double unit_area,
++                                            OpGraph::vertex_descriptor v1, OpGraph::vertex_descriptor v2,
++                                            const double mux_time, const OpGraph&
+ #ifndef NDEBUG
+                                                 fsdg
+ #endif
+@@ -2497,6 +2504,10 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+    size_t in1 = con_rel.find(v1)->second.size();
+    size_t in2 = con_rel.find(v2)->second.size();
+    unsigned int total_muxes = 0;
++   /// the multiplexer area this merge adds beyond what the two operations needed on their own, and
++   /// whether it could be measured at all; see the area test on the cond2 veto below
++   double added_mux_area = 0.0;
++   bool added_mux_area_known = false;
+    if(in1 == in2)
+    {
+       // std::cerr << "same number of operand" << std::endl;
+@@ -2510,11 +2521,27 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+       cluster[1] = v2;
+       unsigned int n_shared;
+       double mux_area_estimation, mux_time_estimation;
+-      estimate_muxes<false, false>(con_rel, prec, mux_time_estimation, mux_area_estimation, cluster, total_muxes,
+-                                   n_shared, converter, HLSMgr, HLS, debug_level);
++      estimate_muxes<true, false>(con_rel, prec, mux_time_estimation, mux_area_estimation, cluster, total_muxes,
++                                  n_shared, converter, HLSMgr, HLS, debug_level);
++      /// What the merge itself has to pay for is the multiplexer area the pair needs beyond the area
++      /// each operation needed alone: an operation that runs in more than one state already carries
++      /// a multiplexer in front of a port, and that one is not this merge's to pay. Measure both
++      /// singletons with the same estimator and take the larger as the area already standing.
++      unsigned int own_muxes = 0, own_shared = 0;
++      double own_mux_area_v1 = 0.0, own_mux_area_v2 = 0.0, own_mux_time;
++      std::vector<gc_vertex_descriptor> singleton(1, v1);
++      estimate_muxes<true, false>(con_rel, prec, own_mux_time, own_mux_area_v1, singleton, own_muxes, own_shared,
++                                  converter, HLSMgr, HLS, debug_level);
++      singleton[0] = v2;
++      estimate_muxes<true, false>(con_rel, prec, own_mux_time, own_mux_area_v2, singleton, own_muxes, own_shared,
++                                  converter, HLSMgr, HLS, debug_level);
++      const auto standing_mux_area = std::max(own_mux_area_v1, own_mux_area_v2);
++      added_mux_area = mux_area_estimation > standing_mux_area ? mux_area_estimation - standing_mux_area : 0.0;
++      added_mux_area_known = true;
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "---total_muxes=" + STR(total_muxes) + " n_shared=" + STR(n_shared) +
+-                         " n_inputs=" + STR(n_inputs));
++                         " n_inputs=" + STR(n_inputs) + " mux area added by the merge=" + STR(added_mux_area) +
++                         " unit area=" + STR(unit_area));
+       // std::cerr << "total_muxes " << total_muxes << " n_shared " << n_shared << " n_inputs " << n_inputs << " " <<
+       // GET_OP(fsdg, v1) + "-" + GET_OP(fsdg, v2) << std::endl;
+ 
+@@ -2577,7 +2604,19 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+       }
+ #endif
+    }
+-   else if((cond2 && _w <= threshold2))
++   /// cond2 is the area veto: it refuses the sharing of a unit it calls cheap -- precision at or
++   /// under 8 bits, or a normalized area under a constant 2.0 -- as soon as the merge needs one
++   /// multiplexer, on the reasoning that a cheap unit is not worth a multiplexer. That reasoning is
++   /// a comparison, but the code never makes it: the constant stands in for the price of the
++   /// multiplexer without ever reading either price. Make the comparison instead, in the currency
++   /// the clique filter downstream already uses for it -- the area the multiplexers really added
++   /// cost in this library, against the area of the one unit instance the merge really saves, both
++   /// read off the same technology data. Where the multiplexer costs at least the unit, the veto
++   /// stands; where the unit costs more than the multiplexer in front of it, the merge pays for
++   /// itself and the edge survives, and cond1 above plus slack_based_filtering still hold the
++   /// timing side. Only a pair of operations with the same number of ports has a measured
++   /// multiplexer area here, so a pair without one keeps the stock veto.
++   else if((cond2 && _w <= threshold2 && (!added_mux_area_known || added_mux_area >= unit_area)))
+    {
+       _w = 0;
+    }
+diff --git a/src/HLS/binding/module/cdfc_module_binding.hpp b/src/HLS/binding/module/cdfc_module_binding.hpp
+index 4f15537ac..b2815428c 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.hpp
++++ b/src/HLS/binding/module/cdfc_module_binding.hpp
+@@ -198,7 +198,7 @@ class cdfc_module_binding : public fu_binding_creator
+    bool can_be_clustered(gc_vertex_descriptor v, const OpGraph& fsdg, const fu_bindingConstRef fu,
+                          const CustomUnorderedMap<gc_vertex_descriptor, double>& slack_time, const double mux_time);
+ 
+-   int weight_computation(bool cond1, bool cond2, gc_vertex_descriptor v1, gc_vertex_descriptor v2,
++   int weight_computation(bool cond1, bool cond2, double unit_area, gc_vertex_descriptor v1, gc_vertex_descriptor v2,
+                           const double mux_time, const OpGraph& fdfg, const fu_bindingConstRef fu,
+                           const CustomUnorderedMap<gc_vertex_descriptor, double>& slack_time,
+                           CustomUnorderedMap<gc_vertex_descriptor, double>& starting_time,

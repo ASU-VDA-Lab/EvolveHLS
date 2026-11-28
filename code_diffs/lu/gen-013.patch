@@ -1,0 +1,110 @@
+# lu, generation 13
+# commit c9ac3e8d73e6c3a439962c6204224c4c210ae743
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 13
+
+summary: slack based module binding may buy a second copy of a functional unit with timing slack alone only while that copy costs no more than eight multiplexer areas, so a large resource keeps its sharing and pays one more multiplexer level instead
+
+hypothesis: the parent left a callee unpinned and module binding answered by building a second soft float datapath, 28.5 percent area for a multiplexer count that fell only from 32 to 30. cdfc_module_binding turns a shortage of timing slack into a whole extra copy of a functional unit in two places: slack_based_filtering::select_candidate_to_remove takes the minimum slack vertex out of a candidate clique when mux_time_estimation > min_slack, and the binding loop re-splits a clique whose second vertex has negative slack after mux_time_estimation. Both buy at most mux_time_estimation of path delay and pay a whole get_area(fu_unit), and neither looks at what the copy costs, although the area driven test immediately above the first one already compares mux_area_estimation against area_resource in the same technology units and duplicates outright once the multiplexers cost as much as a copy. Below that point the copy is strictly the more expensive of the two and only the delay justifies it. Add that price check as duplication_pays_for_delay and gate both sites with it: a copy bought with delay is allowed only while area_resource is at most 8 times mux_area_estimation. A small integer unit sits near that ratio and keeps its duplication; a soft float core is hundreds of multiplexer areas and keeps its sharing. The metric to move is area, which is where the parent lost everything, with the path following it down because two float datapaths route worse than one. Latency should not move at all, because binding runs after scheduling and the parent already reached 23 control steps and 74906 cycles. The risk is that the extra multiplexer level the shared unit now carries lengthens the critical path, and latency is cycles times the achieved period.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: 2d9d50b352d6d2447d10856cfb133be5b57d1348
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.659048430921938,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":160,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.628486848201; best 0.547438634581
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.628486848201 against an incumbent of 0.547438634581, so the patch loses, and the tuned score 0.621498025206 does not reach the bar either. The patch is live and it works in the direction it claimed, just not on the unit that mattered. Against the parent it is a clear gain at identical work: 74906 cycles in 23 control steps and 23 states in all three of parent, candidate and incumbent, so nothing moved on the schedule, while area falls from the parent 21143.809 to 20103.480 and the path from 2.98 ns to 2.90 ns, an effective period of 2.9431 ns against 3.0218 ns. That is 3.9 percent of cost recovered, 22 percent of the parent area loss, and it is all area and period. Modules say exactly how far the guard reached: 125 against the parent 126 and the incumbent 124, and instances 12332 against 12964 and 10381. One duplicated module was refused, and it was not the float one: FA_X1 is 1074 against the parent 1076 and the incumbent 571, HA_X1 794 against 812 and 618, so the second soft float datapath is still built. The guard therefore never saw it. The duplication of the soft float unit does not go through the delay driven route at all: it is either the first test of select_candidate_to_remove, total_muxes > 0 and min_slack < 0, which fires before the price check and which this patch deliberately left alone as the one test that protects a schedule already overrun, or the two call operations were never offered in one candidate clique, in which case the compatibility edge was cut earlier, in the false loop removal or by operations_are_in_conflict. Muxes stay at 30 and estimated multiplexer area at 16587 throughout, which confirms again that multiplexing was never this design cost. The flag search found no rescue: the winner is flags/t008, inline_max_cost=160 at 0.621498, which trades 74276 cycles and a 2.8798 ns period for 417 modules and area 20188.338, essentially the same cost by another route. shared_input_registers, proposed as the direct partner of the patch, hurt alone at 0.637792 and helped only crossed with clock_scale 1.62 at 0.621806; fsm_encoding=one-hot gave 0.645819, clock_scale 1.62 alone 0.655384, constmultdiv_score=area reproduced the attribution score exactly, and registered_inputs=yes was by far the worst at 0.827132. The reference trial is 0.807047662706. Co-simulation passes and slack is 5.35 ns, so the design closes its nominal clock. The lesson for this component is that the price check is right and cheap but is guarding the wrong gate: the next generation in binding should put the same area against multiplexer area comparison on the min_slack < 0 removal, or first establish whether the two float call operations ever share a candidate clique before assuming any removal rule is what splits them.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..6df7a265d 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -89,6 +89,37 @@ struct spec_hierarchical_clustering : public hierarchical_clustering<>
+ #define DSP_MARGIN 1.0
+ #define CLOCK_MARGIN 0.97
+ #define OP_THRESHOLD 1000
++/// How many multiplexer areas a second copy of a resource may cost before buying it with timing slack stops being a
++/// good trade. See duplication_pays_for_delay.
++#define MODULE_BINDING_DUPLICATION_AREA_RATIO 8.0
++
++/**
++ * Price check on a duplication that is bought with delay alone.
++ *
++ * Slack based binding takes an operation out of a shared clique, and so gives it its own copy of the functional unit,
++ * when the multiplexing that sharing needs does not fit in the schedule's slack. That trade buys at most
++ * mux_time_estimation of path delay and pays a whole extra copy of the resource, and nothing in it ever looks at what
++ * the copy costs. The area driven test beside it already compares mux_area_estimation against area_resource, in the
++ * same technology units, so the comparison is there to be made: it duplicates outright once the multiplexers cost as
++ * much as a copy. Below that point the copy is strictly more expensive than the sharing it replaces, and the only
++ * thing left to justify it is the delay. Let the delay buy the copy only while the copy stays within
++ * MODULE_BINDING_DUPLICATION_AREA_RATIO multiplexer areas of it. A large resource -- a soft float core is hundreds of
++ * multiplexer areas -- then keeps its sharing and pays one more multiplexer level on the path instead, which is the
++ * far cheaper of the two.
++ *
++ * @param area_resource is the area of one copy of the functional unit.
++ * @param mux_area_estimation is the area of the multiplexing that sharing needs, and that a copy would remove.
++ * @return true when a copy bought with delay is still worth its area.
++ */
++static inline bool duplication_pays_for_delay(double area_resource, double mux_area_estimation)
++{
++   if(mux_area_estimation <= 0.0)
++   {
++      /// no multiplexing to remove, so a copy buys no delay either
++      return false;
++   }
++   return area_resource <= MODULE_BINDING_DUPLICATION_AREA_RATIO * mux_area_estimation;
++}
+ 
+ template <typename OutputIterator>
+ struct topological_based_sorting_visitor : public boost::dfs_visitor<>
+@@ -625,7 +656,8 @@ struct slack_based_filtering : public filter_clique<gc_vertex_descriptor>
+          return true;
+       }
+ 
+-      if(total_muxes > 0 && mux_time_estimation > min_slack)
++      if(total_muxes > 0 && mux_time_estimation > min_slack &&
++         duplication_pays_for_delay(area_resource, mux_area_estimation))
+       {
+          v = min_slack_vertex;
+          // std::cerr << "Removed " << GET_NAME(data, converter.find(v)->second) << " Slack " << min_slack << std::endl;
+@@ -2177,11 +2209,16 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+                for(const auto current_vert : clique)
+                {
+                   const auto& node_info = sdg.CGetNodeInfo(current_vert);
+-                  if(!first_vertex && (!disabling_slack_based_binding &&
+-                                       ((slack_time[current_vert] - (max_starting_time - starting_time[current_vert]) -
+-                                         mux_time_estimation) < 0 ||
+-                                        first_vertex_has_negative_slack) &&
+-                                       clique.size() > 1))
++                  /// the same trade as in slack_based_filtering: the multiplexing does not fit in the slack, so the
++                  /// operation is given its own copy of the functional unit. It is allowed only while that copy is
++                  /// worth its area against the multiplexing it removes.
++                  if(!first_vertex &&
++                     (!disabling_slack_based_binding &&
++                      ((slack_time[current_vert] - (max_starting_time - starting_time[current_vert]) -
++                        mux_time_estimation) < 0 ||
++                       first_vertex_has_negative_slack) &&
++                      clique.size() > 1 &&
++                      duplication_pays_for_delay(allocation_information->get_area(fu_unit), mux_area_estimation)))
+                   {
+                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                     " negative slack: solution is not feasible");

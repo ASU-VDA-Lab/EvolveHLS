@@ -1,0 +1,90 @@
+# lu, generation 12
+# commit 9d887fd79ccf82bec3511ef8f74eec126d703de6
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 12
+
+summary: a bounded multi-cycle call is charged the measured path of the state it completes in whenever that is tighter than the per-stage share
+
+hypothesis: the parent prices a bounded multi-cycle call with the callee measured longest path, clock period minus minimum slack, spread over its stages. That is still an average: the caller is exposed to exactly one of the callee states, the one the call completes in, and only that state combinational cone reaches the call site through the return port. The schedule holds the very measurement minimumSlack is taken from, one ending time per operation against the control step it ends in, so the same maximum restricted to the operations ending in the state the FSM marks as last reads that cone directly instead of averaging it. List scheduling fills the early steps first, so the completion state is normally the leftover and the shorter one: for __float_sube8m23b_127nih, 2 states and 0.073954 ns of minimum slack, the parent charges about 4.11 ns of the 8.295 ns budget, and the completion state alone should be well under that. Keep the per-stage share as a cap so the estimate can only tighten, which also leaves a one-state callee such as __float_mule8m23b_127nih, whose only state is also its worst one, exactly as it was. The metric to move is latency through the cycle count: freeing one to two more ns of kernel_lu 8.295 ns step should let the inner loop address and counter arithmetic chain behind the subtract and drop a control step from 23. The risk is that the newly chained logic lengthens the achieved critical path, which sits at 2.70 ns with 5.54 ns of slack against the 8.295 ns constraint, so a longer path costs score but cannot miss the 5.0 ns nominal clock.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.659048430921938,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":120,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.547438634581; best 0.547438634581
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.547438634581 against an incumbent of 0.547438634581, equal to the last digit, so the compiler change is inert on this pair: 74906 cycles, 23 control steps, 23 states, 16454.229 area and a 2.70 ns critical path with 5.544 ns of slack, every one of them the incumbent own number, and rtl.diff holds nothing but two swapped start-signal suffixes on the proxy instances. The completion-state bound therefore never undercut the parent per-stage share, and the minimum kept the parent number on every call: __float_sube8m23b_127nih has 2 states and 0.073954 ns of minimum slack, priced at about 4.11 ns, and __float_divSRT4e8m23b_127nih has 3 states and 1.173619 ns, priced at about 2.37 ns, so either the state each call completes in carries at least that much of its module path, or the last state ending times were not reachable where the bound is computed; the run artifacts cannot separate the two, because the debug line that would is below the output level the search runs at. What the result does establish is that splitting the measured path across states has no slack left in it on this pair. The charge still untouched is the one-state callee: __float_mule8m23b_127nih has 1 state, minCycles 1 and 2.016942 ns of slack, so it is charged its whole 6.278 ns measured path, which the parent divisor and this bound both leave alone by construction, and that is the largest single call charge against kernel_lu 8.295 ns step; it is also honest, since a one-state callee really is combinational from the call site, so the next step in this direction has to come from the unbounded path the RTL still shows, where both proxy start ports are driven by selector_IN_UNBOUNDED_kernel_lu_N_N. The flag search added nothing on top: the winning trial is flags/t001, the attribution trial itself, so the tuned score equals the attribution score, 0.547438634581, and none of the eight proposals beat it, neither inline_max_cost=160, nor the clock_scale probes at 1.62, 1.75 and 1.9, nor the two combinations of those, nor timing_model=SIMPLE or no_async_memories, both tried on this pair for the first time. The reference trial, the incumbent high-level values with stock low-level values, is 0.768496212948.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 6355f9961..78dcc4d64 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2775,11 +2775,50 @@ double AllocationInformation::estimate_call_delay() const
+    const auto callee_stages =
+        (op->bounded && hls->fsm_info && hls->fsm_info->minCycles > 1) ? hls->fsm_info->minCycles : 1u;
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Callee stages " + STR(callee_stages));
++   /// Spreading the measured path over the stages is still an average: the caller is exposed to exactly one of the
++   /// callee's states, the one the call completes in, and only that state's combinational cone reaches the call site
++   /// through the return port. The schedule holds the very measurement minimumSlack is taken from, one ending time
++   /// per operation against the control step it ends in, so the same maximum restricted to the operations ending in
++   /// the state the FSM marks as last is a direct reading of that cone instead of an average over the stages. List
++   /// scheduling fills the early steps first, so the completion state is normally the leftover and the shorter one.
++   double last_state_path = -1.0;
++   if(callee_stages > 1 && hls->Rsch)
++   {
++      const auto& op_ending_times = hls->Rsch->ending_times;
++      const auto& op_ending_cycles = hls->Rsch->op_ending_cycle;
++      for(const auto& state : hls->fsm_info->verticesWithData())
++      {
++         if(!state.second.isLastState || state.second.isDummy)
++         {
++            continue;
++         }
++         for(const auto ending_operation : state.second.endingOperations)
++         {
++            const auto node_id = op_graph.CGetNodeInfo(ending_operation).GetNodeId();
++            const auto time_it = op_ending_times.find(node_id);
++            const auto cycle_it = op_ending_cycles.find(node_id);
++            if(time_it == op_ending_times.end() || cycle_it == op_ending_cycles.end())
++            {
++               continue;
++            }
++            /// the ending time is absolute, so what is left after the step it ends in is the path inside that step
++            last_state_path = std::max(last_state_path, time_it->second - cycle_it->second * clock_budget);
++         }
++      }
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Completion state path " + STR(last_state_path));
++   }
+    double call_delay;
+    if(measured_slack)
+    {
+       /// the done/start handshake is decoded in the same cycle as the module's output path
+       call_delay = (HLS_C->get_clock_period() - minimumSlack) / callee_stages + ctrl_delay;
++      if(last_state_path >= 0.0)
++      {
++         /// both numbers are measured upper bounds on the same cone, so the tighter one is the estimate; keeping the
++         /// per-stage share as a cap means this can only refine it downwards, and a callee whose only state is also
++         /// its worst one keeps the bound it had
++         call_delay = std::min(call_delay, last_state_path + get_setup_hold_time() + ctrl_delay);
++      }
+    }
+    else
+    {

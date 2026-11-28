@@ -1,0 +1,108 @@
+# jacobi-2d, generation 35
+# commit 9ee1f5c78919f0584edec940b2f6613a5db6026c
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 35
+
+summary: refuse a load on a one cycle direct access memory only when the address multiplexer it really crosses does not fit in the control step, instead of refusing it categorically whenever the variable has more references than channels
+
+hypothesis: CheckSchedulabilityConditions refuses outright to chain a load on a one cycle direct access memory behind its address arithmetic whenever the variable has more references than the memory has channels. That is a categorical veto, sized from a whole function count, standing in for a delay that the model beside it already sizes from the same two quantities: GetConnectionTime charges the edge into a load or a store a multiplexer of max_references divided by twice the channel count inputs, and the edge out of a load one of max_loads divided by the channel count inputs, capped at 2.5 setup and hold times, while compute_starting_ending_time_asap charges anything chained after such a load the whole controller delay. The veto fires one step earlier than that model, at more references than channels where the model starts charging at twice the channels, and it fires whatever the control step has left, so a design whose period leaves room pays a control step for a multiplexer that fits in it. This patch merges the three references into one rule: gen-32 says the quantity is the address multiplexer and its width is the references per channel, gen-21 says a width has to be sized from the structure on the path and has to survive the EC timing model, gen-03 says a blanket margin should be sized rather than charged categorically. So charge the address multiplexer the load really crosses, ceil of the references over the channels inputs wide on the address bus and capped where GetConnectionTime caps its companion term, and block the load only when the step cannot hold it: the new test is the cannotBeChained0 test plus that multiplexer, so the load is refused exactly when the multiplexer is what no longer fits. It should cut control steps and so cycles, weighted 0.6, wherever the veto was buying a step of margin the timing model had already paid for; area should move only through the shorter schedule.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f8344361c3e61c813e1aed4421c834004cf8cb12
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: e1 1ef22b7cb87f360c71d6b78bc77eedd25b2ca533 29732a4b3d5a49f7eaabae5e60e65a0596daa0a7 7a85272ef71df35273263f88d04ef3d8f1560eb1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.12,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.562815768429; best 0.420178437079
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, costs 0.562816 against a bar of 0.420178, so the candidate rejects, and the tuned score 0.544805 does not reach it either: the search winner was flags/t006, clock_scale 1.12, worth 3.2 percent over the attribution trial, while the reference trial with stock low-level values costs 0.849387. The mechanism fired and did what it was built to do. An rtl.diff was written beside the attribution run, so the netlist moved, and at the incumbent clock_scale 1.3 both loops now report iteration latency 12 against the 13 every earlier node on this pair reported, with 34 control steps, 42902 cycles, 48 states, 73 muxes, 19 registers, 17879.7 um2 and 3.30 ns of slack. The t006 winner at the shorter period keeps iteration latency 13 and 36 control steps, which is the mechanism switching off exactly where the model says it should: a shorter control step leaves no room for the address multiplexer, so the load stops chaining and the categorical veto and the sized test agree again. The diagnostic prices what the chaining is worth: no_chain_memories=true at the incumbent period costs 0.601445, 6.9 percent over the attribution trial, so the memory chaining this patch admits is real and paid for. What it cannot do is close the gap to the incumbent. Both loops still run at II=8 against min_ii 4, so 42902 cycles stand against the incumbent 14742, and that factor of three is the pipelined shared leaf gen-30 bought in function allocation, which this branch, cut from the origin, does not carry. The flag probes confirm the branch is resource bound exactly as gen-21 found: clock_scale 1.45 costs 0.590368 and 1.6 costs 0.584908, a longer period lengthening every one of 42902 cycles to win one control step back, fsm_encoding=binary at 1.45 scores 0.590368, bit for bit what 1.45 scores alone and a no-op again, and mux_margins=0.25 at 1.45 collapses to 0.937242 by charging the controller delay back into every chaining test this patch depends on. The mechanism belongs on the incumbent branch, where cycles are 14742 and one control step is worth three times as much, not at the origin.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..c5c9d435e 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -420,14 +420,63 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    {
+       return;
+    }
++   /// A load on a one cycle direct access memory returns its datum inside the control step it
++   /// starts in, so chaining one behind the arithmetic that computes its address puts the address
++   /// multiplexer of the channel on a combinational path. The rule here refused that chaining
++   /// outright whenever the variable has more references than the memory has channels: a
++   /// categorical veto, sized from a whole function count, standing in for a delay.
++   ///
++   /// That delay is already sized elsewhere, by the same two quantities. GetConnectionTime charges
++   /// the edge that feeds a load or a store estimate_muxNto1_delay of max_references / (2 *
++   /// channels) inputs, and the edge out of a load estimate_muxNto1_delay of max_loads / channels
++   /// inputs, capped at 2.5 setup and hold times; compute_starting_ending_time_asap charges
++   /// anything chained after such a load the whole controller delay. The veto fires one step
++   /// earlier than the delay model it sits beside -- at max_references > channels, where the model
++   /// starts charging at 2 * channels -- and it fires whatever the control step has left, so a
++   /// design whose period leaves room pays a control step for a multiplexer that fits in it. On a
++   /// pipelined loop body every such step is paid again by every iteration.
++   ///
++   /// Size the veto from the structure that pays it. The address multiplexer in front of one
++   /// channel selects between the references spread over the channels, ceil(references /
++   /// channels) of them, and it multiplexes addresses, so it is as wide as the address bus. Charge
++   /// that multiplexer, cap it where GetConnectionTime caps its companion term, and block the load
++   /// only when the step cannot hold it: the test below is cannotBeChained0's own test plus the
++   /// address multiplexer, so the load is refused exactly when that multiplexer is what no longer
++   /// fits. Where the categorical rule was right the test still fires; where it was buying margin
++   /// the timing model has already paid for, the load chains.
++   const auto address_mux_does_not_fit = [&]() -> bool {
++      const auto async_references =
++          static_cast<unsigned int>(HLSMgr->Rmem->get_maximum_references(HLS->allocation_information->is_memory_unit(fu_type) ?
++                                                                             HLS->allocation_information->get_memory_var(fu_type) :
++                                                                             HLS->allocation_information->get_proxy_memory_var(fu_type)));
++      const auto async_channels = HLS->allocation_information->get_number_channels(fu_type);
++      if(async_references <= async_channels)
++      {
++         /// every reference has a channel of its own: no address multiplexer, nothing to charge
++         return false;
++      }
++      if(async_channels == 0)
++      {
++         /// no channel count to size the multiplexer with: keep the categorical refusal
++         return true;
++      }
++      const auto mux_inputs = (async_references + async_channels - 1) / async_channels;
++      auto address_mux_delay =
++          HLS->allocation_information->estimate_muxNto1_delay(HLSMgr->get_address_bitsize(), mux_inputs);
++      const auto delay_cap = 2.5 * setup_hold_time;
++      if(address_mux_delay > delay_cap)
++      {
++         address_mux_delay = delay_cap;
++      }
++      return current_ending_time + address_mux_delay + setup_hold_time + phi_extra_time +
++                 (complex_op ? scheduling_mux_margins : 0) >
++             current_cycle_ending_time;
++   };
+    asyncCond = (current_starting_time > ccst) && (curr_vertex_type & TYPE_LOAD) &&
+                HLS->allocation_information->is_one_cycle_direct_access_memory_unit(fu_type) &&
+                (!HLS->allocation_information->is_readonly_memory_unit(fu_type) ||
+                 (!HLS->Param->isOption(OPT_rom_duplication) || !parameters->getOption<bool>(OPT_rom_duplication))) &&
+-               ((HLSMgr->Rmem->get_maximum_references(HLS->allocation_information->is_memory_unit(fu_type) ?
+-                                                          HLS->allocation_information->get_memory_var(fu_type) :
+-                                                          HLS->allocation_information->get_proxy_memory_var(fu_type))) >
+-                HLS->allocation_information->get_number_channels(fu_type));
++               address_mux_does_not_fit();
+    if(asyncCond)
+    {
+       return;

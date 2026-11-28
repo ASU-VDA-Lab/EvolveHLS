@@ -1,0 +1,81 @@
+# deriche, generation 6
+# commit 91ef8a6d50e5e4b8e7c947984ad7cb37b681bd54
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 06
+
+summary: the list scheduler packs a control step against its own budget, five percent above the clock period, instead of against the period itself
+
+hypothesis: parametric_list_based chains operations into a control step until the modelled delay of the chained chunk reaches clock_cycle, and clock_cycle is the clock period times the resource fraction. That modelled delay is the sum of each operations worst case characterized delay, so it ignores what logic synthesis does across the operation boundaries -- constant folding, carry chain merging, common sub-expression sharing -- and the error grows with the length of the chain. The pessimism is one sided and it is large: kernel_deriche is scheduled with minimum slack 0 at a 6.65 ns step and the same netlist closes at 3.69 ns. The only existing way to take that margin back is clock_scale, but the clock period is read by the module allocator, which picks the functional units and their pipeline depth from it, and it is the period the backend is constrained with, so clock_scale buys packing at the price of slower units and a looser timing constraint and its optimum is a compromise, 1.40 at 0.5834 with 1.52 already back up at 0.5866. Give the list scheduler its own relaxation factor, 1.05, on the budget it packs one step with, and leave the period every other step of the flow sees alone. Fewer control steps at an unchanged unit selection should cut cycles, which is the whole of the latency term at weight 0.6 once the achieved period holds, and should leave area alone because no functional unit changes.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: b200f8ea31bf46a49febb89a107b3a2c264f4174
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.3309245256422348,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.576507006933; best 0.583470637028
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.576507 against a bar of 0.583471, so the compiler change is 1.19 percent better than the incumbent and accepts. It is the first node on this pair to beat the bar on the compiler alone. The mechanism did exactly what the hypothesis said and both halves of the cost moved the right way. Against the parent at the identical flags, control steps fall 77 to 75 and FSM states 91 to 89, cycles 62663 to 60902 (down 2.81 percent), and the achieved critical path falls with them, 3.694268 ns to 3.605922 ns (down 2.39 percent), so the latency term drops 5.14 percent. Area is flat, 68297.016 to 68230.328, as predicted from an unchanged unit selection: registers stay at 35, modules at 272, storage values move 221 to 220, mux objects 196 to 191 while MUX2_X1 rises 4524 to 4718. Timing has room to spare, slack 3.049 ns against the 6.655 ns constraint and far inside the 5.0 ns nominal, and the reported scheduler slack stays 0.0 because the negative slack a relaxed budget produces is clamped at parametric_list_based.cpp:2802. The one cost is 421 performance conflicts against the parents 12, the price of denser steps. The tuned score is the same 0.576507: the winner is the attribution trial itself, flags/t001, and none of the eight proposals beat it, which is the useful result. The budget ladder under the patch has a clean minimum exactly where the hypothesis put it, at a packed budget near 7.0 ns: clock_scale 1.20 (6.30 ns) 0.621765, 1.267 (6.65 ns) 0.591447, the incumbent 1.3309 (6.99 ns) 0.576507, 1.38 (7.25 ns) 0.581141, 1.45 (7.61 ns) 0.593056. The decoupling is what pays, and two trials show it from both sides. At clock_scale 1.267 the scheduler packs against the same 6.65 ns the unpatched incumbent did, and the score lands at 0.591447, back near the parents 0.593464, so it is the budget and not the period that carries the gain. At cprf 0.92 with clock_scale 1.45 the budget is the same 7.00 ns as the winner but the allocator and the backend see 7.25 ns, and the score is 0.607189, far worse, so spending the period to buy the budget is what clock_scale was getting wrong. fsm_encoding one-hot was measured for the first time on this pair and is clearly worse, 0.601903 at the incumbent clock and 0.606626 at 1.38, so the controller state decode at the head of the old critical path is not what to attack; the path itself has moved off the top level entirely and now runs inside the __float_sube instance of __internal_expf. registered_inputs auto is far worse at 0.782313. The reference trial is 0.814008.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..1a65aa384 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -520,6 +520,27 @@ void parametric_list_based::CheckSchedulabilityConditions(
+ 
+ const double parametric_list_based::EPSILON = 0.000000001;
+ 
++/// Relaxation of the clock budget one control step is packed with.
++///
++/// The list scheduler chains operations into a control step until the modelled delay of the chained chunk
++/// reaches the clock period. That delay is the sum of the worst case characterized delay of every operation
++/// in the chunk, so it ignores what logic synthesis does across the operation boundaries -- constant
++/// folding, carry chain merging, common sub-expression sharing -- and the error grows with the number of
++/// chained operations. The model is therefore pessimistic in one direction only: it closes a control step
++/// that the netlist would have carried further, and the schedule pays for it in control steps, hence in
++/// cycles.
++///
++/// The clock period is not the place to compensate for that. It is read by the module allocator, which
++/// picks the functional units and their pipeline depth from it, and it is the period the backend is
++/// constrained with, so stretching it buys packing at the price of slower units and a looser timing
++/// constraint. This factor relaxes the budget the list scheduler packs against and nothing else: the period
++/// every other step of the flow sees is unchanged.
++///
++/// The value is one step of relaxation, not a licence to ignore the model. Every chained chunk is still
++/// sized by the same delay estimates, and the result is still checked against the real clock after
++/// synthesis.
++static const double CHAINING_BUDGET_RELAXATION = 1.05;
++
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
+ enum ResourceAttribute
+@@ -925,8 +946,10 @@ bool parametric_list_based::exec(
+    double scheduling_mux_margins =
+        parameters->getOption<double>(OPT_scheduling_mux_margins) * HLS->allocation_information->mux_time_unit(32);
+ 
+-   /// The clock cycle
+-   clock_cycle = clock_period_resource_fraction * HLS->HLS_C->get_clock_period();
++   /// The clock cycle: the budget one control step is packed with, relaxed by CHAINING_BUDGET_RELAXATION to
++   /// take back part of the pessimism of the chained delay model. Only the list scheduler sees this value;
++   /// HLS_C->get_clock_period() is still the period the allocator and the backend work from.
++   clock_cycle = CHAINING_BUDGET_RELAXATION * clock_period_resource_fraction * HLS->HLS_C->get_clock_period();
+    if(clock_cycle < scheduling_mux_margins)
+    {
+       THROW_ERROR("Mux margins too constrained");

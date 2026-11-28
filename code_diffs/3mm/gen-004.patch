@@ -1,0 +1,233 @@
+# 3mm, generation 4
+# commit 38977b7037bbb9717ed7b979bbb6d6c470789a66
+
+experiment: polybench-lane-a__nangate45__3mm
+
+itr-count: 04
+
+summary: coalesce the highest-affinity non-conflicting storage values before DSATUR colours the register conflict graph, under a hard register-count budget
+
+hypothesis: COLORING register binding builds a conflict graph and colours it with DSATUR, which minimises the number of registers and nothing else. It is blind to where a value comes from, so two values written by the same bound functional-unit instance, and a phi result together with the argument it copies, land in different registers; each of those splits costs one input on a register write mux and one on a consumer read mux. StorageValueInformation::get_compatibility_weight already names exactly those pairs, returning 5 for them, but only the weighted-clique binder ever reads it. Merge the non-conflicting pairs it scores at 5 or above into classes, keep every class conflict free, colour the quotient graph, and adopt that colouring only when it needs no more colours than the plain one. The register count is then a hard budget and the schedule is untouched, so this should move area alone, through the multiplexer count.
+
+suite fingerprint: 97baef6aa35c5ace43ad547b8a12e709783f9f374dbbad8ccb2386d94659c873
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 60c7520e2f82deeff98ab698a4fe5c2f85f2a351
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.586573397069; best 0.565965998145
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.586573 against the incumbent's 0.565966, 3.6 percent worse, so the compiler change is what loses the generation. The mechanism did everything it was built to do and still lost. Latency is untouched, as a register binder's must be: 31760 cycles, 33 control steps, 37 states and an II of 2 on all three inner loops, every number identical to the incumbent. The register budget held exactly: 328 flip-flops, 403 DFF_X1, 24 register_SE and 1 register_AR, 1827.686 um2 of sequential area, and the same 248 modules and the same fu_counts as the incumbent, so not one register bit was paid for the coalescing. The multiplexers came down as predicted, MUX2_GATE 63 to 60 and MUX2_X1 611 to 583, bambu's estimated mux area 42389 to 40546 and its estimated total 152282 to 150439, and real slack improved from 5.926 to 6.189 ns against the 5 ns nominal clock. Total cell area still rose from 16977.4 to 18377.9 um2, 11269 instances to 12571. The growth is bit-level combinational logic in the index and address path, not interconnect: HA_X1 862 to 944, XNOR2_X1 725 to 883, INV_X1 1505 to 1713, AOI21_X1 922 to 1073, OAI21_X1 785 to 942. With the registers and the modules fixed, the only thing the patch changed is which storage value sits in which register, and holding one pair together forces other pairs apart to keep the colour count; that reshuffle cost the synthesiser more shared address arithmetic than the 28 multiplexer cells it saved. The flag search added nothing: the winner was the attribution trial itself at 0.586573, so no proposal beat it. shared_input_registers=true, which lifts get_compatibility_weight to 6 through 8 for two values driving the same multiplier port and so widens the coalescing, cost a further 3.0 percent at 0.604423, the same number alone, with constmultdiv_score=area and with registered_inputs=no; pairing it with fsm_encoding=binary recovered part of that at 0.594333 but stayed above the attribution trial. constmultdiv_score=area and inline_max_cost=30 were byte-identical to the attribution trial at 0.586573. More affinity in the register binding is monotonically worse on this design. The reference trial, the incumbent's high-level values with stock low-level ones, scores 0.951133.
+
+targeted files: src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp b/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
+index aa191acdb..c42759a04 100644
+--- a/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
+@@ -40,8 +40,24 @@
+ #include "storage_value_information.hpp"
+ #include "utility.hpp"
+ 
++#include <algorithm>
++#include <limits>
++#include <set>
++#include <utility>
+ #include <vector>
+ 
++/// Smallest compatibility weight that makes a pair of storage values worth
++/// coalescing before colouring. StorageValueInformation returns 5 only for a
++/// phi and one of the values it reads, and for two values produced by the same
++/// bound functional-unit instance: exactly the pairs whose split costs one
++/// input on the register write mux and one on the consumer read mux.
++static const int COALESCING_MIN_WEIGHT = 5;
++
++/// Upper bound on the number of storage values the coalescing pass is run on.
++/// The pass is quadratic in the number of storage values, like the conflict
++/// graph construction, but with a much heavier per-pair cost.
++static const unsigned int COALESCING_MAX_STORAGE_VALUES = 2048;
++
+ vertex_coloring_register::vertex_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+                                                    unsigned int _funId, const DesignFlowManager& _design_flow_manager)
+     : conflict_based_register(_Param, _HLSMgr, _funId, _design_flow_manager,
+@@ -62,7 +78,167 @@ DesignFlowStep_Status vertex_coloring_register::RegisterBinding()
+    create_conflict_graph(cg);
+ 
+    /// coloring based on DSATUR 2 heuristic
+-   const auto num_colors = dsatur2_coloring(cg, color);
++   auto num_colors = dsatur2_coloring(cg, color);
++
++   /// Affinity coalescing. DSATUR minimises the number of registers, but it is
++   /// blind to where a value comes from: two values written by the same
++   /// functional-unit instance, and a phi result together with the argument it
++   /// copies, land in different registers, and each of those splits adds one
++   /// input to a register write mux and one to a consumer read mux. Merge the
++   /// strongest non-conflicting pairs first, recolour the quotient graph, and
++   /// keep that solution only when it costs no extra register, so the plain
++   /// colouring above stays the register budget and only interconnect moves.
++   auto coalesced_pairs = 0U;
++   if(cg_num_vertices > 1 && cg_num_vertices <= COALESCING_MAX_STORAGE_VALUES)
++   {
++      /// sorted conflict neighbourhoods, for a cheap conflict test between classes
++      std::vector<std::vector<unsigned int>> conflicts(cg_num_vertices);
++      for(auto [ei, ei_end] = boost::edges(cg); ei != ei_end; ++ei)
++      {
++         const auto s = static_cast<unsigned int>(boost::source(*ei, cg));
++         const auto t = static_cast<unsigned int>(boost::target(*ei, cg));
++         if(s != t)
++         {
++            conflicts[s].push_back(t);
++            conflicts[t].push_back(s);
++         }
++      }
++      for(auto& nb : conflicts)
++      {
++         std::sort(nb.begin(), nb.end());
++         nb.erase(std::unique(nb.begin(), nb.end()), nb.end());
++      }
++
++      /// the pairs worth merging, strongest affinity first
++      std::vector<std::pair<int, std::pair<unsigned int, unsigned int>>> candidates;
++      for(auto vj = 1U; vj < cg_num_vertices; ++vj)
++      {
++         for(auto vi = 0U; vi < vj; ++vi)
++         {
++            if(std::binary_search(conflicts[vi].begin(), conflicts[vi].end(), vj))
++            {
++               continue;
++            }
++            const auto w = HLS->storage_value_information->get_compatibility_weight(vi, vj);
++            if(w >= COALESCING_MIN_WEIGHT)
++            {
++               candidates.emplace_back(-w, std::make_pair(vi, vj));
++            }
++         }
++      }
++      std::sort(candidates.begin(), candidates.end());
++
++      /// union-find over the storage values, with the class kept conflict free
++      std::vector<unsigned int> leader(cg_num_vertices);
++      std::vector<std::vector<unsigned int>> members(cg_num_vertices);
++      for(auto v = 0U; v < cg_num_vertices; ++v)
++      {
++         leader[v] = v;
++         members[v].push_back(v);
++      }
++      const auto find_leader = [&leader](unsigned int v) {
++         while(leader[v] != v)
++         {
++            leader[v] = leader[leader[v]];
++            v = leader[v];
++         }
++         return v;
++      };
++      for(const auto& candidate : candidates)
++      {
++         const auto a = find_leader(candidate.second.first);
++         const auto b = find_leader(candidate.second.second);
++         if(a == b)
++         {
++            continue;
++         }
++         auto conflict_free = true;
++         for(const auto x : members[a])
++         {
++            for(const auto y : members[b])
++            {
++               if(std::binary_search(conflicts[x].begin(), conflicts[x].end(), y))
++               {
++                  conflict_free = false;
++                  break;
++               }
++            }
++            if(!conflict_free)
++            {
++               break;
++            }
++         }
++         if(!conflict_free)
++         {
++            continue;
++         }
++         const auto keep = std::min(a, b);
++         const auto drop = std::max(a, b);
++         leader[drop] = keep;
++         members[keep].insert(members[keep].end(), members[drop].begin(), members[drop].end());
++         members[drop].clear();
++         ++coalesced_pairs;
++      }
++
++      if(coalesced_pairs > 0)
++      {
++         /// number the classes in storage value order, so the result is stable
++         static const auto no_class = std::numeric_limits<unsigned int>::max();
++         std::vector<unsigned int> class_of(cg_num_vertices, no_class);
++         std::vector<unsigned int> leader_class(cg_num_vertices, no_class);
++         auto num_classes = 0U;
++         for(auto v = 0U; v < cg_num_vertices; ++v)
++         {
++            const auto l = find_leader(v);
++            if(leader_class[l] == no_class)
++            {
++               leader_class[l] = num_classes++;
++            }
++            class_of[v] = leader_class[l];
++         }
++
++         /// the quotient conflict graph, one vertex per class
++         conflict_graph qg(num_classes);
++         std::set<std::pair<unsigned int, unsigned int>> quotient_edges;
++         for(auto [ei, ei_end] = boost::edges(cg); ei != ei_end; ++ei)
++         {
++            auto cs = class_of[static_cast<unsigned int>(boost::source(*ei, cg))];
++            auto ct = class_of[static_cast<unsigned int>(boost::target(*ei, cg))];
++            if(cs == ct)
++            {
++               continue;
++            }
++            if(cs > ct)
++            {
++               std::swap(cs, ct);
++            }
++            if(quotient_edges.insert(std::make_pair(cs, ct)).second)
++            {
++               boost::add_edge(boost::vertex(cs, qg), boost::vertex(ct, qg), qg);
++            }
++         }
++         std::vector<cg_vertices_size_type> quotient_color_vec(num_classes, 0);
++         auto quotient_color =
++             boost::iterator_property_map<cg_vertices_size_type*, cg_vertex_index_map, cg_vertices_size_type,
++                                          cg_vertices_size_type&>(&quotient_color_vec.front(),
++                                                                  boost::get(boost::vertex_index, qg));
++         const auto num_colors_coalesced = dsatur2_coloring(qg, quotient_color);
++         if(num_colors_coalesced <= num_colors)
++         {
++            for(auto v = 0U; v < cg_num_vertices; ++v)
++            {
++               color_vec[v] = quotient_color_vec[class_of[v]];
++            }
++            num_colors = num_colors_coalesced;
++         }
++         else
++         {
++            coalesced_pairs = 0;
++         }
++      }
++   }
++   INDENT_OUT_MEX(OUTPUT_LEVEL_PEDANTIC, output_level,
++                  "---Affinity coalescing merged " + STR(coalesced_pairs) + " storage value pairs");
+ 
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));

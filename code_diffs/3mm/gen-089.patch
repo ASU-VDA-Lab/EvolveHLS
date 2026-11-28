@@ -1,0 +1,65 @@
+# 3mm, generation 89
+# commit 612816123b193ecc3f413084c67bfc22bc5f3ca9
+
+experiment: polybench-lane-a__nangate45__3mm
+
+itr-count: 89
+
+summary: widen the list scheduler's step-boundary tolerance, so an operation whose inputs are ready inside a tenth of the control step still counts as starting at the step boundary
+
+hypothesis: with scheduler=sdc the pass that writes the final schedule is parametric_list_based, and there every condition that can refuse chaining first asks whether the operation starts later than ccst, the control step's start plus 10 times EPSILON, which is 1e-8 ns and so is zero in practice. One of those conditions is asyncCond, which forbids a load on a one-cycle direct-access memory unit whose variable has more references than the unit has channels from starting anywhere but the step boundary. This pair runs ALL_BRAM with two channels and 3mm's arrays are each referenced far more than twice, so every load that follows even one address operation is pushed into a control step of its own. Raising that one tolerance to 0.10 of the control step should let a load share its step with address arithmetic cheaper than the tolerance and take control steps out of each inner-loop invocation. The trade looked asymmetric: the scored latency is cycles times the achieved critical path, the incumbent closes 3.47 ns against a 10 ns constraint while the scheduler reports 0.053 ns of its own slack, so the delay model is about 2.8 times pessimistic and the merged chains, address arithmetic plus a BRAM read, sit well under the float-accumulate recurrence that sets the path. No step-end budget test is touched, so no step may overflow the clock. Expected cycles down at an unchanged path, moving latency.
+
+suite fingerprint: 97baef6aa35c5ace43ad547b8a12e709783f9f374dbbad8ccb2386d94659c873
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: c2a2b4535237ba4524b50f0430109ea42f6ba6cb
+
+parent commit: fcf2925c157bf87d3b49d049824706fe586f22c0
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"binary","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.361794164189; best 0.361794164189
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the tolerance is inert on this design. The attribution trial reproduces the parent's run digit for digit, area 13675.592, cycles 17900, effective period 3.513478274433595 ns, 30 control steps, 219 modules, 36 muxes, 17 registers, 40 states, cost 0.3617941641891328, so no scheduling decision changed and the score ties the bar of 0.361794164189 instead of beating it. A tenth of a 10 ns control step is 1.0 ns, and the model charges an address operation plus its connection time more than that, so no load's start time ever fell inside the widened tolerance; a tolerance large enough to catch one would have to be a large fraction of the step, where it stops being a boundary test and becomes a second chaining budget. The flag search added nothing on top: all eight proposals lost to the attribution trial, so the tuned score is 0.361794164189, the attribution trial's own cost, with the reference trial at 0.646183523551. The fact worth carrying is the size of the model's charge at the step boundary, which says the lever here is what a cheap operation costs the chaining test, not how wide the boundary is.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..eb25b6085 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -364,6 +364,16 @@ static bool has_element_in_common(const std::set<std::string>& set1, const std::
+    return false;
+ }
+ 
++/// Tolerance of the "starts at the beginning of the control step" test, as a
++/// fraction of the control step. Every condition below that asks whether an
++/// operation starts later than the step boundary asks it against this
++/// tolerance; the stock value is 10 * EPSILON, so any predecessor at all,
++/// however cheap, makes the operation a chained one and sends it to a step of
++/// its own whenever one of those conditions forbids chaining. The step-end
++/// budget tests are not relaxed by it, so a step still may not overflow the
++/// clock.
++static const double STEP_BOUNDARY_TOLERANCE = 0.10;
++
+ void parametric_list_based::CheckSchedulabilityConditions(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor& current_vertex,
+     unsigned int current_cycle, double& current_starting_time, double& current_ending_time,
+@@ -383,7 +393,7 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    {
+       return;
+    }
+-   auto ccst = current_cycle_starting_time + (10 * EPSILON);
++   auto ccst = current_cycle_starting_time + std::max(10 * EPSILON, STEP_BOUNDARY_TOLERANCE * clock_cycle);
+    compute_starting_ending_time_asap(operations, current_vertex, fu_type, current_cycle, current_starting_time,
+                                      current_ending_time, current_stage_period, cannotBeChained1, res_binding, schedule,
+                                      phi_extra_time, setup_hold_time);

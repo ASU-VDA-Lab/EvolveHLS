@@ -1,0 +1,114 @@
+# nussinov, generation 5
+# commit 0454934f8b0c673da61044a799449df1e7d013bd
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 05
+
+summary: charge the carry exit connection delay only on a target that owns a dedicated carry chain
+
+hypothesis: GetConnectionTime adds output_carry_connection_time to every edge leaving an add, sub, ternary add, comparison or gep whose consumer does real work. That delay is OutputCarryConnectionRatio times the setup hold time, and when the device declares no ratio the hard coded default 0.6 applies, giving 0.6 times 0.14314 = 0.0859 ns per carry edge. The ratio is an FPGA figure: it models a result leaving a dedicated carry chain for general routing. nangate45 declares vendor Generic and family Generic-yosysOpenROAD and no OutputCarryConnectionRatio, so the FPGA default is charged unchanged on a standard cell flow, where an adder or a comparator is ordinary gates whose output delay the library already counts inside the cell execution time. mux_time_unit_raw already draws exactly that vendor and family line to drop its LUT model for the real MUX2_GATE cell, so bambu itself treats this target as owning no FPGA primitives. nussinov carries 65 units of the charged class, ui_eq 22, ui_gep 11, ui_ne 9, ui_add 8, ui_sub 4, lt 4, ui_lt 3, gt 2, add 1 and ui_ternary_as 1, and its schedule is packed exactly to the model budget, scheduler_slack_ns 5e-10, while the synthesized path uses 1.395 ns of the 3.627 ns the model reserves per step. Adding HasCarryChain and gating the charge on it should let each control step hold more real logic, so this should move latency through fewer cycles, with timing risk bounded by the measured 2.23 ns of slack against the 5.0 ns nominal clock. This keeps the parent idea, which is to stop reserving delay the netlist never pays, and applies it to the connection model instead of the operation model.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 08abf74b88c5c4c9253d8f9e1dd8503c7416091e
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.7253384539244017,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":150,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.90732594027; best 0.788508703418
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The mechanism fired exactly as designed and the design does not want it. Under the incumbent flags the attribution trial flags/t001 cuts control steps 35 to 33, cycles 138765 to 124618, down 10.2 percent, and area 13926.696 to 13731.187, down 1.4 percent, so the carry exit charge really was holding real logic out of every control step. The synthesized path paid for it: the achieved period rose 1.3949 to 1.9868 ns, up 42.4 percent, and since latency is cycles times achieved period the latency term worsened 27.9 percent, which at weights 0.6 latency and 0.4 area gives the attribution score 0.907326 against the incumbent 0.788509. The result is numerically the parent clock_scale 0.8 probe: the same 124618 cycles at cost 0.908123. That is the finding worth carrying forward. Removing this charge is worth about 7.5 points of clock_scale on this design, and the trace already showed the design sits at its optimum at 0.7253 with 0.76 inert and 0.80 losing, so the extra scheduling room has nowhere good to go. The flag search confirmed the optimum moved the way the mechanism predicts but not far enough: the tighter probes beat the attribution trial, clock_scale 0.70 at 0.879417 and 0.68 at 0.885661, where on the parent compiler 0.65 cost 1.120244 and 0.60 cost 1.219792. The winner was the inline_max_cost 150 proposal at flags/t006, tuned 0.867146 with cycles 124618, area 14157.585 and period 1.8081, still well above the incumbent; clock_scale 0.78 was 0.906345, inline_max_cost 150 with 0.78 was 0.965781, inline_max_cost 100 was inert at 0.907326, and timing_model SIMPLE paired with a tight budget cost 0.943382 at 0.65 and 1.090387 at 0.60. The reference trial was 0.930910 and no proposal beat the incumbent. The lesson for the next node in this component is the opposite of the parent: gen-02 won because it removed delay for operations that carry no logic at all, and there the period fell 2.8 percent together with the cycles; this charge, though it is named for a carry chain the standard cell netlist does not have, was acting as a routing and fanout allowance the real path does need. A blanket per-class delay credit is not the way to extend gen-02. The credit has to be restricted to operations that are literally wires, and the data converters and the constant operand and, or and shift units are not candidates, because the library already characterizes every one of them at exactly the setup hold time, so the model charges them epsilon already.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7897abc78..734511849 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3157,7 +3157,7 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+          INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                         "---Connection time due to DSP connection " + STR(output_DSP_connection_time));
+       }
+-      if(first_operation != ENTRY_ID && IRM->GetIRNode(first_operation)->get_kind() == assign_stmt_K)
++      if(HasCarryChain() && first_operation != ENTRY_ID && IRM->GetIRNode(first_operation)->get_kind() == assign_stmt_K)
+       {
+          const auto first_operation_tn = IRM->GetIRNode(first_operation);
+          const auto op1_kind = GetPointerS<const assign_stmt>(first_operation_tn)->op1->get_kind();
+@@ -3303,6 +3303,11 @@ unsigned int AllocationInformation::op_et_to_cycles(double et, double clock_peri
+    return static_cast<unsigned int>(ceil(et / clock_period));
+ }
+ 
++bool AllocationInformation::HasCarryChain() const
++{
++   return has_carry_chain;
++}
++
+ bool AllocationInformation::CanBeMerged(const unsigned int first_operation, const unsigned int second_operation) const
+ {
+    if(first_operation == ENTRY_ID || second_operation == EXIT_ID)
+@@ -3465,6 +3470,19 @@ void AllocationInformation::Initialize()
+        has_output_carry_connection_ratio ?
+            output_carry_connection_ratio * get_setup_hold_time() :
+            NUM_CST_allocation_default_output_carry_connection_ratio * get_setup_hold_time();
++
++   /// The carry exit delay belongs to a target that has a dedicated carry chain: it models the
++   /// result of a carry producer leaving that chain for general routing. Its default ratio is an
++   /// FPGA figure, and a standard cell target neither declares one nor owns a carry primitive, so
++   /// on such a target the default is charged for a transition the netlist never makes. Trust the
++   /// target only when it characterizes the ratio itself or when it is not the generic standard
++   /// cell flow; mux_time_unit_raw already draws the same line to leave its LUT model behind.
++   const auto carry_vendor = hls_manager->GetParameterFromParameterOrDeviceOrDefault<std::string>("vendor", HLS_D, "");
++   const auto carry_family = hls_manager->GetParameterFromParameterOrDeviceOrDefault<std::string>("family", HLS_D, "");
++   const bool is_standard_cell_target =
++       carry_vendor == "Generic" || carry_family.find("yosysOpenROAD") != std::string::npos;
++   has_carry_chain = parameters->IsParameter("OutputCarryConnectionRatio") || has_output_carry_connection_ratio ||
++                     !is_standard_cell_target;
+    fanout_coefficient = parameters->IsParameter("FanOutCoefficient") ?
+                             parameters->GetParameter<double>("FanOutCoefficient") :
+                             NUM_CST_allocation_default_fanout_coefficent;
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index c6f6ef24c..eb0bc0653 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -125,6 +125,13 @@ class AllocationInformation
+    /// Connection delay at the exit of carry
+    double output_carry_connection_time;
+ 
++   /// True when the target has a dedicated carry chain, so that a carry producer's result really
++   /// has to leave that chain to reach general routing and output_carry_connection_time is a delay
++   /// the netlist pays. False on a standard cell target, where an adder or a comparator is ordinary
++   /// gates and its output delay is already inside the cell's characterized execution time.
++   /// Defaults to the pessimistic answer, so that a query before Initialize keeps the old charge.
++   bool has_carry_chain{true};
++
+    /// The coefficient used for estimating fanout delay
+    double fanout_coefficient;
+ 
+@@ -282,6 +289,15 @@ class AllocationInformation
+     */
+    bool CanBeMerged(const unsigned int first_operation, const unsigned int second_operation) const;
+ 
++   /**
++    * Return true if the target has a dedicated carry chain.
++    * Only such a target pays a delay when a carry producer's result leaves the chain for general
++    * routing. A standard cell target builds an adder or a comparator out of ordinary gates, whose
++    * output delay the library already counts in the unit's characterized execution time.
++    * @return true if the carry exit delay is a delay the netlist pays
++    */
++   bool HasCarryChain() const;
++
+    /**
+     * Compute the values for the initialization of the DSP characteristics database
+     * @param allocation_information is a reference to an instance of this class

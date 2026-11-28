@@ -1,0 +1,151 @@
+# bicg, generation 3
+# commit b60decc43a4aa947299c4b700549c82750604647
+
+experiment: polybench-lane-c__nangate45__bicg
+
+itr-count: 03
+
+summary: scheduling: ready functional-unit types are served scarcest first, by the unit-cycles the basic block demands of each over the unit-cycles its instances offer per schedule iteration
+
+hypothesis: resource_ordering_functor ranks ready functional-unit types fastest first, by get_worst_execution_time ascending after putting indirect-memory units ahead of everything. parametric_list_based walks ready_resources in that order inside one control step, and the types served first take the step exclusive attributes, LOAD_STORE_OP, RW_F and cstep_vuses_others, and its slot of the modulo reservation table, while a type considered later is blacklisted to the next step. On bicg that order is backwards: the scarce units are the two soft-float call units, one instance each, two calls per iteration, two cycles per call, and the 2-channel BRAM controller, while the plentiful single-cycle integer and address units have INFINITE instances and are served first. The origin hls.log shows the inner loop BB8 settling on II=5 with minII=3 and maxII=7, so II=3 and II=4 were both tried and failed; at II=4 the adder, the multiplier and the memory controller are each exactly tight, four unit-cycles over four modulo slots, so only a schedule that serves them before the plentiful units can fit. Ranking a ready type by scarcity, the unit-cycles its operations demand divided by the unit-cycles its instances offer over LP_II steps when pipelining and one step otherwise, with unconstrained types left out and every tie falling back to the existing order, should take BB8 from II=5 to II=4. Cycles are about 38 by 38 by II, latency is cycles times the achieved critical path, and no new instance is allocated, so this should cut cycles and latency by about 20 percent at unchanged area.
+
+suite fingerprint: 1ca8cf37056496bea1aff7042ff151f279befce3cb9a6bc0f71a963d4c7765ad
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.6225179176499092,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.73310167834; best 0.694731040747
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the new order improved the plain list schedule and destroyed the pipelined one, and the two cancelled. The candidate hls.log reports minII=3, maxII=6 and Loop pipelining not possible for loop BB8: every II from 3 to 5 now fails, where the fastest-first order found II=5, so the loop fell back to its non-pipelined body and cycles rose 7332 to 8658, by 18.1 percent. On that non-pipelined path the mechanism worked as intended, packing the body from 7 control steps into 6 and the kernel from 21 states into 15 and from 18 control steps into 17, which cut the synthesised period 3.841 to 3.238 ns, by 15.7 percent, and raised scheduler slack 0.0137 to 0.0818 ns. The two almost exactly cancel: latency 28166 to 28034 ns, 0.5 percent better, while area rose 12860.6 to 13075.8, by 1.7 percent, on 322 to 353 flip-flops. The attribution score is 0.733102 against the incumbent bar of 0.694731, so the compiler change hurt by 5.5 percent, and it is also worse than gen-02 at 0.720859. The flag search added nothing: the tuned score is 0.733102, the attribution trial itself, and no proposal beat it. enable_fsmx=true was the best proposal at 0.751877; clock_scale 1.95 gave 0.783559, 1.8 gave 0.805588 and 1.45 gave 0.840568, so the clock axis no longer helps once pipelining is gone; inline_max_cost 100 scored 0.733102, bit for bit the attribution trial, and 120 with clock_scale 1.8 scored 0.805588, bit for bit the 1.8 trial, so neither threshold inlined anything the incumbent 60 did not; mux_margins 0.1 was far the worst at 1.163565 alone and 1.063165 with clock_scale 1.8. The reference trial, stock low-level values at clock_scale 1.0, scored 1.137631. The lesson for this component is that the loop pipelining in parametric_list_based is the whole of bicg performance and it is brittle: scarcity-first ranking overrides the functor first key, is_indirect_access_memory_unit, so a soft-float call unit can outrank the memory controller, a memory operation is then blacklisted, and the live-vertex and LPBB checks turn that into a cleared tabu table and a hard failure of the entire II attempt rather than a one-step slip. A later m1 or m2 in scheduling should keep scarcity below the memory key, or apply it only in the non-pipelined pass, where it measurably packs states and shortens the real path; the plain-schedule gain here, 15.7 percent off the period for 1.7 percent area, is worth collecting on its own.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..77f829dc0 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -126,8 +126,27 @@ struct resource_ordering_functor
+    /// copy of the order: control step associated with the vertices.
+    const AllocationInformationConstRef all;
+ 
++   /// Scarcity of each constrained functional unit type in the basic block being
++   /// scheduled: the unit-cycles its operations demand divided by the unit-cycles
++   /// the allocated instances offer over one iteration of the schedule. An
++   /// unconstrained unit type is absent and counts as no scarcity at all. Null
++   /// when no scarcity has been computed, which restores the plain order.
++   const CustomUnorderedMap<unsigned int, double>* scarcity;
++
++   double get_scarcity(const unsigned int& f) const
++   {
++      if(!scarcity)
++      {
++         return 0.0;
++      }
++      const auto it = scarcity->find(f);
++      return it == scarcity->end() ? 0.0 : it->second;
++   }
++
+  public:
+-   resource_ordering_functor(AllocationInformationConstRef _all) : all(std::move(_all))
++   resource_ordering_functor(AllocationInformationConstRef _all,
++                             const CustomUnorderedMap<unsigned int, double>* _scarcity = nullptr)
++       : all(std::move(_all)), scarcity(_scarcity)
+    {
+    }
+ 
+@@ -139,6 +158,19 @@ struct resource_ordering_functor
+     */
+    bool operator()(const unsigned int& a, const unsigned int& b) const
+    {
++      /// The scarcest unit type is served first. Within one control step the unit
++      /// types served first take the step's exclusive attributes and its slot of
++      /// the modulo reservation table, and a unit type whose instances must be
++      /// busy in every slot cannot afford to be pushed to the next step, while a
++      /// unit type with instances to spare loses nothing by waiting. Ties, and so
++      /// every basic block that constrains nothing, keep the plain order below.
++      const auto scarcity_a = get_scarcity(a);
++      const auto scarcity_b = get_scarcity(b);
++      if(scarcity_a != scarcity_b)
++      {
++         return scarcity_a > scarcity_b;
++      }
++
+       std::string prefix(PROXY_PREFIX);
+       std::string aFunName = all->get_fu_name(a).first + STR(a);
+       std::string bFunName = all->get_fu_name(b).first + STR(b);
+@@ -935,7 +967,61 @@ bool parametric_list_based::exec(
+    /// The setup+hold time delay
+    double setup_hold_time = HLS->allocation_information->get_setup_hold_time();
+ 
+-   resource_ordering_functor r_functor(HLS->allocation_information);
++   /// Scarcity of every functional unit type this basic block constrains: the
++   /// unit-cycles its operations demand of that type over the unit-cycles the
++   /// allocated instances offer in one iteration of the schedule, which is LP_II
++   /// steps when the block is being pipelined and one step otherwise. A unit type
++   /// with an unbounded number of instances never runs out and is left out, so it
++   /// ranks last. The scarcity of an operation that several unit types could
++   /// implement is charged to each of them, the same upper bound resMII takes.
++   CustomUnorderedMap<unsigned int, double> fu_scarcity;
++   {
++      const auto& alloc = HLS->allocation_information;
++      const auto offered_steps = static_cast<double>(LPBB_predicate ? std::max(1u, LP_II) : 1u);
++      const auto charge = [&](unsigned int fu_type, OpGraph::vertex_descriptor op) {
++         const auto n_fu = alloc->get_number_fu(fu_type);
++         if(n_fu == INFINITE_UINT || n_fu == 0)
++         {
++            return;
++         }
++         /// a non-pipelined unit is held for the whole latency of the operation,
++         /// a pipelined one only for its initiation time, and an unbounded
++         /// operation has no latency to charge
++         auto occupancy = 1u;
++         if(alloc->is_operation_bounded(flow_graph, op, fu_type))
++         {
++            const auto initiation_time = alloc->get_initiation_time(fu_type, op);
++            occupancy = std::max(1u, initiation_time ? initiation_time : alloc->GetCycleLatency(op));
++         }
++         const auto demand = static_cast<double>(occupancy) / (offered_steps * static_cast<double>(n_fu));
++         const auto it = fu_scarcity.find(fu_type);
++         if(it == fu_scarcity.end())
++         {
++            fu_scarcity[fu_type] = demand;
++         }
++         else
++         {
++            it->second += demand;
++         }
++      };
++      for(const auto op : Operations)
++      {
++         unsigned int bound_fu_type;
++         if(alloc->is_vertex_bounded_with(op, bound_fu_type))
++         {
++            charge(bound_fu_type, op);
++         }
++         else
++         {
++            for(const auto fu_type : alloc->can_implement_set(op))
++            {
++               charge(fu_type, op);
++            }
++         }
++      }
++   }
++
++   resource_ordering_functor r_functor(HLS->allocation_information, &fu_scarcity);
+    /// The set of resources for which the list of ready operations is not empty
+    std::set<unsigned int, resource_ordering_functor> ready_resources(r_functor);
+ 

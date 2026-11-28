@@ -1,0 +1,92 @@
+# doitgen, generation 5
+# commit 653e5ce5e3aab13049963b2f569e39616690fb00
+
+experiment: polybench-lane-f__nangate45__doitgen
+
+itr-count: 05
+
+summary: module allocation refuses to chain a consumer after a producer whose own modeled tail delay fills more than half the control step budget
+
+hypothesis: bambu schedules against a characterization about 2.4x more pessimistic than the netlist it gets (a 6.47 ns modeled chain in a 6.80 ns step, 2.74 ns measured), and the scored latency is cycles times period minus slack, so the unused part of every step is paid on all 17282 cycles. CanBeChained now measures the delay a producer contributes to the step it ends in -- the last stage period of a pipelined unit, the leftover over whole steps of a multi-cycle one, the execution time otherwise -- against that step budget and denies a chained consumer once that tail exceeds CHAINING_HEAVY_TAIL_FRACTION of it, so a heavy unit keeps its step to itself. This should cut the effective period, the measured critical path, by the length of the consumer it sheds, and the control step it adds should land on a pipelined loop iteration latency rather than its initiation interval, so cycles should rise only by one per loop entry.
+
+suite fingerprint: 1885dba8ecddb1abf15ae28ad9bbfc5cf9e1bc0879ae88b3d015d2f8d66532ea
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 1c5c8036275ea4103fb9cafbce179008d5acaf7d
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.3599779619152388,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":250,"memory_policy":"ALL_BRAM","module_binding":"UNIQUE","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.986470099438; best 0.768486063072
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial scores 0.986 against the incumbent bar of 0.768, and the tuned winner only reaches 0.814, so the generation rejects on both readings. The cycle half of the hypothesis is where it breaks: the extra control steps did not stay inside an iteration latency but raised loop BB12 initiation interval from 2 to 3, and cycles went 17282 to 22952, up 32.8 percent, for 19 control steps unchanged and area 13641 to 13998, up 2.6 percent. The path half failed too, differently: the effective period rose 2.743 to 3.081 ns because the split pushed the critical path off the datapath entirely and onto the controller, 3.04 ns from a Controller_i.present_state bit into a datapath register, so a wider state decode replaced the float multiply it was meant to shorten. The winning proposal, inline_max_cost=250 (0.814, flags/t006), is the one informative result: with the soft-float helpers inlined the rule does shorten the datapath, effective period 2.313 ns against the incumbent 2.743 and slack 4.49, but it carries the same BB12 initiation interval of 3 and 22322 cycles, and 29 percent more cycles outrun a 16 percent shorter period under weights latency 0.6, area 0.4. clock_scale cannot repair this: 1.15 scores 1.034, 1.0 scores 1.119 and 1.6 scores 1.043, all worse than leaving the incumbent 1.36, and timing_model=SIMPLE at 1.014 and enable_fsmx at 0.976 do not either. The direction worth keeping from this node is that splitting heavy chains does buy a shorter measured path once the helpers are inlined; what a successor must add is a rule that spares the dependence closing a loop, since denying a chain there converts one control step into an initiation interval and costs a third of the cycles.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..1a6e0a2f4 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3299,6 +3299,17 @@ bool AllocationInformation::CanBeMerged(const unsigned int first_operation, cons
+    return false;
+ }
+ 
++/// Largest share of a control step's budget a single operation may fill and still have a
++/// consumer chained into the same control step. The characterization the scheduler packs
++/// against is markedly more pessimistic than the synthesized netlist, so the step a heavy
++/// operation ends in is at once the real critical path and, by the model, nearly full: the
++/// handful of picoseconds the model still believes are free there buy a chained consumer
++/// whose own real delay then lands on top of an already critical path. Leaving that step to
++/// the heavy operation alone costs one control step -- absorbed by the iteration latency,
++/// not the initiation interval, of a pipelined loop -- and shortens the path by the length
++/// of the consumer.
++static constexpr double CHAINING_HEAVY_TAIL_FRACTION = 0.5;
++
+ bool AllocationInformation::CanBeChained(OpGraph::vertex_descriptor first_statement,
+                                          OpGraph::vertex_descriptor second_statement) const
+ {
+@@ -3383,6 +3394,34 @@ bool AllocationInformation::CanBeChained(const unsigned int first_statement_inde
+                      "<--No because one of the operations is a load or a store");
+       return false;
+    }
++   /// A heavy producer keeps its control step to itself: the delay it contributes to the
++   /// step it ends in is measured against that step's budget, and a consumer is chained
++   /// after it only while that tail leaves more than CHAINING_HEAVY_TAIL_FRACTION of the
++   /// budget unused. Operations with no allocated unit carry no modeled delay of their own
++   /// and are left chainable.
++   const auto step_budget = HLS_C->get_clock_period_resource_fraction() * HLS_C->get_clock_period();
++   if(step_budget > 0.0 && CanImplementSetNotEmpty(first_statement_index))
++   {
++      const auto first_latency = GetTimeLatency(first_statement_index, GetFuType(first_statement_index));
++      const auto tail_delay = [&]() -> double {
++         /// A pipelined unit only contributes its last stage to the step it ends in
++         if(first_latency.second > 0.0)
++         {
++            return first_latency.second;
++         }
++         /// A multi-cycle unit contributes what its execution time leaves over the whole
++         /// steps it spans, which is what the scheduler itself charges to the last one
++         const auto n_cycles = op_et_to_cycles(first_latency.first, step_budget);
++         return n_cycles > 1 ? first_latency.first - (n_cycles - 1) * step_budget : first_latency.first;
++      }();
++      if(tail_delay > CHAINING_HEAVY_TAIL_FRACTION * step_budget)
++      {
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "<--No because the first operation's tail delay " + STR(tail_delay) +
++                            " fills the control step budget " + STR(step_budget));
++         return false;
++      }
++   }
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Yes");
+    return true;
+ }

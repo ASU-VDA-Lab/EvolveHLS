@@ -1,0 +1,87 @@
+# jacobi-2d, generation 2
+# commit cf1bea779cb86552f13fe3975ac32d2d477be162
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 02
+
+summary: size the controller-delay floor from the controller instead of charging every design a flat 1.5 setup-hold times
+
+hypothesis: the list scheduler chaining test in parametric_list_based.cpp charges every chained operation setup_hold_time plus EstimateControllerDelay() on top of its own delay. On nangate45 setup_hold_time is 0.5 ns and EstimateControllerDelay() sits pinned at its floor of 1.5 setup-hold times, 0.75 ns, so 1.25 ns of a 5.62 ns cycle is gone before any logic runs. That floor is design-blind: the size-driven estimate just above it already models the state decoder and gives about 0.40 ns for this kernel 164 states, and the floor is the decode delay of the model reference controller, the one whose size is the normalization constant of 1000 states. Make the floor grow with the controller too: 0.5 setup-hold times for the state register itself plus the rest of the old floor in proportion to n_states_factor, so a controller at or above the reference size keeps exactly the old 1.5. This should free about six percent of the cycle for chaining, cut control steps and cycles, and shrink the FSM, with area roughly flat.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 0fc32913b823678c93112f42b66a65d2a2fdbfd4
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.1236160094973797,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.583206722653; best 0.491002854999
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the patch under the incumbent flags, scores 0.583207 against the incumbent 0.491003, so the compiler change loses the generation and the flag search cannot rescue it: the tuned score 0.569700, the lone proposal timing_model=SIMPLE in flags/t007, is still well above the bar, and none of the four clock_scale probes 1.25, 1.4, 1.55 and 1.7, nor fsm_encoding=binary, nor inline_max_cost=400 beat it. The reference trial, the incumbent high-level values with stock low-level ones, scores 0.887195, so the comparison is not a flag-baseline artifact. The mechanism fired exactly where it was aimed and then backfired one level up. Inside the two soft-float callees the smaller floor did tighten the schedule: __float_adde8m23b_127nih and __float_mule8m23b_127nih each fall from 3 states to 2, and the kernel control steps fall from 40 to 38 with 54 states. But shortening the callees moved the modulo schedulers resource bound: with the same two instances of each callee the per-call Minimum II stays 2 while minII rises from 2 to 4, and both pipelined loops settle at II=8 instead of 4. Cycles rise 24982 to 43862, 76 percent, against an area fall 22054 to 18866, 14 percent, at 2.42 ns of slack on a 5.0 ns clock, and under the 0.6/0.4 weighting that nets the 19 percent cost rise. The lesson for the direction is that on this pair the callee latency and the loop initiation interval are coupled through the shared-instance count that gen-01 set, so a timing-model change that shortens a shared callee has to be paid for in replicas, and the real headroom, a netlist that closes at 3.17 ns against a 5.0 ns requirement, is still better taken through clock_scale than through the fixed floors.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..af1a81110 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2254,6 +2254,14 @@ double AllocationInformation::estimate_controller_delay_fb() const
+    return 0.5 * EstimateControllerDelay();
+ }
+ 
++/// Floor of the controller delay, in setup-hold times, for a controller as
++/// large as the model's reference one. This is what the model charged every
++/// controller before the floor was made size-aware.
++#define CONTROLLER_FLOOR_FULL 1.5
++/// Floor of the controller delay, in setup-hold times, for the smallest
++/// controller: the state register and one level of decoding, no more.
++#define CONTROLLER_FLOOR_BASE 0.5
++
+ double AllocationInformation::EstimateControllerDelay() const
+ {
+    const double states_number_normalization = parameters->IsParameter("StatesNumberNormalization") ?
+@@ -2292,12 +2300,27 @@ double AllocationInformation::EstimateControllerDelay() const
+    delay = delay * controller_delay_multiplier *
+            ((1 - exp(-n_states_factor)) +
+             n_states_factor / NUM_CST_allocation_default_states_number_normalization_linear_factor);
+-   if(delay < 1.5 * get_setup_hold_time())
+-   {
+-      delay = 1.5 * get_setup_hold_time();
++   /// The floor below the size-driven estimate above used to be a flat
++   /// CONTROLLER_FLOOR_FULL setup-hold times, the same for every controller.
++   /// That is the cost of decoding the model's reference controller, the one
++   /// whose size is the normalization constant: charging it to a controller
++   /// with a handful of states hides the size-driven estimate completely, and
++   /// the scheduler pays the difference on every chained operation. Let the
++   /// floor grow with the controller too: CONTROLLER_FLOOR_BASE setup-hold
++   /// times for the state register itself, plus the rest of the old floor in
++   /// proportion to how close this controller is to the reference size. A
++   /// controller at or above the reference size keeps exactly the old floor.
++   const auto controller_floor =
++       get_setup_hold_time() *
++       (CONTROLLER_FLOOR_BASE +
++        (CONTROLLER_FLOOR_FULL - CONTROLLER_FLOOR_BASE) * std::min(1.0, std::max(0.0, n_states_factor)));
++   if(delay < controller_floor)
++   {
++      delay = controller_floor;
+    }
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+-                  "---Controller delay is " + STR(delay) + " while n_states is " + STR(n_states));
++                  "---Controller delay is " + STR(delay) + " while n_states is " + STR(n_states) + " and the floor is " +
++                      STR(controller_floor));
+    return delay;
+ }
+ 

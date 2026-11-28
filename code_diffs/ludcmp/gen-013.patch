@@ -1,0 +1,207 @@
+# ludcmp, generation 13
+# commit 60bbcc11c9fe1be214d47693253b26aee84bf0ff
+
+experiment: polybench-lane-a__nangate45__ludcmp
+
+itr-count: 13
+
+summary: binding: a chordal register color is also charged the free joins it destroys, so a value avoids the color an uncolored conflicting value still needs
+
+hypothesis: the recoloring is one step blind. Writing a value into a color forbids that color to every value still uncolored that conflicts with it, so a free join one of those values still had there is destroyed and the register it lands in instead grows a multiplexer source. The parent made the match term lexicographic, so every color that ties on it falls straight through to multiplexer width, which says nothing about the joins still to come. The new mechanism charges each free color the number of uncolored conflicting neighbors that have a source match in it and are not barred from it already, and orders that count above width and below the match, as the middle digit of one lexicographic key. The pairwise source match is tabulated once instead of recomputed, since the lookahead asks for pairs the plain choice never looks at. Fewer destroyed joins should mean fewer distinct write sources in total, and so less multiplexer area and depth, which is where this path has been losing to the incumbent.
+
+suite fingerprint: 32ed6bc127d8bc0235a81306b0ec940456e2865e26797def4a5b2cb09941a31d
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 7e09824bfe5273edc3848d2f033ae1e701a6ba12
+
+parent commit: 062729986ed63d5a2d309838b05298fd512f7e6e
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.6208712345198513,"constdiv_lowering_mode":"llvm_magic","constmul_enable":false,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":true,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.571595729923; best 0.568632531131
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patched compiler under the incumbent flags, costs 0.571596 against the incumbent bar of 0.568633, so the generation rejects by 0.002963. The lookahead is inert on this design, and inert in the exact sense the parent was: the attribution trial reproduces the gen-07 compiler to the last digit, cost 0.5715957299228027, area 23408.531, effective period 2.91750582790499 ns, 82 muxes, 59051 cycles over 55 control steps and 87 states, 111 storage values in 20 registers against a lower bound of 20, and the reference trial returns 0.766812, the same number gen-10 reported. No color choice moved. The digest says why, and it also explains the parent. A destroyed join can only be counted where get_compatibility_weight reaches 5, and on this kernel that relation is almost empty. Weights 6 to 8 need both values to drive the same port of a mul or ternary node, and fu_counts holds exactly one ui_mul_node_FU, one ui_ternary_add_node_FU and one ui_ternary_as_node_FU among 191 modules, the rest being and, shl, shr, or, eq and select units that the labels list does not cover. Weight 5 needs the same functional unit instance to write both values or a phi tied to its own input, and with 191 modules for 111 storage values barely any pair qualifies. So lost_joins is zero at every vertex, the key collapses term for term onto the parent key, and the parent key had already collapsed onto gen-07. This also dates where gen-07 actually gained: not in its match term, which never fires, but in the width term it introduced at the same time, choosing the narrowest free color instead of the first one, which is defined everywhere. gen-04 is the control that proves the choice still drives the netlist, since it reranked the same loop on structural closeness, a criterion that is nonzero everywhere, and moved the design hard to 0.732731. The flag search beat the compiler by a wide margin: the tuned score is 0.550164, from proposal 8, constmul_enable=false alone, which clears the incumbent bar of 0.568633 by 0.018 and is the largest single knob win this pair has seen. It keeps the cycle count at 59051 and the period at 2.937518 against 2.917506, and buys 9.2 percent of the area, 21245.4 against 23408.5, by lowering constant multiplies into shifts and adds inside the datapath: 1522 MUX2_X1 against 1315 and 98 muxes against 82, but 660 HA_X1 against 989, 13559 instances against 15135, and ui_shl and ui_shr counts falling from 120 and 121 to 105 and 101. Of the rest, clock_scale 1.4 and 1.45 reproduced the plateau the trace predicted and neither reached the winner, shared_input_registers=false, the knob that gates the unreachable 6 to 8 branch, did not win either, and enable_fsmx and inline_max_cost=10 did not. All 10 trials passed, none failed and none were dropped. The next step in this component should stop building terms on get_compatibility_weight >= 5, which this kernel cannot supply: either widen the relation the recoloring reads, since weights 4 and 3 for shared operands and direct reads are plentiful here, or drop the write source idea and rank the free colors on something defined at every vertex, the way gen-04 did and the way the width term that actually earned gen-07 its acceptance does.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index ffd40ac89..a1efd7520 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -192,28 +192,76 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    /// opened on exactly the plain greedy condition, that is only when a
+    /// conflicting value holds every color opened so far, and the whole
+    /// recoloring is discarded when it costs an extra register.
++   ///
++   /// The choice is one step blind, and that is what the lookahead below
++   /// adds. Writing this value into a color forbids that color to every
++   /// value still uncolored that conflicts with it, so a free join one of
++   /// those values still had in that color is destroyed, and the register it
++   /// lands in instead grows a multiplexer source. With the match term
++   /// lexicographic the colors that tie on it fall straight through to
++   /// width, which decides nothing about the joins still to come. So each
++   /// free color is also charged the number of uncolored conflicting
++   /// neighbors that have a source match in it and are not already barred
++   /// from it, and that count is ordered above width and below the match.
+    const std::vector<cg_vertices_size_type> plain_color_vec = color_vec;
+    const auto plain_colors = num_colors;
+ 
+    /// the lowest weight that means "this register already carries my source"
+    const int SAME_SOURCE_WEIGHT = 5;
+ 
++   /// The three terms of the choice are carried in one lexicographic key, in
++   /// this radix: every term is a count of storage values, so one more than
++   /// their number is a digit no term can reach.
++   const unsigned long long TERM_RADIX = static_cast<unsigned long long>(cg_num_vertices) + 1;
++
++   /// What a color is charged for every free join it destroys, that is for
++   /// every uncolored conflicting neighbor of this value that has a source
++   /// match in that color and is not already barred from it. The charge is
++   /// one radix digit, so this count orders every color that ties on the
++   /// match term, and no number of destroyed joins ever outweighs a match.
++   const unsigned long long LOST_JOIN_CHARGE = TERM_RADIX;
++
+    /// What a color is charged for the one extra multiplexer source the value
+    /// brings when no member of it already carries that source. Charging one,
+    /// the same unit the existing sources are counted in, lets a register that
+    /// does carry the source but holds three of them lose to a register that
+    /// carries none of them but holds one, and the design then gains a
+    /// multiplexer input the free join would have avoided. The charge is
+-   /// therefore set above every reachable source count, one per storage value,
+-   /// so a register that already carries the source always wins and the width
+-   /// only breaks ties: among matching colors the narrowest, and with no match
+-   /// at all the narrowest again.
+-   const unsigned int NEW_SOURCE_CHARGE = cg_num_vertices + 1;
++   /// therefore set above every reachable count of the two terms under it, so
++   /// a register that already carries the source always wins, the destroyed
++   /// joins order what is left, and the width only breaks the last tie: among
++   /// matching colors the narrowest, and with no match at all the narrowest
++   /// again.
++   const unsigned long long NEW_SOURCE_CHARGE = TERM_RADIX * TERM_RADIX;
++
++   /// Source match of every pair, taken once. get_compatibility_weight walks
++   /// the successors of both operations for each complex operation label, and
++   /// the lookahead asks for the match of pairs the plain choice never looks
++   /// at, so the test is tabulated instead of repeated. The weight is
++   /// symmetric: the complex operation ports, the phi tie and the functional
++   /// unit instance all read the two values the same way round.
++   std::vector<std::vector<bool>> same_source(cg_num_vertices, std::vector<bool>(cg_num_vertices, false));
++   for(unsigned int i = 0; i < cg_num_vertices; ++i)
++   {
++      for(unsigned int j = i + 1; j < cg_num_vertices; ++j)
++      {
++         if(HLS->storage_value_information->get_compatibility_weight(i, j) >= SAME_SOURCE_WEIGHT)
++         {
++            same_source[i][j] = true;
++            same_source[j][i] = true;
++         }
++      }
++   }
+ 
+    std::vector<std::vector<unsigned int>> color_members;
+    std::vector<unsigned int> color_sources;
+    std::vector<bool> is_colored(cg_num_vertices, false);
+    std::vector<bool> forbidden;
++   /// per value, the colors a conflicting value already holds, so the
++   /// lookahead can tell a join it would destroy from one that is gone
++   /// already. It is filled as each value is colored, exactly the information
++   /// the forbidden set above is built from.
++   std::vector<std::vector<bool>> barred(cg_num_vertices);
+    for(unsigned int i = 0; i < cg_num_vertices; ++i)
+    {
+       const auto vx = vertex_order[i];
+@@ -227,8 +275,37 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+             forbidden[color_vec[adj_index]] = true;
+          }
+       }
++      /// how many free joins each color still open to this value would lose
++      /// if this value took it: one per uncolored conflicting neighbor that
++      /// has a source match in that color and is not barred from it yet
++      std::vector<unsigned int> lost_joins(color_members.size(), 0);
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         const auto adj_index = static_cast<unsigned int>(get(boost::vertex_index, cg, adj));
++         if(is_colored[adj_index])
++         {
++            continue;
++         }
++         const auto& adj_barred = barred[adj_index];
++         for(size_t c = 0; c < color_members.size(); ++c)
++         {
++            if(forbidden[c] || (c < adj_barred.size() && adj_barred[c]))
++            {
++               continue;
++            }
++            for(const auto member : color_members[c])
++            {
++               if(same_source[adj_index][member])
++               {
++                  ++lost_joins[c];
++                  break;
++               }
++            }
++         }
++      }
++
+       auto chosen = color_members.size();
+-      unsigned int best_cost = 0;
++      unsigned long long best_cost = 0;
+       bool chosen_shares_source = false;
+       for(size_t c = 0; c < color_members.size(); ++c)
+       {
+@@ -239,16 +316,19 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+          bool shares_source = false;
+          for(const auto member : color_members[c])
+          {
+-            if(HLS->storage_value_information->get_compatibility_weight(vx_index, member) >= SAME_SOURCE_WEIGHT)
++            if(same_source[vx_index][member])
+             {
+                shares_source = true;
+                break;
+             }
+          }
+          /// what this register would cost once the value is written into it:
+-         /// its current multiplexer width, plus the charge for the one source
+-         /// the value adds when the register does not already carry it
+-         const unsigned int cost_after = color_sources[c] + (shares_source ? 0u : NEW_SOURCE_CHARGE);
++         /// its current multiplexer width, plus the charge for every free
++         /// join the choice destroys, plus the charge for the one source the
++         /// value adds when the register does not already carry it
++         const unsigned long long cost_after = color_sources[c] +
++                                               lost_joins[c] * LOST_JOIN_CHARGE +
++                                               (shares_source ? 0ULL : NEW_SOURCE_CHARGE);
+          /// the first free color is the plain greedy choice and stays the tie
+          /// break, so the coloring moves only on a strictly cheaper register
+          if(chosen == color_members.size() || cost_after < best_cost)
+@@ -271,6 +351,22 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+       }
+       color_vec[vx_index] = static_cast<cg_vertices_size_type>(chosen);
+       is_colored[vx_index] = true;
++      /// this color is now held by a conflicting value for every uncolored
++      /// neighbor, so it is barred to all of them from here on
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         const auto adj_index = static_cast<unsigned int>(get(boost::vertex_index, cg, adj));
++         if(is_colored[adj_index])
++         {
++            continue;
++         }
++         auto& adj_barred = barred[adj_index];
++         if(adj_barred.size() <= chosen)
++         {
++            adj_barred.resize(chosen + 1, false);
++         }
++         adj_barred[chosen] = true;
++      }
+    }
+ 
+    if(color_members.size() <= plain_colors)

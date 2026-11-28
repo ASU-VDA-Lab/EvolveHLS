@@ -1,0 +1,82 @@
+# doitgen, generation 7
+# commit ce76e6ca1bac896f3c3a25dc868f0970c5c86236
+
+experiment: polybench-lane-f__nangate45__doitgen
+
+itr-count: 07
+
+summary: the bipartite register allocator bends its register crowding penalty upwards with the number of writers the candidate register already has, so the lateness preference can order the thin registers but can no longer concentrate the sharing
+
+hypothesis: the parent's lateness signal fired but backfired, and the cause is that its crowding penalty is linear in the candidate register's occupancy. With shared_input_registers=false, get_compatibility_weight returns 1 for every pair, so register_filter_clique sharing_cost accumulates exactly max_weight times the occupancy; scaling that by 1 plus LATE_WRITE_PENALTY times lateness lets the late values take the thin columns, but the register count is the fixed set of columns the bipartite solver was given, so whatever the late values refuse to share has to pile into the few columns nobody avoided. The parent paid for that concentration exactly where it was predicted: the effective period rose from 2.71 to 3.40 ns, MUX2_X1 cells from 561 to 612, and the critical path left the datapath for present_state bit 0 into reg_5, 3.35 ns of state decode, because one deep multiplexer tree costs both more cells than the several shallow trees it replaces and a wider select decode off the state register. The new mechanism scales the crowding penalty by 1 plus CROWD_CONVEXITY times writers minus one, with CROWD_CONVEXITY 1.0 and writers the occupancy of the candidate column, so the second writer of a register costs the plain penalty and every further writer costs more than the one before it. The convex term is charged to every value, late or early, which is what keeps the trees shallow; the lateness term then only chooses among the columns that are still thin. Since the per-arc cost becomes quadratic in occupancy, the cost accumulated over the per-state assignment problems becomes cubic, a spread force strong enough to survive the solver's myopia across states. It should cut the effective period and the multiplexer cells at a constant register count and constant cycles, since neither the number of columns nor the schedule moves.
+
+suite fingerprint: 1885dba8ecddb1abf15ae28ad9bbfc5cf9e1bc0879ae88b3d015d2f8d66532ea
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 1c5c8036275ea4103fb9cafbce179008d5acaf7d
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.5,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":250,"memory_policy":"ALL_BRAM","module_binding":"UNIQUE","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.836131103061; best 0.768486063072
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: attribution 0.836131 against a bar of 0.768486, so the compiler change is still 8.8 percent short of the incumbent and this is a reject; tuned 0.801733 from proposal 6, inline_max_cost=250 with clock_scale=1.5, trial t008, the only configuration to beat the attribution trial by a clear margin, with the reference trial at 1.070950. The convexity did what it was added for. Against the parent, at identical 17282 cycles, 19 control steps and 17 registers, the effective period fell from 3.40 to 3.14 ns and flip-flops from 502 to 482, which is the whole of the 4.5 percent the score improved on the parent's 0.875491. It paid for that in the term it was meant to win: MUX2_X1 cells rose again, 612 to 633, and multiplexer instances 20 to 21, with area up from 13860.728 to 13910.471. So the convex penalty does spread the writers and does shorten the select decode, but spreading them raises the cell count rather than lowering it, because the total multiplexer input count over all registers is fixed by the 35 storage values and the 17 columns, and a spread assignment turns one wide tree into more narrow ones instead of fewer. The path also did not leave the controller: it still starts at present_state, now bit 1 into reg_5 of the inlined sub-function at 3.09 ns rather than bit 0 at 3.35 ns. The flag rows say the same thing from the other side: inline_max_cost=250 alone is now 0.861055, a relative 1.030, worse on this compiler than it was on the parent's, and it is only with the period opened to clock_scale=1.5 that it wins, where the extra storage values, 46, and registers, 28, let the convex term drop MUX2_X1 to 405 and move the critical path out of the controller into reg_13 to reg_20. inline_max_cost=1000 and shared_input_registers=true both scored exactly 0.861055, identical to inline alone, so no second callee crosses the threshold and the compatibility weights are still inert on this design. registered_inputs=yes was the worst move tried, 1.032524. The direction the numbers reward is the period, not the register count: the state decode has been the critical path for two generations now, so the next step from this node should cut what the register enable and select logic has to decode, not how the values are spread over a fixed column count.
+
+targeted files: src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+index 8507ead44..50c13c7b2 100644
+--- a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
++++ b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+@@ -52,6 +52,17 @@
+ /// register is multiplied by 1 + LATE_WRITE_PENALTY * lateness, with lateness in [0,1].
+ static constexpr double LATE_WRITE_PENALTY = 8.0;
+ 
++/// How much the crowding penalty bends upwards with the number of writers the candidate
++/// register already has. The penalty is multiplied by 1 + CROWD_CONVEXITY * (writers - 1),
++/// so the second writer of a register costs the plain penalty and every further writer
++/// costs more than the one before it. A penalty that is linear in the writer count cannot
++/// stop the sharing from concentrating: the register count is fixed, so whatever the late
++/// values refuse to share has to pile into the remaining registers, and one deep
++/// multiplexer tree costs more cells and a wider select decode than the several shallow
++/// trees it replaces. A convex penalty leaves the lateness free to order the registers
++/// that are still thin while keeping every tree shallow.
++static constexpr double CROWD_CONVEXITY = 1.0;
++
+ template <typename vertex_type>
+ struct register_filter_clique : public filter_clique<vertex_type>
+ {
+@@ -88,9 +99,22 @@ struct register_filter_clique : public filter_clique<vertex_type>
+       /// in proportion to how late the arriving value is, so that the late values take
+       /// the registers with the fewest writers. The number of registers does not move:
+       /// it is the number of columns the solver was given.
++      ///
++      /// Charge that crowding convexly as well. Each writer the candidate register
++      /// already has is one more leaf of the multiplexer tree in front of it and one
++      /// more state the select decode has to tell apart, so the writer after it costs
++      /// more than it did. Without that bend the penalty is linear in the writer count
++      /// and the lateness only moves the sharing: the registers are a fixed set of
++      /// columns, so the values that refuse to share concentrate into the few columns
++      /// nobody avoided. The convex term is charged to every value, late or early, and
++      /// is what keeps the trees shallow; the lateness term only chooses among the
++      /// columns that are still thin.
++      const auto writers = candidate_clique.size();
+       const auto lateness = vv1 < sv_lateness.size() ? sv_lateness[vv1] : 0.0;
+-      const auto late_penalty = static_cast<double>(acc_cost) * LATE_WRITE_PENALTY * lateness;
+-      return acc_cost + static_cast<size_t>(std::lround(late_penalty));
++      const auto crowding_weight = CROWD_CONVEXITY * static_cast<double>(writers > 0 ? writers - 1 : 0) +
++                                   LATE_WRITE_PENALTY * lateness;
++      const auto crowding_penalty = static_cast<double>(acc_cost) * crowding_weight;
++      return acc_cost + static_cast<size_t>(std::lround(crowding_penalty));
+    }
+    bool is_filtering() const override
+    {

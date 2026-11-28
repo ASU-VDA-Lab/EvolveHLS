@@ -1,0 +1,121 @@
+# gemver, generation 8
+# commit 5c66c9d02757ecd32e02491e554a43f4eaa51b54
+
+experiment: polybench-lane-a__nangate45__gemver
+
+itr-count: 08
+
+summary: give a leaf helper function a period budget 1.3 times the one its caller is scheduled against, instead of scheduling every function against the same period
+
+hypothesis: cycles on this pair are frozen at 17244 for every configuration at clock_scale 1.4 or above, and the hls log names one cause: a Minimum II of 2 in BB2, BB9, BB15 and BB16 due to the multi-cycle operation __float_adde8m23b_127nih_77. A leaf helper, a function that calls nothing itself, is not a design of its own: it is instantiated inside a caller datapath, and the only thing its own schedule exports to the caller is its latency in control steps, which lower-bounds the initiation interval of every caller loop holding a call site. That latency is charged once per call and once per iteration, while the timing margin it buys is modelled and not measured. The model is about twice as pessimistic as the netlist here: bambu schedules kernel_gemver to 7.0 ns with slack 0 while STA measures its worst path at 3.53 ns. The helpers inherit that pessimism, the adder reporting 0.094207 ns of slack in 4 control steps and the multiplier 0.721742 ns in 3, so each spends control steps the hardware does not need. Relaxing a leaf helper own period budget by 1.3, where the call graph shows it reached from at least 2 direct call points, should let its scheduler chain what the model over-charges, drop the adder from 4 control steps to 3, break the minII of 2 in the four loops that name it, and so move cycles below 17244, while the top keeps the period it was asked for and the real path stays under the 5.0 ns nominal clock.
+
+suite fingerprint: b89906b735fa86d57ed221f869ccabf2e43efb127dfc9d4b85d512de9facfe6c
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 60ae1f162a01fd5bf6ae82fca46fb32925c5e6a4
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.3,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.653887936617; best 0.587762402016
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, flags/t001, the patch under the incumbent flags, scores 0.653887936617 against the incumbent 0.587762402016, a loss of 0.0661, or 11.2 percent. The mechanism fired and the premise behind it was wrong, and that is the generalizable finding: a leaf helper latency in control steps is not set by its period budget, so relaxing the budget converts modelled slack into real combinational depth and buys no cycles at all. With the budget at 9.1 ns instead of 7.0 the multiplier keeps exactly 3 control steps and exactly the same 6.28 ns of modelled delay in its worst step, its slack simply rising 0.721742 to 2.821742: its step count comes from its dependence structure, not from timing. The adder keeps exactly 4 control steps and absorbs the whole relaxation instead, its slack falling 0.094207 to 0.059565, so its worst step grew 6.906 to 9.040 ns of modelled delay. The caller is untouched where it matters: control steps stay 36, states 52, registers 17 against a lower bound of 16, storage values 73, and all four loops still report a minimum II of 2 due to the same multi-cycle __float_adde8m23b_127nih_77, with BB15 and BB16 at ii 2 and iteration latency 6. Cycles are therefore exactly 17244, unchanged. The whole cost gap is the period, 0.0634 of 0.0661, or 96 percent: the effective period rose 3.454566 to 4.110255 ns, 19.0 percent, because the adder deeper steps became the design critical path. All ten worst paths now start at the controller present_state and end inside p_float_adde8m23b_127nih_77_i0.Datapath_i, the worst at 4.08 ns, where the incumbent worst path crossed the multiplier and ended at the top reg_1 at 3.53 ns. Area contributes only 0.0027, rising 17106.461 to 17288.404, with muxes down 77 to 74 and MUX2_X1 cells down 1096 to 1024 but instances up 11321 to 11547. The design still closes its 5.0 ns nominal clock with 2.89 ns of slack, so the relaxation had room it could not use. The tuned score is 0.615702302753, from proposal 3, clock_scale 1.3, flags/t005: shortening the caller budget recovers the period, 3.491663 ns, but costs area, 18651.389, and 74 cycles, 17318, so it does not reach the incumbent either. The clock sweep settles the shape: 1.1 scores 0.627069, 1.2 scores 0.643425, 1.3 scores 0.615702, while 1.5 and 1.55 score 0.653887931 and 0.653887929, the attribution trial number to seven decimals, because once the helper holds a 9.1 ns budget the caller own budget above 1.4 binds nothing. The two knobs fight: the relaxation must be paid back by tightening the global clock, and paying it back costs more area than the relaxation saves. registered_inputs set to yes, flags/t008, t009 and t010, was the one structural proposal and it is far worse, 0.821010, 0.788285 and 0.821010, so cutting the chain at the unit boundary does not recover the path. The reference trial, flags/t002, stock low-level values, scores 0.819432005963. The direction this leaves for a later generation in this component is the opposite sign: the multiplier proved its schedule is insensitive to the budget, so tightening a leaf helper budget should shorten the caller achieved path for free, and only the adder, at 0.06 ns of slack, risks an extra control step.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..74598b572 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -117,6 +117,25 @@ bool fun_dominator_allocation::HasToBeExecuted() const
+    return !already_executed;
+ }
+ 
++/// Period budget of a leaf helper function.
++///
++/// Every function is scheduled against the same clock period, the one asked of
++/// the top. A leaf helper -- a function that calls nothing itself -- is not a
++/// design of its own: it is instantiated inside a caller's datapath, and the
++/// only thing its own schedule exports to the caller is its latency in control
++/// steps, which lower-bounds the initiation interval of every caller loop that
++/// holds a call to it. A control step spent there to keep a timing margin is
++/// paid once per call and once per iteration, while the margin itself is
++/// modelled and not measured, and the model charges a leaf helper the same
++/// pessimism it charges the top. These two parameters let such a helper
++/// schedule against a longer period than the caller asked for, so that it
++/// chains the work the model over-charges, and only where the call graph shows
++/// the helper is reached often enough for its latency to set a caller's II.
++/// The relaxation stays with the helper: the top keeps the period it was asked
++/// for, so the period the backend constrains the design with does not move.
++static constexpr double FUN_LEAF_PERIOD_RELAXATION = 1.3;
++static constexpr unsigned FUN_LEAF_MIN_CALL_POINTS = 2;
++
+ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ {
+    already_executed = true;
+@@ -147,6 +166,54 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       }
+    }
+ 
++   /// Relax the period budget of every leaf helper function reached from a
++   /// root, so that its own scheduler chains what the delay model over-charges
++   /// and its latency in control steps, which bounds the initiation interval of
++   /// the caller loops holding its call sites, comes down. Only a leaf is
++   /// relaxed: a function that calls something carries its own callees' latency
++   /// inside it, and relaxing a caller and its callee would compound.
++   {
++      const auto& call_graph = CGM.GetCallGraph();
++      for(const auto fun_id : reached_from_all)
++      {
++         if(root_functions.count(fun_id))
++         {
++            continue;
++         }
++         const auto fun_vertex = CGM.GetVertex(fun_id);
++         if(call_graph.out_degree(fun_vertex) != 0)
++         {
++            continue;
++         }
++         /// Indirect call points and function addresses are not counted: they
++         /// do not expose a call site whose loop carries the helper's latency.
++         unsigned call_points = 0;
++         for(const auto& ie : call_graph.in_edges(fun_vertex))
++         {
++            const auto caller_id = CGM.get_function(call_graph.source(ie));
++            if(caller_id == fun_id || reached_from_all.find(caller_id) == reached_from_all.end())
++            {
++               continue;
++            }
++            call_points += static_cast<unsigned>(call_graph.CGetEdgeInfo(ie).direct_call_points.size());
++         }
++         if(call_points < FUN_LEAF_MIN_CALL_POINTS)
++         {
++            continue;
++         }
++         const auto fun_hls = HLSMgr->get_HLS(fun_id);
++         if(!fun_hls || !fun_hls->HLS_C)
++         {
++            continue;
++         }
++         const auto relaxed_period = fun_hls->HLS_C->get_clock_period() * FUN_LEAF_PERIOD_RELAXATION;
++         fun_hls->HLS_C->set_clock_period(relaxed_period);
++         INDENT_OUT_MEX(OUTPUT_LEVEL_VERBOSE, output_level,
++                        "---Relaxed the period budget of leaf function " + functions::GetFUName(fun_id, HLSMgr) +
++                            " to " + STR(relaxed_period) + " ns, reached from " + STR(call_points) + " call points");
++      }
++   }
++
+    // manage function constraints first
+    CustomOrderedSet<unsigned int> functions_constrained;
+    if(parameters->isOption(OPT_function_constraints))

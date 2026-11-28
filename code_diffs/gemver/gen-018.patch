@@ -1,0 +1,71 @@
+# gemver, generation 18
+# commit a8f3e651b5b85568eefb5efb4eb84d5d555541e5
+
+experiment: polybench-lane-a__nangate45__gemver
+
+itr-count: 18
+
+summary: price the multiplexing cost of sharing a functional unit at a 3-to-1 multiplexer instead of a 2-to-1 one, so module binding leaves a wider band of cheap units unshared
+
+hypothesis: module binding drops the compatibility edge between two operations of one unit when its second condition holds, and that condition asks whether the unit normalized area falls below 2.0, where the normalized area is compute_normalized_area, the unit own area divided by estimate_mux_area. estimate_mux_area prices the whole multiplexing cost of sharing a unit at one 2-to-1 multiplexer of the unit width, which is the cost of binding exactly two operations to one input port; a unit worth sharing at all collects more than two, and then every input port carries a multiplexer tree. This pair own numbers say the price is low: bambu reports 57133 of kernel_gemver 138026 estimated area units as MUX21 area, 41 percent, behind 74 two-to-one equivalent multiplexers, and all ten worst paths run from the controller present_state to a datapath register, so the select decode and the multiplexer tree sit on the achieved path. Pricing a unit at a 3-to-1 multiplexer, two 2-to-1 multiplexers instead of one, halves the normalized area, so the do-not-share-a-unit-cheaper-than-its-multiplexer rule reaches units up to 4 multiplexer widths instead of 2. Binding runs after scheduling and cannot move the cycle count, pinned at 17244 by Minimum II=2 due to multi-cycles operations __float_adde8m23b_127nih_77, so the whole effect should land on the two terms the cost weighs here: a shallower multiplexer tree shortens the achieved period, and a private instance of a unit cheaper than its multiplexer cuts area.
+
+suite fingerprint: b89906b735fa86d57ed221f869ccabf2e43efb127dfc9d4b85d512de9facfe6c
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 5c66c9d02757ecd32e02491e554a43f4eaa51b54
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.5,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.653887936617; best 0.587762402016
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert on this design: the attribution trial, flags/t001, the candidate under the incumbent flags, carries rtl_fingerprint 284b407b6884e316, the same fingerprint the parent gen-08 attribution trial carries, so the netlist is identical and every metric is the parent number to the last digit, area 17288.404, cycles 17244, effective period 4.110255030448423, latency 70877.23774505261, slack 2.889744969552. kernel_gemver module binding reports the same 142 modules, 4 performance conflicts, 80893 resource area, 57133 MUX21 area, 138026 total and 74 two-to-one equivalent multiplexers as before the patch. Score 0.653887936617 against the incumbent 0.587762402016 is therefore the parent loss carried forward, 0.0661, and none of it is this patch. The generalizable finding is why the price never bit, and the log says it in two places. The two soft-float helpers hold the bulk of the area, 105057 and 88191 estimated against the top 138026, and they report 205 modules instantiated from 205 operations and 173 from 173: zero sharing, because __float_adde8m23b_127nih runs in 2 states and __float_mule8m23b_127nih in 1, so no two operations of one unit are ever in different control steps and the compatibility graph is empty before any weight, let alone any price, is computed. The top 142 modules are converters and assign gates, UUdata_converter_FU 96, ASSIGN_GATE 56, multi_read_cond_FU 8, whose normalized area sits far below the 2.0 threshold already, so the condition stays true exactly where it was true before. The band this tune widened, units between 2 and 4 multiplexer widths, is empty on this design. The direction this closes for a later generation in this component is the sharing price itself: the module binding gate is not a live lever on a design whose area lives inside helpers that run in one or two states, and no setting of estimate_mux_area will make it one; a module_allocation move here has to change which units are admitted or what delay they are credited with, not what sharing costs. The search confirms the parent freeze is wider than the clock: 8 of the 10 trials return the attribution score, and registered_inputs=no, flags/t006, constmultdiv_score=area, flags/t008, and timing_model=SIMPLE, flags/t010, return it exactly, 0.653887936617, the same RTL again, while clock_scale 1.45, 1.5 and 1.6, flags/t003 to t005, differ only in the ninth decimal. The tuned score is 0.628604357740 from proposal 7, enable_fsmx=true with clock_scale=1.5, flags/t009, the one trial that moved the netlist: it cuts the effective period 4.110255 to 3.885614 ns and the area 17288.404 to 17048.736, and still lands above the bar. The reference trial, flags/t002, stock low-level values, scores 0.819432005963.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..3f8db4410 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2242,11 +2242,29 @@ double AllocationInformation::mux_area_unit_raw(unsigned long long fu_prec) cons
+    return area;
+ }
+ 
++/// Sharing degree the multiplexing cost of a functional unit is priced at.
++///
++/// estimate_mux_area credits a unit with the area of the multiplexer that
++/// sharing it would build, and module binding divides the unit's own area by
++/// that credit to get its normalized area. The normalized area is the price of
++/// sharing: binding drops the compatibility edge between two operations of a
++/// unit whose normalized area falls below its small-resource threshold, so the
++/// credit decides which units are cheap enough that a private instance beats a
++/// multiplexer. Pricing the sharing of a unit at one 2-to-1 multiplexer is the
++/// cost of binding exactly two operations to one input port. A unit that is
++/// worth sharing at all collects more than two operations, and then every
++/// input port carries a multiplexer tree, not a single multiplexer: the credit
++/// is charged once while the design pays it several times over. Pricing a unit
++/// at this degree instead charges the tree a shared unit really builds, so the
++/// rule reaches the units whose own area is below what their multiplexer
++/// costs.
++static constexpr unsigned int MODULE_SHARING_PRICED_MUX_INPUTS = 3;
++
+ double AllocationInformation::estimate_mux_area(unsigned int fu_name) const
+ {
+    auto fu_prec = get_prec(fu_name);
+    fu_prec = resize_1_8_pow2(fu_prec);
+-   return estimate_muxNto1_area(fu_prec, 2);
++   return estimate_muxNto1_area(fu_prec, MODULE_SHARING_PRICED_MUX_INPUTS);
+ }
+ 
+ double AllocationInformation::estimate_controller_delay_fb() const

@@ -1,0 +1,135 @@
+# gesummv, generation 13
+# commit 56b799ed313525e45b36e9c9dcf610221ff63c72
+
+experiment: polybench-lane-a__nangate45__gesummv
+
+itr-count: 13
+
+summary: spend the low-affinity register-sharing budget only on pairs of comparable bit width, and on the tightest fit first, instead of on any pair the two endpoints still have budget for
+
+hypothesis: the parent budget asks how needy two storage values are and never how wide they are. reg_binding::compute_bitsize makes a register as wide as its widest member, and mux_connection_binding puts one multiplexer of that same full width in front of it per extra input, so merging a one-bit predicate into a thirty-two bit float temporary deletes one flip-flop and buys a thirty-two bit mux whose select logic then sits on a thirty-two bit read path. That is the shape gen-04 measured: twenty-one registers gone, but datapath muxes 15 to 36 and the period up 3.13 percent, more than the area gave back. Add one mechanism to the same budget: read each value width the way compute_bitsize reads it, admit a weight-1 edge only when the narrower endpoint is at least half the wider, and sort the surviving pairs by wasted bits before the existing neediness key, so the budget goes to merges that cut flip-flops in proportion to the mux they pay for. A value with no readable width keeps the flat rule answer. Should hold the register cut, cut flip-flops with it, and give back the period the flat budget spent.
+
+suite fingerprint: 88e682cbd7cd09ac0fd50d614c79a0d98678d2ec66c92c07df3c05a65d23c682
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 39c6dd3fa0aa733a642a012a8e296b2bb5ed1f24
+
+parent commit: 1c3ecda1082aecf351f196a6b1bcb22044db4b3a
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"G","inline_max_cost":250,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"WEIGHTED_TS","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.637443828742; best 0.646931968198
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: the width filter bought the period gen-04 spent and the generation accepts. The attribution trial scores 0.637444 against the incumbent at 0.646932, so the compiler change alone under the incumbent flags is 1.47 percent better; the tuned score is 0.581164 and the winner is proposal 1 (inline_max_cost 250), which is a flag point and not this patch. The reference trial is 0.835302. Against the incumbent at inline 300 the mechanism did what it was built to do. Registers fall 33 to 31 against a lower bound of 22 and flip-flops 626 to 566, so the merges it kept cut sixty bits where the flat budget had cut registers without cutting bits; sequential area falls 2808.960 to 2569.294 and the sequential fraction 15.80 to 14.39 percent. The mux it pays for is visible and small: MUX2_X1 948 to 990 and datapath muxes 36 to 38, and total area rises 17777.047 to 17860.568, 0.47 percent, an area ratio of 1.030214 to 1.035055 against the origin area of 17255.686, costing 0.4 times 0.004841 equals 0.00194. The period is where it wins: 4.840263 to 4.604806 nanoseconds, 4.86 percent, at unchanged cycles 15396, control steps 13 and storage values 60, a latency ratio of 0.391412 to 0.372331 against the origin 75596 cycles at 2.518520 nanoseconds, worth 0.6 times 0.019081 equals 0.01145. 0.01145 against 0.00194 is the 0.00949 that separates 0.646932 from 0.637444. The critical path moved as intended: the incumbent ended seven of its ten worst paths on reg_13 at 4.80 nanoseconds, this one ends on reg_15 and reg_27 at 4.56, still starting at the controller present_state register, with 5.395 nanoseconds of slack on the 5 nanosecond nominal clock. Four facts for the tree, all eight trials complete and none failed. First and most important, the filter is good at inline 300 and bad at inline 250: proposal 1 scores 0.581164 where the parent flat budget scored 0.574479 on the same configuration, at identical cycles 15654, registers 20, muxes 24, flip-flops 609 and storage values 35, with area 16425.500 against 16281.062, the period 4.062414 against 3.994765 and MUX2_X1 1208 against 1102. With only thirty-five storage values the ratio test and the waste ordering change which pairs win the budget without changing how many merge, and the grouping it picks there is worse. Sizing or disabling the filter by the number of storage values is the open move. Second, shared_input_registers is no longer inert: true at inline 300 scores exactly the attribution score as gen-04 found, but at inline 250 it costs 0.42 percent at 0.583609, so raising the weight of values that feed mul_node and ternary_add_node ports now moves pairs out of the set this filter governs. Third, registered_inputs yes is measured for the first time on this design and is very bad: 0.897713 at inline 300, 40.8 percent worse, and 0.759579 at inline 250, so this trade is not to be paid with a functional-unit input pipeline stage here. Fourth, clock_scale 1.9 costs 17.7 percent at 0.750120, so 2.0 is a sharp optimum and not a plateau, and the shorter register path did not open room for a tighter schedule.
+
+targeted files: src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+index b44944cf0..3fd3e4e35 100644
+--- a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
++++ b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+@@ -38,6 +38,7 @@
+ #include "liveVariables.hpp"
+ #include "reg_binding.hpp"
+ #include "storage_value_information.hpp"
++#include "structural_objects.hpp"
+ 
+ #include <algorithm>
+ #include <filesystem>
+@@ -207,10 +208,49 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+          /// preference on its own: it covers one weight level at a time from the highest
+          /// down, so a weight-1 edge is only ever used on what the high-affinity levels
+          /// could not merge.
++         ///
++         /// The budget is spent only where the merge is a fair trade in bits. A register is
++         /// as wide as the widest storage value bound to it, and the multiplexer that
++         /// mux_connection_binding puts in front of it is that same full width: every extra
++         /// input costs one more full-width mux stage, and its select logic lands on the
++         /// path of a read that is also that wide. So the two endpoints of a low-affinity
++         /// edge must be of comparable width. Merging a one-bit predicate into a thirty-two
++         /// bit temporary removes one flip-flop and buys a thirty-two bit mux: the register
++         /// count falls, the flip-flop count barely moves, and the period pays. That is the
++         /// shape the flat budget produced -- twenty-one registers gone but the datapath mux
++         /// count up from 15 to 36 and the period up 3.13 percent, more than the area gave
++         /// back. Require the narrower value to be at least half the wider, so the merged
++         /// register wastes at most half its bits and the mux it pays for is of the order of
++         /// the flip-flops it saves, and offer the budget to the tightest fits first: among
++         /// pairs the old rule ranked equally needy, the one that wastes fewer bits is the
++         /// one worth a mux. A value whose width cannot be read is not banned on missing
++         /// data; it keeps the flat rule's answer.
+          constexpr unsigned MAX_LOW_AFFINITY_EDGES = 2;
++         /// The wider endpoint may be at most this many times the narrower one.
++         constexpr unsigned long long MAX_WIDTH_RATIO = 2;
+          std::vector<unsigned> high_affinity_degree(number_of_storage_values, 0);
+          std::vector<std::pair<unsigned, unsigned>> low_affinity_pairs;
+ 
++         /// The width each storage value forces on the register that holds it, read the same
++         /// way reg_binding::compute_bitsize reads it, so this is the bit count the netlist
++         /// will actually build.
++         const auto BH = FB->CGetBehavioralHelper();
++         std::vector<unsigned long long> value_bits(number_of_storage_values, 0);
++         for(auto v = 0U; v < number_of_storage_values; ++v)
++         {
++            structural_type_descriptor value_type(HLS->storage_value_information->get_variable(v).first, BH);
++            value_bits[v] = STD_GET_SIZE(&value_type);
++         }
++         const auto width_waste = [&value_bits](unsigned v1, unsigned v2) -> unsigned long long {
++            return std::max(value_bits[v1], value_bits[v2]) - std::min(value_bits[v1], value_bits[v2]);
++         };
++         const auto width_matched = [&value_bits](unsigned v1, unsigned v2) -> bool {
++            const auto narrow = std::min(value_bits[v1], value_bits[v2]);
++            const auto wide = std::max(value_bits[v1], value_bits[v2]);
++            /// No width to read: leave the pair the flat rule's answer rather than ban it.
++            return narrow == 0 || wide <= MAX_WIDTH_RATIO * narrow;
++         };
++
+          for(auto v2 = 1U; v2 < number_of_storage_values; ++v2)
+          {
+             // std::cerr << "v2 " << v2 << " tot " << number_of_storage_values << "\n";
+@@ -226,20 +266,29 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+                      ++high_affinity_degree[v1];
+                      ++high_affinity_degree[v2];
+                   }
+-                  else
++                  else if(width_matched(v1, v2))
+                   {
+                      low_affinity_pairs.emplace_back(v1, v2);
+                   }
+                }
+          }
+ 
+-         /// The neediest pair first: the fewer high-affinity partners the two endpoints
+-         /// have between them, the more a register is lost by leaving them unconnected.
+-         /// stable_sort keeps the enumeration order of the pairs that tie, so the budget
+-         /// is spent the same way on every run.
++         /// The tightest fit first, the neediest pair next. The bits a merge wastes are the
++         /// bits of mux it buys for nothing, so a pair of equal width is worth its budget
++         /// ahead of a pair that only just passed the ratio test; among pairs that waste the
++         /// same, the fewer high-affinity partners the two endpoints have between them, the
++         /// more a register is lost by leaving them unconnected. stable_sort keeps the
++         /// enumeration order of the pairs that tie on both, so the budget is spent the same
++         /// way on every run.
+          std::stable_sort(low_affinity_pairs.begin(), low_affinity_pairs.end(),
+-                          [&high_affinity_degree](const std::pair<unsigned, unsigned>& a,
+-                                                  const std::pair<unsigned, unsigned>& b) {
++                          [&high_affinity_degree, &width_waste](const std::pair<unsigned, unsigned>& a,
++                                                                const std::pair<unsigned, unsigned>& b) {
++                             const auto waste_a = width_waste(a.first, a.second);
++                             const auto waste_b = width_waste(b.first, b.second);
++                             if(waste_a != waste_b)
++                             {
++                                return waste_a < waste_b;
++                             }
+                              return high_affinity_degree[a.first] + high_affinity_degree[a.second] <
+                                     high_affinity_degree[b.first] + high_affinity_degree[b.second];
+                           });

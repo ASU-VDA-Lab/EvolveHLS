@@ -1,0 +1,242 @@
+# adi, generation 22
+# commit 268ec9c8b7d65c4525c7b4d44a823c88704c1ec8
+
+experiment: polybench-lane-b__nangate45__adi
+
+itr-count: 22
+
+summary: scheduling: move a zero-length datapath operation of a non-pipelined block to the latest step before its consumer, instead of leaving it in the earliest step that can hold it
+
+hypothesis: The list scheduler is pure as-soon-as-possible and never revisits a step: once an operation predecessors have finished and its unit is free, exec() places it in the earliest control step that can hold it and moves on. For an operation whose consumer sits several steps later that is the worst choice the datapath can be handed -- its result crosses every step in between, storage_value_insertion gives it a storage value, and register_binding then packs 573 storage values into 39 registers against a lower bound of 36, where every extra source packed into one register is another input on that register multiplexer and so another slice of the 177 mux objects and 2711 MUX2_X1 cells that have tracked the achieved period on this pair (gen-11 3168 at 2.239 ns, gen-16 2971 at 2.151, gen-06 2711 at 2.152). bambu already knows the move: computeLatestStep() pushes the zero-length unconstrained successors of a feedback source to the latest step the feedback edge allows, but only inside a loop-pipelined block. This patch gives the blocks the loop pipeliner did not take the same treatment, in gen-06 own terms -- gen-06 spends the control step unused half on cheaper functional units, and this spends the schedule slack on shorter value lifetimes. After a non-pipelined block is scheduled, tighten_lifetimes() moves every operation that is an ordinary combinational datapath operation (no load, store, call, phi, terminator or side effect), bounded, zero-cycle, not pipelined, sitting on a unit with no resource constraint, and all of whose successors are inside the block, to the latest step strictly before its earliest successor. Two guards keep the move a pure win. The new step starts strictly after every predecessor last step, so no chaining is created or destroyed and the operation still starts on the step boundary with a combinational delay that already fitted one step. And the move is taken only where every predecessor is live at the new step already, because some other successor of it reads the value there or later, so no input lifetime is lengthened to pay for the output. Control steps, chaining, resource use, the modulo reservation and the whole loop-pipelining path are untouched by construction, so cycles cannot move and the entire result is datapath. Expect storage values held over fewer steps, so fewer registers and narrower register multiplexers at weight 0.4, with any period gain on top; the risk is that the chordal colouring reacts to shorter lifetimes by packing harder and buys the registers back with multiplexer width.
+
+suite fingerprint: ecfebf112a6d6d694b7c5493d468eda41e2d0ff22ebcd686d734ff5cbb12220a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: fe08f9e385e73432d920631aee45dce4fad5f458
+
+parent commit: 4ba05191af7756d9e41c66a0fcb1f39526732801
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.8,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.732717180481; best 0.729253574978
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The mechanism did exactly what it claimed inside the scheduler and the netlist charged for it. Attribution 0.732717180481 against the incumbent bar 0.729253574978, so this rejects by 0.00346; the tuned score is the same 0.732717180481 because the winner was the attribution trial itself and no proposal beat it, and the reference trial sat at 0.792303. The cycle side is identical to the incumbent to every digit, as the construction promised: cycles 123180, control steps 129, states 193, BB8 and BB11 at II=10, BB12 and BB14 at II=17 with iteration latency 28. So the whole 0.00346 is datapath, and it splits almost evenly, 0.00190 of area and 0.00144 of period. The patch fired: registers fell 39 to 37 against the lower bound 36, register_SE 114 to 112, modules 322 to 319, and bambu own estimated_area fell 3144 from 248855 to 245711. The netlist went the other way: area 40434.660 to 40696.402, instances 26560 to 26898, nets 30195 to 30533, MUX2_X1 2711 to 2951, and the effective period 2.151954 to 2.159642 with slack 1.8404. storage_values is 573 in both and the mux object count is 177 in both with MUX2_GATE 189 in both, which says precisely what happened: the same 573 values were packed into two fewer registers, the same multiplexers absorbed them, and the 240 extra MUX2_X1 cells are those multiplexers getting wider. The top path also moved out of the float adder into the float multiplier b port and a cluster inside the float subtractor, 2.12 and 2.11 ns. Four findings. First, the register count is the wrong lever on this pair and it is now measured from both ends: the binding nodes that cut multiplexer fan-in and gave back registers all lost (gen-04 0.747, gen-10 0.732, gen-13 0.736, gen-20 0.734), and this node, which cut registers and gave back multiplexer width, lost too; 39 is the operating point, each register removed below it costs about 120 MUX2_X1 cells and 0.004 ns, and registers_lower_bound 36 is not a target. gen-06 is still the only accept because it moved neither -- it kept 39 registers and cut MUX2_X1 14 percent by changing which unit implements each operation. Second, bambu internal cost model cannot see this trade: estimated_area moved 3144 the right way while the real area moved 262 the wrong way, and estimated_mux_area did not move at all, 121638 in both, because it is computed before register binding. A node that optimises against bambu own area estimate is optimising the wrong objective on this design. Third, the shape of tighten_lifetimes() is worth keeping even though its objective was wrong: it is the first scheduling change on this pair that is provably cycle-neutral, so any later node that wants to move the datapath without risking latency can move only zero-length operations on unconstrained units, only later, only strictly after every predecessor ends, and only inside the block -- and on this evidence it should be used to lengthen a lifetime, not shorten one, if the aim is to keep two values out of one register. Fourth, the flag side flipped sign with the compiler and that is itself the reading. registered_inputs=yes, the best relative row the pair has ever produced at 0.890 in gen-02 and 0.966 in gen-09, read 0.774471 here at relative 1.057, its worst ever: its win came from absorbing register-input multiplexer delay into a register, and on a schedule that has already traded registers for multiplexer width there is nothing left to absorb. enable_fsmx read 0.738449 at relative 1.008, the first time it has not sat at 0.990 after three identical readings, and clock_scale 0.84 read 0.740843 at relative 1.011 against 0.997 at gen-19. Both move with the register and mux structure, so neither is a stage constant.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp, src/HLS/scheduling/parametric_list_based.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index 7b57bd81f..e72d21b4b 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -63,7 +63,10 @@
+ #include "utility.hpp"
+ #include "xml_document.hpp"
+ 
++#include <algorithm>
++#include <limits>
+ #include <utility>
++#include <vector>
+ 
+ #if !HAVE_UNORDERED
+ PrioritySorter::PrioritySorter(refcount<priority_data<int>> _priority, const OpGraph& _op_graph)
+@@ -2336,6 +2339,147 @@ unsigned parametric_list_based::computeLatestStep(
+    return latest_cs;
+ }
+ 
++/// The operation kinds whose control step is not ours to move: anything with a side effect, a
++/// handshake, a place in the control flow, or a register of its own. What is left is the ordinary
++/// combinational datapath -- arithmetic, logic, compares, address arithmetic, assignments.
++static const unsigned int NOT_MOVABLE_NODE_TYPE = TYPE_OPAQUE | TYPE_EXTERNAL | TYPE_NOP | TYPE_PHI | TYPE_RET |
++                                                  TYPE_TO_BE_REMOVED | TYPE_LABEL | TYPE_GOTO | TYPE_VPHI | TYPE_INIT |
++                                                  TYPE_LOAD | TYPE_STORE | TYPE_MEMCPY | TYPE_FIRST_OP |
++                                                  TYPE_LAST_OP | TYPE_MULTIIF | TYPE_ATOMIC | TYPE_RW;
++
++unsigned parametric_list_based::tighten_lifetimes(const OpVertexSet& Operations, Schedule& schedule)
++{
++   /// Latest first, so that when the operation that feeds a successor is considered the successor
++   /// has already taken its own final step. Successors only ever move later, so this can only
++   /// widen the window below, never invalidate it.
++   std::vector<OpGraph::vertex_descriptor> candidates(Operations.begin(), Operations.end());
++   std::stable_sort(candidates.begin(), candidates.end(),
++                    [&](OpGraph::vertex_descriptor a, OpGraph::vertex_descriptor b) {
++                       return schedule.get_cstep(a).second > schedule.get_cstep(b).second;
++                    });
++   unsigned moved = 0;
++   for(const auto v : candidates)
++   {
++      if(!schedule.is_scheduled(v) || ending_time.find(v) == ending_time.end())
++      {
++         continue;
++      }
++      const auto& v_info = flow_graph.CGetNodeInfo(v);
++      if(v_info.node_type & NOT_MOVABLE_NODE_TYPE)
++      {
++         continue;
++      }
++      const auto cs = schedule.get_cstep(v).second;
++      /// one step only: a multi-cycle or pipelined operation holds its unit over a window the
++      /// modulo and resource bookkeeping of exec() has already placed, and is left alone
++      if(schedule.get_cstep_end(v).second != cs)
++      {
++         continue;
++      }
++      const auto fu_type = HLS->allocation_information->GetFuType(v);
++      /// an unconstrained unit cannot run out in the new step, so the move adds no conflict
++      if(HLS->allocation_information->get_number_fu(fu_type) != INFINITE_UINT)
++      {
++         continue;
++      }
++      if(!HLS->allocation_information->is_operation_bounded(flow_graph, v, fu_type) ||
++         HLS->allocation_information->get_initiation_time(fu_type, v) != 0 ||
++         HLS->allocation_information->get_cycles(fu_type, v, flow_graph) != 0)
++      {
++         continue;
++      }
++      /// The window: the latest step that still precedes every successor. Every successor has to
++      /// sit inside this block -- a value read from another block is not ours to delay -- and
++      /// every edge counts, data and control alike, so the move cannot cross a dependence.
++      auto hi = std::numeric_limits<unsigned int>::max();
++      bool movable = true;
++      for(const auto oe : flow_graph.out_edges(v))
++      {
++         const auto tgt = flow_graph.target(oe);
++         if(Operations.find(tgt) == Operations.end() || !schedule.is_scheduled(tgt))
++         {
++            movable = false;
++            break;
++         }
++         hi = std::min(hi, schedule.get_cstep(tgt).second);
++      }
++      if(!movable || hi == 0 || hi == std::numeric_limits<unsigned int>::max())
++      {
++         continue;
++      }
++      --hi;
++      if(hi <= cs)
++      {
++         continue;
++      }
++      /// No new chaining: the new step has to start strictly after every predecessor has
++      /// finished, so the operation reads every input out of a register at the step boundary and
++      /// its own ending time is its combinational delay -- which fitted one step already.
++      for(const auto ie : flow_graph.in_edges(v))
++      {
++         const auto src = flow_graph.source(ie);
++         if(Operations.find(src) == Operations.end() || !schedule.is_scheduled(src))
++         {
++            continue;
++         }
++         if(schedule.get_cstep_end(src).second >= hi)
++         {
++            movable = false;
++            break;
++         }
++      }
++      if(!movable)
++      {
++         continue;
++      }
++      /// No input pays for the output: delaying the operation holds each of its inputs live for
++      /// the steps it skips, so the move is taken only where every predecessor is already live at
++      /// the new step because some other successor of it reads the value there or later. Then the
++      /// schedule carries one fewer live value over those steps and not one more.
++      for(const auto ie : flow_graph.in_edges(v))
++      {
++         const auto src = flow_graph.source(ie);
++         bool live_at_hi = false;
++         for(const auto se : flow_graph.out_edges(src))
++         {
++            const auto other = flow_graph.target(se);
++            if(other == v || Operations.find(other) == Operations.end() || !schedule.is_scheduled(other))
++            {
++               continue;
++            }
++            if(schedule.get_cstep(other).second >= hi)
++            {
++               live_at_hi = true;
++               break;
++            }
++         }
++         if(!live_at_hi)
++         {
++            movable = false;
++            break;
++         }
++      }
++      if(!movable)
++      {
++         continue;
++      }
++      const auto exec_time = ending_time.find(v)->second - starting_time[v];
++      const auto statement = v_info.GetNodeId();
++      schedule.remove_sched(v);
++      schedule.set_execution(v, hi);
++      schedule.set_execution_end(v, hi);
++      starting_time[v] = double(hi) * clock_cycle;
++      ending_time[v] = starting_time[v] + exec_time;
++      schedule.starting_times[statement] = starting_time[v];
++      schedule.ending_times[statement] = ending_time[v];
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---lifetime tightened: " + v_info.vertex_name + " moved from step " + STR(cs) + " to " +
++                         STR(hi));
++      ++moved;
++   }
++   return moved;
++}
++
+ void parametric_list_based::compute_starting_ending_time_asap(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor v,
+     const unsigned int fu_type, const unsigned int cs, double& current_starting_time, double& current_ending_time,
+@@ -2807,6 +2951,18 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+       else
+       {
+          exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
++         /// The list scheduler is as-soon-as-possible and never revisits a step, so a value whose
++         /// consumer sits several steps later is computed at the earliest step that can hold it and
++         /// crosses every step in between. Spend that slack on its lifetime instead. Only the
++         /// blocks the loop pipeliner did not take are tightened: inside a pipelined block the
++         /// modulo reservation and computeLatestStep() already own the step of every operation.
++         const auto tightened = tighten_lifetimes(operations, *HLS->Rsch);
++         if(tightened)
++         {
++            INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                           "---  Tightened the lifetime of " + STR(tightened) + " values in (BB" +
++                               STR(BBI.block->number) + ")");
++         }
+       }
+ 
+       ctrl_steps = HLS->Rsch->get_csteps();
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..fc1ed344d 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -126,6 +126,19 @@ class parametric_list_based : public SchedulingStep
+                               const CustomUnorderedSet<OpGraph::vertex_descriptor>& feedback_last_vertices,
+                               bool& moved_feedback_last_vertex);
+ 
++   /**
++    * Spend the schedule's slack on shorter value lifetimes: move every ordinary datapath
++    * operation of an already scheduled, not loop-pipelined block to the latest control step that
++    * still precedes its earliest successor, so that its result crosses fewer step boundaries and
++    * the register it is given is live for fewer steps. Control steps, chaining and resource use
++    * are left exactly as the list scheduler decided them; only the step of a zero-length
++    * operation on an unconstrained unit moves, and only later.
++    * @param Operations is the set of operations of the block
++    * @param schedule is the schedule to tighten in place
++    * @return the number of operations moved
++    */
++   unsigned tighten_lifetimes(const OpVertexSet& Operations, Schedule& schedule);
++
+    /// The used metric
+    const ParametricListBased_Metric parametric_list_based_metric;
+ 

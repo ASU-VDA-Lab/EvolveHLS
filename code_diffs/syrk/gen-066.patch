@@ -1,0 +1,75 @@
+# syrk, generation 66
+# commit 32b078d41e16d3fc706b0a9df4c48f6f97963520
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 66
+
+summary: a flat-datapath call is charged at least half the clock budget on top of the cone its own scheduling measured, so one call leaves the rest of its control step free while two of them can never chain inside one step
+
+hypothesis: the path from gen-02 reads as one claim: a leaf function that is one combinational cone carries a register boundary the model invented, and removing it collapses states. gen-02 took the claim inside the leaf and won; gen-31 and gen-42 took it to what the caller is charged and moved nothing. estimate_call_delay charges a flat-datapath callee the clock budget minus the slack its own scheduling measured, plus one multiplexer level: 2.714 plus 0.94 ns for __float_mule and 4.706 plus 0.94 ns for __float_adde out of a 10 ns budget. Two such charges chained in one caller step sum to less than the budget, so the scheduler may put both cones in series in one step, and each cone was measured standing alone: the model has no measurement of the pair, and the design must still close a 5.0 ns nominal clock that bambu never sees. Floor the charge at half the budget. Two calls then never share a step, so the real path stays one cone, while one call still leaves about 4.7 ns of its step free for the load, the store, the address arithmetic and the loop control that today sit in steps of their own. Cycles should fall from 2.5 per inner iteration towards 2.0 at an almost unchanged critical path, so latency falls, and area falls with the states that go.
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 173c1594def084164bdd878477242d49779432d4
+
+parent commit: fbef5e6971bc7fe68bdaec63a9ed4b793a1764d6
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.551839999176; best 0.551839999176
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial ties the bar exactly, 0.551840 against 0.551840, and a tie rejects. The netlist is bit-identical to the incumbent: area 12382.034, critical path 3.3811 ns, 23410 cycles, 15 control steps, 13 states, 18 registers, 18 multiplexers, 452 flip-flops, every number equal. The model did move, and only the model: the kernel minimum slack went 3.3636 to 2.4281 ns, so the floor added 0.94 ns to the tightest step and not one operation crossed a step boundary. Two things are settled for this component. First, the measured-cone charge was never dead code: the parameter file sets the disable-function-proxy option to true whenever it is absent, so that branch was already live under these flags, the proxy guard this patch added is a no-op, and gen-31 and gen-42 ran and still moved nothing. Second, at clock_scale 2.0 the step count of the inner loop does not depend on what a call is charged: raising the charge by about 1 ns leaves the netlist identical, and so does shrinking the budget, since flags/t006 at clock_scale 1.9, t007 at 1.75 and t008 at SIMPLE with 1.9 all return the same netlist as 2.0, 0.551840 to float noise. No same-compiler measurement of 1.75 exists on the parent, so that is evidence about this compiler only and not a comparison. No proposal beat the attribution trial, so the tuned score is 0.551840 at flags/t001 and the configuration is unchanged: timing_model SIMPLE at t003 is bit-identical here, fsm_encoding one-hot at t004 costs 0.560774, buying 0.64 percent of area at 12302.5 for 4.3 percent of path at 3.5255 ns, and SIMPLE with one-hot at t005 is identical to one-hot alone. The reference trial is 0.764997. The lesson for the next node in this component: stop refining what a call costs, and attack either the structure that fixes one bounded proxy call per control step or the area, where 43 percent of 12382 is the adder array of the one float multiply.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index aba3ae074..8a927457b 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2776,7 +2776,13 @@ double AllocationInformation::estimate_call_delay() const
+    auto dfp_P =
+        parameters->isOption(OPT_disable_function_proxy) && parameters->getOption<bool>(OPT_disable_function_proxy);
+    double call_delay;
+-   if(!dfp_P)
++   /// The whole-budget charge below is what a caller pays for a callee this model knows nothing about: with function
++   /// proxies in use the callee is reached through interconnect this function cannot see, so its own slack says
++   /// nothing. A flat combinational cone is the one callee about which that is false -- it has no memory operation and
++   /// no call, so the path its own scheduling measured is the whole of it, proxies or not. Take the measured charge for
++   /// such a callee on both paths: leaving it under the proxies-disabled branch alone left it dead under every
++   /// configuration this experiment schedules, and every call kept the budget of a whole control step.
++   if(!dfp_P && flat_datapath_discount >= 1.0)
+    {
+       call_delay = clock_budget;
+    }
+@@ -2805,10 +2811,17 @@ double AllocationInformation::estimate_call_delay() const
+       ///
+       /// A callee whose own scheduling left no slack is still charged its whole share, as before; the change reaches
+       /// only a callee that finished early, which is the one whose slack the caller may spend.
+-      if(flat_datapath_discount < 1.0 && call_delay > 0.0)
++      ///
++      /// What the caller may spend it on is the memory access, the address arithmetic and the loop control that stand
++      /// around the call, and not a second cone. Two flat-datapath calls chained inside one control step put their two
++      /// measured cones in series, and each cone was measured alone against the whole budget: this model has no
++      /// measurement of the pair and cannot certify it. Charge therefore at least half the budget, so that two such
++      /// calls never fit in one step while one call still leaves the rest of its step free. The floor also makes the
++      /// charge positive, so the sign of the remaining slack no longer needs a guard of its own.
++      if(flat_datapath_discount < 1.0)
+       {
+          const auto port_mux_delay = mux_time_unit(32) / flat_datapath_discount;
+-         call_delay = std::min(clock_budget, call_delay + port_mux_delay);
++         call_delay = std::min(clock_budget, std::max(call_delay, 0.5 * clock_budget) + port_mux_delay);
+       }
+    }
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Call delay without slack " + STR(call_delay));

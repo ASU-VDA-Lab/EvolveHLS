@@ -1,0 +1,149 @@
+# trisolv, generation 9
+# commit 9a3b25dac11a4d86f4af8214b28be19ad0ba781d
+
+experiment: polybench-lane-c__nangate45__trisolv
+
+itr-count: 09
+
+summary: the SDC scheduler lets an address computation chain into a load from a many-referenced memory and charges the address multiplexer in the delay graph, instead of turning that refusal into a hard state boundary
+
+hypothesis: the incumbent hands the scheduler a 10 ns period (clock_scale 2.0 on a 5.0 ns nominal clock) while the netlist closes at 1.883 ns, so no timing constraint in sdc_schedule can bind and the control steps left in the inner loop are structural. AllocationInformation CanBeChained refuses to chain any delayed operation into a load whose memory has more references than channels -- the L row load has 1600 references on 4 channels -- and sdc_scheduling2 turns that refusal into a hard one-step separation and drops the edge from the delay graph entirely, so the address arithmetic cannot share a state with the load it feeds on any of the 780 inner iterations. That refusal is a timing guard, the address multiplexer and the FSM select in front of the memory, not a hazard, and this file already charges the same delay on the way out of such a load (fsm_correction). The new mechanism keeps the edge in the delay graph with EstimateControllerDelay charged on it, drops the hard separation, and lets the timing constraint split the pair only when the address path plus the access does not fit the period; it never adds an edge that is not already a dependence, so the delay graph stays a DAG, and a store or an unbounded source stays a hard boundary. It should cut cycles with the 3.1 ns of slack absorbing the longer path, since latency is cycles times the achieved period.
+
+suite fingerprint: ce0513ef687833d8b17e3d6c015517e3d14dda96980bd9e1f0f031d4c8a657bc
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 2fad945455de801510eba3bc0f027f943f205527
+
+parent commit: 72686e2178306bae4f49cf33509c2316447f5482
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"binary","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":600,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.528324137879; best 0.528324137879
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: a reject on an exact tie, and the reject names the file the next generation has to edit. The attribution trial flags/t001 left no rtl.diff and reproduces the incumbent to the last digit, 0.528324137879 at 2576 cycles, 14 control steps, 12 states, effective period 1.8830535 ns, area 14005.166, 29 registers, 32 muxes and 726 modules, so the patch never reached the netlist. The reason is the flow, not the heuristic: the virtual HLS step makes the flow depend on LIST_BASED_SCHEDULING whenever the scheduling algorithm is SDC_SCHEDULING, and parametric_list_based makes that step depend on SDC_SCHEDULING in turn, so under -s the SDC scheduler runs first and feeds SDC code motion while parametric_list_based reschedules afterwards and is what buildFSM sees. The proof is proposal 1. no_chain_memories is read in exactly two places in the whole tree, my new guard in sdc_scheduling2 and one line of parametric_list_based, and my guard only switches off a relaxation that t001 proves inert, yet flags/t003 costs 1.117873787373 at 3979 cycles, 20 control steps, 23 states, path 4.830395 ns, area 15633.883 and 46 muxes, with scheduling taking 15.81 seconds against t001 0.02. Only the list scheduler can have done that, so it is the live scheduler, and the flag space table is wrong to annotate no_chaining and no_chain_memories as having no effect under scheduler=sdc: the effect is large, and here it is a 11.8 per cent loss. The flag search added nothing on top, the attribution trial winning it outright with the same tuned score 0.528324137879, and every other trial confirms the inertness from a different angle. constmultdiv_score=delay in t004, constmul_kcm_enable=false in t005, both together in t006, mux_margins=0.25 in t007 and inline_max_cost=250 in t008 all reproduce 0.528324137879 exactly, and fsm_encoding=one-hot in t009 costs 0.539761509665, the same number gen-08 measured for it. mux_margins being a no-op teaches the same lesson twice over, since on the SDC path it only adds EstimateControllerDelay to op_timing. The reference trial scored 0.975424974521. What stands for the next generation: the structural floor is real, 2576 cycles having survived every flag ever tried on this base except clock_scale and inlining, and so is the headroom, 1.883 ns of critical path against a 5.0 ns nominal clock, but the lever for both is parametric_list_based and priority, not sdc_scheduling2.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..3dccd7cb5 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -163,6 +163,70 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+ 
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Computed " + STR(next_var_index) + " vertices");
+ 
++   /// When the clock period is relaxed, every timing constraint built below is slack and what is
++   /// left deciding the control steps are the structural refusals of
++   /// AllocationInformation::CanBeChained. One of those refusals is a timing guard rather than a
++   /// hazard: a load from a memory with more references than channels refuses to be chained with
++   /// any predecessor that has a delay, because the address side of that memory carries a
++   /// multiplexer over all the referencing operations plus the FSM select that drives it. This
++   /// scheduler already charges exactly that delay on the other side of the same memory --
++   /// fsm_correction, on the edges leaving such a load. Charge it on the way in too and the
++   /// refusal becomes a question the SDC formulation can answer: keep the edge in the delay graph
++   /// with the controller delay added to it, drop the hard one-step separation, and let the
++   /// timing constraint split the pair only when the address path plus the access does not fit
++   /// the period. The relaxation never adds an edge that is not already a dependence, so the
++   /// delay graph stays the same DAG; only this one refusal is relaxed, a store or an unbounded
++   /// operation as the source stays a hard state boundary, and --no-chaining,
++   /// --do-not-chain-memories or either no-chain parameter switches it off.
++   const auto chaining_relaxation_enabled =
++       parameters->getOption<bool>(OPT_chaining) && !parameters->getOption<bool>(OPT_do_not_chain_memories) &&
++       !(parameters->IsParameter("bus-no-chain") && parameters->GetParameter<int>("bus-no-chain") == 1) &&
++       !(parameters->IsParameter("load-store-no-chain") && parameters->GetParameter<int>("load-store-no-chain") == 1);
++   /// the target of the refusal: a one-cycle direct access load whose memory is referenced by
++   /// more operations than it has channels
++   const auto is_many_referenced_load = [&](OpGraph::vertex_descriptor op) -> bool {
++      if(!(filtered_op_graph.CGetNodeInfo(op).node_type & TYPE_LOAD))
++      {
++         return false;
++      }
++      const auto fu_type = allocation_information->GetFuType(op);
++      if(!allocation_information->is_one_cycle_direct_access_memory_unit(fu_type))
++      {
++         return false;
++      }
++      if(allocation_information->is_readonly_memory_unit(fu_type) && parameters->isOption(OPT_rom_duplication) &&
++         parameters->getOption<bool>(OPT_rom_duplication))
++      {
++         return false;
++      }
++      const auto memory_var = allocation_information->is_memory_unit(fu_type) ?
++                                  allocation_information->get_memory_var(fu_type) :
++                                  allocation_information->get_proxy_memory_var(fu_type);
++      return HLSMgr->Rmem->get_maximum_references(memory_var) > allocation_information->get_number_channels(fu_type);
++   };
++   /// true when CanBeChained can only have refused the pair because of that load
++   const auto can_be_timing_chained = [&](OpGraph::vertex_descriptor src, OpGraph::vertex_descriptor tgt) -> bool {
++      if(!chaining_relaxation_enabled)
++      {
++         return false;
++      }
++      const auto& src_info = filtered_op_graph.CGetNodeInfo(src);
++      if(src_info.GetNodeId() == ENTRY_ID || src_info.GetNodeId() == EXIT_ID)
++      {
++         return false;
++      }
++      if(src_info.node_type & TYPE_STORE)
++      {
++         return false;
++      }
++      if(!allocation_information->is_operation_bounded(filtered_op_graph, src,
++                                                       allocation_information->GetFuType(src)))
++      {
++         return false;
++      }
++      return is_many_referenced_load(tgt);
++   };
++
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Adding dependencies constraints");
+    /// Add dependence constraints: target can start in the same clock cycle in which source ends
+    for(const auto operation : loop_operations)
+@@ -182,7 +246,8 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+          }
+          else
+          {
+-            auto chainingP = allocation_information->CanBeChained(operation, tgt);
++            auto chainingP =
++                allocation_information->CanBeChained(operation, tgt) || can_be_timing_chained(operation, tgt);
+             /// check first chaining
+             if(!chainingP)
+             {
+@@ -270,11 +335,17 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+       {
+          auto tgt = filtered_dfg_graph.target(oe);
+          const auto& tgt_info = filtered_dfg_graph.CGetNodeInfo(tgt);
+-         auto chainingP = allocation_information->CanBeChained(operation, tgt);
++         auto stock_chainingP = allocation_information->CanBeChained(operation, tgt);
++         /// the edge the many-referenced-load refusal would have dropped: it stays in the delay
++         /// graph, and pays the address multiplexer and the FSM select in front of that memory
++         auto timing_chainingP = !stock_chainingP && can_be_timing_chained(operation, tgt);
++         auto chainingP = stock_chainingP || timing_chainingP;
+          auto edge_type = filtered_dfg_graph.GetSelector(oe);
+          if((!(edge_type & FB_DFG_SELECTOR)) && chainingP)
+          {
+             const double edge_delay = [&]() -> double {
++               auto address_path_contrib =
++                   timing_chainingP ? allocation_information->EstimateControllerDelay() : 0.0;
+                const auto operation_bb = op_info.bb_index;
+                const auto tgt_bb = tgt_info.bb_index;
+                auto connection_contrib =
+@@ -290,7 +361,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                         allocation_information->get_number_channels(opFuType)) ?
+                        allocation_information->EstimateControllerDelay() :
+                        0.0;
+-               return fsm_correction + connection_contrib +
++               return fsm_correction + address_path_contrib + connection_contrib +
+                       (isPipelined ? (cycles - 1) * clock_period + timeLatency.second : timeLatency.first);
+             }();
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,

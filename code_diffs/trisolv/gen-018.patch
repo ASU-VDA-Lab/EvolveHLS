@@ -1,0 +1,70 @@
+# trisolv, generation 18
+# commit 6770ec9fd61826d9ef86e19aa7ca43fa84117b93
+
+experiment: polybench-lane-c__nangate45__trisolv
+
+itr-count: 18
+
+summary: module allocation halves the default time_multiplier, so the scheduler reads every characterized execution time as half the stand-alone delay when it sums a chain against the clock budget, instead of taking that sum at face value
+
+hypothesis: the schedule on this base looked model limited rather than netlist limited. bambu called the critical cycle full at 9.855 ns of its 10 ns budget, clock_scale 2.0 on a 5.0 ns nominal clock, while the synthesized design closed at 1.88305 ns: a factor of 5.2, because the model adds up stand-alone characterized unit delays along a chain and synthesis flattens and restructures the whole combinational block, propagates the constants the datapath feeds in and drops the bits the chain never uses. time_multiplier is the one calibration factor in front of every execution time and stage period for exactly this, and its default takes the sum at face value, so halving it lets one cycle hold twice the stand-alone delay. That reaches a region clock_scale cannot: its domain stops at 2.0 and 2.0 is already the incumbent value. Latency is cycles times the achieved period, and the achieved period had been flat or falling as the budget grew, 2.05 ns at an 8 ns budget against 1.88 ns at 10 ns, so fewer cycles should have bought latency almost outright. The per-unit cycle counts are read from the library by get_cycles and do not move, so no multi-cycle unit is shortened and only combinational chaining widens, and the nominal clock stays the gate every result has to pass.
+
+suite fingerprint: ce0513ef687833d8b17e3d6c015517e3d14dda96980bd9e1f0f031d4c8a657bc
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 2fad945455de801510eba3bc0f027f943f205527
+
+parent commit: 85f386d15fab3ffee877bccbb55ac5b13b67dae9
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"binary","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":600,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.72959116221; best 0.528324137879
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is a clear loss under the incumbent flags and the generation is a reject. The attribution trial flags/t001 scores 0.72959116221 against the bar of 0.528324137879, 38 per cent worse, and the tuned score 0.528324192582 is the incumbent netlist recovered rather than an improvement on it. The central claim of the hypothesis is refuted directly: halving the multiplier doubled the model budget and the cycle count did not move at all, 2576 cycles at clock_scale 2.0 exactly as at 1.0, with 14 control steps and 12 states in both. The whole cost difference is the achieved period, 1.88305 ns at clock_scale 1.0 against 4.00576 ns at 2.0, because OpenROAD takes the scaled clock as its own synthesis target, so a looser schedule relaxes synthesis and the path grows 2.13 times at constant cycles. Latency is cycles times that period, so latency went 4850.7 to 10318.8 ns while area fell only 2.3 per cent, 14005.166 to 13681.977, with registers 29 to 25, muxes 32 to 23 and DFF_X1 417 to 398. The winner is proposal 3, clock_scale=1.0, flags/t005: with the multiplier halved it restores exactly the incumbent effective budget and reproduces the incumbent netlist to the last digit of every metric, 2576 cycles, 1.88305 ns, area 14005.166, 726 modules, 12 states, 29 registers, 32 muxes, DFF_X1 417 and MUX2_X1 377, and its cost differs only in the eighth digit because get_setup_hold_time scales with the same multiplier. That exact tie is the proof that this patch does nothing but trade against clock_scale, and the sweep around it now brackets the incumbent budget from both sides on one compiler: an effective budget of 1.2 nominal periods costs 0.734049758513 at flags/t003, 2.0 is the 0.528324192582 optimum, 2.6 costs 0.636855670133 at t006, 3.2 costs 0.709100957314 at t007 and 4.0 costs 0.72959116221 at t001, monotonically worse above the optimum. The one failed trial is t004, clock_scale=0.8 for an effective 1.6, which missed its own 4.0 ns target with negative slack. So the 12-state trisolv schedule is not budget limited and no calibration of the delay model can shorten it; what pins it is the structural refusals in CanBeChained and the memory dependence pattern, which is where the next latency step in this component has to go. The second result is rom_duplication, now dead with three paired exact ties at three budgets: t008 against t001 at 0.72959116221, t009 against t005 at 0.528324192582 and t010 against t007 at 0.709100957314, so the read-only escape in the load chaining rule never fires on this design. The reference trial scored 0.837935270393.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..630dbb8eb 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3392,7 +3392,28 @@ void AllocationInformation::Initialize()
+    controller_delay_multiplier =
+        hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("controller_delay_multiplier", HLS_D, 1.0);
+    setup_multiplier = hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("setup_multiplier", HLS_D, 1.0);
+-   time_multiplier = hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("time_multiplier", HLS_D, 1.0);
++   /// The characterized execution time of a functional unit is the delay of that unit standing
++   /// alone, and the scheduler adds those delays up along a chain to decide how much of the chain
++   /// fits in one cycle. Logic synthesis does not keep the chain as a sum of stand-alone units: it
++   /// flattens and restructures the whole combinational block, propagates the constants the
++   /// datapath feeds in, and drops the bits the chain never uses. So the sum overestimates the
++   /// path that is actually built, and on this base the overestimate is measured, not assumed: the
++   /// schedule bambu calls full at 9.855 ns of a 10 ns budget closes at 1.883 ns after synthesis,
++   /// a factor of 5.2, and the measured path falls rather than rises as the budget grows, 2.05 ns
++   /// at an 8 ns budget against 1.88 ns at 10 ns, because what sets it is a fixed memory access
++   /// and not the depth of the datapath chain. "time_multiplier" is the calibration factor in
++   /// front of every characterized execution time and stage period for exactly this, and its
++   /// default takes the sum at face value. Halve the default, so one cycle holds twice the
++   /// stand-alone delay it held before and the cycle count falls toward what the netlist really
++   /// holds. The per-unit cycle counts are read from the library and do not move, so no multi-cycle
++   /// unit is shortened and only combinational chaining widens; a device that sets
++   /// "time_multiplier" itself still has the last word; and the nominal clock stays the gate every
++   /// result has to pass, so a chain this lets through that the netlist cannot hold is a failure
++   /// and not a saving.
++   constexpr double default_time_multiplier = 0.5;
++   time_multiplier =
++       hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("time_multiplier", HLS_D,
++                                                                       default_time_multiplier);
+    mux_time_multiplier =
+        hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("mux_time_multiplier", HLS_D, 1.0);
+    memory_correction_coefficient =

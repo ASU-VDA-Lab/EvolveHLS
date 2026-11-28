@@ -1,0 +1,80 @@
+# syrk, generation 3
+# commit e03186d1648c047744e6ba20b3636aa214c5a201
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 03
+
+summary: parametric_list_based treats a chain of characterized delays inside one control step as sub-additive, discounting the in-state part of a chained datapath predecessor by 0.8
+
+hypothesis: the list scheduler closes a control step when the sum of the characterized worst-case delays of the operations chained in it reaches the clock period, and that sum is badly pessimistic on this design, because the incumbent schedule reports Minimum slack 0 at an 8.55 ns state while OpenROAD measures a 3.57 ns path, a factor of 2.4. One input pattern cannot excite the worst case of every unit of a chain at the same time, so compress the part of a chained predecessor ending time that lies inside the current control step by 0.8, which compounds along the chain. A load or a store predecessor keeps its full value, because the memory gives its data on a clock edge. Fewer control steps should cut cycles and so latency, with the longer real path still inside the 5.0 ns nominal clock.
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: fa8084003c96af2cd25ac4678a1edb6f67b7c72c
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.95,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: FAIL
+
+verification: FAIL syrk, nangate45: the attribution trial misses the nominal clock, critical path 6.94 ns against the 5.0 ns nominal period, so it wrote no result.json and there is nothing to score
+
+decision: reject
+
+reason: the mechanism works but it is too strong at the incumbent clock. Under the incumbent flags clock_scale 1.95 gives the scheduler a 9.75 ns state, and on top of that the 0.8 compression packed so much into each state that the critical path grew from the incumbent 3.57 ns to 6.94 ns, past the 5.0 ns nominal clock, so the attribution trial produced no result and this generation is a FAIL reject. No proposal won either, because every proposal trial carries the same stretched clock and missed timing the same way, the eight of them having been aimed at the area and latency trade rather than at pulling the scheduled clock back to the nominal one. The one trial that closed timing is the reference trial, the incumbent high-level values with stock low-level values and so clock_scale 1.0, which scored 0.572 against the incumbent 0.670. That says a sub-additive chain model is worth a latency gain of about this size once the scheduled clock stops multiplying it, so the next step in this direction is a weaker compression factor, or one tied to the ratio of the scheduled clock to the nominal one, rather than a fixed 0.8 on a clock already stretched by 1.95.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..1580b495c 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -520,6 +520,18 @@ void parametric_list_based::CheckSchedulabilityConditions(
+ 
+ const double parametric_list_based::EPSILON = 0.000000001;
+ 
++/// Sub-additivity of a chain of characterized delays inside one control step.
++/// Each unit is characterized on its own worst-case input pattern, and one
++/// pattern cannot excite the worst case of every unit of a chain at the same
++/// time, so the sum of the characterized delays over-estimates the path the
++/// chain really has. The part of a chained predecessor's ending time that lies
++/// inside the current control step is scaled by this factor, which compounds
++/// along the chain: a two-operation chain keeps this fraction of its first
++/// operation, a three-operation chain its square, and so a longer chain is
++/// discounted more, as the worst cases get less likely to line up. Memory
++/// operations are left out: their timing is clocked, not combinational.
++static const double CHAINING_SUBADDITIVITY = 0.8;
++
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
+ enum ResourceAttribute
+@@ -2376,6 +2388,21 @@ void parametric_list_based::compute_starting_ending_time_asap(
+       /// ending time is equal to the connection time plus the controller time and
+       /// the operation ending time
+       double local_ending_time = connection_time + fsm_correction + ending_time.find(from_vertex)->second;
++      /// A predecessor that ends in this control step is chained, so what it
++      /// contributes is combinational delay inside the step and the sum of the
++      /// characterized delays of the chain over-estimates it. Discount the part
++      /// of it that lies inside the step. A load or a store is left at its full
++      /// value, because the memory gives its data on a clock edge.
++      if(schedule.get_cstep_end(from_vertex).second == cs &&
++         !(from_info.node_type & (TYPE_LOAD | TYPE_STORE)))
++      {
++         const double cs_starting_time = double(cs) * clock_cycle;
++         if(local_ending_time > cs_starting_time)
++         {
++            local_ending_time =
++                cs_starting_time + CHAINING_SUBADDITIVITY * (local_ending_time - cs_starting_time);
++         }
++      }
+       current_starting_time = std::max(current_starting_time, local_ending_time);
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "---current_starting_time of " + op_info.vertex_name + " updated to " +

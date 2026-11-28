@@ -1,0 +1,105 @@
+# bicg, generation 1
+# commit 7cbe2fe2e25f2d840e17ece81a7916cd62c3b80c
+
+experiment: polybench-lane-c__nangate45__bicg
+
+itr-count: 01
+
+summary: function_allocation: a wildcard function constraint gives a leaf callee one instance per concurrent call point (cap 2) instead of a flat 1
+
+hypothesis: the default experimental setup passes --constraints with the wildcard pattern, and fun_dominator_allocation turns that into num_resources=1 for every reached callee, so all the calls one caller makes to an operator are forced through a single module. On bicg the two soft-float operators are call-graph leaves with 2 direct call points each, and the incumbent run reports the inner loop as initiation-interval bound by the 3-cycle __float_add (minII=4, II=6, 8736 cycles). Granting such a leaf one instance per concurrent call point, capped at 2 and taken as the maximum over callers (bambu runs one function at a time, so calls from different callers cannot overlap), should let the two adds and the two multiplies issue together and cut cycles; it should move latency down at the cost of one duplicated operator datapath in area.
+
+suite fingerprint: 1ca8cf37056496bea1aff7042ff151f279befce3cb9a6bc0f71a963d4c7765ad
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.6225179176499092,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.805189001394; best 0.725133622686
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired but the loop was not resource bound. The candidate hls.log confirms the budget reached the netlist (both soft-float callees constrained with 2 resources, upgraded in kernel_bicg from INF), yet the scheduler kept the same recurrence bound (Minimum II=3 from the multi-cycle __float_add, minII=4), so cycles fell only 8736 to 8658, a drop of 0.9 percent, while the duplicated adder and multiplier pushed area 12849 to 15262, a rise of 18.8 percent, and the critical path 3.19 to 3.37 ns, which made latency worse, 27875 to 29219 ns, despite the fewer cycles. The attribution score is 0.805189 against the incumbent bar of 0.725134, so the compiler change hurt: the inner loop is bound by the q accumulation recurrence through the multi-cycle adder, not by adder occupancy, and extra instances only buy area. The flag search added a real win on top, tuned 0.706212 at flags/t008, proposal 6 with registered_inputs=no, 7254 cycles and area 14826, the only proposal under the bar; clock_scale 1.95 came next at 0.722048, and every other proposal, both fsm_encoding values and the longer clock at 1.8 included, stayed above the attribution trial. The reference trial, stock low-level values at clock_scale 1.0, scored 1.077823.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..92960fa68 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -57,6 +57,8 @@
+ #include "utility.hpp"
+ #include <boost/range/adaptor/reversed.hpp>
+ 
++#include <algorithm>
++
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+                                                    const HLSFlowStep_Type _hls_flow_step_type)
+@@ -112,6 +114,43 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// Largest number of instances a wildcard function constraint may grant to one called function.
++/// Every extra instance duplicates the whole operator datapath, so the budget stays small.
++static const unsigned int MAX_CONCURRENT_INSTANCES = 2;
++
++/**
++ * @brief Number of instances a wildcard function constraint grants to a called function.
++ *
++ * A wildcard pattern carries no count: it says "constrain whatever you reach", not "one instance".
++ * Bambu runs one function at a time, so the calls that may overlap are the ones a single caller
++ * issues: the budget is the largest number of direct call points any one reachable caller has,
++ * capped by MAX_CONCURRENT_INSTANCES. Only a leaf of the call graph is widened, since duplicating
++ * a function that calls others would duplicate its whole subtree.
++ * @param called_id is the index of the called function
++ * @param CGM is the call graph manager
++ * @param reachable is the set of functions reached from the roots of this synthesis
++ * @return the number of instances to constrain the called function to
++ */
++static unsigned int concurrent_instance_budget(unsigned int called_id, const CallGraphManager& CGM,
++                                               const CustomOrderedSet<unsigned int>& reachable)
++{
++   const auto& CG = CGM.GetCallGraph();
++   const auto called_vertex = CGM.GetVertex(called_id);
++   if(CG.out_degree(called_vertex))
++   {
++      return 1;
++   }
++   size_t budget = 1;
++   for(const auto& ie : CG.in_edges(called_vertex))
++   {
++      if(reachable.count(CGM.get_function(CG.source(ie))))
++      {
++         budget = std::max(budget, CG.CGetEdgeInfo(ie).direct_call_points.size());
++      }
++   }
++   return std::min(static_cast<unsigned int>(budget), MAX_CONCURRENT_INSTANCES);
++}
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -178,7 +217,11 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = 1;
++                  /// An explicitly named function without a count keeps a single instance, while a
++                  /// wildcard gets the call-graph derived budget: a shared leaf operator serializes
++                  /// every call a caller issues to it, and that occupancy sets the caller's II.
++                  const auto is_wildcard = !splitted.at(0).empty() && splitted.at(0).at(0) == '*';
++                  num_resources = is_wildcard ? concurrent_instance_budget(funid, CGM, reached_from_all) : 1;
+                }
+                else if(splitted.size() == 2)
+                {

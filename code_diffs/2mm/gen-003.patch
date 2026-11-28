@@ -1,0 +1,224 @@
+# 2mm, generation 3
+# commit c33b09d1b23d6ae1bde905ed9e52fffb83b14487
+
+experiment: polybench-lane-a__nangate45__2mm
+
+itr-count: 03
+
+summary: stop an operation that has a whole control step of static mobility from chaining into a control step that is already half full
+
+hypothesis: the incumbent closes at 3.7293 ns of its 5.0 ns nominal clock, and every one of its ten worst paths starts at the top controller state register and ends in p_float_adde8m23b_127nih_80_i0.Datapath_i, so the reported period is set by the chain of combinational operations the list scheduler packs into one control step of the float adder. Latency is cycles times that period, so shortening the longest chain is a latency win on its own, and the two inner loops are already at their minimum initiation interval of 2 so cycles cannot be bought any other way. parametric_list_based fills the 10 ns chaining budget greedily: an operation is chained into the current step whenever it fits, even when it has a later step of its own to go to. A new chain balance rule in CheckSchedulabilityConditions refuses to chain past CHAIN_BALANCE_FRACTION, half, of the budget any operation that carries at least one whole control step of static mobility, measured from the ASAP and ALAP this step already computes for its priority. The step it lands in is still inside its ALAP, so the critical path of the block and with it the control step count should not move, while the longest chain should fall toward what the dependences actually require. The set is left empty while a loop is modulo scheduled, so BB14 and BB15 keep their stock schedule and their initiation interval of 2. It should move the effective period, not the cycle count.
+
+suite fingerprint: 9c7291e79716ac1bec89bba38caedeefd11943ae901710fbceae71626e75737e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.8,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.606010831089; best 0.606010831089
+
+verification: PASS 1/1
+
+reason: The rule is vacuous on this pair. The attribution trial scores 0.606010831088586 against a bar of 0.606010831088586 and its run is the incumbent run field for field: 31250 cycles, 16992.346 area, 3.7293384991 ns effective period, 25 control steps, 33 states, 44 muxes, 20 registers, 48 storage values, BB14 at ii 2 with iteration latency 6 and BB15 at ii 2 with iteration latency 4, and the same cell counts. No operation was ever refused, so the netlist did not move. The cprf trials are the control that says the binary was not stale and that the premise was right: cprf 0.8 narrows the same chaining budget from 10 ns to 8 ns globally and does change the schedule, to 3.5273498454 ns of effective period against 3.7293384991, 149.87 MHz of scheduler fmax against 106.82, 15 performance conflicts against 1 and 37 register_SE against 26, all at 31250 cycles and both loops still at ii 2. That is the tuned score, 0.5952518293615252 from t008, a 5.4 percent shorter period for 1.8 percent more area, 17305.428 against 16992.346, and it is a flag result that belongs to any compiler, not evidence for this patch. So the critical control step of the float adder is dependence bound, not packing bound: the operations that carry its chain past the halfway point are exactly the ones with no mobility to spare, and static ASAP minus ALAP mobility is the wrong gate for choosing who to push out of a full step. The budget itself is the gate that works. The rest of the search agrees on where the room is: cprf 0.95 reproduces the attribution trial exactly, cprf 0.9 is 0.6108071633, and below 0.8 is untried; mux_margins 0.1, 0.25 and 0.5 all score 0.9837734338, saturating because a non zero margin switches on the controller delay correction everywhere rather than because of the margin; no_chain_memories is 0.6875732164 and constmultdiv_score area reproduces the attribution trial. The reference trial is 1.0165083212. 10 trials measured, none failed, none dropped. No proposal of mine beat the attribution trial as a compiler result, and the winner t008 beat it only through cprf. The finding this component should carry forward: cprf 0.8 is worth 0.606 to 0.595 on the stock schedule and the next generation should propose it together with 0.75, 0.7 and 0.85, and a chain shortening heuristic here has to shorten the dependence chain itself, by splitting or rebalancing the float adder across its control steps, not by evicting slack operations that were never there.
+
+decision: reject
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp, src/HLS/scheduling/parametric_list_based.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..8af68545e 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -373,9 +373,9 @@ void parametric_list_based::CheckSchedulabilityConditions(
+     bool cstep_has_RET_conflict, unsigned int fu_type, const vertex2obj<unsigned int>& current_ASAP,
+     const fu_bindingRef res_binding, Schedule& schedule, bool& predecessorsCond, bool& pipeliningCond,
+     bool& cannotBeChained0, bool& chainingRetCond, bool& cannotBeChained1, bool& asyncCond, bool& cannotBeChained2,
+-    bool& cannotBeChained3, bool& MultiCond0, bool& MultiCond1, bool& LoadStoreFunctionConflict,
+-    bool& FunctionLoadStoreConflict, bool& proxyFunCond, bool unbounded_RW, bool seeMulticycle,
+-    bool is_current_vertex_bounded)
++    bool& chainBalanceCond, bool& cannotBeChained3, bool& MultiCond0, bool& MultiCond1,
++    bool& LoadStoreFunctionConflict, bool& FunctionLoadStoreConflict, bool& proxyFunCond, bool unbounded_RW,
++    bool seeMulticycle, bool is_current_vertex_bounded)
+ {
+    predecessorsCond = current_ASAP.find(current_vertex) != current_ASAP.end() &&
+                       current_ASAP.find(current_vertex)->second > current_cycle;
+@@ -437,6 +437,26 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    {
+       return;
+    }
++   /// Chain balance. The longest chain of combinational operations the scheduler packs into one control
++   /// step is what the netlist really has to close between two registers, so it sets the clock period the
++   /// design reports. A list based scheduler fills that budget greedily: an operation is chained into the
++   /// current step whenever it fits, even when it has a later control step of its own to go to and the
++   /// step it is being added to is already nearly full. Such an operation buys the schedule nothing and
++   /// lengthens the chain for everybody.
++   /// So, once a control step is filled past CHAIN_BALANCE_FRACTION of its budget, only operations that
++   /// have nowhere else to go may make its chain longer. An operation is allowed to be pushed out only if
++   /// it carries at least one whole control step of static mobility, which is what chain_balance_deferrable
++   /// records, so the step it lands in is still within its ALAP and the critical path of the block, with it
++   /// the number of control steps, does not move. An operation that starts at the beginning of the step is
++   /// never refused, so a step always makes progress and the rule cannot deadlock the scheduler.
++   chainBalanceCond = (current_starting_time > ccst) && !is_pipelined && n_cycles == 0 &&
++                      chain_balance_deferrable.count(current_vertex) &&
++                      (current_ending_time + setup_hold_time + phi_extra_time >
++                       current_cycle_starting_time + CHAIN_BALANCE_FRACTION * clock_cycle);
++   if(chainBalanceCond)
++   {
++      return;
++   }
+    MultiCond0 = (n_cycles > 1 && (unbounded_RW || unbounded)) || (seeMulticycle && !is_current_vertex_bounded) ||
+                 ((!is_pipelined && n_cycles > 0 && current_starting_time > ccst) &&
+                  current_ending_time - (n_cycles - 1) * clock_cycle + setup_hold_time + phi_extra_time +
+@@ -520,6 +540,10 @@ void parametric_list_based::CheckSchedulabilityConditions(
+ 
+ const double parametric_list_based::EPSILON = 0.000000001;
+ 
++/// Half the control step is open to every ready operation; past that only the ones the schedule needs
++/// there may keep chaining.
++const double parametric_list_based::CHAIN_BALANCE_FRACTION = 0.5;
++
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
+ enum ResourceAttribute
+@@ -1009,18 +1033,49 @@ bool parametric_list_based::exec(
+    THROW_ASSERT(ready_vertices.size(), "At least one vertex is expected");
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "   Number of vertices: " + STR(ready_vertices.size()));
+ 
++   /// ASAP and ALAP of this block. They give the priority below its mobility metric, and they say which
++   /// operations the chain balance rule may push out of an almost full control step.
++   const ASLAP aslap = get_aslap();
++
++   /// An operation is deferrable when a whole control step still separates its ASAP from its ALAP: moving
++   /// it one step later then keeps it inside its own ALAP, so the length of the schedule does not grow.
++   /// A loop being modulo scheduled has an initiation interval to meet and no step to give away, so the
++   /// set is left empty there and those blocks keep the stock greedy chaining.
++   chain_balance_deferrable.clear();
++   if(!LPBB_predicate)
++   {
++      const auto& asap_schedule = aslap.CGetASAP();
++      const auto& alap_schedule = aslap.CGetALAP();
++      for(const auto operation : Operations)
++      {
++         if(!asap_schedule.is_scheduled(operation) || !alap_schedule.is_scheduled(operation))
++         {
++            continue;
++         }
++         const auto asap_step = asap_schedule.get_cstep(operation).second;
++         const auto alap_step = alap_schedule.get_cstep(operation).second;
++         if(alap_step >= asap_step + CTRL_STEP_MULTIPLIER)
++         {
++            chain_balance_deferrable.insert(operation);
++         }
++      }
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Chain balance: " + STR(chain_balance_deferrable.size()) + " of " + STR(Operations.size()) +
++                         " operations have a whole control step of mobility");
++   }
++
+    /// Setting priority
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "   Setting priority...");
+    refcount<priority_data<int>> Priority;
+    switch(parametric_list_based_metric)
+    {
+       case ParametricListBased_Metric::STATIC_MOBILITY:
+-         Priority = refcount<priority_data<int>>(new priority_static_mobility(get_aslap()));
++         Priority = refcount<priority_data<int>>(new priority_static_mobility(aslap));
+          break;
+       case ParametricListBased_Metric::DYNAMIC_MOBILITY:
+       {
+-         Priority = refcount<priority_data<int>>(
+-             new priority_dynamic_mobility(get_aslap(), ready_vertices, CTRL_STEP_MULTIPLIER));
++         Priority =
++             refcount<priority_data<int>>(new priority_dynamic_mobility(aslap, ready_vertices, CTRL_STEP_MULTIPLIER));
+          break;
+       }
+       case ParametricListBased_Metric::STATIC_FIXED:
+@@ -1508,8 +1563,8 @@ bool parametric_list_based::exec(
+                double phi_extra_time;
+ 
+                bool predecessorsCond = false, pipeliningCond = false, cannotBeChained0 = false, chainingRetCond = false,
+-                    cannotBeChained1 = false, asyncCond = false, cannotBeChained2 = false, cannotBeChained3 = false,
+-                    MultiCond0 = false, MultiCond1 = false, LoadStoreFunctionConflict = false,
++                    cannotBeChained1 = false, asyncCond = false, cannotBeChained2 = false, chainBalanceCond = false,
++                    cannotBeChained3 = false, MultiCond0 = false, MultiCond1 = false, LoadStoreFunctionConflict = false,
+                     FunctionLoadStoreConflict = false, proxyFunCond = false;
+ 
+                const auto attrib = used_resources.getRefAttribute();
+@@ -1535,9 +1590,9 @@ bool parametric_list_based::exec(
+                    phi_extra_time, scheduling_mux_margins, local_unbounded, unbounded_chaining, RWFunctions,
+                    LoadStoreOp, proxy_functions_used, cstep_has_RET_conflict, fu_type, current_ASAP, res_binding,
+                    schedule, predecessorsCond, pipeliningCond, cannotBeChained0, chainingRetCond, cannotBeChained1,
+-                   asyncCond, cannotBeChained2, cannotBeChained3, MultiCond0, MultiCond1, LoadStoreFunctionConflict,
+-                   FunctionLoadStoreConflict, proxyFunCond, local_unbounded_RW, seeMulticycle,
+-                   is_current_vertex_bounded);
++                   asyncCond, cannotBeChained2, chainBalanceCond, cannotBeChained3, MultiCond0, MultiCond1,
++                   LoadStoreFunctionConflict, FunctionLoadStoreConflict, proxyFunCond, local_unbounded_RW,
++                   seeMulticycle, is_current_vertex_bounded);
+ 
+                /// checking if predecessors have finished
+                if(predecessorsCond)
+@@ -1662,6 +1717,20 @@ bool parametric_list_based::exec(
+                   black_list.at(fu_type).insert(current_vertex);
+                   continue;
+                }
++               else if(chainBalanceCond)
++               {
++                  PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                "                  Chain balance: the operation has a whole control step of mobility "
++                                "and this one is already past its balance point -> starting time " +
++                                    std::to_string(current_starting_time) +
++                                    " ending time: " + std::to_string(current_ending_time));
++                  if(black_list.find(fu_type) == black_list.end())
++                  {
++                     black_list.emplace(fu_type, OpVertexSet(&FB->GetOpGraphsCollection()));
++                  }
++                  black_list.at(fu_type).insert(current_vertex);
++                  continue;
++               }
+                else if(MultiCond0)
+                {
+                   PRINT_DBG_MEX(
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..9b21739e3 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -144,6 +144,17 @@ class parametric_list_based : public SchedulingStep
+    /// The clock cycle
+    double clock_cycle;
+ 
++   /// Fraction of the clock cycle a control step may be filled with before the chain balance rule stops
++   /// operations that have somewhere else to go from making its combinational chain any longer.
++   static const double CHAIN_BALANCE_FRACTION;
++
++   /// Operations of the block being scheduled that have at least one whole control step of static
++   /// mobility, so a later control step is still within their ALAP. They are the only ones the chain
++   /// balance rule is allowed to push out of a control step that is already past CHAIN_BALANCE_FRACTION
++   /// of its budget. Empty while a loop is being modulo scheduled, where the schedule has an initiation
++   /// interval to meet and no step to spare.
++   CustomUnorderedSet<OpGraph::vertex_descriptor> chain_balance_deferrable;
++
+    /// memoization table used for connection estimation
+    CustomUnorderedMapUnstable<std::pair<OpGraph::vertex_descriptor, unsigned int>, bool> is_complex;
+ 
+@@ -225,9 +236,10 @@ class parametric_list_based : public SchedulingStep
+        const std::set<std::string>& proxy_functions_used, bool cstep_has_RET_conflict, unsigned int fu_type,
+        const vertex2obj<unsigned int>& current_ASAP, const fu_bindingRef res_binding, Schedule& schedule,
+        bool& predecessorsCond, bool& pipeliningCond, bool& cannotBeChained0, bool& chainingRetCond,
+-       bool& cannotBeChained1, bool& asyncCond, bool& cannotBeChained2, bool& cannotBeChained3, bool& MultiCond0,
+-       bool& MultiCond1, bool& LoadStoreFunctionConflict, bool& FunctionLoadStoreConflict, bool& proxyFunCond,
+-       bool unbounded_RW, bool seeMulticycle, bool is_current_vertex_bounded);
++       bool& cannotBeChained1, bool& asyncCond, bool& cannotBeChained2, bool& chainBalanceCond,
++       bool& cannotBeChained3, bool& MultiCond0, bool& MultiCond1, bool& LoadStoreFunctionConflict,
++       bool& FunctionLoadStoreConflict, bool& proxyFunCond, bool unbounded_RW, bool seeMulticycle,
++       bool is_current_vertex_bounded);
+ 
+    HLSRelationships ComputeHLSRelationships(const DesignFlowStep::RelationshipType relationship_type) const override;
+ 

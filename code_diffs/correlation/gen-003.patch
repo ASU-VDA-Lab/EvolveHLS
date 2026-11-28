@@ -1,0 +1,74 @@
+# correlation, generation 3
+# commit 3e6a66f8026721d223a1b8fdc6d6c3f1ac6b1059
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 03
+
+summary: let an asynchronous-memory load chain inside a control step when its modelled path, address mux included, closes within half the step, instead of banning the chaining outright
+
+hypothesis: CheckSchedulabilityConditions refuses asyncCond for every TYPE_LOAD on an asynchronous (distributed RAM) unit whose array has more references than channels, so such a load may only ever start at a control-step boundary with its address straight out of a register. The N-to-1 address mux delay and the asynchronous read are both already priced into current_ending_time by AllocationInformation GetConnectionTime, so this is a modelled path, not a structural impossibility: a distributed RAM read is combinational. Replacing the ban with a budget test (the chain is admitted while it closes within ASYNC_CHAIN_BUDGET_FRACTION = 0.5 of the step) should let the address arithmetic and its load share one control step and cut control steps, hence cycles, while the half-step cap bounds the combinational depth the relaxation can add. This design is the right target for it: the pre-run shows the scheduler choices are inert here (list0, list1 and list2 give identical RTL, SDC 1.001), while the per-step budget is what moves it (clock_scale 1.0 to 2.0 took 71 control steps to 45 and 90279 cycles to 42193).
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 66632f2c16a51a02e4edd0d783930cc2804f8c4f
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.730620469051; best 0.612182770811
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The relaxation fires and changes the netlist (rtl.diff against the incumbent, register_SE 60 to 48 plus 4 register_STD), but it buys no control step on any hot path: the attribution trial holds 42193 cycles, 45 control steps and 70 states, every one identical to the stock schedule measured in gen-01, while area rises 33048.1 to 33218.3 and the effective period 4.18 to 4.2755 ns (slack 5.72 ns, so timing still closes). Attribution score 0.730620 is therefore slightly worse than the 0.723 the same flags give on the stock compiler, and far from the incumbent 0.612183: the compiler change does not help. The chaining the ban blocked is not on the critical chain, because every load-to-store chain in this kernel already has a 2-cycle floating-point add or sub between the load and its consumer, and cannotBeChained1 still serializes load-after-load. Of the five proposals, cprf=0.9 (t003) won with tuned 0.722315, the first configuration on this pair to cut control steps 45 to 42 and states 70 to 57 (BB19 iteration latency 4 to 3, BB21 8 to 6) at 42115 cycles and area 32585.5; cprf=0.8, fsm_encoding=binary, constmultdiv_score=area and constmul_kcm_enable=false all scored above it. Reference trial 0.886357. The flag search, not the patch, found what little there was here.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..e00bd46a7 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -364,6 +364,17 @@ static bool has_element_in_common(const std::set<std::string>& set1, const std::
+    return false;
+ }
+ 
++/**
++ * Fraction of a control step within which a chained asynchronous memory load must close.
++ * An asynchronous (distributed RAM) read is combinational, and the N-to-1 address mux that
++ * serves an array with more references than channels is already priced into the load's
++ * ending time by AllocationInformation::GetConnectionTime, so the chain is a modelled path
++ * and not a structural impossibility. It is admitted only while it closes inside this
++ * fraction of the step, which keeps the rest of the step for the operations that consume
++ * the loaded value and bounds the combinational depth the relaxation can add.
++ */
++static const double ASYNC_CHAIN_BUDGET_FRACTION = 0.5;
++
+ void parametric_list_based::CheckSchedulabilityConditions(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor& current_vertex,
+     unsigned int current_cycle, double& current_starting_time, double& current_ending_time,
+@@ -429,6 +440,16 @@ void parametric_list_based::CheckSchedulabilityConditions(
+                                                           HLS->allocation_information->get_proxy_memory_var(fu_type))) >
+                 HLS->allocation_information->get_number_channels(fu_type));
+    if(asyncCond)
++   {
++      /// The N-to-1 address mux and the asynchronous read are both already inside
++      /// current_ending_time, so let the clock budget decide instead of refusing the
++      /// chaining outright.
++      const auto async_chain_ending_time =
++          current_ending_time + setup_hold_time + phi_extra_time + (complex_op ? scheduling_mux_margins : 0);
++      asyncCond =
++          async_chain_ending_time > (current_cycle_starting_time + (ASYNC_CHAIN_BUDGET_FRACTION * clock_cycle));
++   }
++   if(asyncCond)
+    {
+       return;
+    }

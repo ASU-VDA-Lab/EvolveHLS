@@ -1,0 +1,140 @@
+# symm, generation 51
+# commit 0f370612d24977b82eab7dcdb75e2abfdac44f3d
+
+experiment: polybench-lane-b__nangate45__symm
+
+itr-count: 51
+
+summary: ready operations the priority metric cannot tell apart are ordered by how many operations of the basic block they unblock, instead of by the lexicographic order of their vertex names
+
+hypothesis: under scheduler=list1 the STATIC_FIXED metric reads a user priority table that this design does not supply, so every operation gets priority 0 and PrioritySorter falls through to comparing vertex names, an order with no relation to the dataflow. Counting once per basic block how many successors inside the set being scheduled each operation has gives the sorter a static dataflow key, so the operation that releases more successors into the ready set is taken first and later control steps have more candidates to fill their resource slots with. The key is a property of the graph alone, so the queue ordering stays stable while operations are inserted and erased. It should move latency, cycles and control steps, which carries 0.6 of the cost.
+
+suite fingerprint: c21da0913407fd8c7ef96af92e5c6f0e50598b06246ce4c0b3abce5919b8b08b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 44dec8e27a9f31ca51b81b8d819d50d688fe5152
+
+parent commit: 03ac446288debc38539456dc8672decd86f0fac4
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.55,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.85,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.621519315197; best 0.621519315197
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial flags/t001, the candidate under the incumbent configuration, costs 0.621519 against a bar of 0.621519, so the compiler change bought nothing and the strict bar is missed. Its digest is identical to the digest of the parent gen-46 attribution trial, area 15824.873, 21890 cycles, 23 control steps, 21 registers, 34 muxes, slack +4.37 ns, so the tie-break never changed a scheduling decision on this design. The pre-run already said so and I underweighted it: the row "list1 1.000 no effect" records that swapping the priority metric itself leaves the RTL of symm unchanged, which means the rank of a ready operation is inert here. symm has one hot block, BB2 at II 4 and iteration latency 6, and module allocation admits about one unit per operation, 102 modules and easy binding covering 60 of 116 operations, so no functional unit type runs out of instances inside a control step and every ready operation is scheduled in the step it becomes ready whatever order the queue hands it over in. Ordering heuristics in parametric_list_based are a dead lever for this pair; a scheduling generation here has to change which operations become ready or what one step may hold, that is chaining, the ASAP and ALAP bounds, or the resource bound, not their rank. The tuned score is the same 0.621519: the search measured all 8 proposals with no error, none beat the attribution trial, so the winning trial is the attribution trial itself and the tuned configuration is the incumbent one. The reference trial flags/t002, stock low-level values, costs 0.832662, so the tuned low-level values in force are worth 25 percent of that cost, and the untried values probed here, clock_scale 1.6, cprf 0.8 and 0.9, mux_margins 0.1, no_chain_memories, fsm_encoding binary and registered_inputs auto, are all at or past their optimum.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp, src/HLS/scheduling/parametric_list_based.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..ca2885c14 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -66,11 +66,22 @@
+ #include <utility>
+ 
+ #if !HAVE_UNORDERED
+-PrioritySorter::PrioritySorter(refcount<priority_data<int>> _priority, const OpGraph& _op_graph)
+-    : priority(std::move(_priority)), op_graph(_op_graph)
++PrioritySorter::PrioritySorter(refcount<priority_data<int>> _priority, const OpGraph& _op_graph,
++                               const vertex2obj<size_t>* _unblocking_width)
++    : priority(std::move(_priority)), op_graph(_op_graph), unblocking_width(_unblocking_width)
+ {
+ }
+ 
++size_t PrioritySorter::get_unblocking_width(OpGraph::vertex_descriptor v) const
++{
++   if(!unblocking_width)
++   {
++      return 0;
++   }
++   const auto it = unblocking_width->find(v);
++   return it == unblocking_width->end() ? 0 : it->second;
++}
++
+ bool PrioritySorter::operator()(OpGraph::vertex_descriptor x, OpGraph::vertex_descriptor y) const
+ {
+    const auto x_priority = priority->operator()(x);
+@@ -79,6 +90,15 @@ bool PrioritySorter::operator()(OpGraph::vertex_descriptor x, OpGraph::vertex_de
+    {
+       return x_priority > y_priority;
+    }
++   /// Operations which the metric cannot tell apart are ordered by how much work they unblock: the operation with
++   /// more successors waiting on it releases more operations into the ready set, so the next control steps have more
++   /// candidates to fill their resource slots with.
++   const auto x_width = get_unblocking_width(x);
++   const auto y_width = get_unblocking_width(y);
++   if(x_width != y_width)
++   {
++      return x_width > y_width;
++   }
+    return op_graph.CGetNodeInfo(x).vertex_name < op_graph.CGetNodeInfo(y).vertex_name;
+ }
+ #endif
+@@ -1044,8 +1064,26 @@ bool parametric_list_based::exec(
+    priority_compare_functor<int> priority_functors(Priority);
+    PriorityQueues priority_queues(n_resources, priority_functors);
+ #else
+-   PriorityQueues priority_queues(
+-       n_resources, std::set<OpGraph::vertex_descriptor, PrioritySorter>(PrioritySorter(Priority, flow_graph)));
++   /// How many operations of this basic block each operation unblocks. The metric leaves many ready operations tied
++   /// -- with STATIC_FIXED and no user priority every operation ties -- and the surviving order is the lexicographic
++   /// order of the vertex names, which says nothing about the dataflow. Counting the successors inside the set being
++   /// scheduled gives the sorter a dataflow key, and it is a static property of the graph, so the ordering of the
++   /// queues stays stable while operations are inserted and erased.
++   vertex2obj<size_t> unblocking_width;
++   for(const auto operation : Operations)
++   {
++      size_t width = 0;
++      for(const auto& eo : flow_graph.out_edges(operation))
++      {
++         if(operations.find(flow_graph.target(eo)) != operations.end())
++         {
++            ++width;
++         }
++      }
++      unblocking_width[operation] = width;
++   }
++   PriorityQueues priority_queues(n_resources, std::set<OpGraph::vertex_descriptor, PrioritySorter>(
++                                                   PrioritySorter(Priority, flow_graph, &unblocking_width)));
+ #endif
+    unsigned int cstep_vuses_others = 0;
+    bool cstep_has_RET_conflict = false;
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..302c5d358 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -62,12 +62,25 @@ struct PrioritySorter
+    /// The operation graph
+    const OpGraph& op_graph;
+ 
++   /// Number of successors inside the scheduled operation set: how many operations the vertex unblocks.
++   /// It is a static property of the operation graph, so it is a safe secondary key for an ordered container.
++   /// May be null, in which case the unblocking width is not taken into account.
++   const vertex2obj<size_t>* unblocking_width;
++
+    /**
+     * Constructor
+     * @param priority is the priority associated with each vertex
+     * @param op_graph is the operation graph
++    * @param unblocking_width associates with each vertex the number of operations it unblocks
++    */
++   PrioritySorter(const refcount<priority_data<int>> priority, const OpGraph& op_graph,
++                  const vertex2obj<size_t>* unblocking_width = nullptr);
++
++   /**
++    * Return the number of operations the vertex unblocks, zero when it is unknown
++    * @param v is the vertex
+     */
+-   PrioritySorter(const refcount<priority_data<int>> priority, const OpGraph& op_graph);
++   size_t get_unblocking_width(OpGraph::vertex_descriptor v) const;
+ 
+    /**
+     * Compare position of two vertices

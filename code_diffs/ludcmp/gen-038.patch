@@ -1,0 +1,75 @@
+# ludcmp, generation 38
+# commit 50b7ed117a8d27f382c85150a7f082a1e9023b67
+
+experiment: polybench-lane-a__nangate45__ludcmp
+
+itr-count: 38
+
+summary: the initiation interval floor of a pipelinable block spreads a bounded multi-cycle operation over the copies its binder may instantiate, instead of taking the whole latency as the bound
+
+hypothesis: The parent lesson named the bound this design runs into: what holds the latency is II, not the budget, and all four inner loops sit at II 2. The log names the cause in minIIBC, the floor InternalExec puts under a pipelinable block, which takes the whole latency of every bounded multi-cycle operation as a lower bound on the initiation interval: "Minimum II=2 for (BB15) due to multi-cycles operations: __float_sube8m23b_127nih". That floor is the true bound only when exactly one copy of the unit exists. resMII already counts the copies of every unit the allocator constrains and skips an operation whose unit count is INFINITE_UINT; minIIBC is the floor for exactly those, and for those the binder is free to put two overlapping operations on two instances. Divide the floor by the copies the modulo scheduler may assume, two, so a two-cycle callee no longer forces an initiation interval of two by itself. The number is only a floor and the stock search over II still walks up from minII, so an initiation interval the modulo scheduler cannot satisfy is abandoned for the next one and the design is the parent one. If it can, the four loops halve their initiation interval and the cycles follow, at the price of a second soft-float subtracter: at 38000 cycles, 2.871 ns and 25000 um2 the cost would be about 0.48, well below the bar of 0.527662.
+
+suite fingerprint: 32ed6bc127d8bc0235a81306b0ec940456e2865e26797def4a5b2cb09941a31d
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 7e09824bfe5273edc3848d2f033ae1e701a6ba12
+
+parent commit: b25b78f50293fdd498ce014a85043fc0d1bd8673
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.35,"constdiv_lowering_mode":"llvm_magic","constmul_enable":false,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":true,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.535386870748; best 0.527661771239
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The floor the patch lowers is not the floor that sets this design initiation interval, and the netlist is the parent one to the last digit. The attribution trial, the patched compiler under the incumbent flags, costs 0.535386870748 against the incumbent bar of 0.527661771239, so this rejects, and no proposal beat it: the attribution trial is itself the winner, so the tuned score is also 0.535386870748 and the flag search added nothing. Every measured field equals the parent one exactly: area 20549.564 um2, 59051 cycles over 55 control steps and 87 states, 20 registers against a lower bound of 20, 125 storage values, 100 muxes, 1321 MUX2_X1 cells, 547 flip-flops, an effective period of 2.8712208145950813 ns, 3.88 ns of slack and the same critical path from reg_4 to reg_1 at 2.84 ns. The patch did fire, and the log proves it: the four lines "Minimum II=N due to multi-cycles operations: __float_sube8m23b_127nih" are gone, so minIIBC fell from 2 to 1 for every pipelinable block, and all four loops still report minII=2 and maxII=6. The refutation is therefore exact. With the multi-cycle floor removed, the maximum of resMII and recMII is still 2, so the initiation interval of these loops is recurrence bound, not resource bound: each inner loop accumulates into one value through the two-cycle soft-float subtract, and a loop-carried dependence through a two-cycle callee is a recMII of 2 that no instance count can lower. The flag search agrees that the configuration is saturated: clock_scale 1.25 costs 0.539892, cprf 0.95 0.538268, one-hot at 1.15 0.545895, 1.15 alone 0.567982 and 1.0 0.650016, every one above the attribution trial. The two deliberate probes both answer. mux_margins 0.1, the one open knob that tightens a chain selectively rather than uniformly, costs 0.966259: the controller delay it charges on every chained hand-over and the multiplexer margin it charges a complex operation cost far more than the chaining they prevent, so the selective tightening this component wanted is refuted in its one available form. inline_max_cost 250 returns the attribution design to sixteen digits, so nothing inlines at that threshold; at 1000 the soft-float cores are inlined per call site and the cost is 0.936711, so removing the call does remove the recurrence bound, at an area price the weights refuse. The reference trial at stock low-level values costs 0.655117. All 10 trials passed, none failed and none were dropped, and the attribution trial closed its nominal clock with 3.88 ns of slack. The lesson for this component is the sharpest one on this design yet, and it closes the cycle count: the initiation interval is recurrence bound, just as performance_conflicts 0 showed the control steps are not resource bound, so neither an instance count nor the time budget can reach the cycles from scheduling. The only route left to them is to shorten the soft-float subtract own two states, which the parent already measured as budget-insensitive, and the 0.4 of area is the open half of the cost.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..1169a5e78 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -520,6 +520,16 @@ void parametric_list_based::CheckSchedulabilityConditions(
+ 
+ const double parametric_list_based::EPSILON = 0.000000001;
+ 
++/// How many copies of a bounded multi-cycle operation the initiation interval floor of a pipelinable basic block
++/// assumes the binder may instantiate. The floor minIIBC takes the whole latency of such an operation, which is the
++/// true bound only when exactly one copy of its unit exists. The copies of every unit the allocator constrains are
++/// already counted by resMII, which skips an operation whose unit count is INFINITE_UINT; minIIBC is the floor for
++/// those, and for those the binder is free to put two overlapping operations on two instances. At 2 a two-cycle
++/// callee no longer forces an initiation interval of two by itself. The number is only a floor: the stock search
++/// over II still starts at minII and walks up, so an initiation interval the modulo scheduler cannot satisfy is
++/// abandoned for the next one.
++static const unsigned MULTICYCLE_II_INSTANCES = 2;
++
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
+ enum ResourceAttribute
+@@ -2682,12 +2692,14 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+             {
+                const auto II = HLS->allocation_information->get_initiation_time(fu_type, op);
+                auto latency = II == 0 ? HLS->allocation_information->get_cycles(fu_type, op, op_graph) : II;
+-               minIIBC = std::max(minIIBC, latency);
+-               if(latency > 1)
++               /// the floor is the latency spread over the copies the binder may instantiate, not the whole latency
++               const auto op_floor = (latency + MULTICYCLE_II_INSTANCES - 1) / MULTICYCLE_II_INSTANCES;
++               minIIBC = std::max(minIIBC, op_floor);
++               if(op_floor > 1)
+                {
+                   INDENT_OUT_MEX(
+                       OUTPUT_LEVEL_MINIMUM, output_level,
+-                      "---  Minimum II=" + STR(latency) + " for (BB" + STR(BBI.block->number) +
++                      "---  Minimum II=" + STR(op_floor) + " for (BB" + STR(BBI.block->number) +
+                           ") due to multi-cycles operations: " + HLS->allocation_information->get_string_name(fu_type));
+                }
+             }

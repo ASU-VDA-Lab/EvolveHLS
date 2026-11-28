@@ -1,0 +1,109 @@
+# lu, generation 8
+# commit f670c3af0436b87b879707df1cc8ed76ad207735
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 08
+
+summary: a wildcard function constraint budgets a callee one instance per call site, up to one spare, instead of a flat single instance
+
+hypothesis: the experimental setup writes the wildcard function constraint, so this step pins every callee of lu to one instance and the same functions_constrained set then excludes them from the dominator analysis, which is why lu has no shared functions and no proxies and why gen-01 found a one-instance budget redundant here. That instance count is not only an area budget: AllocationInformation::get_connection_time charges the caller estimate_muxNto1_delay(prec, max_number_of_operations(fu) / get_number_fu(fu)) on the connection behind a call, and max_number_of_operations is the number of call sites mapped on the unit. lu calls the subtract from lu.c:49 and lu.c:55 and the multiply from the same two statements, so the ratio is 2 and a full 2-to-1 multiplexer level of mux_time_unit_raw(32) is charged behind every float result, even though the two call sites sit in sibling loops BB2 and BB11 that can never be active in the same control step. Budget the callee one instance per call site, capped at one spare, and the ratio becomes 1 and estimate_muxNto1_delay returns 0 for it. The budget is an upper bound and not an order, so module binding still covers both call sites with one instance and the spare costs area only where the binder decides it pays. The metric to move is latency through the critical path, which gen-05 left at 3.007772 ns running from kernel_lu reg_1 through the operand multiplexer into the subtract reg_8; the risk is that the same number is what parametric_list_based reads for resource availability, so a second admitted instance could change the schedule gen-05 won its control step from.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: 79b2bbf11b07513a6b68e885a8bc35f67634147c
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.659048430921938,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":120,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.617282938113; best 0.560330758973
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.617282938113 against an incumbent of 0.560330758973, so the compiler change loses on its own under the incumbent flags, and the tuned score 0.616216264534 does not rescue it. The mechanism fired exactly as designed and is visible in the log, which now reads Constraining function __float_sube8m23b_127nih with 2 resources and upgrades kernel_lu to 2 resources of each helper, and it paid on the path it was aimed at: the critical path falls from 3.007772 to 2.91 ns, 3.3 percent, on the same kernel_lu reg_1 into subtract reg_8 route, with one fewer multiplexer, 48 to 47, and estimated multiplexer area down from 16587 to 12901. The predicted risk is what decided the generation. The same budget is what parametric_list_based reads for resource availability, and admitting a second instance cost exactly the control step gen-05 had won: control steps go back from 24 to 26, states from 23 to 25, cycles from 74276 to 89186, 20.1 percent, landing on gen-02 numbers to the cycle, and the loop analysis for BB2 and BB11 turns from pipelining not interesting into pipelining not possible. Latency is cycles times path, 259531 ns against the incumbent 223385 ns, so the shorter path pays back nowhere near the lost cycles. Area rises too, 15905.736 to 16259.782, 2.2 percent, even though the binder never built the spare copy, since modules stay at 416, registers at 31 and estimated resource area falls to 224602 from 228288; the rise is the extra storage, 64 to 66 storage values, the schedule needs. Slack is 5.347 ns against the 8.295 ns constraint, the design closes its 5.0 ns nominal clock and co-simulation passes. The flag search added almost nothing: the winner is flags/t006, inline_max_cost=120, at 0.616216264534 against the attribution 0.617282938113, and the clock_scale probes above the pre-run value at 1.75 and 1.85, registered_inputs=auto and constmul_kcm_enable=false all lost. The reference trial is 0.916242306061. The lesson for this component is that the instance budget and the call delay are one lever, not two: gen-05 bought its control step by making the call cheap enough to chain, and any spare instance here hands that back for a 3 percent path gain, so a later generation must take the multiplexer out of the connection time without touching the resource count the scheduler reads.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..ae5ea0a59 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,15 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++namespace
++{
++   /// Upper bound on the instance budget a wildcard function constraint hands a callee: at most one spare copy.
++   /// The spare is what removes the operand multiplexer from the caller's connection time for the common
++   /// two-call-site callee, and the bound keeps the area module binding could spend on it to a single extra
++   /// instance. A callee with more call sites than this keeps a shared instance, which is what sharing is for.
++   constexpr size_t WILDCARD_MAX_INSTANCES = 2U;
++} // namespace
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -147,6 +156,30 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       }
+    }
+ 
++   /// Count the call sites of every reachable function, so that a wildcard constraint can budget a callee by how
++   /// the program actually calls it instead of by a flat number. This is the same count the caller's delay model
++   /// divides by: AllocationInformation::get_connection_time charges the caller
++   /// estimate_muxNto1_delay(prec, max_number_of_operations(fu) / get_number_fu(fu)) on the connection behind a
++   /// call, and max_number_of_operations is exactly the number of call sites mapped on that unit.
++   CustomMap<unsigned int, size_t> call_sites_of;
++   {
++      CustomUnorderedSet<CallGraph::vertex_descriptor> reachable_vertices;
++      std::transform(reached_from_all.begin(), reached_from_all.end(),
++                     std::inserter(reachable_vertices, reachable_vertices.end()),
++                     [&](unsigned int fid) { return CGM.GetVertex(fid); });
++      const auto reachable_cg = CGM.CGetCallSubGraph(reachable_vertices);
++      for(const auto fun_id : reached_from_all)
++      {
++         size_t n_call_sites = 0;
++         for(const auto& ie : reachable_cg.in_edges(CGM.GetVertex(fun_id)))
++         {
++            const auto& info = reachable_cg.CGetEdgeInfo(ie);
++            n_call_sites += info.direct_call_points.size() + info.indirect_call_points.size();
++         }
++         call_sites_of[fun_id] = n_call_sites;
++      }
++   }
++
+    // manage function constraints first
+    CustomOrderedSet<unsigned int> functions_constrained;
+    if(parameters->isOption(OPT_function_constraints))
+@@ -179,6 +212,22 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                if(splitted.size() == 1)
+                {
+                   num_resources = 1;
++                  if(splitted.at(0) == "*")
++                  {
++                     /// A wildcard constraint is the blanket "do not replicate functions" the experimental setup
++                     /// asks for, not a request for exactly one instance of each. One instance is also a tax on the
++                     /// caller's path: the connection behind a call is charged an N-to-1 multiplexer whose N is the
++                     /// callee's call-site count divided by its instance budget, and that multiplexer is charged
++                     /// even when the call sites sit in sibling loops that can never be active in the same control
++                     /// step. Budget the callee one instance per call site, up to one spare, so the multiplexer
++                     /// term disappears for a callee called from two places. The budget is an upper bound and not
++                     /// an order: module binding still covers the call sites with one instance whenever sharing
++                     /// pays, so the spare costs area only where the binder decides it is worth it. A named
++                     /// constraint keeps its documented meaning of exactly one instance.
++                     const auto n_call_sites = call_sites_of.count(funid) ? call_sites_of.at(funid) : size_t(1);
++                     num_resources =
++                         static_cast<unsigned>(std::min(std::max(n_call_sites, size_t(1)), WILDCARD_MAX_INSTANCES));
++                  }
+                }
+                else if(splitted.size() == 2)
+                {

@@ -1,0 +1,74 @@
+# deriche, generation 51
+# commit 72f39f09129d2d38c60197052c808c1de9c4fb3d
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 51
+
+summary: the list scheduler charges the controller state decode once at the head of every chain it packs into a control step
+
+hypothesis: the path from the origin to the parent never changed the schedule. gen-04 and gen-07 both left 62663 cycles over 77 control steps and moved only the register interconnect: gen-04 won 11.5 percent of the muxes and lost 5.2 percent of the achieved period, gen-07 won 1.8 percent of the period and lost 13.1 percent of the area through ten registers it did not need. Both measurements named the same critical path, from the controller present_state to a register input, so on this pair the achieved period is set by a state decode feeding a chain of chained operations, and register binding cannot shorten it because it does not decide where the register boundaries fall. compute_starting_ending_time_asap charges that decode, fsm_correction, on a chained DFG edge only for a multi-way if, for a non zero mux margin, or for an asynchronous memory read; under the flags this design is scheduled with none of the three holds, so the scheduler packs a control step as if the state register settled for free. The patch charges EstimateControllerDelay once per chain, at its head: the producer must lie in this control step and must itself have started at the step boundary, which is what makes it the head. A chain of three operations pays one decode and an operation alone in its step pays none, so no operation can be refused a step it would otherwise have fitted in. This should cut the achieved critical path, the half of the latency term both path nodes could only move by shuffling muxes, without adding one register or one mux, which is the cost that killed gen-07.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f9298638d44c932576125046d040840707d11391
+
+parent commit: e8702497c33f4beed9c2fd6c0a4c4e72d46f666a
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.52,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.657344578088; best 0.539392698421
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.657345 against a bar of 0.539393, so the compiler change is 21.9 percent worse than the incumbent and rejects. The tuned score is the same 0.657345: the winner is the attribution trial itself, flags/t001, and none of the eight proposals beat it. The mechanism fired and reached the netlist, rtl.diff is non-empty in flags/t001, and both halves of the hypothesis that could be checked are confirmed against the parent at identical flags, gen-50/flags/t001, whose RTL is the parent own. The effective period falls from 3.851617 ns to 3.735622 ns, down 3.01 percent, and the critical path still runs from the controller present_state to a register input, so the decode really is on that path and charging it really did shorten it. The area side is clean in a way gen-07 never was: area 67200.375 to 67058.602, down 0.21 percent, registers unmoved at 46 against a lower bound of 34, muxes 227 to 210, down 7.5 percent, performance conflicts 0 in both, and slack 3.864377 ns, so the nominal clock closes. What killed it is the price. Control steps rise 76 to 88, FSM states 90 to 102 and cycles 60894 to 75072, up 23.3 percent, so latency, cycles times effective period, rises 19.6 percent: 3.0 percent of period at weight 0.6 cannot be bought with 23.3 percent of cycles. The diagnosis is in the loop table. BB6 and BB15 are unchanged at ii 3 and iteration latency 6 in both runs, so not one extra cycle landed in the two pipelined loops. All twelve extra control steps landed in the non pipelined bodies, which deriche builds out of many short chains, so nearly every chain paid a decode it was too short to amortise. The charge is right in kind and wrong in placement: the next step in this component is to charge it only when the chain already fills a useful share of the step, or to charge it once per control step rather than once per chain head, so a body of short chains pays it once. The proposals say the patch also made the design far more sensitive to the clock, because the decode is a fixed number of nanoseconds and its bite grows as the step shrinks. The ladder is monotone: 1.2 gives 0.815058 (flags/t003), 1.3 gives 0.735257 (t004), 1.4 gives 0.676354 (t005), the incumbent 1.52 gives 0.657345, and 1.62 gives 0.659115 (t006), so the optimum sits at the incumbent value and no clock recovers the cycles. fsm_encoding binary (t008) scores 0.657345, equal to the attribution trial to twelve digits, so auto resolves to binary on this design and that knob is inert here. one-hot at 1.40 is 0.709391 (t007), worse than auto at the same clock, which refutes the corollary that removing the state decode from the hardware would pay for charging it in the model: the one-hot flip flops cost more than the decode saves. inline_max_cost 120 at 1.20 is 0.829218 (t009) and binary at 1.25 is 0.811178 (t010), both tracking the clock ladder rather than their own knob. The reference trial is 0.896198.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..9340b6131 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2365,6 +2365,33 @@ void parametric_list_based::compute_starting_ending_time_asap(
+          {
+             return HLS->allocation_information->EstimateControllerDelay();
+          }
++         /// The state decode at the head of a chain.
++         ///
++         /// A control step does not begin when its clock edge arrives. The state register has to settle
++         /// first, and its output is what decodes the selects of the operand multiplexers that feed the
++         /// first operation of the step. Every measured critical path on this design starts at the
++         /// controller present_state and ends at a register input, so that decode is on the path of every
++         /// chain, and the model above charges it only for a multi-way if, for a non zero mux margin, or
++         /// for an asynchronous memory read. Under the flags this design is scheduled with, none of the
++         /// three holds, so the scheduler packs a step as if the state register settled for free and
++         /// chains one operation too many into it.
++         ///
++         /// The decode belongs to the chain once, at its head: an operation chained behind a producer
++         /// takes that operand from the producer's output, not from a state selected multiplexer, and the
++         /// selects of its other operands settle in parallel with the producer, not after it. The charge
++         /// is therefore made when the producer lies in this control step and started at the step
++         /// boundary itself, which is what makes the producer the head of the chain. A chain of three
++         /// operations pays one decode, not two, and an operation alone in its step pays none, so no
++         /// operation can be refused a step it would otherwise have fitted in.
++         if(cs == cs_prev)
++         {
++            const auto from_start = starting_time.find(from_vertex);
++            if(from_start != starting_time.end() &&
++               from_start->second <= (double(cs) * clock_cycle) + (10 * EPSILON))
++            {
++               return HLS->allocation_information->EstimateControllerDelay();
++            }
++         }
+          return 0.0;
+       }();
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Controller correction=" + STR(fsm_correction));

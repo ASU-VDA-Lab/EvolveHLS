@@ -1,0 +1,75 @@
+# symm, generation 69
+# commit 714d325b0657ea87111fbfcca4176b6a76ed233a
+
+experiment: polybench-lane-b__nangate45__symm
+
+itr-count: 69
+
+summary: a call is credited 0.45 of the clock budget for its last control step instead of the whole of it, so two callee calls may share one control step
+
+hypothesis: estimate_call_delay credits a synthesized callee the whole scheduling clock budget, cprf times clock_period, and add_library hands the caller clk times minCycles less one, plus that figure. The weight on the budget is 1.0, which says the last step of any callee fills a control step on its own and nothing may ever chain beside it, so a callee whose schedule is one cycle long is charged an entire step for a path only as long as its own combinational body. gen-43 measured the real worst path at 3.30 to 3.35 ns, about a third of the 10.744 ns budget that weight credits, so the pessimism is in the weight and not in the cycle count: minCycles is unchanged whatever this weight is, so no schedule becomes illegal and only what else the list scheduler may put in the callee last step moves. 0.45 is under a half, so exactly two callee calls fit one control step and three do not. On symm, whose inner loop is nothing but calls to the soft-float adder and multiplier, this should cut cycles by close to the fraction of control steps that held one call alone, at a real path through the step of about two callee bodies, which was expected to stay inside the clock
+
+suite fingerprint: c21da0913407fd8c7ef96af92e5c6f0e50598b06246ce4c0b3abce5919b8b08b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 44dec8e27a9f31ca51b81b8d819d50d688fe5152
+
+parent commit: 4ca8ddb88094987b70bbfc25edca5d3eb4d48922
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.58,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.85,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: FAIL
+
+verification: FAIL symm, nangate45: critical path 6.3042839510928985 ns exceeds the 5.0 ns nominal clock, clock not met; the attribution trial left no result.json and the generation no index.json
+
+decision: reject
+
+reason: the patch did what it was built to do and the design cannot hold it. All eight trials carrying the incumbent clock budget missed the nominal clock, so there is no score at all: the attribution trial reached a critical path of 6.3042839510928985 ns against the 5.0 ns clock symm is measured on, 26.1 percent over it, and that is a FAIL reject whatever the other terms say. The terms it did move are the predicted ones. Cycles fell 25562 to 20459, minus 20.0 percent, and control steps 23 to 20, because for the first time a callee last step shares a control step: the worst path in timing.rpt starts at Controller_i.present_state bit 4, runs through the p_float_mule8m23b_127nih_73_i0 carry-save array and leaves it at 2.20 ns, then enters a register inside p_float_adde8m23b_127nih_72_i0 -- two callee bodies in series, which the stock weight of 1.0 had never allowed. Area rose 19777.631 to 20359.375, plus 2.9 percent. So the mechanism reads correctly and the weight of 1.0 really is pessimism; what was wrong was the size of the headroom. gen-43 recorded its slack as 4.361 ns "on the 8 ns nominal clock" and that reading is wrong: the STA clock is clock_period times clock_scale, 5.0 by 1.55 is 7.75 there and 5.0 by 1.58 is 7.90 here, while the clock a score must close is the 5.0 ns nominal, so the real headroom over the parent 3.35 ns path was 1.65 ns and not 4.6. One more callee body costs about 2.95 ns, which does not fit in 1.65. The finding worth keeping is that this weight has no interior to tune. Two bodies fit a step exactly when twice the weight is at most one, so every weight at or below 0.5 produces this netlist and this FAIL, and every weight above 0.5 chains no more than the stock 1.0 does and is inert. The second finding closes the knobs the proposals were spent on: the chained-call path is invariant in clock_scale, because the credited delay is the weight times cprf times clock_period and scales with the budget exactly as the budget does, fixing the calls per step at one over 0.45 whatever the period. clock_scale 1.40 gave 6.3496 ns, 1.75 gave 6.3045, 1.90 gave 7.2248 and the attribution own 1.58 gave 6.3043, never below 6.24 anywhere in the range; timing_model=EC gave 6.2479, fsm_encoding=one-hot 6.3463, enable_fsmx=false 6.2945, and rom_duplication=true gave 6.3042839510928985, identical to the attribution trial to every digit and so inert on symm. No open knob in this stage reaches the chained-call path and none should be spent trying to rescue a weight at or below 0.5. The reference trial is the one run that passed, 0.920624 with clock_scale 1.0 and cprf 1.0: at a 5.0 ns bambu period 0.45 of the budget is 2.25 ns, too little for a second body, so the patch is inert there and that figure measures the stock schedule rather than this one, and it is not the attribution trial so it cannot carry the generation
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..c871a15a0 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2747,17 +2747,32 @@ double AllocationInformation::estimate_call_delay() const
+ {
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Estimating call delay");
+    double clock_budget = HLS_C->get_clock_period_resource_fraction() * HLS_C->get_clock_period();
++   /// The weight this step puts on the clock budget when it credits a call its last control step.
++   ///
++   /// What a caller is charged for one call is clk * (minCycles - 1) + this call delay: whole
++   /// clock periods for every step of the callee's schedule but the last, and this figure for the
++   /// last one. The stock weight is 1.0, the whole budget, which says the last step of any callee
++   /// fills a control step on its own and nothing may ever chain beside it. A callee whose
++   /// schedule is one cycle long is then charged the entire step for a path that is only as long
++   /// as its own combinational body.
++   ///
++   /// The weight is the pessimism here, not the cycle count: the cycles stay minCycles whatever
++   /// this is, so no schedule becomes illegal, and only what else the list scheduler may put in
++   /// the callee's last step changes. 0.45 is under a half, so two callee calls fit one control
++   /// step and three do not -- the step the stock weight gave to one call now takes two, and the
++   /// real path through it is about twice one callee's body.
++   static const double call_delay_budget_weight = 0.45;
+    double scheduling_mux_margins = parameters->getOption<double>(OPT_scheduling_mux_margins) * mux_time_unit(32);
+    auto dfp_P =
+        parameters->isOption(OPT_disable_function_proxy) && parameters->getOption<bool>(OPT_disable_function_proxy);
+    double call_delay;
+    if(!dfp_P)
+    {
+-      call_delay = clock_budget;
++      call_delay = call_delay_budget_weight * clock_budget;
+    }
+    else
+    {
+-      call_delay = clock_budget;
++      call_delay = call_delay_budget_weight * clock_budget;
+       INDENT_DBG_MEX(
+           DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+           "---Minimum slack " +

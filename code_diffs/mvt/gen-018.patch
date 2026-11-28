@@ -1,0 +1,68 @@
+# mvt, generation 18
+# commit bc3802e82e6032e332699074ac89c4a5bbc77764
+
+experiment: polybench-lane-e__nangate45__mvt
+
+itr-count: 18
+
+summary: a chained operation is credited back the whole register round trip, two setup-hold times instead of one, against its characterized execution time
+
+hypothesis: get_correction_time credits a chained operation back exactly one setup-hold time, 0.14314146208305156 ns on nangate45, and GetTimeLatency subtracts that from the characterized execution time of each of the 811 allocated units. A library cell is characterized register to register, so its execution_time carries the launching register clock-to-output as well as the capturing register setup and hold; an operation chained behind its predecessor pays neither. One setup-hold recovers only half that round trip, and the shortfall is charged once per operation along a chain, so it piles up over the hundreds of cheap bit-level units the inlined soft-float add and multiply instantiate: the scheduler reported a worst control step of 9.21 ns of the 10 ns scheduled clock where the netlist worst register-to-register path was 2.35 ns, a model four times pessimistic against what the backend builds. Every flag that could loosen the step is already at its limit -- clock_scale 2.0 at the top of its domain, cprf 1.0, mux_margins 0.0, and timing_model=SIMPLE, which returns 0 from GetConnectionTime and EstimateControllerDelay and leaves this correction as the only live weight in this component -- so the step can only be loosened further from the compiler, which is the direction the parent won on. Doubling the credit takes 0.143 ns per chained operation off the modelled chain, about 4.3 ns off a 9.21 ns step, so two chains should fit where one did and control steps should merge. The parent bought 12 steps down to 10 and the real path fell 3.20 to 2.35 ns while area rose only 1.71 percent, so merging steps on this design shortens the path rather than lengthening it, and it is the merge that removes the storage values and the registers they cross. At this operating point a percent of area costs about 0.0037 of score against 0.0012 for a percent of latency, so the move must cut registers without paying much area.
+
+suite fingerprint: bbf7feed0ac431bb5b2ec3ecb833a4dee872c72c0874bba82e715a16205d14a3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 712df238e244cdc35e0760b0b5dbdb7bd350d9f4
+
+parent commit: 712df238e244cdc35e0760b0b5dbdb7bd350d9f4
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.5,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.686610309498; best 0.48175265488
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired and did none of what was predicted, and the flag search then showed why the whole axis is spent. The attribution trial scores 0.686610309498 against the bar 0.48175265488, worse by 0.204858, so reject; the tuned score is 0.500541432856 and the reference trial 0.834141175367. Not one structural prediction held. Control steps stayed at 10, states at 11, BB6 kept II=2 and iteration latency 4, and cycles stayed at 2925: no step merged, so the storage values and registers the merge was supposed to remove went the wrong way instead, storage values 52 to 56 and registers 25 to 27. What the extra modelled room actually bought was parallelism nobody needed: ui_mul_node_FU goes from 1 to 2, modules 811 to 812, MUX2_GATE 34 to 41, FA_X1 547 to 1048, HA_X1 615 to 794 and instances 10494 to 13097, so area goes 16182.376 to 20341.02, up 25.7 percent, and the real path 2.4403520451 to 4.2087288179 ns, up 72.5 percent. The scheduler filled the step to a slack of 0.02949041995629642 ns of 10 ns while the netlist path is 4.21 ns, so the model is still about 2.4 times pessimistic after the credit was doubled: the pessimism was never in the setup-hold accounting but in the per-cell characterized delays against the cross-boundary optimization the backend does, and no multiple of the setup-hold reaches it. The decisive evidence is proposal 5, clock_scale=1.5, which wins at 0.500541432856 and reproduces the incumbent schedule exactly on this patched compiler -- estimated_area 429728, estimated_mux_area 14744, modules 811, registers 25, storage values 52, control steps 10, ui_mul_node_FU 1, the same numbers the incumbent logged -- so the correction and the scheduled clock are one lever, a doubled credit is a clock_scale of about 1.5 by another name, and the flag search already sat at the better end of it with clock_scale pinned at 2.0. clock_scale=1.75 lands between at 0.599044117041, which brackets it. Above what clock_scale 2.0 can reach, the extra room only duplicates the most expensive unit in the design, 3668 of area for a second mantissa multiplier, and buys no throughput at all because II=2 comes from the two BRAM channels and not from the datapath. That is the lesson for a successor: on this pair the datapath is not the bottleneck, giving the scheduler more room is exhausted and now actively harmful, and the next move in this component must leave the room alone and attack area directly -- the single ui_mul_node_FU is 3668.14 of 15951, 23 percent of the netlist, allocated at 32 bits where the soft-float mantissa product needs 24, and DFF_X1 at 2840 and MUX2_X1 at 1250 are the next two. fsm_encoding=one-hot was the only other proposal to improve on the attribution trial, 0.669658220390564, and registered_inputs=no was inert three times over, identical RTL to t001, t004 and t006 respectively, so the row that motivated it belonged to the register_allocation flip the driver has already adopted. Simulation passed and slack is 5.791271182084464 ns of the scheduled clock, so the nominal 5 ns clock still closes.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..8602770bf 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2323,10 +2323,27 @@ std::string AllocationInformation::get_latency_string(const std::string& lat) co
+ }
+ 
+ #define ARRAY_CORRECTION 0
++
++/// Multiples of the setup-hold time credited back to an operation that is chained rather than registered.
++/// The characterized execution_time of a library cell is measured register to register, so it carries the
++/// launching register's clock-to-output as well as the capturing register's setup and hold; an operation
++/// chained behind its predecessor pays neither of those. Crediting one setup-hold recovers only half of
++/// that register round trip, and the shortfall is charged once per operation along a chain, so it piles up
++/// over the hundreds of cheap bit-level units an inlined soft-float body instantiates: the scheduler's
++/// worst control step measures 9.21 ns of a 10 ns scheduled clock where the netlist's worst
++/// register-to-register path is 2.35 ns, a model four times pessimistic against what the backend builds.
++/// Every flag that could loosen the step is already at its limit -- the clock scale at the top of its
++/// domain, the clock period resource fraction at 1, no mux margin, and the SIMPLE timing model, which
++/// zeroes every connection and controller estimate and leaves this correction as the only live weight
++/// here -- so the step can only be loosened from the compiler. Crediting the whole round trip takes one
++/// setup-hold per chained operation off the modelled chain, enough for two chains to fit where one did,
++/// and merging control steps is what takes out the storage values and the registers they cross.
++static constexpr double CHAINING_REGISTER_CREDIT = 2.0;
++
+ double AllocationInformation::get_correction_time(unsigned int fu, const std::string& operation_name,
+                                                   unsigned int n_ins) const
+ {
+-   double res_value = get_setup_hold_time();
++   double res_value = CHAINING_REGISTER_CREDIT * get_setup_hold_time();
+    technology_nodeRef current_fu = get_fu(fu);
+    const auto& memory_type = GetPointerS<functional_unit>(current_fu)->memory_type;
+    const auto& memory_ctrl_type = GetPointerS<functional_unit>(current_fu)->memory_ctrl_type;

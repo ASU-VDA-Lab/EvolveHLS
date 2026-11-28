@@ -1,0 +1,51 @@
+# fdtd-2d, generation 3
+# commit ba297b7979f06b50e163cda52c3cb60e7f9b9a6b
+
+experiment: polybench-lane-c__nangate45__fdtd-2d
+
+itr-count: 03
+
+summary: make the ALAP bound the real longest path to the end of the region, so list scheduling takes the critical path first
+
+hypothesis: compute_ALAP_fast propagates its reverse finish time over the in-edges of a vertex and then reads back target(ei), which is the vertex itself, so Rev_finish_time never sees a successor and every operation is credited with its own latency alone. The ALAP bound therefore carries no path information: alap(v) is max_tot_csteps minus the vertex latency in control steps, mobility asap-alap degenerates into asap plus own latency, and list0 prefers whichever ready operation sits deepest in the DAG rather than the one with the least slack, the opposite of what priority.cpp documents. The pre-run reading that list0, list1 and list2 all give the same RTL is the symptom: STATIC_FIXED, which is all-zero priority and pure name order, cannot be told apart from a mobility that holds no path. Walking the out-edges, the mirror of the predecessor walk in compute_ASAP, makes Rev_finish_time the longest path from the operation to the end of the region, so mobility becomes real slack and the critical path goes first. Priorities only reorder choices the feasibility tests already allow, so correctness cannot move; the metric that should move is latency, through fewer control steps per basic block, and secondarily area, through shorter value lifetimes.
+
+suite fingerprint: d2429c20903fd1d29dd2ccc0b9c122ab01b4773088c26510b6e3ae0ed5531402
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 815da6f3ce7cacafea85afa9bdaca25fb08533fc
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.3,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":1000,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.682982684774; best 0.668783660255
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the fix is real but the cycle count it was aimed at does not move, and the netlist pays for the reorder. Attribution 0.682982684774 against the bar of 0.668783660255, 2.1 percent worse than the incumbent compiler under the same flags. Cycles stay at exactly 59582, control steps at 47, states at 48, registers at 40 and storage values at 97, so a true critical-path order buys nothing on this schedule: fdtd-2d under MEM_ACC_NN with 4 channels is bound by dependences and memory ports, not by which ready operation the list picks. What the new order did change is which operations share a control step, and that reached the netlist through module binding: allocated multiplexers fall from 116 to 79 and estimated multiplexer area from 45244 to 31331, which shortens the achieved period from 3.4113 to 3.3648 ns and the latency from 203254.7 to 200481.1, a 1.4 percent gain; but the lost sharing duplicates logic, instances rise from 13249 to 14764 and modules from 676 to 714, and area rises from 20377.73 to 21959.63, 7.8 percent. At weights 0.6 latency and 0.4 area that trade loses: latency ratio 0.679 against 0.689, area ratio 0.688 against 0.639. Slack is 4.12 ns and the simulation passes, so nothing failed. The tuned score 0.651877163665 came from flags/t006, inline_max_cost=1000 with clock_scale=1.3, and is the first configuration in this pair to beat the incumbent: it is worth 0.017 below the bar, cutting cycles to 49058 and control steps to 42 while the shorter clock holds the period at 3.252 ns, which repairs the 4.11 ns path that inline_max_cost=1000 alone carried at the incumbent scale, and pays 26117.48 of area. No proposal beat the attribution trial on the compiler change alone; the reference trial scored 0.927783396743. The lesson for this component is that on this design the list priority is an area and critical-path lever, not a cycle-count lever, and that the gain from restoring the ALAP bound will have to come from a scheduler whose schedule length the priority can still reach, or be combined with something that puts the lost multiplexer sharing back.
+
+targeted files: src/HLS/scheduling/ASLAP.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/ASLAP.cpp b/src/HLS/scheduling/ASLAP.cpp
+index 7c17f9488..bb028d964 100644
+--- a/src/HLS/scheduling/ASLAP.cpp
++++ b/src/HLS/scheduling/ASLAP.cpp
+@@ -445,7 +445,10 @@ void ASLAP::compute_ALAP_fast(bool* feasible)
+    {
+       const auto op_cycles = GetCycleLatency(*i, Allocation_MinMax::MIN);
+       cur_rev_start = 0.0;
+-      for(const auto& ei : beh_graph.in_edges(*i))
++      /// The reverse finish time of an operation is the longest path from it to the end of the region, so it must
++      /// accumulate over the successors: the mirror of the predecessor walk done by compute_ASAP. Successors outside
++      /// the scheduled region contribute 0, exactly as out-of-region predecessors do in the ASAP computation.
++      for(const auto& ei : beh_graph.out_edges(*i))
+       {
+          const auto vi = beh_graph.target(ei);
+          cur_rev_start = Rev_finish_time.at(vi) < cur_rev_start ? cur_rev_start : Rev_finish_time.at(vi);

@@ -1,0 +1,53 @@
+# trisolv, generation 57
+# commit 833ecc00111d95ddb6761ebd23b39212f4549740
+
+experiment: polybench-lane-c__nangate45__trisolv
+
+itr-count: 57
+
+summary: the SDC scheduler rebases each loop just past the control steps the previous loop occupies, accumulating the absolute base, instead of assigning it the previous loop relative length plus one empty step
+
+hypothesis: SDCScheduling2::InternalExec schedules one loop at a time and then rebases the next with initial_ctrl_step = last_relative_step + 1u. last_relative_step is relative to the loop just scheduled while initial_ctrl_step is the absolute base, so the base is assigned rather than accumulated: from the third loop on it collapses back to the previous loop length, and two loops can be handed overlapping control step numbers. Everything downstream reads those numbers as concurrency. cdfc_module_binding refuses to share a functional unit between two operations in one control step and register binding treats their lifetimes as conflicting, which is what this design measures: 726 modules instantiated for 732 operations with 486 performance conflicts, and 28 registers against a lower bound of 25. Accumulate the base instead, and make it tight: the relative steps a loop occupies run from 0 to last_relative_step minus one, so last_relative_step is the first free step, which also drops the one empty control step the plus one inserted at every loop boundary. Operations in different loops then stop looking concurrent and may share units. Empty control steps carry no FSM state, so cycles and the critical path should not move; this is an area move, and at this operating point one per cent of area is worth 0.00343 of cost against 0.00186 for one per cent of latency, so area is the stronger term by 1.85 times.
+
+suite fingerprint: ce0513ef687833d8b17e3d6c015517e3d14dda96980bd9e1f0f031d4c8a657bc
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 2fad945455de801510eba3bc0f027f943f205527
+
+parent commit: 13f9a6b1dbe190d97055e40e95952b105d747984
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":600,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.548078605619; best 0.528324137879
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert and the generation is a measurement of why. The attribution trial scored 0.548078605619 against the incumbent 0.528324137879, 3.7 per cent worse, so reject, and that number is the parent gen-55 attribution score to twelve digits because the netlist is the parent netlist: area 14033.096, achieved period 2.076583186404564 ns, critical path 2.04 ns from reg_2 to reg_1, 2576 cycles, 14 control steps, 12 states, 28 registers against a lower bound of 25, 52 storage values, 726 modules, 486 performance conflicts, DFF_X1 425, MUX2_X1 432, UUdata_converter_FU 95. The scheduler own numbers are identical to sixteen digits too, slack 0.1448476931601732 and fmax 101.46976615530988, so the schedule itself did not change: initial_ctrl_step never differed for this function. The premise was wrong in its second half. The gap and the possible overlap need two consecutive loops that both place operations, and set_csteps stayed at 14, so trisolv has no such boundary that reaches the rebase. The empty step the plus one inserted carried no FSM state and cost no cycle, which is why removing it bought nothing. The flag search added 0.4 per cent and reversed one of gen-07 conclusions. The winner is proposal 4, fsm_encoding=one-hot, at 0.545926096201: it cuts the achieved period 2.0766 to 2.0049 ns at identical 2576 cycles and pays 14033.096 to 14233.66 in area, MUX2_X1 432 to 484 and DFF_X1 425 to 433. At gen-07 binary beat one-hot by 2.1 per cent at 29 registers; with the parent cross-type register merge and 28 registers the order flips and one-hot is better by 0.4 per cent, still far above the bar. registered_inputs=yes, proposal 1, scored 0.546933235514, reproducing the gen-55 tuned score to sixteen digits. Two knobs close here: inline_max_cost=1000, proposal 2, reproduced the attribution score exactly and, paired with registered_inputs=yes in proposal 5, reproduced proposal 1 exactly, so the plateau gen-53 found at 300 and gen-56 at 165 runs all the way to 1000; and enable_fsmx=False lost 1.8 per cent at 0.557866278303 and 2.2 per cent at 0.560262185195 with registered_inputs=yes, so enable_fsmx is closed at True. The reference trial scored 0.952060319779. What this closes: the per-loop control step rebase in the SDC scheduler, and with it the idea that this design 486 performance conflicts come from loops sharing step numbers. What it leaves open: the three control steps the inner loop BB5 needs, minII=3 and maxII=3, which carry 91 per cent of the 2576 cycles and are set by the edges CanBeChained refuses, not by the timing budget, since clock_scale 1.0 and 2.0 produce bit-identical schedules and only the divider stage, whose modelled delay scales with the period, ever fills a step.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..00c2bce51 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -713,7 +713,12 @@ DesignFlowStep_Status SDCScheduling2::InternalExec()
+             res_binding->bind(operation, allocation_information->GetFuType(operation));
+          }
+       }
+-      initial_ctrl_step = last_relative_step + 1u;
++      /// Rebase the next loop just past the steps this one occupies. last_relative_step is relative to the loop
++      /// just scheduled while initial_ctrl_step is the absolute base, so accumulate it instead of assigning it:
++      /// assigning collapses the base back to the previous loop's length and hands two loops overlapping control
++      /// step numbers, which module and register binding read as concurrency. The relative steps occupied are
++      /// [0, last_relative_step - 1], so this is the first free step: no overlap and no empty step in between.
++      initial_ctrl_step += last_relative_step;
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--");
+ 
+       /// Check which statements have to be moved

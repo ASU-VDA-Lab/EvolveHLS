@@ -1,0 +1,87 @@
+# covariance, generation 3
+# commit 10b1b0fd3aa148ad1250936831540050bcc09ebf
+
+experiment: polybench-lane-c__nangate45__covariance
+
+itr-count: 03
+
+summary: scheduling caps how far into a control step a chain of operations may reach, at half the step, leaving the step budget itself untouched
+
+hypothesis: the worst path in the incumbent netlist runs 3.74 ns from Controller_i.present_state bit 3 through two carry chains of address arithmetic, a wide array read mux and into the shared soft-float adder reg_5 -- one control step holding address arithmetic, a BRAM read and the first stage of that adder. The step budget is 9.99 ns and the model charges that step 9.39 ns, but the backend builds 3.74: every unit is characterised on its own, between registers, over worst-case inputs, so adding those numbers along a chain charges one step for several worst cases at once, a path that is never built. Latency is cycles times the achieved path, so that chain is paid on all 41033 cycles while cutting it costs one control step in each block that holds it -- and in a modulo-scheduled block one step of depth costs one cycle per loop invocation, not per iteration, so 434 invocations rather than 13000 iterations. Cap the chained inputs of an operation at half the step and leave the step budget to size units as before, so that no unit cycle latency and no min_ii can move: that is the wall gen-02 hit from the delay side, and the flag domain cannot reach over it either, since clock_scale 1.9 to 1.8 buys 3.74 to 3.43 ns of path and pays 41033 to 54922 cycles for exactly that resizing. Expected: the achieved path down toward the 2.9 ns the clock_scale rows bottom out at, cycles up a few percent, latency down.
+
+suite fingerprint: 4788c5c85abead32be066eefdf253cacc9a3029ab62c95face76788733db8808
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.9982309061330943,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.913118531022; best 0.681606260404
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the cap did exactly what it was built to do on the period and lost on cycles anyway. The attribution trial scores 0.913118531022 against a bar of 0.681606260404: the achieved path falls 14.0 percent, 3.2501 ns against 3.7774, and the scheduler slack rises from 0.6041 to 2.6725 ns, so the model-pessimism argument held and the chain really was the limiter -- the worst path no longer ends in the shared adder at all but in fu_kernel_covariance_425739_425835 reg_1 at 3.22 ns, with the adder down to 3.06. Cycles went 41033 to 69623, up 69.7 percent, which swamps it: latency 226282 ns against the incumbent 155000 and the origin 226893, so this candidate gives back the whole latency win the tuned clock bought and keeps only part of the area win, 22948.617 against 19812.744 and the origin 29165.836. The cycles came from the place the hypothesis claimed it had closed off. min_ii on both pipelined loops is 3, not 2, and the modulo scheduler settled at II=4 with iteration latency 5 and 7, 37 control steps against 31 and 45 states against 35. Nothing in this patch touches get_cycles, GetTimeLatency, resMII or recMII, so the only route to min_ii is minIIBC, the cycle latency of the called soft-float adder -- which is itself produced by this same list scheduler, on its own graph: the cap cut the chains inside __float_add and the adder came out three control steps deep instead of two. That is the gen-02 failure reached from the opposite side, and it pins the mechanism precisely: on this design min_ii is the schedule of the leaf helper functions, and one step of depth there costs 34 percent of the cycles through the recurrence-bound loops. The direction is not closed, it is mis-scoped: the next step is the same cap exempting the leaf arithmetic helpers whose scheduled latency feeds a caller min_ii, or applied to the root function only, where the 14 percent of path would be bought at the few hundred cycles the hypothesis budgeted. The flag search added nothing: the tuned score equals the attribution score 0.913118531022 because no proposal beat it, and the ranking confirms the patch had already taken the chain-cutting available -- cprf 0.9 now costs only 0.9206020256 and no_chain_memories only 0.9465625645, where before the patch shrinking the budget was catastrophic; fsm_encoding one-hot costs 0.9454206396 at the new state count; inline_max_cost 150 and 250 give the same netlist at 0.9722433235; and mux_margins is strongly negative and saturated, 1.2000427730 at both 0.1 and 0.25. The reference trial with stock low-level values is 0.9864603959. The result closes its clock with 6.7411 ns slack and a 3.2501 ns path against the 5.0 ns nominal, so this is a scored reject, not a timing failure.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..465c502e8 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -522,6 +522,20 @@ const double parametric_list_based::EPSILON = 0.000000001;
+ 
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
++/// Fraction of a control step that the inputs of an operation may reach into
++/// when they come from an operation scheduled in the same control step.
++///
++/// The step budget is characterised per unit: each unit is measured on its own,
++/// between registers, over worst-case inputs. Adding those numbers up along a
++/// chain of operations charges a control step for several worst cases at once,
++/// a path the backend never builds, so the deeper a chain reaches into the
++/// step the more of its cost is model pessimism rather than silicon. The step
++/// budget stays the right size for one unit and keeps sizing every unit's
++/// cycle latency; only how far a chain may reach is capped. Half the step
++/// leaves every single operation its whole budget and lets at most one
++/// characterised worst case be chained ahead of another.
++static const double CHAINED_INPUT_BUDGET = 0.5;
++
+ enum ResourceAttribute
+ {
+    NONE = 0,
+@@ -1738,6 +1752,25 @@ bool parametric_list_based::exec(
+                   black_list.at(fu_type).insert(current_vertex);
+                   continue;
+                }
++               else if((current_starting_time - current_cycle_starting_time) >
++                       (CHAINED_INPUT_BUDGET * clock_cycle + 10 * EPSILON))
++               {
++                  /// Everything the stock conditions allow, but its inputs come
++                  /// from a chain which already reached past the chained input
++                  /// budget of this step: the rest of the step is left to the
++                  /// operation itself and the chain is cut by a register here.
++                  PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                "                  chained inputs reach too far into the control step -> starting time " +
++                                    std::to_string(current_starting_time) + " step starts at " +
++                                    std::to_string(current_cycle_starting_time) + " chained input budget " +
++                                    std::to_string(CHAINED_INPUT_BUDGET * clock_cycle));
++                  if(black_list.find(fu_type) == black_list.end())
++                  {
++                     black_list.emplace(fu_type, OpVertexSet(&FB->GetOpGraphsCollection()));
++                  }
++                  black_list.at(fu_type).insert(current_vertex);
++                  schedulable = false;
++               }
+                if(!schedulable)
+                {
+                   if(LPBB_predicate)

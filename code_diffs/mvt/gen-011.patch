@@ -1,0 +1,126 @@
+# mvt, generation 11
+# commit cce067d4588bf02db5ff6f42ebc4e8d1fc677354
+
+experiment: polybench-lane-e__nangate45__mvt
+
+itr-count: 11
+
+summary: a wildcard-capped callee is widened only when its body reaches 0.75 of the largest widenable body, not wherever its calls can overlap
+
+hypothesis: gen-06 showed that a budget test run against the whole period admits whatever fits, so whoever fills the budget sets the cost for everything, and its own reason named the fix -- spend the cap on the one step holding the longest chain rather than on every step. The parent makes that mistake in this component: it hands a second instance to every wildcard-capped callee with more than one direct call point, and gen-08 measured that the copy it allowed the one-control-step multiplier was never built, because a callee that completes inside one step releases its instance before its next call starts and its calls are never in flight together. This patch keeps the parent idea -- overlapping calls, not body size, are what make a second instance usable -- and adds the reference idea on top of it to decide where the widening is spent: a callee is widened only when its body, in control flow graph operations, reaches WIDENING_BUDGET_FRACTION = 0.75 of the largest widenable body in the design, the body that sets how much of a control step a callee can hold, with the MIN_OPS_FOR_SECOND_INSTANCE floor kept. On mvt the adder is the largest widenable body and keeps the two instances that carry the incumbent II=2 schedule; if the multiplier body is far below it the multiplier returns to one instance. It should move nothing on this design, since gen-08 proved the multiplier second instance is never built, and it should stop the cap being spent on shallow callees on designs where it is.
+
+suite fingerprint: bbf7feed0ac431bb5b2ec3ecb833a4dee872c72c0874bba82e715a16205d14a3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: ee65608d0ba7fdf3dd56bdabad56f55ecc57dc95
+
+parent commit: e62fda6d2b1ad6311ac83d1ac85deb68b4f17a56
+
+operator: e2 7cdd15ed691a648a7f233cbb739317fd9ee2d236
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"WEIGHTED_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.577350829269; best 0.577350829269
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the rule fired and changed nothing, and the log says why in one line the parent could not have known. hls.log keeps both caps at the parent values -- "Constraining function __float_mule8m23b_127nih with 2 resources" and the adder likewise at 2, both upgraded on kernel_mvt from INF -- so the relative-body test does not separate the two soft-float callees: their bodies are within 25 percent of each other, and a 0.75 fraction of the largest cannot tell a two-control-step adder from a one-control-step multiplier. Body size, relative or absolute, is therefore the wrong budget to read in this component; what distinguishes the two callees is the latency the technology gives each one, which this step runs too early to see. With the caps unchanged the netlist is unchanged: rtl_fingerprint bdc55732aba5ba8b, the string gen-01 and gen-08 both recorded, 71 modules, 19 states, II=2 on BB6 at iteration latency 6, 2999 cycles, 16289.04 of area, a 3.79 ns path, 21 registers, 641 flip-flops. The attribution score is 0.577350829269 against the bar of 0.577350829269: equal, not strictly below, hence reject. The flag search added nothing either -- the winner is the attribution trial at 0.5773508293 -- but it closed two open questions. The inline window is now (165, 170]: 155, 160 and 165 each reproduce the incumbent to every digit, so both soft-float callees cross the inline threshold together just above 165, and there is no setting that inlines one and shares the other. function_proxy, this stage own knob and never tried in this pair, costs 0.6114591770, so enabling proxies on a single-caller kernel is 5.9 percent worse and the dominator half of this file is not worth opening. registered_inputs=no is bit-identical to auto at 0.5773508293, which proves auto registers no module inputs on this design and that the global constraint this file writes never reaches the buildFSM registered-input rule here. fsm_encoding=one-hot alone costs 0.6037790426. The reference trial, stock low-level values, is 0.9355752116. Slack is 6.18 ns against the 5.0 ns nominal clock and simulation passed.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index 07d7b8889..25fb7cb4c 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -122,6 +122,15 @@ static constexpr size_t MIN_OPS_FOR_SECOND_INSTANCE = 32;
+ /// so a widened callee gets one extra copy however many call points it has.
+ static constexpr unsigned int MAX_WILDCARD_INSTANCES = 2;
+ 
++/// Fraction of the largest widenable body a callee's own body has to reach before its overlapping calls
++/// may buy it a second instance. A callee's body, counted in control flow graph operations, is the proxy
++/// for how much of a control step its one instance is held for: the largest body in the design is the one
++/// that cannot be scheduled inside a single step, so its calls really are in flight together, while a body
++/// far below it finishes inside one step and its one instance serves every call it has. Measuring the body
++/// against the top of that budget instead of against a bare floor keeps the cap where it can bind, the way
++/// a chaining budget has to be spent on the step holding the longest chain and not on every step.
++static constexpr double WIDENING_BUDGET_FRACTION = 0.75;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -162,16 +171,50 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+    /// set by how many of its calls have to be in flight at once. A callee reached from one call point issues
+    /// one call at a time, so one instance always serves it; a callee with several call points inside a
+    /// pipelined loop holds one instance for each overlapping call, and the initiation interval cannot fall
+-   /// below the point where those calls serialize on the single instance the blanket cap left it. Body size
+-   /// is only a proxy for that condition, so read the condition itself: widen every wildcard-capped callee
+-   /// that has more than one direct call point, and still only by one instance, so sharing keeps paying
+-   /// everywhere a single instance cannot be the binding resource. A body under
+-   /// MIN_OPS_FOR_SECOND_INSTANCE is scheduled in one or two control steps and stays at one instance
+-   /// however often it is called, since a trivial wrapper is never what a loop waits for.
++   /// below the point where those calls serialize on the single instance the blanket cap left it. Having
++   /// more than one call point is what makes a second instance usable, so that condition is read directly
++   /// and the widening is still one instance only. It is not, on its own, what makes the second instance
++   /// pay: a callee that completes inside a single control step releases its instance before its next call
++   /// starts, so its calls never are in flight together however many call points they come from, and the
++   /// copy the cap allows is never built. Spend the widening at the top of the budget instead: a callee is
++   /// widened only when its body reaches WIDENING_BUDGET_FRACTION of the largest widenable body in the
++   /// design, the body that sets how much of a control step a callee can hold. A body under
++   /// MIN_OPS_FOR_SECOND_INSTANCE stays at one instance however often it is called, since a trivial
++   /// wrapper is never what a loop waits for.
++   const auto widest_widenable_body = [&]() -> size_t {
++      const auto TM = HLSMgr->get_ir_manager();
++      size_t widest = 0;
++      for(const auto funid : reached_from_all)
++      {
++         const auto FB = HLSMgr->CGetFunctionBehavior(funid);
++         if(!FB->CGetBehavioralHelper()->has_implementation())
++         {
++            continue;
++         }
++         auto* decl_node = GetPointer<function_val_node>(TM->GetIRNode(funid));
++         if(TM->is_top_function(decl_node) ||
++            functions::GetFUName(funid, HLSMgr).find(STR_CST_interface_parameter_keyword) != std::string::npos)
++         {
++            continue;
++         }
++         const size_t body_size = FB->GetOpGraph(FunctionBehavior::CFG).num_vertices();
++         if(body_size > widest)
++         {
++            widest = body_size;
++         }
++      }
++      return widest;
++   }();
++
+    const auto wildcard_instances = [&](unsigned int funid) -> unsigned int {
+       const auto FB = HLSMgr->CGetFunctionBehavior(funid);
+-      if(!FB->CGetBehavioralHelper()->has_implementation() ||
+-         FB->GetOpGraph(FunctionBehavior::CFG).num_vertices() <= MIN_OPS_FOR_SECOND_INSTANCE)
++      if(!FB->CGetBehavioralHelper()->has_implementation())
++      {
++         return 1;
++      }
++      const size_t body_size = FB->GetOpGraph(FunctionBehavior::CFG).num_vertices();
++      if(body_size <= MIN_OPS_FOR_SECOND_INSTANCE ||
++         static_cast<double>(body_size) < WIDENING_BUDGET_FRACTION * static_cast<double>(widest_widenable_body))
+       {
+          return 1;
+       }
+@@ -219,8 +262,9 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  /// a bare pattern asks for sharing, not for a particular count: widen the callees whose
+-                  /// calls can overlap, the only ones whose single instance can throttle a loop
++                  /// a bare pattern asks for sharing, not for a particular count: widen a callee whose
++                  /// calls can overlap and whose body is big enough to hold its instance across a control
++                  /// step, the only one whose single instance can throttle a loop
+                   const auto is_wildcard = !splitted.at(0).empty() && splitted.at(0).at(0) == '*';
+                   num_resources = is_wildcard ? wildcard_instances(funid) : 1;
+                }

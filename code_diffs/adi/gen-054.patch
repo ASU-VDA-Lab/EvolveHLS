@@ -1,0 +1,96 @@
+# adi, generation 54
+# commit a83e7fe535b09c29b489fb3fc2324187fcf94fc7
+
+experiment: polybench-lane-b__nangate45__adi
+
+itr-count: 54
+
+summary: scheduling: retry a loop-pipelined II while each phi legalization push moves the phi strictly later, inside a four-II-window budget, instead of abandoning the II the second time the same phi asks to be pushed
+
+hypothesis: The first-fit II scan accepts an II only when one exec<true> pass satisfies every feedback pair of toBeScheduled. When the phi legalization at the end of exec finds a phi has to be pushed into a later II window it records the hold-back in tabu_table, which exec reads back as "too early for this vertex", and returns false, and the do/while around the scan calls the same II again. The stock give-up test is tabu_table.count(first_vertex): the second time the same phi asks to be pushed the table is cleared and that II is abandoned, even when one more push would have closed it, so the scan settles higher than it needs to. BB12 and BB14 of adi sit at II 17 against minII 10, and gen-35 measured that the list priority is not what holds them there -- its recurrence-height priority left cycles bit-identical at 123180 -- and named two remaining suspects, the modulo reservation of the single-instance soft-float units and this phi legalization and tabu path. Tune exactly the threshold that path encodes, as a budget: keep re-tabuing a phi while each retry moves it strictly later, until its hold-back reaches TABU_PHI_MAX_HOLDBACK_IIS = 4 windows past initialCycle. Nothing is added -- the tabu map, the hold-back test and the retry loop all exist -- and both tests are needed for termination, the first stopping a retry that recomputes the same step and the second capping a chain of growing ones, more tightly than the per-vertex infeasable_counter cap it leaves alone. 1 reproduces stock exactly. If any II between 10 and 16 was abandoned only for want of a second push it now closes, II falls below 17 and cycles below 123180 at the 0.4353 of score this pair prices latency at. The risk is that a phi held four windows late lengthens the iteration latency and adds the registers and multiplexers this pair charges 0.00435 of score per percent of period for.
+
+suite fingerprint: ecfebf112a6d6d694b7c5493d468eda41e2d0ff22ebcd686d734ff5cbb12220a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: b78ee095265cfac30419fb6c93d6b809c68a35a8
+
+parent commit: 22113d69282d3538568cf159fcfec2bc1e10e18d
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.8,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.727590603271; best 0.727590603271
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: Rejected, and inert. Attribution 0.727590603271 against the incumbent bar 0.727590603271, equal to every digit, and the tuned score is that same 0.727590603271 because no proposal beat the attribution trial. The RTL is bit-identical to the incumbent -- rtl.sha 3ad8adf02f3cea1d on both, no rtl.diff written -- with cycles 123180, control steps 129, states 193, registers 39, storage values 573, flip-flops 1031, mux objects 192, MUX2_X1 3538, area 39707.949, period 2.1701 ns, slack 1.830, and all four loops unmoved at BB8 and BB11 II 10, BB12 and BB14 II 17. So the give-up test this patch relaxed is never the one that fires here: the branch it guards never asks to push the same phi twice, and the seven failed attempts from II 10 to 16 all leave through another route -- the two unconditional tabu_table.clear() returns above it, for a non-phi feedback source or a phi with more than two inputs, the final else of the same chain, or update_Infeasible stall cap. That halves gen-35 shortlist: of the two places it named, the phi legalization and tabu path is not the blocker, so the modulo reservation of the single-instance soft-float units is where the next node on II has to look. The clock_scale controls make the same point without resting on the inert patch: at 0.85 and 0.9 the recMII floor does fall, minII of BB12 and BB14 going 10 to 9, and II still settles at 17 both times, so eight II values from 9 to 16 fail for reasons a retry budget cannot reach. Second, and this is the generation real yield: mux_margins is refuted as a lever, completely. 0.01, 0.02, 0.03 and 0.05 all scored exactly 1.1540113425231415, to sixteen digits, on identical metrics -- cycles 292908, control steps 191, states 305, II 31 in BB12 and BB14, area 45378.535, MUX2_X1 4313, period 1.7164 ns -- which are also gen-35 numbers for 0.25. The knob is binary, not continuous: any nonzero value switches on addCtrlDelay and makes the per-edge fsm_correction an unconditional EstimateControllerDelay(), and those two discrete charges set the schedule while the margin itself, mux_margins times mux_time_unit(32), is dwarfed inside the chaining tests. There is no small-margin regime, so gen-35 open 0.01 to 0.05 sweep is answered and closed: the 20.9 percent shorter path is real but it always arrives with 137.8 percent more cycles and 14.3 percent more area. Pairing it with a looser clock is worse, not better -- 0.02 with clock_scale 0.85 scored 1.2871 and 0.05 with 0.9 scored 1.1627, both above the margin alone. Also recorded on this compiler: clock_scale 0.85 costs 0.0040 (0.7316; cycles 123178, csteps 127, area 40295.0, MUX2_X1 3924, period 2.1686) and 0.9 costs 0.0682 (0.7957; period 2.4850), so 0.8 stays the optimum, and the reference trial at stock low-level values sat at 0.7858.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index 9b1e84fee..4999f013d 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -568,6 +568,25 @@ const double parametric_list_based::EPSILON = 0.000000001;
+ #define RECURRENCE_PRIORITY_SCALE (1000 * CTRL_STEP_MULTIPLIER)
+ #define RECURRENCE_PRIORITY_MAX_HEIGHT 1000u
+ 
++/// How many II windows from the start of a loop-pipelined block a phi may be held back by the
++/// tabu table, and so how many times one II of the first-fit scan may be retried.
++///
++/// StartSchedulingStep's scan accepts an II only when a single exec<true> pass satisfies every
++/// feedback pair of toBeScheduled. When the phi legalization below finds that a phi has to be
++/// pushed into a later II window, it records the hold-back in tabu_table -- which exec<true>
++/// reads as "too early for this vertex" -- and returns false, and the do/while around the scan
++/// calls the same II again. The stock give-up test is `tabu_table.count(first_vertex)`: the
++/// second time the *same* phi asks to be pushed, the table is cleared and that II is abandoned
++/// even when one more push would have closed it, so the scan settles higher than it needs to.
++///
++/// This is the threshold that test encodes, written as a budget: a phi may be re-tabued while
++/// each retry pushes it strictly later, until its hold-back reaches this many II windows past
++/// initialCycle. Since the hold-back is `(cs_ratio + 1) * LP_II + initialCycle` and grows
++/// strictly on every retry, the budget bounds the retries of one II at this value and the scan
++/// still terminates -- more tightly than the per-vertex infeasable_counter cap, which stays as
++/// it is. 1 reproduces the stock behaviour exactly.
++#define TABU_PHI_MAX_HOLDBACK_IIS 4u
++
+ enum ResourceAttribute
+ {
+    NONE = 0,
+@@ -2340,16 +2359,24 @@ bool parametric_list_based::exec(
+                   else if(origlatest_cs + LP_II >= cs_last_vertex + last_vertex_n_cycles)
+                   {
+                      latest_cs = (cs_ratio + 1) * LP_II + initialCycle;
+-                     if(tabu_table.count(first_vertex))
+-                     {
+-                        tabu_table.clear();
+-                     }
+-                     else
++                     /// Retry this II instead of abandoning it the second time the same phi asks
++                     /// to be pushed: keep the hold-back while each retry moves it strictly later
++                     /// and it stays inside TABU_PHI_MAX_HOLDBACK_IIS windows of initialCycle.
++                     /// Both tests are needed for termination -- the first stops a retry that
++                     /// computes the same step again, the second caps a chain of growing ones.
++                     const bool pushed_later =
++                         !tabu_table.count(first_vertex) || latest_cs > tabu_table.at(first_vertex);
++                     const bool within_budget = (latest_cs - initialCycle) <= TABU_PHI_MAX_HOLDBACK_IIS * LP_II;
++                     if(pushed_later && within_budget)
+                      {
+                         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                        "tabu added " + first_info.vertex_name + " " + STR(latest_cs));
+                         tabu_table[first_vertex] = latest_cs;
+                      }
++                     else
++                     {
++                        tabu_table.clear();
++                     }
+                      return false;
+                   }
+                   else

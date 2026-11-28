@@ -1,0 +1,99 @@
+# jacobi-1d, generation 26
+# commit 624aaace4c713c03c25224f52733c1dbd8464dfd
+
+experiment: polybench-lane-b__nangate45__jacobi-1d
+
+itr-count: 26
+
+summary: seed the maximum cardinality search order by compatibility weight, so each affine cluster of values is coloured just before its members and the affinity choice finds their register still open
+
+hypothesis: gen-04 changed which conflict free register a value joins, the most affine one, but left the maximum cardinality search order alone. The colouring loop walks vertex_order from index 0 upward while the search fills it from cg_num_vertices-1 downward, so a value reaches the register of the value it is most compatible with only when that value was numbered later by the search. Among the unnumbered values that tie on the maximum label the search may take any of them and still leave a perfect elimination ordering, and today it takes the lowest indexed one, which is arbitrary. Breaking that tie by the strongest compatibility weight to the values already numbered, counting only the numbered values this one does not conflict with because no other value can ever share its register, seeds each affine cluster immediately before its members in colouring order. The trivial weight 1, returned for a parameter or for values from different functional units, is read as no affinity so the lowest index still breaks the tie wherever there is nothing to cluster. It should narrow the register input and output muxes and shorten the critical path at the same register count; cycles cannot move, because the schedule is fixed before register binding runs.
+
+suite fingerprint: d35d6f0a0d73c586fb19dafb22ae792460e9c82759986a7cdfbe412dec6fbea3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: d5f14d3267d684706996f034983e7ca109e103fd
+
+parent commit: cdecc46dd4cbdbae0e7e480bd95e6f2a2097669f
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.75,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.85,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":400,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.371795994536; best 0.34864924763
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch loses on its own and the flag search cannot rescue it. The attribution trial flags/t001, the candidate under the incumbent flags, costs 0.371796 against the incumbent bar 0.348649, 6.6 percent worse, and the tuned score is 0.370639 on flags/t005, shared_input_registers=true, the only one of the eight proposals to beat the attribution trial and then by 0.3 percent; clock_scale 1.7 and 1.6, one-hot encoding, registered_inputs=yes and constmultdiv_score=delay all came in above it. The reference trial, the incumbent high level values with stock low level values, costs 0.990962, so the tuned configuration is still carrying this pair. The like for like reading is against gen-25 flags/on-incumbent, the incumbent compiler under exactly these incumbent flags: cycles are identical at 1442, registers identical at 82 which is also the lower bound of 82, muxes identical at 160 and the estimated mux area identical at 16587, while area rises 23380 to 25092 um2, 7.3 percent, and the achieved period rises 2.430 to 2.541 ns, 4.6 percent, over a path that now starts at reg_22 and ends at reg_18. The hypothesis is refuted in a specific way: under these flags the chordal colouring already lands on the register lower bound, so an affinity seeded order has no register count to recover and can only move values between registers, and that reshuffle bought a longer path and 1712 um2 more datapath instead of narrower muxes. The mux count and the estimated mux area did not move at all, which says the reordering changed who shares a register without changing how many inputs any mux has. One result is worth carrying: shared_input_registers=true, which switches on the 6, 7 and 8 weights for two values driving the same port of the same complex operation and so feeds the new tie break as well as the colour choice, cut muxes 160 to 157 and the estimated mux area 16587 to 14744, the only move in this generation that reached the netlist in the intended direction. That belongs in a flag proposal on a future candidate, not in this ordering change.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 53693556a..7f845cb3c 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -114,6 +114,21 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    std::vector<std::vector<unsigned int>> label(cg_num_vertices);
+    std::vector<unsigned int> seq(cg_num_vertices, NO_ORDER);
+ 
++   /// Affinity seeded tie break inside the maximum cardinality search.
++   /// The colouring below walks vertex_order from index 0 upward while this search fills it
++   /// from cg_num_vertices-1 downward, so a value reaches the register of the value it is most
++   /// compatible with only when that value was numbered later here. Whenever several unnumbered
++   /// values share the maximum label the search may take any of them and still leave a perfect
++   /// elimination ordering, and it takes the lowest indexed one. Here that free choice goes to
++   /// the value with the strongest compatibility weight to the values already numbered, counting
++   /// only the numbered values it does not conflict with, since no other value can ever share its
++   /// register. Each affine cluster is then seeded immediately before its members in colouring
++   /// order. The trivial weight 1, returned for a parameter or for values from different
++   /// functional units, carries no structure and is read as no affinity, so the lowest index
++   /// still breaks the tie wherever there is nothing to cluster.
++   std::vector<int> affinity_to_numbered(cg_num_vertices, 0);
++   std::vector<bool> conflict_with_numbered(cg_num_vertices, false);
++
+    for(unsigned int irev = 0; irev < cg_num_vertices; ++irev)
+    {
+       unsigned int i = cg_num_vertices - irev - 1;
+@@ -134,6 +149,12 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+             {
+                vx_index = vindex;
+             }
++            else if(!lex_compare_gt(label[vx_index], label[vindex]) &&
++                    affinity_to_numbered[vindex] > affinity_to_numbered[vx_index])
++            {
++               /// equal label: take the value most compatible with the ones already numbered
++               vx_index = vindex;
++            }
+          }
+       }
+       THROW_ASSERT(found, "maximal not found");
+@@ -162,6 +183,24 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+             }
+          }
+       }
++      /// carry the affinity of every unnumbered value to the value just numbered, skipping the
++      /// ones in conflict with it: a conflicting pair can never land on the same register
++      conflict_with_numbered.assign(cg_num_vertices, false);
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         conflict_with_numbered[get(boost::vertex_index, cg, adj)] = true;
++      }
++      for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
++      {
++         if(seq[vindex] == NO_ORDER && !conflict_with_numbered[vindex])
++         {
++            const auto weight = HLS->storage_value_information->get_compatibility_weight(vindex, vx_index);
++            if(weight > 1 && weight > affinity_to_numbered[vindex])
++            {
++               affinity_to_numbered[vindex] = weight;
++            }
++         }
++      }
+    }
+ 
+    /// Affinity driven sequential coloring over the maximum cardinality search order.

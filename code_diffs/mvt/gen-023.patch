@@ -1,0 +1,82 @@
+# mvt, generation 23
+# commit 808ae31834324ac79f9ec9c8d5e9b11980a37bc2
+
+experiment: polybench-lane-e__nangate45__mvt
+
+itr-count: 23
+
+summary: the bipartite register allocator normalizes its per-member sharing cost against the top of the compatibility ladder its weights can actually reach, not the nominal maximum
+
+hypothesis: sharing_cost charges a value joining a register the sum over the members already there of 1 + max_weight - compatibility_weight, so clique size and affinity both set it. get_max_weight returns a hardcoded 8, but the rungs 6, 7 and 8 live behind OPT_shared_input_registers, which the incumbent has off, so the reachable weights are 1 to 5 and every arc carries a dead floor of 1 + 8 - 5 that says nothing about affinity. The per-member cost spans 4 to 8, a factor of two, while each extra member adds at least 4, so size outweighs affinity nearly two to one and values sharing a functional unit get spread across registers. Normalizing against the reachable top, 5, spreads the cost over 1 to 5 and lets affinity decide, so values driven by one unit pack into one register and its input steering selects among fewer sources. Clamping the weight keeps the difference at or above one on every rung. The metric is area: 15567.117 with 7.65 ns of slack, so the 576 MUX2_X1 cells of register input steering are the target and there is no time to pay for them with. sharing_cost is read at one place in the solver library, inside bipartite matching, so this reaches the allocator the incumbent selected and not module binding, which runs WEIGHTED_COLORING through its own filter class.
+
+suite fingerprint: bbf7feed0ac431bb5b2ec3ecb833a4dee872c72c0874bba82e715a16205d14a3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 712df238e244cdc35e0760b0b5dbdb7bd350d9f4
+
+parent commit: 64b0ebe4cbedfce58b549455591e08782124f6c1
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.491395591413; best 0.48175265488
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism did what it was built to do and lost on the trade. The attribution trial scores 0.491395591413 against a bar of 0.48175265488, worse, so reject; the tuned score 0.490782034277 is still above the bar. This is the first node since gen-16 whose RTL moved: MUX2_X1 falls 576 to 499, 77 cells of register input steering gone, and MUX2_GATE 34 to 33, so affinity packing did collapse the sources feeding each register. It was paid for in flip-flops, 529 to 590, and area rose 15567.117 to 16039.001, 3.0 percent, while cycles stayed 2925, control steps 10, states 11, registers 25, storage values 52, II 2 on BB6, slack 7.6749 on a 2.29 ns path. Latency is untouched so the whole loss is area, and the exchange rate is the finding: 77 MUX2_X1 cells do not pay for 61 flip-flops on nangate45. The cause is what the ladder cannot see. The allocator fixes the register count by assignment feasibility, not by this cost, so 25 registers came out either way and the cost only chose which values co-locate; a register is as wide as its widest member, and the ladder encodes unit identity, phi reads and common inputs but never width, so affinity packing put narrow values into wide registers and wasted 61 bits. The stock floor of 4 was not dead weight: by letting size outweigh affinity it packed registers evenly, which tracks width better than affinity does. A successor in binding should put width into sharing_cost, charging the bits a narrow value wastes when it joins a wide register, and keep the sharpened affinity span; that is an m1 here, not another tune. Of three proposals one beat the attribution trial, proposal 1, shared_input_registers=true, at 0.490782034277, the only knob in this stage that interacts with the patch because it makes rungs 6 to 8 reachable: it trims MUX2_X1 to 491 and area to 15837.106 but adds flip-flops again, 637, the same trade twice, and it shows that folding the top rungs into one is not what hurt. Two unmeasured values are now closed: registered_inputs=yes costs 0.512191874409 alone and 0.507617619733 with shared_input_registers, both far worse, so that knob is shut at every value, auto and no being inert. The reference trial is 0.976630105189. Untouched here and worth a later flip: the pre-run has channels MEM_ACC_11:1 and MEM_ACC_N1:2 both at 0.957 against the incumbent MEM_ACC_NN:2 at 1.000, 4 percent on the two BRAM channels that pin II at 2.
+
+targeted files: src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+index 573ff2f64..80e92964e 100644
+--- a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
++++ b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+@@ -39,8 +39,20 @@
+ #include "reg_binding.hpp"
+ #include "storage_value_information.hpp"
+ 
++#include <algorithm>
+ #include <filesystem>
+ 
++/// Top of the register compatibility ladder that get_compatibility_weight can actually reach, and so the value the
++/// per-member sharing cost is normalized against. The ladder runs 1 (nothing in common) to 5 (a phi reading the other
++/// value, or the same functional unit instance), and only then 6, 7 and 8 for two values that pilot the same port of
++/// a complex operation -- rungs that live behind OPT_shared_input_registers and cannot occur while it is off.
++/// Normalizing against 8 regardless therefore adds a floor of 1 + 8 - 5 to every arc of the assignment problem,
++/// which says nothing about how well two values match: it compresses the reachable costs into 4..8, a factor of two,
++/// while every extra value already in the register adds a term of at least 4. Clique size then outweighs affinity
++/// almost two to one. Normalizing against the reachable top spreads those same costs over 1..5 and lets affinity
++/// decide, so values driven by one unit land in one register and its input steering selects among fewer sources.
++static constexpr int REGISTER_SHARING_AFFINITY_TOP = 5;
++
+ template <typename vertex_type>
+ struct register_filter_clique : public filter_clique<vertex_type>
+ {
+@@ -59,12 +71,19 @@ struct register_filter_clique : public filter_clique<vertex_type>
+                                const CustomUnorderedMap<C_vertex, vertex_type>&) const override
+    {
+       size_t acc_cost = 0;
+-      auto max_weight = HLS->storage_value_information->get_max_weight();
++      /// Normalize against the top of the ladder these weights can reach rather than the nominal maximum, so that the
++      /// whole span of the per-member cost carries affinity instead of a constant floor. Clamping the weight too
++      /// keeps the difference at or above one for every rung, including the rungs above the top, so the cost stays
++      /// positive and the cast below stays well defined whatever OPT_shared_input_registers is set to.
++      const auto max_weight =
++          std::min(HLS->storage_value_information->get_max_weight(), REGISTER_SHARING_AFFINITY_TOP);
+       auto vv1 = static_cast<unsigned>(v1);
+       for(auto v2 : candidate_clique)
+       {
+          auto vv2 = static_cast<unsigned>(v2);
+-         auto deltaCost = 1 + max_weight - HLS->storage_value_information->get_compatibility_weight(vv1, vv2);
++         const auto weight =
++             std::min(HLS->storage_value_information->get_compatibility_weight(vv1, vv2), max_weight);
++         auto deltaCost = 1 + max_weight - weight;
+          THROW_ASSERT(deltaCost > 0, "unexpected value");
+          acc_cost += static_cast<size_t>(deltaCost);
+       }

@@ -1,0 +1,145 @@
+# 2mm, generation 2
+# commit 455adcc55e464cec887ac4efb1fda34df22fb719
+
+experiment: polybench-lane-a__nangate45__2mm
+
+itr-count: 02
+
+summary: credit every operation the delay of its real operand width instead of the delay of the rounded-up library unit it was mapped onto
+
+hypothesis: allocation.cpp maps each operation onto a library unit whose width is the operand width rounded up by resize_1_8_pow2 to 1/8/16/32/64, records that rounded width in precision_map, and GetTimeLatency then charges the scheduler the full characterized delay of the wider unit. For every operation narrower than its unit that is pure over-charge: on 2mm the float mantissa arithmetic is 24 bits charged as 32, and the loop and address arithmetic is 5 to 11 bits charged as 8 or 16. get_correction_time exists to hand modelling over-charges back but only does so for memory, select and gep units; a plain arithmetic unit gets back one setup-hold time and nothing else. The incumbent run shows the model is the binding constraint on the schedule: the scheduler reports 106.8 MHz with 0.267 ns left of its 9.63 ns budget for a netlist that closes at 3.729 ns, a 2.6x pessimism. A new GetBitwidthRoundingCredit subtracts the share of the unit delay attributable to the unused upper bits, linear in the width ratio and capped at half the unit delay, for datapath units only (precision_map non-zero, not artificial, no DSPs) and only for unary and binary assignments, so calls, luts, memories and proxies keep their delay untouched. It should cut control steps and the pipelined loops iteration latency, moving the latency metric, without changing which units are allocated.
+
+suite fingerprint: 9c7291e79716ac1bec89bba38caedeefd11943ae901710fbceae71626e75737e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.900992059815; best 0.606010831089
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The patch fired and reached the netlist, but under the incumbent flags it made the schedule worse, not better. The attribution trial scores 0.900992059815 against a bar of 0.606010831089. Its area and its period both improved a little, 16878.498 against 16992.346 and 3.6124 ns against 3.7293 ns, so the credit did make the model less pessimistic as intended; the cycles destroyed that gain, 63986 against 31250. The loop record says exactly where it went wrong: BB14 went from ii 2 over min_ii 2 to ii 4 over min_ii 3, and BB15 from ii 2 over min_ii 2 to ii 5 over min_ii 3. The minimum initiation interval is set by the cycle count of the shared __float_adde8m23b module, so re-crediting the narrow mantissa and exponent operations inside that module turned it from a 2-cycle into a 3-cycle unit, and the recurrence through it cost more than the extra chaining anywhere else could repay. Control steps went 25 to 28 and states 33 to 35 for the same reason. The credit is also unstable in the EC model near the top of the clock_scale range: t003 at clock_scale 1.9 reproduces the incumbent exactly at 0.606010835585, while t001 at 2.0 is 0.901, so the cliff sits between those two. The tuned score is 0.534935717305, from t008, which is the patched compiler with timing_model SIMPLE at clock_scale 2.0: 23762 cycles, 16140.88 area, 22 control steps, 26 states, BB14 at ii 2 and BB15 at ii 1, closing at 3.9978 ns against the 5.0 ns nominal clock. That is well below the incumbent, but it is not evidence for this patch, because timing_model SIMPLE has never been measured on the stock compiler on this pair, and timing_model is a low-level knob so the flip machinery did not separate it. The clock_scale sweep below 1.9 is monotonically worse, 0.722 at 1.75, 0.859 at 1.5, 0.901 at 1.25 and 0.995 at 1.0, confirming the incumbent clock_scale is already at the right end of its range; constmultdiv_score delay scores 0.936 and inline_max_cost 200 was the one failed trial of the ten measured. No proposal beat the attribution trial on the EC model. The finding this component should carry forward: a delay credit that is not uniform across operations can raise the cycle count of a shared multi-cycle soft-float module and so raise the whole pipeline initiation interval, and timing_model SIMPLE is worth a generation of its own on the stock compiler before any further work on the EC delay model.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..cb3800a57 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -1968,6 +1968,10 @@ std::pair<double, double> AllocationInformation::GetTimeLatency(const unsigned i
+                               n_ins);
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "---Initial corrected execution time " + STR(initial_execution_time));
++      initial_execution_time -=
++          GetBitwidthRoundingCredit(time_operation_index, fu_type, initial_execution_time);
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Execution time after the bitwidth rounding credit " + STR(initial_execution_time));
+       double op_execution_time = initial_execution_time;
+       if(op_execution_time <= 0.0)
+       {
+@@ -2811,6 +2815,68 @@ double AllocationInformation::compute_normalized_area(unsigned int fu_s1) const
+    return (resource_area / mux_area);
+ }
+ 
++double AllocationInformation::GetBitwidthRoundingCredit(const unsigned int operation_index, const unsigned int fu_type,
++                                                        double base_delay) const
++{
++   if(base_delay <= 0.0 || operation_index == ENTRY_ID || operation_index == EXIT_ID)
++   {
++      return 0.0;
++   }
++   if(fu_type >= get_number_fu_types())
++   {
++      return 0.0;
++   }
++   /// precision_map is zero for memory units, proxies, shared functions and return statements: those do not
++   /// get their delay from the width of an operand, so there is nothing the rounding over-charged.
++   const auto prec_it = precision_map.find(fu_type);
++   if(prec_it == precision_map.end() || prec_it->second == 0)
++   {
++      return 0.0;
++   }
++   const auto fu_prec = prec_it->second;
++   if(fu_prec <= 1 || is_artificial_fu(fu_type) || get_DSPs(fu_type) != 0.0)
++   {
++      return 0.0;
++   }
++   const auto stmt = IRM->GetIRNode(operation_index);
++   if(stmt->get_kind() != assign_stmt_K)
++   {
++      return 0.0;
++   }
++   const auto ga = GetPointerS<const assign_stmt>(stmt);
++   /// The width the datapath really has to carry: the written value and every value read. Taking the
++   /// maximum keeps a comparison, whose result is one bit, charged for its full operands.
++   auto real_prec = ir_helper::Size(ga->op0);
++   if(const auto un = GetPointer<const unary_node>(ga->op1))
++   {
++      real_prec = std::max(real_prec, ir_helper::Size(un->op));
++   }
++   else if(const auto bn = GetPointer<const binary_node>(ga->op1))
++   {
++      real_prec = std::max(real_prec, ir_helper::Size(bn->op0));
++      real_prec = std::max(real_prec, ir_helper::Size(bn->op1));
++   }
++   else
++   {
++      /// Calls, luts, ternary and vector nodes: the operand width is not the whole story, leave them alone.
++      return 0.0;
++   }
++   if(real_prec == 0 || real_prec >= fu_prec)
++   {
++      return 0.0;
++   }
++   double credit = base_delay * (1.0 - static_cast<double>(real_prec) / static_cast<double>(fu_prec));
++   /// A narrow operation is still an operation: never credit back more than half of the unit's delay.
++   if(credit > 0.5 * base_delay)
++   {
++      credit = 0.5 * base_delay;
++   }
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                  "---Bitwidth rounding credit of " + STR(operation_index) + ": " + STR(credit) + " (real precision " +
++                      STR(real_prec) + " against unit precision " + STR(fu_prec) + ")");
++   return credit;
++}
++
+ unsigned int AllocationInformation::get_n_complex_operations() const
+ {
+    return n_complex_operations;
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..e4d040f26 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -753,6 +753,21 @@ class AllocationInformation
+     */
+    double compute_normalized_area(unsigned int fu_s1) const;
+ 
++   /**
++    * Delay credited back to an operation that is narrower than the library unit it was mapped onto.
++    * Operations are mapped onto units whose width is the operand width rounded up by resize_1_8_pow2,
++    * and the scheduler is then charged the full delay of that wider unit. For a datapath unit the delay
++    * grows about linearly with the operand width, so the rounding is an over-charge proportional to the
++    * unused upper bits. Memory units, proxies, shared functions and any unit without a recorded precision
++    * are excluded: their delay does not come from the operand width.
++    * @param operation_index is the index of the statement
++    * @param fu_type is the functional unit the statement is mapped onto
++    * @param base_delay is the already corrected delay the credit is taken from
++    * @return the delay to subtract, never negative and never more than half of base_delay
++    */
++   double GetBitwidthRoundingCredit(const unsigned int operation_index, const unsigned int fu_type,
++                                    double base_delay) const;
++
+    /**
+     * Returns the memory units
+     */

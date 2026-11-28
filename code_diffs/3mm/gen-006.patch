@@ -1,0 +1,91 @@
+# 3mm, generation 6
+# commit 86adc29db9316fc105899d2affa462b1d9b2adb4
+
+experiment: polybench-lane-a__nangate45__3mm
+
+itr-count: 06
+
+summary: give the SDC chaining constraints their own budget, 0.80 of the clock period, apart from the period that rates the functional units
+
+hypothesis: clock_period times clock_period_resource_fraction does two unrelated jobs. In sdc_scheduling2 it is the budget a chain of chained operations must fit in before the solver cuts it with a control step; in module_allocation the same number rates every functional unit, how many cycles it takes and how long each pipeline stage is. The incumbent sits at clock_scale 2.0, the maximum of its domain, so that number is 10 ns against a 5 ns nominal clock: it won the cycle count, but it also let combinational chains grow, and the achieved path rose from 3.13 to 3.79 ns over the earlier generations. cprf cannot separate the two jobs, and at 0.8 it bought a shorter path only by re-rating the units, paying 1160 cycles and 819 um2 for no net gain. Scaling the chaining budget alone to 0.80 of the period, while the delay graph edge weights and every allocation-side rating keep the full period, should cut the achieved critical path with the unit ratings and the cycle count left alone. That moves latency, which is cycles times achieved period, and here 0.1 ns of path is worth about 590 um2 of area. Shrinking the divisor can only raise w, never lower it, so every multi-cycle separation the solver enforces stays at or above its current value and no consumer can be pulled in ahead of its producer.
+
+suite fingerprint: 97baef6aa35c5ace43ad547b8a12e709783f9f374dbbad8ccb2386d94659c873
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 60c7520e2f82deeff98ab698a4fe5c2f85f2a351
+
+parent commit: 60c7520e2f82deeff98ab698a4fe5c2f85f2a351
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.38902929786; best 0.38902929786
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.389029297860 against 0.389029297860 for the incumbent, equal to every digit, and reproduces the incumbent numbers exactly: 17900 cycles, 30 control steps, 40 states, 15177.961 um2, 3.645 ns effective period. The patch is inert on this design. Cutting the divisor of the SDC timing constraints by 20 percent, 10 ns to 8 ns, changed no separation w. Proposal 2, mux_margins 0.1 (flags/t004), corroborates that without involving the compiler at all: it adds EstimateControllerDelay to the op_timing of every operation in the same loop and also scored exactly 0.389029297860, and it was inert again alongside no_chain_memories (flags/t008 0.488843, identical to flags/t003). So the per-chain timing constraints do not bind on 3mm; the dependence and resource constraints alone fix this schedule, even though the scheduler still reports only 0.053 ns of its own slack at 100.5 MHz against the 10 ns budget. The flag search added 2.8 percent on top of the attribution trial: proposal 4, fsm_encoding=binary (flags/t006), won at 0.378080, trading 755.4 um2 of area (15177.961 to 14422.521), 153.7 um2 of it sequential, for 0.010 ns of period at the same 17900 cycles. Every probe that cut chaining or re-scored the constant multipliers lost: no_chain_memories 0.488843, constmultdiv_score=delay 0.442649, the two together 0.508109, binary with no_chain_memories 0.476991. The reference trial scores 0.851266. The lesson for this component is that scaling the chaining budget cannot move 3mm, so a later scheduling step has to change which edges the delay graph carries, not what they cost.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..f1dabf13d 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -60,6 +60,23 @@
+ 
+ CONSTREF_FORWARD_DECL(Schedule);
+ 
++/**
++ * Fraction of the clock period a chain of chained operations may fill.
++ *
++ * clock_period * clock_period_resource_fraction does two unrelated jobs. Here in the scheduler it is the
++ * budget a chain must fit in before the solver cuts it with a control step. In module_allocation it is
++ * also the budget that rates every functional unit: how many cycles it takes and how long each pipeline
++ * stage is. The resource fraction cannot separate them, so tightening the chain budget through it always
++ * re-rates the units as well and buys the shorter path with extra cycles and extra flip-flops.
++ *
++ * Only the chain budget is a scheduling decision, so only it is scaled here. The delay graph's edge
++ * weights keep the full period, because that is what converts an operation's cycle latency back into
++ * nanoseconds, and every rating in module_allocation is left alone. The divisor only ever shrinks, so
++ * each timing constraint's separation only ever grows: a multi-cycle operation keeps at least the
++ * separation it has today and no consumer can be pulled in ahead of its producer.
++ */
++static constexpr double SDC_CHAINING_BUDGET_FRACTION = 0.80;
++
+ SDCScheduling2::SDCScheduling2(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                unsigned int _function_id, const DesignFlowManager& _design_flow_manager,
+                                const HLSFlowStepSpecializationConstRef _hls_flow_step_specialization)
+@@ -135,6 +152,9 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                                   const ParameterConstRef parameters, int debug_level)
+ {
+    auto clock_period = HLS->HLS_C->get_clock_period() * HLS->HLS_C->get_clock_period_resource_fraction();
++   /// The budget a chain has to fit in. Separate from clock_period, which still carries an operation's
++   /// cycle latency into the delay graph and still rates every unit in module_allocation.
++   auto chaining_budget = clock_period * SDC_CHAINING_BUDGET_FRACTION;
+    auto FB = HLSMgr->CGetFunctionBehavior(function_id);
+    auto behavioral_helper = FB->CGetBehavioralHelper();
+    const auto filtered_dfg_graph =
+@@ -317,7 +337,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+          if(del > 0.0)
+          {
+             auto localDelay = del + op_timing.at(val_index) + setupDelay;
+-            int w = static_cast<int>(std::ceil((localDelay) / clock_period)) - 1;
++            int w = static_cast<int>(std::ceil((localDelay) / chaining_budget)) - 1;
+             max_delay = std::max(max_delay, localDelay);
+             solver.add_constraint(op_varindex, val_index, -w);
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+@@ -337,7 +357,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+             int w = 0;
+             if(max_delay != 0.0)
+             {
+-               w = static_cast<int>(std::ceil((max_delay) / clock_period)) - 1;
++               w = static_cast<int>(std::ceil((max_delay) / chaining_budget)) - 1;
+             }
+             if(operation_to_varindex.count(laststmt) == 0)
+             {

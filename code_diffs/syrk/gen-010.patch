@@ -1,0 +1,133 @@
+# syrk, generation 10
+# commit 40c184172cfbc87d1a54f6320a331250051d461a
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 10
+
+summary: the strongest-tie register refinement is repeated until a sweep moves nothing instead of running once, so a value whose producer-mate sits at a higher index can still follow it
+
+hypothesis: the parent sweeps the storage values once in index order, so a value can only be pulled to a producer-mate that sits at a lower index; when the mate is reached later, the earlier values of that producer keep the class DSATUR gave them and their register write port keeps an extra mux input. The sweep count is a parameter of the same strongest-tie rule, not a new rule, so it is raised from one to a bounded fixpoint: repeat the sweep until it moves nothing, capped at REGISTER_AFFINITY_MAX_SWEEPS=8 because a move that raises one value s tie can lower another s and so is not a monotone potential. Registers can still only drop, never grow, because a value is only ever moved into a colour already in use. This should move MUX2_X1 and the critical path and leave cycles untouched: the schedule is fixed before register binding runs.
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: bf3e3538164b35af1e5696091f9b1c4a8647aac1
+
+parent commit: 064668f45d446225b1446190d8004eaaa6ff7b5a
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.69718254515; best 0.574620490868
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the extra sweeps are inert on this design and the generation only measures its flags. Attribution 0.697183 against the bar 0.574620 rejects. The patch changes no RTL at all: the winning trial flags/t003 has rtl.sha 16f5495211244bab, byte for byte the parent attribution trial gen-07/flags/t001, and the attribution trial flags/t001 has cbebee2dbca91564, byte for byte gen-07/flags/t008; every digest number matches those two rows as well. So on syrk the one sweep in index order was already at its own fixpoint over 27 storage values: no value gains a stronger tie once the others have moved, and up to eight sweeps find nothing the first one missed. The register-affinity lever in vertex_coloring_register is therefore exhausted here, and the sweep count is not the parameter that was holding it back. What the generation does buy is the reading on enable_fsmx. The incumbent carries enable_fsmx=true, adopted with gen-09 scheduling patch, and on this parent compiler it costs 4.5 percent: proposal 1 (enable_fsmx=false, flags/t003) wins at tuned 0.667265 against the attribution 0.697183. enable_fsmx=true does cut MUX2_X1 from 500 to 435, 65 cells, but the effective period goes 3.5810 to 3.8727 ns, up 8.1 percent, and area 13259.302 to 13323.940, up 0.49 percent, with cycles 30312 either way, so the 0.6 latency weight on the period swamps the mux saving. enable_fsmx pays only together with the state merging gen-09 added, not on gen-07 code. The other three proposals are all exactly 0.667265 with the same digest as t003: shared_input_registers=true (t005, and t004 against the attribution flags) never changes a value, so the 6, 7 and 8 operand-port weights of get_compatibility_weight never become any tie in this design; registered_inputs=no (t006) leaves the interface registers alone; and fsm_encoding=binary (t007) shows that auto already resolves to binary here. reference 0.874783. The reading for the tree: with the register file at its fixpoint and no binding-stage flag moving cycles off 30312, what is left in this component is the 500 MUX2_X1 cells in the interconnect, which points at mux_connection_binding and at which edges exist in the module binding compatibility graph, not at the register allocator.
+
+targeted files: src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp b/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
+index f027f9173..f3ce21451 100644
+--- a/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
+@@ -48,6 +48,14 @@
+ /// pass is quadratic and is skipped on large functions.
+ #define REGISTER_AFFINITY_MAX_STORAGE_VALUES 1024u
+ 
++/// Largest number of sweeps of the affinity refinement below. One sweep in
++/// index order only lets a value follow a producer-mate that sits at a lower
++/// index, so the refinement stops short of its own fixpoint; it is repeated
++/// until a sweep moves nothing, and this bounds the repetition because a move
++/// that raises one value's tie can lower another's, which is not a monotone
++/// potential and so is not guaranteed to settle.
++#define REGISTER_AFFINITY_MAX_SWEEPS 8u
++
+ /**
+  * Strongest-tie refinement of a register colouring.
+  *
+@@ -143,40 +151,51 @@ static unsigned int refine_coloring_by_strongest_tie(const conflict_graph_type&
+       }
+       return best;
+    };
+-   /// one sweep in index order, so the binding stays deterministic
+-   for(unsigned int v = 0; v < n_values; ++v)
++   /// sweeps in index order, so the binding stays deterministic, repeated until
++   /// a sweep moves nothing: a value whose producer-mate sits at a higher index
++   /// has no class to follow on the first sweep and gets one on the next
++   for(unsigned int sweep = 0; sweep < REGISTER_AFFINITY_MAX_SWEEPS; ++sweep)
+    {
+-      const auto from = static_cast<size_t>(color_vec[v]);
+-      const auto tie_here = strongest_tie(v, members[from]);
+-      auto best_color = from;
+-      auto best_tie = tie_here;
+-      size_t best_occupancy = 0;
+-      for(size_t c = 0; c < n_colors; ++c)
++      bool moved = false;
++      for(unsigned int v = 0; v < n_values; ++v)
+       {
+-         if(c == from || members[c].empty() || conflicts_with_class(v, members[c]))
+-         {
+-            continue;
+-         }
+-         const auto tie_there = strongest_tie(v, members[c]);
+-         /// only a strictly stronger tie than the value already has is worth a
+-         /// move: a class full of unrelated occupants offers it nothing
+-         if(tie_there <= tie_here)
++         const auto from = static_cast<size_t>(color_vec[v]);
++         const auto tie_here = strongest_tie(v, members[from]);
++         auto best_color = from;
++         auto best_tie = tie_here;
++         size_t best_occupancy = 0;
++         for(size_t c = 0; c < n_colors; ++c)
+          {
+-            continue;
++            if(c == from || members[c].empty() || conflicts_with_class(v, members[c]))
++            {
++               continue;
++            }
++            const auto tie_there = strongest_tie(v, members[c]);
++            /// only a strictly stronger tie than the value already has is worth a
++            /// move: a class full of unrelated occupants offers it nothing
++            if(tie_there <= tie_here)
++            {
++               continue;
++            }
++            if(tie_there > best_tie || (tie_there == best_tie && members[c].size() < best_occupancy))
++            {
++               best_tie = tie_there;
++               best_occupancy = members[c].size();
++               best_color = c;
++            }
+          }
+-         if(tie_there > best_tie || (tie_there == best_tie && members[c].size() < best_occupancy))
++         if(best_color != from)
+          {
+-            best_tie = tie_there;
+-            best_occupancy = members[c].size();
+-            best_color = c;
++            auto& old_class = members[from];
++            old_class.erase(std::find(old_class.begin(), old_class.end(), v));
++            members[best_color].push_back(v);
++            color_vec[v] = static_cast<color_type>(best_color);
++            moved = true;
+          }
+       }
+-      if(best_color != from)
++      if(!moved)
+       {
+-         auto& old_class = members[from];
+-         old_class.erase(std::find(old_class.begin(), old_class.end(), v));
+-         members[best_color].push_back(v);
+-         color_vec[v] = static_cast<color_type>(best_color);
++         break;
+       }
+    }
+    /// renumber so that the registers are contiguous

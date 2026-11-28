@@ -1,0 +1,137 @@
+# nussinov, generation 1
+# commit ee3243d0d735045344879b56ba1a0025ee3af1f4
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 01
+
+summary: size the wildcard function constraint on call-graph evidence instead of a flat one instance per called function
+
+hypothesis: the stock setup passes a wildcard function constraint, and this step turns it into exactly one instance of every called function, whatever its size or its call count. That flat rule is the only live decision the component makes for a single-function kernel, because the dominator sharing path is short-circuited for every constrained function. An evidence-based budget keeps one instance for a large body and gives a body of at most 64 operations one instance per direct call point, up to two. Independent calls to a cheap helper could then issue in the same control step and drop their shared input multiplexers, moving cycles down for the area of one extra small module. On nussinov the split is clean: the float comparator has 45 operations and several call points, the float adder has 205.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.7253384539244017,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.851618404212; best 0.851618404212
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The heuristic reached the allocator as designed. The trial log grants the 45-operation float comparator 2 resources and the 205-operation float adder 1, where the stock compiler grants one to both. It did not reach the netlist. The attribution trial scores 0.851618404212 against an incumbent bar of 0.851618404212, with the same 152912 cycles, the same 98912 estimated area and the same 25802 estimated mux area, so the second comparator instance is never bound. The cause is the kernel, not the budget: every comparator call sits on the loop-carried chain that updates the score table, so no two of them are ready in the same control step and the module binder has nothing to spread over a second unit. A larger cap or a lower size threshold would not change that. The direction needs a design whose helper calls are independent, or a patch that breaks the recurrence first. The flag search did find a real win on top of the tie: proposal 1, registered_inputs=no, scored a tuned 0.788917 by dropping the input registers on the called units, which cut 152912 cycles to 138765 and sequential area from 3478 to 3184 while slack stayed positive at 2.23 ns. Proposal 4 paired that with inline_max_cost=150 for a close 0.791654, and the reference trial scored 0.857562. Acceptance rests on the attribution trial, which only ties the bar instead of beating it, so this is a reject whose tuned configuration is the gain to carry forward.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp, src/HLS/function_allocation/fun_dominator_allocation.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..8747fe772 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -57,6 +57,8 @@
+ #include "utility.hpp"
+ #include <boost/range/adaptor/reversed.hpp>
+ 
++#include <algorithm>
++
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+                                                    const HLSFlowStep_Type _hls_flow_step_type)
+@@ -112,11 +114,50 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++const unsigned int fun_dominator_allocation::small_function_op_limit = 64;
++
++const unsigned int fun_dominator_allocation::max_wildcard_instances = 2;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+ }
+ 
++unsigned int fun_dominator_allocation::WildcardInstanceBudget(unsigned int funID) const
++{
++   const auto function_behavior = HLSMgr->CGetFunctionBehavior(funID);
++   const auto BH = function_behavior->CGetBehavioralHelper();
++   if(!BH->has_implementation())
++   {
++      /// nothing to replicate: the body is not synthesized here
++      return 1;
++   }
++   const auto n_ops = function_behavior->get_levels().size();
++   if(n_ops == 0 || n_ops > small_function_op_limit)
++   {
++      /// an unknown or large body costs more as a second instance than the multiplexers it removes
++      return 1;
++   }
++   const auto& CGM = HLSMgr->GetCallGraphManager();
++   const auto& CG = CGM.GetCallGraph();
++   unsigned int n_call_points = 0;
++   for(const auto& ie : CG.in_edges(CGM.GetVertex(funID)))
++   {
++      const auto& info = CG.CGetEdgeInfo(ie);
++      if(info.indirect_call_points.size() || info.function_addresses.size())
++      {
++         /// the call points are not all known: keep the single shared instance
++         return 1;
++      }
++      n_call_points += static_cast<unsigned int>(info.direct_call_points.size());
++   }
++   if(n_call_points < 2)
++   {
++      return 1;
++   }
++   return std::min(n_call_points, max_wildcard_instances);
++}
++
+ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ {
+    already_executed = true;
+@@ -178,7 +219,9 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = 1;
++                  /// a wildcard entry carries no explicit count: size the budget on the call graph
++                  const auto is_wildcard = !splitted.at(0).empty() && splitted.at(0).at(0) == '*';
++                  num_resources = is_wildcard ? WildcardInstanceBudget(funid) : 1;
+                }
+                else if(splitted.size() == 2)
+                {
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.hpp b/src/HLS/function_allocation/fun_dominator_allocation.hpp
+index 64759e7c0..adf431b5b 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.hpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.hpp
+@@ -40,6 +40,22 @@ class fun_dominator_allocation : public function_allocation
+    /// list of trivial function that does not require to be proxied
+    static const std::set<std::string> simple_functions;
+ 
++   /// a called function whose body has at most this many operations is considered cheap enough to be
++   /// replicated instead of being shared through input multiplexers
++   static const unsigned int small_function_op_limit;
++
++   /// upper bound on the instances a wildcard constraint may grant to a cheap called function
++   static const unsigned int max_wildcard_instances;
++
++   /**
++    * Instances a wildcard function constraint should grant to a called function.
++    * A wildcard carries no explicit count, so the count is evidence based: a large body stays on a
++    * single shared instance, while a cheap body gets one instance per direct call point, capped.
++    * @param funID is the called function
++    * @return the number of instances to admit, never zero
++    */
++   unsigned int WildcardInstanceBudget(unsigned int funID) const;
++
+  public:
+    fun_dominator_allocation(
+        const ParameterConstRef _parameters, const HLS_managerRef HLSMgr, const DesignFlowManager& design_flow_manager,

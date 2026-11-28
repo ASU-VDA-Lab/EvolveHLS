@@ -1,0 +1,800 @@
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..49a6dd0ee 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -41,8 +41,17 @@
+ 
+ #include <boost/graph/sequential_vertex_coloring.hpp>
+ 
++#include <algorithm>
+ #include <vector>
+ 
++/// Bounds of the affinity-improving local search that follows the colouring. The relocation sweep
++/// costs one compatibility weight per value and register, the swap sweep one per pair of values, so
++/// both are capped by the number of storage values of the function; above the caps the colouring is
++/// left exactly as it is.
++static const unsigned int MAX_VALUES_FOR_AFFINITY_SEARCH = 4096;
++static const unsigned int MAX_VALUES_FOR_AFFINITY_SWAPS = 1024;
++static const unsigned int AFFINITY_SEARCH_PASSES = 8;
++
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+                                                      unsigned int _funId, const DesignFlowManager& _design_flow_manager)
+     : conflict_based_register(_Param, _HLSMgr, _funId, _design_flow_manager,
+@@ -172,6 +181,192 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                                          boost::graph_traits<conflict_graph>::null_vertex()),
+        color);
+ 
++   /// Affinity-improving local search over the colouring above, at a register count that cannot grow.
++   ///
++   /// Smallest-free-register is blind to where a value comes from. Two values that land in the same
++   /// register but are produced by different functional units need a multiplexer in front of that
++   /// register, and every reader of the register then sees a wider input multiplexer.
++   /// StorageValueInformation::get_compatibility_weight already measures that affinity -- 5 for the
++   /// same unit instance, which is the case that removes a multiplexer input outright, 4 for common
++   /// inputs, 3 for a producer-consumer pair, 2 for the same unit type, 1 for nothing in common --
++   /// but only the WEIGHTED_ allocators read it, so here it is dead code.
++   ///
++   /// Choosing the affine register while colouring does not work: this conflict graph is not chordal,
++   /// because incompatibility edges are added on top of the liveness edges, so the perfect
++   /// elimination order carries no guarantee that a free register below the colouring's count is
++   /// always left, and taking the affine register instead of the smallest free one opens new
++   /// registers. The enable decode of the extra registers then costs more period than the saved
++   /// multiplexer levels pay for.
++   ///
++   /// So keep the colouring above as the feasible starting partition and improve it only with moves
++   /// that cannot open a register: relocate a value into another register that is already occupied
++   /// and conflicts with none of its members, or swap two values between their registers when both
++   /// land conflict-free. A move is taken only when it raises the total affinity, measured as the
++   /// excess of the compatibility weight over 1, the weight of two values with nothing in common, so
++   /// that a pair with no affinity counts zero and cannot drive a move by itself. Every accepted
++   /// move raises a bounded objective, so the sweeps terminate; the register count is pinned by
++   /// construction and falls when a relocation empties a register.
++   if(cg_num_vertices > 1 && num_colors > 1 && cg_num_vertices <= MAX_VALUES_FOR_AFFINITY_SEARCH)
++   {
++      const auto budget = static_cast<unsigned int>(num_colors);
++
++      /// sorted conflict adjacency, so that a conflict test is a binary search; the conflict graph
++      /// is built with add_edge and may carry the same pair twice
++      std::vector<std::vector<unsigned int>> conflicts(cg_num_vertices);
++      for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
++      {
++         auto& list = conflicts[vindex];
++         for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(boost::vertex(vindex, cg), cg)))
++         {
++            list.push_back(static_cast<unsigned int>(get(boost::vertex_index, cg, adj)));
++         }
++         std::sort(list.begin(), list.end());
++         list.erase(std::unique(list.begin(), list.end()), list.end());
++      }
++
++      std::vector<unsigned int> reg_of(cg_num_vertices, 0);
++      std::vector<std::vector<unsigned int>> members(budget);
++      for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
++      {
++         const auto c = static_cast<unsigned int>(color_vec[vindex]);
++         THROW_ASSERT(c < budget, "colour outside the register count the colouring reported");
++         reg_of[vindex] = c;
++         members[c].push_back(vindex);
++      }
++
++      /// the affinity a value carries towards the other occupants of a register
++      const auto affinity_to = [&](unsigned int value, unsigned int reg) -> int {
++         int total = 0;
++         for(const auto member : members[reg])
++         {
++            if(member == value)
++            {
++               continue;
++            }
++            const auto weight = HLS->storage_value_information->get_compatibility_weight(member, value);
++            if(weight > 1)
++            {
++               total += weight - 1;
++            }
++         }
++         return total;
++      };
++      /// can this value sit in this register without conflicting with its occupants
++      const auto fits_in = [&](unsigned int value, unsigned int reg, unsigned int ignored) -> bool {
++         const auto& list = conflicts[value];
++         for(const auto member : members[reg])
++         {
++            if(member == value || member == ignored)
++            {
++               continue;
++            }
++            if(std::binary_search(list.begin(), list.end(), member))
++            {
++               return false;
++            }
++         }
++         return true;
++      };
++      const auto erase_member = [&](unsigned int value, unsigned int reg) {
++         auto& list = members[reg];
++         const auto it = std::find(list.begin(), list.end(), value);
++         THROW_ASSERT(it != list.end(), "the value is not an occupant of the register it is bound to");
++         list.erase(it);
++      };
++
++      for(unsigned int pass = 0; pass < AFFINITY_SEARCH_PASSES; ++pass)
++      {
++         bool moved = false;
++         /// relocation: one value into another occupied register
++         for(unsigned int value = 0; value < cg_num_vertices; ++value)
++         {
++            const auto from = reg_of[value];
++            const auto stay = affinity_to(value, from);
++            auto target = from;
++            int best_gain = 0;
++            for(unsigned int reg = 0; reg < budget; ++reg)
++            {
++               if(reg == from || members[reg].empty())
++               {
++                  continue;
++               }
++               if(!fits_in(value, reg, value))
++               {
++                  continue;
++               }
++               const auto gain = affinity_to(value, reg) - stay;
++               if(gain > best_gain)
++               {
++                  best_gain = gain;
++                  target = reg;
++               }
++            }
++            if(best_gain > 0)
++            {
++               erase_member(value, from);
++               members[target].push_back(value);
++               reg_of[value] = target;
++               moved = true;
++            }
++         }
++         /// swap: two values exchange their registers, so neither register changes its occupancy
++         if(cg_num_vertices <= MAX_VALUES_FOR_AFFINITY_SWAPS)
++         {
++            for(unsigned int first = 0; first < cg_num_vertices; ++first)
++            {
++               for(unsigned int second = first + 1; second < cg_num_vertices; ++second)
++               {
++                  const auto reg_first = reg_of[first];
++                  const auto reg_second = reg_of[second];
++                  if(reg_first == reg_second)
++                  {
++                     continue;
++                  }
++                  if(!fits_in(first, reg_second, second) || !fits_in(second, reg_first, first))
++                  {
++                     continue;
++                  }
++                  const auto gain = affinity_to(first, reg_second) + affinity_to(second, reg_first) -
++                                    affinity_to(first, reg_first) - affinity_to(second, reg_second);
++                  if(gain > 0)
++                  {
++                     erase_member(first, reg_first);
++                     erase_member(second, reg_second);
++                     members[reg_second].push_back(first);
++                     members[reg_first].push_back(second);
++                     reg_of[first] = reg_second;
++                     reg_of[second] = reg_first;
++                     moved = true;
++                  }
++               }
++            }
++         }
++         if(!moved)
++         {
++            break;
++         }
++      }
++
++      /// write the partition back, dropping the registers a relocation emptied so that the colours
++      /// stay contiguous below the count handed to reg_binding
++      std::vector<unsigned int> compacted(budget, budget);
++      unsigned int used_colors = 0;
++      for(unsigned int reg = 0; reg < budget; ++reg)
++      {
++         if(!members[reg].empty())
++         {
++            compacted[reg] = used_colors;
++            ++used_colors;
++         }
++      }
++      for(unsigned int value = 0; value < cg_num_vertices; ++value)
++      {
++         color_vec[value] = compacted[reg_of[value]];
++      }
++      THROW_ASSERT(used_colors <= budget, "the affinity search grew the register count");
++      num_colors = used_colors;
++   }
++
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));
+    const auto states = HLS->fsm_info->vertices();
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..82c1e2233 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,11 +112,55 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++const unsigned int fun_dominator_allocation::reuse_instance_cap_threshold = 2;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+ }
+ 
++void fun_dominator_allocation::PublishReuseInstanceCap(const std::string& fu_name,
++                                                       const CustomOrderedSet<unsigned int>& callers,
++                                                       unsigned int call_points) const
++{
++   if(call_points < reuse_instance_cap_threshold)
++   {
++      /// a single call point has nothing to share: module binding gives it one instance anyway
++      return;
++   }
++   const auto TechM = HLSMgr->get_HLS_device()->get_technology_manager();
++   const auto library_name = TechM->get_library(fu_name);
++   if(library_name.size())
++   {
++      const auto techNode_obj = TechM->get_library_manager(library_name)->get_fu(fu_name);
++      if(GetPointer<functional_unit_template>(techNode_obj))
++      {
++         /// a template unit is specialized per use by the technology flow: there is no one
++         /// instance of it to cap
++         return;
++      }
++   }
++   for(const auto caller_id : callers)
++   {
++      const auto caller_hls = HLSMgr->get_HLS(caller_id);
++      if(!caller_hls)
++      {
++         continue;
++      }
++      const auto HLS_C = caller_hls->HLS_C;
++      if(HLS_C->get_number_fu(fu_name, WORK_LIBRARY) != INFINITE_UINT)
++      {
++         /// somebody already counted this callee, and that count is not this step's to overwrite
++         continue;
++      }
++      HLS_C->set_number_fu(fu_name, WORK_LIBRARY, 1);
++      INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                     "Capping " + fu_name + " at one instance in " +
++                         HLSMgr->CGetFunctionBehavior(caller_id)->CGetBehavioralHelper()->GetFunctionName() + ": " +
++                         STR(call_points) + " call points share it");
++   }
++}
++
+ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ {
+    already_executed = true;
+@@ -519,6 +563,10 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+             {
+                INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
+                               "---Skipped because called only by one other function");
++               /// One caller needs no proxy, but its call points still share one piece of
++               /// hardware. Say that much, and only that much, to the caller.
++               PublishReuseInstanceCap(fu_name, where_used.at(fu_name),
++                                       num_instances.count(fu_name) ? num_instances.at(fu_name) : 0);
+                continue;
+             }
+             const auto fnode = HLSMgr->get_ir_manager()->GetFunction(fu_name);
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.hpp b/src/HLS/function_allocation/fun_dominator_allocation.hpp
+index 64759e7c0..1f0f34843 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.hpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.hpp
+@@ -31,6 +31,8 @@
+ 
+ #include "function_allocation.hpp"
+ 
++#include "custom_set.hpp"
++
+ class fun_dominator_allocation : public function_allocation
+ {
+  protected:
+@@ -40,6 +42,34 @@ class fun_dominator_allocation : public function_allocation
+    /// list of trivial function that does not require to be proxied
+    static const std::set<std::string> simple_functions;
+ 
++   /// How many call points must reach a callee before it is worth telling the callers that the
++   /// callee is one shared instance. A callee reached from a single call point has nothing to
++   /// share, and module binding already gives it exactly one instance.
++   static const unsigned int reuse_instance_cap_threshold;
++
++   /**
++    * Tell the callers of a reused callee that it is a single shared instance, without saying
++    * anything else about it.
++    *
++    * This step leaves a callee that only one function calls to module binding: it publishes no
++    * instance count for it, so the callee stays an unconstrained functional unit even when many
++    * call points of that one caller reach it through a wide input multiplexer. The only count the
++    * stock step can publish is an entry in HLS_manager::global_resource_constraints, and that
++    * entry carries a second, unrelated meaning: buildFSM reads its presence as "this callee is
++    * reached through a deep multiplexer, register its parameters", which spends one extra control
++    * state of the callee on every call. The instance count and the parameter registration are
++    * independent decisions, so this writes the count where only the instance count is read: the
++    * HLS_constraints of each caller, which is where this step already repairs a count that was
++    * added too late for HLS_manager::create_HLS to copy.
++    *
++    * @param fu_name is the functional unit name of the callee
++    * @param callers are the functions holding direct call points to the callee
++    * @param call_points is the number of call points reaching the callee, weighted by the number
++    *        of instances of each caller
++    */
++   void PublishReuseInstanceCap(const std::string& fu_name, const CustomOrderedSet<unsigned int>& callers,
++                                unsigned int call_points) const;
++
+  public:
+    fun_dominator_allocation(
+        const ParameterConstRef _parameters, const HLS_managerRef HLSMgr, const DesignFlowManager& design_flow_manager,
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..f31e3be15 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2217,6 +2217,29 @@ unsigned int AllocationInformation::GetFuType(const unsigned int operation) cons
+    return fu_type;
+ }
+ 
++double AllocationInformation::mux_characterization_overhead() const
++{
++   if(mux_characterization_overhead_cache >= 0.0)
++   {
++      return mux_characterization_overhead_cache;
++   }
++   mux_characterization_overhead_cache = 0.0;
++   const technology_managerRef TM = HLS_D->get_technology_manager();
++   const auto narrowest_mux = TM->get_fu(MUX2_GATE_STD + STR("_1_1_1_1"), LIBRARY_STD_FU);
++   if(narrowest_mux)
++   {
++      const auto narrowest_area =
++          area_estimation::get_lut_equivalent_area(HLS_D, GetPointerS<functional_unit>(narrowest_mux)->area_m);
++      if(narrowest_area > 0.0)
++      {
++         mux_characterization_overhead_cache = narrowest_area;
++      }
++   }
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                  "---Multiplexer characterization overhead is " + STR(mux_characterization_overhead_cache));
++   return mux_characterization_overhead_cache;
++}
++
+ double AllocationInformation::mux_area_unit_raw(unsigned long long fu_prec) const
+ {
+    const auto vendor = hls_manager->GetParameterFromParameterOrDeviceOrDefault<std::string>("vendor", HLS_D, "");
+@@ -2235,9 +2258,21 @@ double AllocationInformation::mux_area_unit_raw(unsigned long long fu_prec) cons
+                                 STR(fu_prec) + "_" + STR(fu_prec));
+    auto* fu_mux = GetPointerS<functional_unit>(f_unit_mux);
+    double area = area_estimation::get_lut_equivalent_area(HLS_D, fu_mux->area_m);
+-   if(area > 0.0)
+-   {
+-      area -= 1.0;
++   /// Credit the multiplexer with the width-dependent part of its characterized area only.
++   /// A cell characterized on this kind of device carries a large width-independent overhead:
++   /// the narrowest 2-to-1 multiplexer of the family is credited the area of a whole
++   /// characterization run, and the family then grows by a few units per bit. That overhead is
++   /// not hardware an instance pays for, and every consumer of this credit multiplies it: one
++   /// multiplexer per operand port of the unit being shared, and one more input per extra
++   /// operation put on it, against a resource area that carries the overhead once. On this
++   /// device the uncorrected credit makes a 2-to-1 multiplexer as expensive as the adder it
++   /// would share, so the binding refuses to share anything but a multiplier. The
++   /// width-independent branch above already builds the credit per bit; do the same here.
++   area -= mux_characterization_overhead();
++   if(area < 1.0)
++   {
++      /// the credit stays strictly positive: it is a divisor in the normalized resource area
++      area = 1.0;
+    }
+    return area;
+ }
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..43e18a01c 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -208,6 +208,10 @@ class AllocationInformation
+    /// Cached connection times between scheduled operations.
+    mutable CustomMap<std::pair<unsigned int, unsigned int>, double> connection_times;
+ 
++   /// Cached width-independent part of this device's characterized multiplexer areas.
++   /// A negative value means it has not been computed yet.
++   mutable double mux_characterization_overhead_cache{-1.0};
++
+    /// store DSP x sizes
+    std::vector<unsigned int> DSP_x_db;
+ 
+@@ -890,6 +894,15 @@ class AllocationInformation
+    double get_connection_time(unsigned fu_type, bool add_delay1, bool add_delay2, size_t n_complex_ops,
+                               size_t n_mem_ops) const;
+ 
++   /**
++    * Return the width-independent part of this device's characterized multiplexer areas.
++    * It is measured on the narrowest cell of the multiplexer family: a 1-bit 2-to-1
++    * multiplexer is three gates of real hardware, so whatever area the characterization
++    * credits it with is overhead that does not belong to any instance of the cell.
++    * @return the per-cell characterization overhead, 0.0 when it cannot be measured
++    */
++   double mux_characterization_overhead() const;
++
+    double mux_area_unit_raw(unsigned long long fu_prec) const;
+ 
+    /**
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..067f79d30 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -63,6 +63,7 @@
+ #include "utility.hpp"
+ #include "xml_document.hpp"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #if !HAVE_UNORDERED
+@@ -920,6 +921,88 @@ bool parametric_list_based::exec(
+    /// Number of predecessors of a vertex already scheduled
+    vertex2obj<size_t> scheduled_predecessors;
+ 
++   /// Forward register pressure of this block. For every operation placed by this call, how many operations of
++   /// the block that read its value over a scalar data edge are still unplaced; and how many values are
++   /// therefore waiting to be read. Only scalar data edges are counted, because only a scalar value is held in
++   /// a register: an aggregate dependence is a memory order, not a register. Operations already scheduled when
++   /// this call starts are not accounted, so the count is exact only for a block scheduled from scratch, which
++   /// is the only path that sets pressure_cap.
++   CustomUnorderedMap<OpGraph::vertex_descriptor, size_t> pending_consumers;
++   size_t live_values = 0;
++
++   /// the distinct operations of this block that read a value produced by v over a scalar data edge
++   const auto scalar_consumers = [&](OpGraph::vertex_descriptor v) {
++      CustomUnorderedSet<OpGraph::vertex_descriptor> consumers;
++      for(const auto& eo : flow_graph.out_edges(v))
++      {
++         if(flow_graph.GetSelector(eo) & DFG_SCA_SELECTOR)
++         {
++            const auto target = flow_graph.target(eo);
++            if(operations.find(target) != operations.end())
++            {
++               consumers.insert(target);
++            }
++         }
++      }
++      return consumers;
++   };
++
++   /// the distinct operations of this block whose value v reads over a scalar data edge
++   const auto scalar_producers = [&](OpGraph::vertex_descriptor v) {
++      CustomUnorderedSet<OpGraph::vertex_descriptor> producers;
++      for(const auto& ei : flow_graph.in_edges(v))
++      {
++         if(flow_graph.GetSelector(ei) & DFG_SCA_SELECTOR)
++         {
++            const auto source = flow_graph.source(ei);
++            if(operations.find(source) != operations.end())
++            {
++               producers.insert(source);
++            }
++         }
++      }
++      return producers;
++   };
++
++   /// the register pressure the block would reach if v were placed now: it opens its own value when some
++   /// unplaced operation reads it, and it closes every producer it is the last unplaced reader of
++   const auto pressure_after = [&](OpGraph::vertex_descriptor v) {
++      size_t closing = 0;
++      for(const auto producer : scalar_producers(v))
++      {
++         const auto pending = pending_consumers.find(producer);
++         if(pending != pending_consumers.end() && pending->second == 1)
++         {
++            ++closing;
++         }
++      }
++      const size_t opening = scalar_consumers(v).empty() ? 0 : 1;
++      THROW_ASSERT(live_values + opening >= closing, "a closing value was never counted as live");
++      return live_values + opening - closing;
++   };
++
++   /// account v as placed: every producer it was the last unplaced reader of dies, and its own value is born
++   const auto account_pressure = [&](OpGraph::vertex_descriptor v) {
++      for(const auto producer : scalar_producers(v))
++      {
++         const auto pending = pending_consumers.find(producer);
++         if(pending != pending_consumers.end() && pending->second)
++         {
++            --pending->second;
++            if(!pending->second)
++            {
++               --live_values;
++            }
++         }
++      }
++      const auto consumers = scalar_consumers(v);
++      pending_consumers[v] = consumers.size();
++      if(!consumers.empty())
++      {
++         ++live_values;
++      }
++   };
++
+    double clock_period_resource_fraction = HLS->HLS_C->get_clock_period_resource_fraction();
+ 
+    double scheduling_mux_margins =
+@@ -1253,6 +1336,39 @@ bool parametric_list_based::exec(
+                }
+                bool schedulable =
+                    used_resources.getRefResource(fu_type) != HLS->allocation_information->get_number_fu(fu_type);
++               /// a self-imposed reuse cap on this unit type: the operations of one type that share a control
++               /// step are mutually incompatible, so the fullest control step of the schedule is the number of
++               /// instances module binding has to open. Holding the starts of this type below the cap moves the
++               /// excess operations to a later control step, where the same instance can serve them. The cap is
++               /// never below one, so some operation of every ready type can always start and the control step
++               /// loop keeps making progress; it is set only by ScheduleWithUnitReuse, which keeps the result
++               /// only while the control step count holds, and only for types the user left unconstrained.
++               if(schedulable && !fu_type_cap.empty())
++               {
++                  const auto cap_it = fu_type_cap.find(fu_type);
++                  if(cap_it != fu_type_cap.end() && used_resources.getRefResource(fu_type) >= cap_it->second)
++                  {
++                     INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                    "---reuse cap of " + STR(cap_it->second) + " reached for this unit type");
++                     schedulable = false;
++                  }
++               }
++               /// a self-imposed cap on the values this block holds across a control step. The forward
++               /// register pressure -- the values already produced that some unplaced operation of the block
++               /// still has to read -- is the number of registers the block needs at this point of the
++               /// schedule, and each of those registers costs the decode of every state that writes it.
++               /// Refusing a start that would push the pressure above the cap moves that operation to a later
++               /// control step, where the producers it reads are already dead, so the block holds less state
++               /// instead of more parallelism. The first start of every control step is always allowed, so the
++               /// control step loop keeps making progress; the cap is set only by ScheduleWithUnitReuse, which
++               /// keeps it only while the control step count holds. The excess operations leave on the
++               /// existing black list, the same path "No free resource" uses, so they are retried next step.
++               if(schedulable && pressure_cap && n_scheduled_ops && pressure_after(current_vertex) > pressure_cap)
++               {
++                  INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                 "---register pressure cap of " + STR(pressure_cap) + " reached in this control step");
++                  schedulable = false;
++               }
+                auto update_Infeasible = [&]() -> bool {
+                   unsigned infeasable_value;
+                   if(infeasable_counter.find(current_vertex) == infeasable_counter.end())
+@@ -1758,6 +1874,23 @@ bool parametric_list_based::exec(
+                /// update resource usage
+                used_resources.getRefResource(fu_type)++;
+ 
++               /// record the fullest control step seen for this unit type: it is the number of instances of the
++               /// type module binding will have to open. Only the non-pipelined schedule is measured, because
++               /// only that one is a candidate for the reuse cap.
++               if(!LPBB_predicate)
++               {
++                  auto& peak = fu_type_peak[fu_type];
++                  peak = std::max(peak, used_resources.getRefResource(fu_type));
++               }
++
++               /// account the value this operation produces and the producers it was the last reader of, and
++               /// record the fullest the block got: that is the number of registers this schedule asks for.
++               account_pressure(current_vertex);
++               if(!LPBB_predicate)
++               {
++                  pressure_peak = std::max(pressure_peak, live_values);
++               }
++
+                /// check if we have functions accessing the memory
+                auto is_a_RWFunctions = (curr_vertex_type & TYPE_EXTERNAL) && (curr_vertex_type & TYPE_RW) &&
+                                        RW_stmts.find(current_vertex) == RW_stmts.end();
+@@ -2585,6 +2718,131 @@ void parametric_list_based::compute_function_topological_order()
+    }
+ }
+ 
++void parametric_list_based::ScheduleWithUnitReuse(const OpVertexSet& operations, unsigned int ctrl_steps)
++{
++   std::vector<std::pair<OpGraph::vertex_descriptor, OpGraph::vertex_descriptor>> emptyVector;
++   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> tabu_table_dummy;
++
++   /// Schedule this basic block from scratch under the current caps and report whether the heuristic
++   /// succeeded and how many control steps it took. Removing the previous schedule of exactly these
++   /// operations and calling the heuristic again is the same sequence the loop pipelining path uses.
++   const auto schedule_once = [&]() -> std::pair<bool, unsigned int> {
++      for(const auto& op : operations)
++      {
++         HLS->Rsch->remove_sched(op);
++      }
++      HLS->Rsch->set_csteps(ctrl_steps);
++      fu_type_peak.clear();
++      pressure_peak = 0;
++      const auto feasible = exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
++      return std::make_pair(feasible, HLS->Rsch->get_csteps() - ctrl_steps);
++   };
++
++   fu_type_cap.clear();
++   pressure_cap = 0;
++   const auto base = schedule_once();
++   if(!base.first)
++   {
++      /// the stock heuristic did not produce a schedule for this block: leave its result exactly as it is
++      return;
++   }
++   const auto base_span = base.second;
++   auto reached_peak = fu_type_peak;
++
++   /// Walk the cap of one unit type down at a time, most replicated type first, and keep a cap only while
++   /// the block still fits in the control steps the stock schedule used. The control step count of the block
++   /// is therefore never worse than the stock one, so the cycle count of the design cannot grow; what the cap
++   /// buys is a lower number of instances of the capped type for the module binding that follows.
++   CustomOrderedSet<unsigned int> closed;
++   while(true)
++   {
++      unsigned int target = 0;
++      unsigned int target_peak = 1;
++      for(const auto& type_peak : reached_peak)
++      {
++         if(type_peak.second > target_peak && closed.find(type_peak.first) == closed.end() &&
++            HLS->allocation_information->get_number_fu(type_peak.first) == INFINITE_UINT)
++         {
++            target = type_peak.first;
++            target_peak = type_peak.second;
++         }
++      }
++      if(target_peak < 2)
++      {
++         break;
++      }
++      const auto saved_cap = fu_type_cap;
++      fu_type_cap[target] = target_peak - 1;
++      const auto trial = schedule_once();
++      if(trial.first && trial.second <= base_span)
++      {
++         reached_peak = fu_type_peak;
++         INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, output_level,
++                        "---   unit reuse: " + HLS->allocation_information->get_fu_name(target).first + "-" +
++                            HLS->allocation_information->get_fu_name(target).second + " held to " +
++                            STR(target_peak - 1) + " starts per control step in " + STR(base_span) + " steps");
++      }
++      else
++      {
++         fu_type_cap = saved_cap;
++         closed.insert(target);
++      }
++   }
++
++   /// The last trial may have been the rejected one, so rebuild the schedule from the caps that were kept.
++   /// With the caps restored this reproduces the accepted schedule; with no cap kept it reproduces the stock one.
++   /// This is also where the register pressure of the schedule kept so far is measured.
++   schedule_once();
++
++   /// Now spend whatever slack is left on the state the block holds rather than on the instances it opens. The
++   /// unit reuse cap above bounds the instances of one type per control step; the pressure cap bounds the
++   /// values waiting to be read, which is what the registers and the control decode of this block cost. Walk
++   /// it down under the same invariant -- keep a cap only while the block still fits in the control steps the
++   /// stock schedule used -- so the cycle count of the design cannot grow here either. The descent starts at
++   /// an eighth of the peak and halves the step on every failure, and a trial budget bounds the scheduling
++   /// time, so a long walk costs few schedules and a hopeless one costs almost none.
++   auto kept_pressure = pressure_peak;
++   auto step = std::max<size_t>(1, kept_pressure / 8);
++   unsigned int budget = 12;
++   while(budget && kept_pressure > 1)
++   {
++      if(kept_pressure <= step)
++      {
++         if(step == 1)
++         {
++            break;
++         }
++         step /= 2;
++         continue;
++      }
++      const auto saved_pressure_cap = pressure_cap;
++      pressure_cap = kept_pressure - step;
++      --budget;
++      const auto trial = schedule_once();
++      if(trial.first && trial.second <= base_span)
++      {
++         INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, output_level,
++                        "---   register pressure: the block holds " + STR(pressure_cap) + " values instead of " +
++                            STR(kept_pressure) + " across a control step, in " + STR(base_span) + " steps");
++         kept_pressure = pressure_cap;
++      }
++      else
++      {
++         pressure_cap = saved_pressure_cap;
++         if(step == 1)
++         {
++            break;
++         }
++         step /= 2;
++      }
++   }
++
++   /// The last pressure trial may have been the rejected one as well, so rebuild from everything kept.
++   schedule_once();
++   fu_type_cap.clear();
++   pressure_cap = 0;
++}
++
+ DesignFlowStep_Status parametric_list_based::InternalExec()
+ {
+    long int step_time = 0;
+@@ -2598,6 +2856,11 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+    std::list<BBGraph::vertex_descriptor> vertices;
+    bbg.TopologicalSort(vertices);
+    auto ctrl_steps = 0u;
++   /// no reuse cap and no pressure cap are in force outside ScheduleWithUnitReuse
++   fu_type_cap.clear();
++   fu_type_peak.clear();
++   pressure_cap = 0;
++   pressure_peak = 0;
+    /// compute single basic loop pipelinable
+    CustomUnorderedSet<OpGraph::vertex_descriptor> LPBB;
+    CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> tabu_table_dummy;
+@@ -2764,19 +3027,19 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+                }
+                INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                               "---  Loop pipelining not possible for loop (BB" + STR(BBI.block->number) + ")");
+-               exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
++               ScheduleWithUnitReuse(operations, ctrl_steps);
+             }
+          }
+          else if(FB->is_function_pipelined())
+          {
+             clean_sched();
+-            exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
++            ScheduleWithUnitReuse(operations, ctrl_steps);
+             FB->disable_function_pipelining();
+          }
+       }
+       else
+       {
+-         exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
++         ScheduleWithUnitReuse(operations, ctrl_steps);
+       }
+ 
+       ctrl_steps = HLS->Rsch->get_csteps();
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..84ae7b7cf 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -150,6 +150,39 @@ class parametric_list_based : public SchedulingStep
+    /// reachable proxy from a given function
+    std::map<std::string, std::set<std::string>> reachable_proxy_functions;
+ 
++   /// Self-imposed limit on how many operations of a functional unit type may start in one control step.
++   /// Only types the user left unconstrained (get_number_fu == INFINITE_UINT) ever appear here, it is set by
++   /// ScheduleWithUnitReuse for the duration of one basic block, and it is empty everywhere else, so the
++   /// probing schedule of compute_minmaxII and every loop pipelining attempt run exactly as before.
++   CustomMap<unsigned int, unsigned int> fu_type_cap;
++
++   /// The largest number of operations of a functional unit type started in any single control step of the
++   /// last non-pipelined schedule. This is the number of instances of that type the following module binding
++   /// is forced to open, because operations sharing a control step are never compatible.
++   CustomMap<unsigned int, unsigned int> fu_type_peak;
++
++   /// Self-imposed limit on the forward register pressure of a basic block: how many values produced by the
++   /// operations already placed may still be waiting to be read when one more operation starts in the control
++   /// step under construction. That count is the number of registers the block needs at that point of the
++   /// schedule, and the states that write each of them are what the control decode costs. Zero means no cap;
++   /// it is set only by ScheduleWithUnitReuse, for the duration of one basic block, so the probing schedule of
++   /// compute_minmaxII and every loop pipelining attempt run exactly as before.
++   size_t pressure_cap{0};
++
++   /// The largest forward register pressure reached in the last non-pipelined schedule.
++   size_t pressure_peak{0};
++
++   /**
++    * Schedule one basic block with the list based heuristic, then spend the schedule's slack on functional
++    * unit reuse instead of parallelism: lower the per-control-step cap of the most replicated unconstrained
++    * unit type by one and schedule again, keeping the result only while the control step count does not grow.
++    * Then do the same with the values the block holds across a control step, walking the register pressure cap
++    * down under the same control step count invariant.
++    * @param operations are the operations of the basic block
++    * @param ctrl_steps is the first control step available to this basic block
++    */
++   void ScheduleWithUnitReuse(const OpVertexSet& operations, unsigned int ctrl_steps);
++
+    /**
+     * Given the control step in which an operation is scheduled, compute the exact starting and ending time of an
+     * operation

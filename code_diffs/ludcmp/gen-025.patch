@@ -1,0 +1,134 @@
+# ludcmp, generation 25
+# commit 06c61477e6ebba122dff59471eaaaf838adc754a
+
+experiment: polybench-lane-a__nangate45__ludcmp
+
+itr-count: 25
+
+summary: the contended slot of a control step goes to an operation that can still consume a value produced in that step, instead of to the first name in the mobility order
+
+hypothesis: the path gained twice by keeping values out of registers, once when gen-02 opened the last step of a call to chaining and once when gen-07 made a value join the register that already carries its own source, and it has gained nothing since from the delay model: gen-15 priced a hop and was inert, gen-19 capped instances and paid two control steps, gen-22 refused a chain and lost the II. Latency is closed, the four loops sit at min_ii 2 and the netlist closes 2.70 ns against a 5 ns clock, so what is left is the 0.4 weighted area, and that area is 1445 MUX2_X1 cells of register input selection over 125 storage values. The gen-19 lesson says a control step is unaffordable here and that area has to be taken at a fixed step count, by changing which operations share a slot. The list scheduler orders operations of equal mobility by name, which says nothing about the datapath, and that order decides who gets the slot when a unit runs out of instances in a control step. The loser is pushed into the next step, and if its operand was produced in this one that operand must now be latched and the register it lands in gains a write source. So among the operations at the top of a unit queue with exactly the same mobility, the slot goes to one that can still chain; mobility itself is never traded, so no critical path operation loses its slot and the step count stays where the mobility order put it. This should cut storage values, and with them multiplexer area, at unchanged cycles.
+
+suite fingerprint: 32ed6bc127d8bc0235a81306b0ec940456e2865e26797def4a5b2cb09941a31d
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 7e09824bfe5273edc3848d2f033ae1e701a6ba12
+
+parent commit: 61c7807257254c9e3f67bb1da29ece8c57936ad2
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.35,"constdiv_lowering_mode":"llvm_magic","constmul_enable":false,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":true,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.527661771239; best 0.527661771239
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The tie break fires, reaches the RTL, and does not move one operation across a control step boundary, so the generation rejects with no margin. The attribution trial, the patched compiler under the incumbent flags, costs 0.527661771239 against the incumbent bar of 0.527661771239, the same number to every digit, and the tuned score is that same number because no proposal beat the attribution trial and the winner is the attribution trial itself. The design is identical to the incumbent one in every measured field: area 20800.668 um2, 59754 cycles over 55 control steps and 87 states, 20 registers against a lower bound of 20, 125 storage values, 100 muxes, 1445 MUX2_X1 cells, 547 flip flops, an effective period of 2.742021 ns and 4.01 ns of slack against the nominal clock, and all four inner loops at II 2 with iteration latency 6. The RTL does differ, and the whole of the difference is nine lines: the start port signals of the three soft float callees are renumbered, the divider from i02 to i00, the multiplier from i00 to i01, the subtracter from i01 to i02, a cyclic permutation of the order in which the three unbounded calls were first examined. So the scan did find chaining candidates and did reorder the queue, and every operation still landed in the control step the name order had put it in. The run says why in one number: performance_conflicts is 0 under this configuration, so no operation was ever held back by a busy unit, and a tie break that only decides who takes the last free instance has nothing to decide. The flag search shows the configuration sits on a flat optimum rather than a slope. clock_scale 1.3 costs 0.527661774283, three parts in a billion above 1.35 on the same 55 steps, so the cliff that costs eight control steps lies below 1.3 and not at it; 1.4 costs 0.556324 and 1.5 costs 0.539892, both above the bar and not monotone, so a larger budget buys nothing here either. fsm_encoding one-hot costs 0.555007 alone and 0.548724 at scale 1.4, which confirms binary at this state count. no_chain_memories false, the probe aimed at the mechanism itself, costs 0.627493: letting a load result chain is still the wrong trade on this design, so the operands this patch is allowed to keep out of registers remain the arithmetic ones only. The reference trial at stock low level values scored 0.766812. All 8 trials passed, none failed and none were dropped. The lesson for this component is narrower than the gen-19 one and sharper: with zero performance conflicts the ludcmp schedule is resource bound nowhere, so this heuristic and every refinement of it, every heuristic that works by choosing between operations that compete, is inert by construction. A scheduling generation here has to change what an operation is allowed to do, not which operation goes first.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..65869dc67 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -1058,6 +1058,46 @@ bool parametric_list_based::exec(
+    CustomUnorderedSet<OpGraph::vertex_descriptor> RW_stmts;
+    compute_RW_stmts(RW_stmts, flow_graph, HLSMgr, funId);
+ 
++   /// How far down the group of equal mobility the search for a chaining operation goes. The group can be as long
++   /// as the ready list, and the search runs once per scheduled operation, so it is bounded; the cap is far above
++   /// the number of instances any unit of a basic block holds, which is what the search competes for.
++   const unsigned int MAX_CHAINING_CANDIDATES = 64;
++
++   /// How many of the operands of v are produced by an operation that ends in the control step being filled right
++   /// now, and so can still be consumed inside it without ever being latched.
++   ///
++   /// A value whose producer and whose consumer sit in the same control step is chained: it crosses the datapath as
++   /// a wire and never becomes a storage value, so it costs no flip-flop and, more to the point here, no input of
++   /// the multiplexer in front of whatever register it would otherwise have shared. The moment its consumer is
++   /// pushed into the next control step the value has to be latched, and the register it lands in grows one more
++   /// write source. An operand produced in an earlier control step is already latched and already paying for that
++   /// source, so postponing its consumer costs nothing at all.
++   const auto chainable_operands = [&](OpGraph::vertex_descriptor v) -> unsigned int {
++      unsigned int chainable = 0;
++      for(const auto ei : flow_graph.in_edges(v))
++      {
++         const auto from_vertex = flow_graph.source(ei);
++         if(operations.find(from_vertex) == operations.end() || !schedule.is_scheduled(from_vertex))
++         {
++            continue;
++         }
++         if(flow_graph.CGetNodeInfo(from_vertex).node_type & (TYPE_PHI | TYPE_VPHI))
++         {
++            continue;
++         }
++         /// only a data edge carries a value; a control or an anti dependence latches nothing
++         if(!(flow_graph_with_feedbacks.GetSelector(ei) & (DFG_SCA_SELECTOR | FB_DFG_SCA_SELECTOR)))
++         {
++            continue;
++         }
++         if(schedule.get_cstep_end(from_vertex).second == current_cycle)
++         {
++            ++chainable;
++         }
++      }
++      return chainable;
++   };
++
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "   Starting scheduling...");
+    resource_table<LPBB_predicate> used_resources;
+    bool LPBB_satisfied = !LPBB_predicate;
+@@ -1217,7 +1257,37 @@ bool parametric_list_based::exec(
+ #if HAVE_UNORDERED
+                auto current_vertex = queue.top();
+ #else
+-               auto current_vertex = *(queue.begin());
++               /// The queue is ordered by mobility, and operations of equal mobility are ordered by name, which says
++               /// nothing about the datapath. That order decides who gets the slot when this unit runs out of
++               /// instances in this control step, and the loser is pushed into the next one. Among the operations
++               /// that sit at the top of the queue with exactly the same mobility, the slot goes to one that can
++               /// still consume a value produced in this control step: postponing that operation turns the value
++               /// into a storage value and widens the input multiplexer of the register it lands in, while
++               /// postponing an operation whose operands were produced earlier costs nothing, because those operands
++               /// are latched already. Mobility itself is never traded away, so no operation of the critical path
++               /// loses its slot to this and the number of control steps is left where the mobility order put it.
++               auto selected_it = queue.begin();
++               if(chainable_operands(*selected_it) == 0)
++               {
++                  /// the scan stays inside the group of equal mobility and is bounded, since the queue holds every
++                  /// ready operation of this unit type and the whole loop runs once per scheduled operation
++                  const auto top_priority = (*Priority)(*selected_it);
++                  unsigned int examined = 0;
++                  for(auto cand_it = std::next(queue.begin());
++                      cand_it != queue.end() && examined < MAX_CHAINING_CANDIDATES; ++cand_it, ++examined)
++                  {
++                     if((*Priority)(*cand_it) != top_priority)
++                     {
++                        break;
++                     }
++                     if(chainable_operands(*cand_it) > 0)
++                     {
++                        selected_it = cand_it;
++                        break;
++                     }
++                  }
++               }
++               auto current_vertex = *selected_it;
+ #endif
+                const auto& current_info = flow_graph.CGetNodeInfo(current_vertex);
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+@@ -1225,7 +1295,7 @@ bool parametric_list_based::exec(
+ #if HAVE_UNORDERED
+                queue.pop();
+ #else
+-               queue.erase(queue.begin());
++               queue.erase(selected_it);
+ #ifndef NDEBUG
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                               "-->Other ready operations (" + STR(queue.size()) + ") are:");

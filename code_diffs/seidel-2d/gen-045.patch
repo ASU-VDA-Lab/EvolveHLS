@@ -1,0 +1,278 @@
+# seidel-2d, generation 45
+# commit 0fa19bd61f36ed0437fc20586a4d882d273a7488
+
+experiment: polybench-lane-e__nangate45__seidel-2d
+
+itr-count: 45
+
+summary: the affinity recoloring is spent only on the storage values no consumer is waiting for, and a waited-for value keeps a register of its own
+
+hypothesis: the parent recolors the chordal order a second time preferring the feasible color that holds the most affine value, and it lost 10 percent of the achieved period, 1.31 to 1.44 ns, for a 13 percent cut in multiplexer cells, 1127 to 979 MUX2. The reason is in the weight function: its top weight, 5, is given to two values written by the same functional unit instance, and on this stencil those are the results of the serial float adder chain, the nets that arrive last in their control step. The reference node asked of a scheduling candidate the question this pass never asks, namely whether a consumer is waiting for the result now or it would only be parked in a register. The same question separates the two populations here. A value whose first read is in the control step right after its producer finishes sits on a producer, register, consumer chain with no idle step, and every extra leg on that register input or output multiplexer is charged straight to the period; a value no consumer reads for several steps is parked, written once and read much later, with steps of slack for a multiplexer level to hide in. So keep the affinity preference but spend it only on the parked values, and only over registers that hold no waited-for value: a waited-for value takes an empty register whenever the budget has one and never seeks affinity. It should keep part of the multiplexer cut, on the paths that can pay for it, at the unchanged cycle count a register binding change is pinned to, so area falls and the period does not rise.
+
+suite fingerprint: 364f892acbac615df15a3573e87481332829878a3c9f7e07e38c2c5342a7d72a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 59c53e7efc6bf2d1d3991a37c4aebb30dec6f4c3
+
+operator: e2 59778e1e75f6ef2015a2781e528fa7b52bcc6668
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.78,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"yes","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.756528308681; best 0.756528308681
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the test fires and the pass then disqualifies itself, so the patch is RTL-neutral. The attribution trial costs 0.756528308681 against the bar of 0.756528308681, the same number to twelve digits, and the same run as the incumbent in every digest field: area 16077.57, achieved path 1.31 ns, cycles 120759, 53 control steps, 24 registers at a lower bound of 24, 47 multiplexers, 978 DFF_X1 and 1127 MUX2_X1. Not strictly below the bar, so reject. The log says why. The waited-for test separates the populations exactly as intended, 34 of the 53 storage values of kernel_seidel_2d waited for and 19 parked, 18 of 23 and 17 of 26 in the two soft-float leaves, but all three functions report "parked values recolored by affinity: no": the second sweep ran out of the color budget and fell back to the plain coloring. The cause is the rule that a waited-for value takes an empty register. Chordal coloring is only guaranteed to fit in its k colors when the sweep over a perfect elimination order takes the lowest feasible color; the parent survived that constraint because its affinity ties keep the lowest color and its weights pack values densely into the low ones, while a preference that spreads values over empty registers exhausts the 24 colors before the chordal order is done and leaves a later value with every color blocked by a neighbour. So the mechanism is not refuted here, only its budget: a parked-only affinity pass has to be built on the lowest-feasible sweep, giving the waited-for values the lowest feasible color rather than an empty one, which keeps the chordal guarantee, and leaving only the parked values free to choose. On top of an RTL-neutral patch the flag search found nothing: tuned is the attribution trial itself at 0.756528308681 and no proposal beat it. shared_input_registers=True, flags/t003, is dead again at 0.756528308681 to the last digit, which confirms the pass never chose a color, since that knob is what adds the weights 6, 7 and 8 to the weight function the parked sweep reads. clock_scale 0.86, flags/t005, 0.758283 and the same clock with shared_input_registers, flags/t004, 0.787868 bracket the incumbent clock; clock_scale 0.74, flags/t006, 0.922092 and fsm_encoding one-hot, flags/t007, 0.867141 are both clear losses; the reference trial is 0.918886.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index d47f2f649..3fdcb7b43 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -35,7 +35,9 @@
+ #include "hls.hpp"
+ #include "hls_manager.hpp"
+ #include "liveVariables.hpp"
++#include "op_graph.hpp"
+ #include "reg_binding.hpp"
++#include "schedule.hpp"
+ #include "storage_value_information.hpp"
+ #include "utility.hpp"
+ 
+@@ -174,25 +176,108 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                                          boost::graph_traits<conflict_graph>::null_vertex()),
+        color);
+ 
+-   /// Affinity aware recoloring inside the register budget the chordal order just achieved.
++   /// Affinity aware recoloring inside the register budget the chordal order just achieved,
++   /// gated on whether a consumer is waiting for the value.
++   ///
+    /// The coloring above fixes how many registers are needed, but it is blind to which values
+    /// share one: it always takes the lowest feasible color. Two values in the same register add
+    /// one leg to that register's input multiplexer for every distinct driver, and one leg to the
+    /// operand multiplexer of every distinct consumer port. StorageValueInformation scores exactly
+    /// that affinity (5 for the same functional unit instance, 4 for common inputs, 3 for a
+-   /// producer consumer pair, 1 for unrelated values) and the weighted clique register binder
+-   /// already optimizes it. Sweep the same vertices in the same chordal order again, but among
+-   /// the feasible colors take the one holding the most affine value. Ties keep the lowest color,
+-   /// so a graph with no affinity at all reproduces the coloring above exactly. The number of
+-   /// colors can only stay the same or fall, and the pass is abandoned if the budget cannot hold
+-   /// every value.
++   /// producer consumer pair, 1 for unrelated values), and the parent of this node sweeps the
++   /// chordal order a second time preferring, among the feasible colors, the one holding the most
++   /// affine value. That did cut multiplexer cells, 1127 MUX2 to 979, and it lost anyway: the
++   /// achieved period grew from 1.31 to 1.44 ns. The reason is in the weight function itself.
++   /// Its top weight is given to two values written by the same functional unit instance, and on
++   /// a stencil those are the results of the serial float adder chain -- exactly the nets that
++   /// arrive last in their control step, where no multiplexer level fits.
++   ///
++   /// The reference node asked of a scheduling candidate the question this pass never asks: is
++   /// any consumer waiting for this result now, or would it only be parked in a register? The
++   /// same question separates the two populations here. When the first consumer of a value reads
++   /// it in the control step right after its producer finishes, the value sits on a
++   /// producer -> register -> consumer chain with no idle step in between, and every extra leg on
++   /// that register's multiplexers is charged straight to the achieved period. When no consumer
++   /// reads it for several control steps, the value is parked, the register is written once and
++   /// read much later, and a multiplexer level in front of it has steps of slack to hide in.
++   ///
++   /// So keep the parent's affinity preference, and spend it only on the parked values, and only
++   /// over registers that hold no waited-for value: a waited-for value takes an empty register
++   /// whenever the budget has one, and never seeks affinity. This only reorders the preference
++   /// over the colors the conflict graph already allows, so the register count still cannot
++   /// exceed the one the coloring above reached, and a function in which every value is waited
++   /// for degenerates to the plain lowest-feasible coloring.
+    const auto color_budget = static_cast<unsigned int>(num_colors);
+    if(color_budget > 1 && cg_num_vertices > 1)
+    {
+       const unsigned int UNCOLORED = std::numeric_limits<unsigned int>::max();
+       const auto max_weight = HLS->storage_value_information->get_max_weight();
++
++      /// the first control step in which each scalar is read
++      const auto dfg = HLSMgr->CGetFunctionBehavior(funId)->GetOpGraph(FunctionBehavior::DFG);
++      CustomUnorderedMap<unsigned int, unsigned int> first_read_step;
++      for(const auto op : dfg.vertices())
++      {
++         const auto& op_info = dfg.CGetNodeInfo(op);
++         if(op_info.node_type & (TYPE_ENTRY | TYPE_EXIT))
++         {
++            continue;
++         }
++         const auto op_id = op_info.GetNodeId();
++         if(!HLS->Rsch->is_scheduled(op_id))
++         {
++            continue;
++         }
++         const auto read_step = HLS->Rsch->get_cstep(op_id).second;
++         for(const auto var : getVariablesScalarUse(dfg, op))
++         {
++            const auto it = first_read_step.find(var);
++            if(it == first_read_step.end())
++            {
++               first_read_step.emplace(var, read_step);
++            }
++            else if(read_step < it->second)
++            {
++               it->second = read_step;
++            }
++         }
++      }
++
++      /// a storage value is waited for when its first read is in the control step right after
++      /// the one in which its producer finishes. A function parameter has no producer in this
++      /// graph and is live from the first state on, so it is parked by construction.
++      const auto& ssa2def = dfg.CGetGraphInfo().SSA2Def;
++      std::vector<bool> waited_for(cg_num_vertices, false);
++      unsigned int waited_for_values = 0;
++      for(unsigned int sv = 0; sv < cg_num_vertices; ++sv)
++      {
++         const auto var = HLS->storage_value_information->get_variable(sv).first;
++         const auto def_it = ssa2def.find(var);
++         const auto read_it = first_read_step.find(var);
++         if(def_it == ssa2def.end() || read_it == first_read_step.end())
++         {
++            continue;
++         }
++         const auto& def_info = dfg.CGetNodeInfo(def_it->second);
++         if(def_info.node_type & (TYPE_ENTRY | TYPE_EXIT))
++         {
++            continue;
++         }
++         const auto def_id = def_info.GetNodeId();
++         if(!HLS->Rsch->is_scheduled(def_id))
++         {
++            continue;
++         }
++         if(read_it->second <= HLS->Rsch->get_cstep_end(def_id).second + 1)
++         {
++            waited_for[sv] = true;
++            ++waited_for_values;
++         }
++      }
++
+       std::vector<unsigned int> affinity_color(cg_num_vertices, UNCOLORED);
+       std::vector<std::vector<unsigned int>> color_members(color_budget);
++      std::vector<bool> color_holds_waited_for(color_budget, false);
+       bool within_budget = true;
+       for(unsigned int i = 0; i < cg_num_vertices; ++i)
+       {
+@@ -208,32 +293,84 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                blocked[affinity_color[adj_index]] = true;
+             }
+          }
+-         auto best_color = UNCOLORED;
+-         int best_affinity = 0;
++         /// the lowest feasible color, which is what the plain coloring would take, and the
++         /// lowest feasible one that is still empty
++         auto lowest_color = UNCOLORED;
++         auto empty_color = UNCOLORED;
+          for(unsigned int c = 0; c < color_budget; ++c)
+          {
+             if(blocked[c])
+             {
+                continue;
+             }
+-            int affinity = 0;
+-            for(const auto member : color_members[c])
++            if(lowest_color == UNCOLORED)
+             {
+-               affinity = std::max(
+-                   affinity, HLS->storage_value_information->get_compatibility_weight(vx_index, member));
+-               if(affinity >= max_weight)
++               lowest_color = c;
++            }
++            if(color_members[c].empty())
++            {
++               empty_color = c;
++               break;
++            }
++         }
++         auto best_color = UNCOLORED;
++         if(waited_for[vx_index])
++         {
++            /// a register another operation is waiting on gets no second driver and no second
++            /// consumer port while the budget can still avoid it
++            best_color = empty_color;
++            if(best_color == UNCOLORED)
++            {
++               for(unsigned int c = 0; c < color_budget; ++c)
+                {
+-                  break;
++                  if(!blocked[c] && !color_holds_waited_for[c])
++                  {
++                     best_color = c;
++                     break;
++                  }
+                }
+             }
+-            if(best_color == UNCOLORED || affinity > best_affinity)
++            if(best_color == UNCOLORED)
+             {
+-               best_color = c;
+-               best_affinity = affinity;
++               best_color = lowest_color;
+             }
+-            if(best_affinity >= max_weight)
++         }
++         else
++         {
++            /// the parent's affinity preference, over the parked registers only. Ties keep the
++            /// lowest color, so a graph with no affinity at all reproduces the coloring above.
++            int best_affinity = 0;
++            for(unsigned int c = 0; c < color_budget; ++c)
+             {
+-               break;
++               if(blocked[c] || color_holds_waited_for[c])
++               {
++                  continue;
++               }
++               int affinity = 0;
++               for(const auto member : color_members[c])
++               {
++                  affinity = std::max(
++                      affinity, HLS->storage_value_information->get_compatibility_weight(vx_index, member));
++                  if(affinity >= max_weight)
++                  {
++                     break;
++                  }
++               }
++               if(best_color == UNCOLORED || affinity > best_affinity)
++               {
++                  best_color = c;
++                  best_affinity = affinity;
++               }
++               if(best_affinity >= max_weight)
++               {
++                  break;
++               }
++            }
++            if(best_color == UNCOLORED)
++            {
++               /// every feasible register holds a waited-for value: take the lowest one and add
++               /// nothing to the choice the plain coloring made
++               best_color = lowest_color;
+             }
+          }
+          if(best_color == UNCOLORED)
+@@ -244,7 +381,14 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+          }
+          affinity_color[vx_index] = best_color;
+          color_members[best_color].push_back(vx_index);
++         if(waited_for[vx_index])
++         {
++            color_holds_waited_for[best_color] = true;
++         }
+       }
++      INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                     "---  Waited-for storage values: " + STR(waited_for_values) + " of " + STR(cg_num_vertices) +
++                         "; parked values recolored by affinity: " + (within_budget ? "yes" : "no"));
+       if(within_budget)
+       {
+          /// compact the colors so that the register indexes stay dense

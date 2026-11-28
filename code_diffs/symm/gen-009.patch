@@ -1,0 +1,72 @@
+# symm, generation 9
+# commit a6d1f79878130a3674f83db0515607241bb780aa
+
+experiment: polybench-lane-b__nangate45__symm
+
+itr-count: 09
+
+summary: a load on a channel-multiplexed memory may be chained inside a control step when the load, its setup and hold, its output connection and the controller delay on the shared address port all still fit that step
+
+hypothesis: asyncCond refuses, with no timing test at all, to chain a load onto anything inside a control step whenever its array is read more often than it has channels. On symm every array is read more than twice against the two channels of MEM_ACC_NN:2, so the refusal should apply to every load, and a load whose address comes out of fast integer index arithmetic should be pushed into a control step of its own. That refusal is a timing argument and not a protocol one: the hazard is the multiplexer on the shared address port, whose select comes from the controller. This patch therefore charges that multiplexer explicitly, as the controller delay, and lets the load be chained when the load, its setup and hold, its output connection and that select path all still fit inside the control step this scheduling was given; a load behind another memory access in the same step is still refused by cannotBeChained1, which is tested first, and a load that does not fit is still refused here. It should cut control steps out of the innermost loop and so cut cycles, which carry 0.6 of the cost: bambu schedules against 8.25 ns at clock_scale 1.65 while the netlist closes at 3.708 ns against a 5.0 ns ceiling, so the model has about 2.2x of pessimism in hand and a chain admitted under the 8.25 ns budget should still clear the ceiling that decides FAIL.
+
+suite fingerprint: c21da0913407fd8c7ef96af92e5c6f0e50598b06246ce4c0b3abce5919b8b08b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 01e16461dd8600335767c325f44a5e2f67736fe4
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.72,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.732364788122; best 0.690523073693
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is unreachable on this design, and this time the cause is identified rather than guessed. The attribution trial scores 0.732364788122 against the bar 0.690523073693, the parent score to every digit, and its digest matches the parent in every field: area 15819.817, effective period 3.708179618, path 3.67 ns from Controller_i.present_state bit 2 to the float adder proxy reg_5, 26993 cycles, 26 control steps, 37 mux instances, 1034 MUX2_X1 cells, 21 registers, 56 storage values, 9696 instances, 11398 nets. The reason is in the predicate this branch sits behind: is_one_cycle_direct_access_memory_unit, at module_allocation/allocation_information.cpp:1171, is true only for MEMORY_TYPE_ASYNCHRONOUS or the DPROXY and DPROXYN controller types. The incumbent runs memory_policy=ALL_BRAM and the digest fu_counts carry exactly one memory unit, BMEMORY_CTRLN, a synchronous N-channel BRAM controller, which is none of those three. So asyncCond is identically false on symm, nothing was ever being refused there, and the test added here can never run. Three readings follow. First, every scheduling rule guarded by that predicate is dead code while memory_policy is ALL_BRAM: asyncCond, the v_is_one_cycle_direct_access term of check_non_direct_operation_chaining, and the memory branch of fsm_correction in compute_starting_ending_time_asap; no later generation should spend itself on any of them. Second, BMEMORY_CTRLN makes is_indirect_access_memory_unit true instead, so check_non_direct_operation_chaining does refuse on symm, through its v_is_indirect branch: it blocks any memory operation that sits behind any load in the same control step, without asking whether the two touch the same array or whether the two channels of MEM_ACC_NN:2 are free. That is the live form of this generation idea and where to take it next, and the loop line prices it: BB2 runs at ii 5 against min_ii 3 with 2 performance conflicts, so there are 2 cycles per inner iteration on the table. Third, the flag search carried the generation again. Proposal 2, clock_scale=1.72, won at tuned 0.712665188081 against attribution 0.732364788122 and reference 0.949735016341, at effective period 3.5594, area 15684.69, the same 26993 cycles and 26 control steps, and 0 performance conflicts rather than 2. Proposal 1 at 1.70 reproduces that to the ninth digit, 0.712665189355, so what gen-07 read as a sharp notch is a plateau over 1.70 to 1.72, and outside it 1.76 falls back to 0.769847, 1.85 to 0.728664 and 2.0 to 0.715018: later generations should start from 1.70 or 1.72 and stop re-walking the range. Two more knobs are now settled. fsm_encoding=binary scores 0.732364788122, the attribution trial to every digit, and 1.72 with binary reproduces plain 1.72 exactly at 0.712665188081, so auto already resolves to binary on symm and no further trial should go there, alongside constmultdiv_score=delay. registered_inputs=yes costs 0.851274099001, 16 percent over the attribution, and should not be retried either.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..05125415d 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -429,6 +429,32 @@ void parametric_list_based::CheckSchedulabilityConditions(
+                                                           HLS->allocation_information->get_proxy_memory_var(fu_type))) >
+                 HLS->allocation_information->get_number_channels(fu_type));
+    if(asyncCond)
++   {
++      /// The refusal above is a timing argument, not a protocol one: when an array is read
++      /// more often than it has channels, its address port is shared and the multiplexer in
++      /// front of it is driven by the controller, so a load whose address arrives inside the
++      /// control step rather than at its boundary pays that multiplexer on top of its own
++      /// delay. Charge it explicitly -- the controller delay is exactly the select path of
++      /// that multiplexer -- and let the load be chained when the load, its setup and hold,
++      /// its output connection and that select path all still fit inside the control step
++      /// this scheduling was given. Nothing else about the rule changes: a load behind
++      /// another memory access in the same step is still refused by cannotBeChained1, which
++      /// is tested before this point, and a load that does not fit the step is still refused
++      /// here. A control step costs every iteration of the loop that holds it, while the
++      /// widened address path costs the clock period once.
++      const auto shared_address_mux_delay = HLS->allocation_information->EstimateControllerDelay();
++      const auto chained_ending_time = current_ending_time + setup_hold_time + phi_extra_time +
++                                       shared_address_mux_delay + (complex_op ? scheduling_mux_margins : 0);
++      if(chained_ending_time <= current_cycle_ending_time)
++      {
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---Chaining the load on the shared address port of " + curr_node.vertex_name +
++                            ": ending time with the controller delay is " + STR(chained_ending_time) +
++                            " and the control step ends at " + STR(current_cycle_ending_time));
++         asyncCond = false;
++      }
++   }
++   if(asyncCond)
+    {
+       return;
+    }

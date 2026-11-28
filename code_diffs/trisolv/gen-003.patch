@@ -1,0 +1,107 @@
+# trisolv, generation 3
+# commit a78bfcdea19955af8f459696194cd528aaa16ef6
+
+experiment: polybench-lane-c__nangate45__trisolv
+
+itr-count: 03
+
+summary: the list scheduler charges only half the interconnect allowance on a chained edge whose producer has a single data consumer, instead of the full allowance on every link of a chain
+
+hypothesis: with -s the SDC step only moves code; parametric_list_based assigns the control steps, and its chaining test accumulates GetConnectionTime once per chained DFG edge, so a chain of k cheap operations is modelled as carrying k interconnect allowances. On nangate45 that allowance is almost all output_carry_connection_time, 0.6 setup-hold charged on every add, sub, compare or gep producer, and the inlined soft-float multiply and subtract of the inner loop are nothing but such nodes. The model is measurably pessimistic: the incumbent schedule reports its worst control step exactly full at 6.879 ns (scheduler_slack_ns 5e-10) while post-synthesis STA measures 2.711 ns, a factor of 2.5. In the netlist a chained value read by exactly one consumer is a point-to-point wire, so interconnection binding puts no multiplexer on it and that allowance buys nothing. Halving it on such edges, and only there (producer not a load, store, phi or branch, consumer not a load or store, producer on an unshared or vertex-bound unit, exactly one DFG consumer), should let more operations share a control step. The 780-iteration inner loop is 80 per cent of the 3872 cycles, so one step saved there is about 780 cycles, and latency is 0.6 of the cost.
+
+suite fingerprint: ce0513ef687833d8b17e3d6c015517e3d14dda96980bd9e1f0f031d4c8a657bc
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.6,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":600,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"WEIGHTED_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.794000990709; best 0.768028553673
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the discount reached the scheduler and bought no cycles. The attribution trial changed the RTL (rtl.diff in flags/t001) and the schedule with it, performance_conflicts going 533 to 992, but its length did not move: 17 control steps, 15 states and 3872 cycles, exactly the incumbent, while effective_period_ns rose 2.7109 to 2.8332 ns and area 14974.47 to 15295.80. Latency therefore went 10497.6 to 10970.1 ns and the attribution score is 0.794000990709 against the incumbent 0.768028553673. The mechanism works as designed and the pessimism it removes is real, but at clock_scale 1.3759 the chaining test was not the binding constraint, so every nanosecond of slack it freed went into packing longer chains inside control steps that already existed: path and area paid, cycles did not. The flag search says plainly what the binding constraint is. Enlarging the global budget does cut a step: clock_scale 1.6 alone (t003) reaches 16 control steps, 14 states and 3242 cycles at 2.9564 ns, cost 0.721867877919, and with enable_fsmx (t007) 3242 cycles at 2.8536 ns and area 14569.62, tuned 0.710481010563, the winner and 7.5 per cent below the incumbent. The converse confirms it from the other side: pulling the budget back to clock_scale 1.15 (t004) keeps the same 17 steps and 3872 cycles yet recovers the path to 2.3946 ns, cost 0.729109375337, better than the attribution trial and better than the incumbent, which is the waste this patch created measured directly. So the next step in this component should attack what sets the step count at a fixed budget, the memory and multi-cycle chaining rules, not the per-edge allowance; a pure allowance discount is best left to clock_scale, which is a flag. The reference trial scored 0.959732233564 (5834 cycles, 19 steps, area 16511.42), so the incumbent low-level configuration is worth 0.166 of cost on its own. Two proposals were inert, scoring exactly the attribution number with identical RTL: constmultdiv_score=delay (t009) and constmul_kcm_enable=false (t010), which settles that the i-times-40 row-address multiply is not on any critical path here and that constant multiply lowering is dead for trisolv. One-hot encoding helped alone (t006, 0.769175683535) and lost when combined with enable_fsmx (t008, 0.792595485155).
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..dbf45c211 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -520,6 +520,13 @@ void parametric_list_based::CheckSchedulabilityConditions(
+ 
+ const double parametric_list_based::EPSILON = 0.000000001;
+ 
++/// Share of the interconnect allowance still charged on a chained edge whose
++/// producer has a single data consumer and so carries no multiplexer. Half,
++/// not nothing: the wire itself is not free, and the schedule must stay
++/// conservative enough that the longer chains it now admits still close the
++/// clock.
++#define POINT_TO_POINT_CONNECTION_SHARE 0.5
++
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
+ enum ResourceAttribute
+@@ -2370,9 +2377,53 @@ void parametric_list_based::compute_starting_ending_time_asap(
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Controller correction=" + STR(fsm_correction));
+       auto from_statement = from_info.GetNodeId();
+       auto v_statement = op_info.GetNodeId();
++      /// A chained value whose producer has a single data consumer is a
++      /// point-to-point wire in the netlist: interconnection binding has nothing
++      /// to select between, so no multiplexer is put on it. The interconnect
++      /// allowance GetConnectionTime charges is paid once per link, so the
++      /// estimated delay of a chain of cheap operations grows with its length
++      /// even where the real path carries no multiplexer at all. Charge only a
++      /// share of it on such an edge, and the whole of it wherever a
++      /// multiplexer can really appear: a producer read by more than one
++      /// consumer, a producer on a shared unit, a phi or branch, or a memory
++      /// access at either end.
++      const auto point_to_point_edge = [&]() -> bool {
++         if(from_info.node_type & (TYPE_LOAD | TYPE_STORE | TYPE_PHI | TYPE_VPHI | TYPE_MULTIIF))
++         {
++            return false;
++         }
++         if(op_info.node_type & (TYPE_LOAD | TYPE_STORE))
++         {
++            return false;
++         }
++         if(HLS->allocation_information->get_number_fu(from_fu_type) != INFINITE_UINT &&
++            !HLS->allocation_information->is_vertex_bounded(from_fu_type))
++         {
++            return false;
++         }
++         unsigned int data_consumers = 0;
++         for(const auto& oe : flow_graph.out_edges(from_vertex))
++         {
++            if(flow_graph_with_feedbacks.GetSelector(oe) & (DFG_SCA_SELECTOR | FB_DFG_SCA_SELECTOR))
++            {
++               ++data_consumers;
++               if(data_consumers > 1)
++               {
++                  return false;
++               }
++            }
++         }
++         return data_consumers == 1;
++      }();
+       double connection_time = (isDfgEdge && schedule.get_cstep_end(from_vertex).second == cs) ?
+                                    HLS->allocation_information->GetConnectionTime(from_statement, v_statement, false) :
+                                    0.0;
++      if(point_to_point_edge)
++      {
++         connection_time = connection_time * POINT_TO_POINT_CONNECTION_SHARE;
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---Point-to-point edge: connection time discounted to " + STR(connection_time));
++      }
+       /// ending time is equal to the connection time plus the controller time and
+       /// the operation ending time
+       double local_ending_time = connection_time + fsm_correction + ending_time.find(from_vertex)->second;

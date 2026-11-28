@@ -1,0 +1,131 @@
+# syrk, generation 5
+# commit 4d01e0bcc7463a1ee1c570fada5aa3d74cd0fac4
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 05
+
+summary: the flattening credit of the parent is extended from a flat datapath function to the purely combinational units of every function, because synthesis flattens a state and not a function
+
+hypothesis: the parent credits every operation of a flat datapath function half its characterized delay, because a unit characterized standing between its own registers carries boundary overhead that is gone once it is one gate cone among many inside a state that synthesis flattens and re-optimizes. That argument is about a state, not about a function, and the parent gated it on the function: kernel_syrk is excluded, being a root function with memory accesses, so the address arithmetic, comparisons, selects and converters of the caller are still credited their full stale nangate45 delays. The caller shows 14 states, 452 flip-flops and a minimum slack of 0.3377 ns out of a 9.75 ns budget while its real critical path is 3.57 ns. Credit the same share to a purely combinational unit of any function, and keep full credit for everything that takes a cycle of its own, that is a call, a pipelined or a multi-cycle unit, and for every memory unit, because those do stand between real registers. The two soft-float leaves keep the share the parent already gave them, so their collapsed single states do not move; the control and address states of the caller should merge, cutting the 2412 loop-control cycles and the register count without touching the critical adder state, whose call already fills 9.412 ns of the 9.75 ns budget.
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: fa8084003c96af2cd25ac4678a1edb6f67b7c72c
+
+parent commit: fa8084003c96af2cd25ac4678a1edb6f67b7c72c
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.670292710563; best 0.670292710563
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired and changed nothing: the attribution trial is the incumbent down to the digest. Cycles 30312, area 13279.253, 16 control steps, 14 states, 452 flip-flops, register_SE 18, 19 muxes, every functional-unit count and every cell count identical, critical path 3.6072 ns, and the scheduler minimum slack identical to all 17 digits at 0.33773048995483634. Attribution 0.670293 against the bar 0.670293 is not strictly below, so this rejects. The identical minimum slack is the evidence that explains the rest: that minimum sits in the state holding the __float_adde call, which estimate_call_delay credits 9.412 ns of the 9.75 ns budget and which this patch deliberately leaves at full credit, so the one number that reports the tightest state could not move. Every other state gained modeled room, the gep, add, lt and select units of the caller being credited half, and no state wanted it. The 14 states of kernel_syrk are bound by data dependencies and by the two soft-float modules constrained to one instance each, not by time: the inner loop is three serially dependent calls through one __float_mule and one __float_adde, and the 2412 cycles of loop control sit in basic blocks whose states are set the same way. Tuned 0.670293 at flags/t003, clock_scale 2.0, is the same RTL as the attribution trial down to the digest and won by rounding in the twelfth digit; its only difference is the synthesis constraint, 10.0 ns instead of 9.75, which lifts the reported slack 6.14 to 6.39 and leaves the achieved 3.57 ns path alone. None of the eight proposals added anything: constmultdiv_score=area, constmul_kcm_enable=false and their combination were all bit-identical, which says the constant multiplies for the two array indices were never chosen on delay, and fsm_encoding=one-hot still costs a little more at 14 states. reference 0.772277. The lesson for later nodes in this component: on this pair no change to the delay model can move the schedule of the caller, because no state of kernel_syrk is delay-bound; a node that wants fewer caller states has to change what competes for the two constrained soft-float modules or what the calls depend on, and a node that wants fewer cycles has to break the three-call serial chain, which the possible aliasing of C and A forbids hoisting out of the j loop.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 51e52beff..53bff711c 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -112,6 +112,13 @@ static const double epsilon = 0.000000001;
+ /// survives that flattening.
+ static const double flat_datapath_delay_share = 0.5;
+ 
++/// Share of its characterized delay credited to a purely combinational unit of a function that is not a flat datapath
++/// function (see AllocationInformation::StateFlatteningShare). The flattening above is a claim about a state, not about
++/// a function: synthesis flattens every state and re-optimizes it, so a combinational unit of any function loses the
++/// same boundary overhead once it is one gate cone among the others of its state. The same share is credited, so the
++/// two mechanisms agree on an operation they both see.
++static const double state_flattening_share = 0.5;
++
+ namespace
+ {
+    unsigned int computeMuxTreeLevels(unsigned int mux_ins)
+@@ -160,6 +167,39 @@ bool AllocationInformation::IsFlatDatapathFunction() const
+    return true;
+ }
+ 
++double AllocationInformation::StateFlatteningShare(const unsigned int fu_name, const technology_nodeRef& node_op) const
++{
++   /// A flat datapath function already credits the share to every one of its operations: never charge it twice.
++   if(flat_datapath_discount < 1.0)
++   {
++      return 1.0;
++   }
++   const auto fu = GetPointer<functional_unit>(list_of_FU[fu_name]);
++   if(!fu)
++   {
++      return 1.0;
++   }
++   /// A memory access is answered by the memory controller on a clock edge. The boundary in front of it is a real
++   /// register, not a cut this scheduler chose, and the characterized delay is the path to that register.
++   if(fu->memory_type != "" || fu->memory_ctrl_type != "")
++   {
++      return 1.0;
++   }
++   const auto op = GetPointer<operation>(node_op);
++   if(!op || !op->time_m)
++   {
++      return 1.0;
++   }
++   /// A unit that takes a cycle of its own stands between real registers too: a pipelined or multi-cycle unit between
++   /// its stage registers, and a call between the registers its callee's FSM builds. A call is already reported by the
++   /// callee's estimate_call_delay, which deliberately hands the caller the undiscounted internal path.
++   if(op->time_m->get_cycles() != 0)
++   {
++      return 1.0;
++   }
++   return state_flattening_share;
++}
++
+ double AllocationInformation::time_m_execution_time(operation* op) const
+ {
+    return op->time_m->get_execution_time() * time_multiplier * flat_datapath_discount;
+@@ -1105,14 +1145,18 @@ bool AllocationInformation::is_return(const unsigned int fu_name) const
+ double AllocationInformation::get_execution_time_dsp_modified(const unsigned int fu_name,
+                                                               const technology_nodeRef& node_op) const
+ {
++   /// Every caller of this function reads an operation's execution time, so this is where the state that holds the
++   /// operation is charged for it: credit a combinational unit only the share of its characterized delay that survives
++   /// the flattening of its state.
++   const auto share = StateFlatteningShare(fu_name, node_op);
+    if(get_DSPs(fu_name) > 0)
+    {
+       THROW_ASSERT(GetPointer<operation>(node_op), "");
+-      return DSPs_margin * time_m_execution_time(GetPointerS<operation>(node_op));
++      return share * DSPs_margin * time_m_execution_time(GetPointerS<operation>(node_op));
+    }
+    else
+    {
+-      return time_m_execution_time(GetPointerS<operation>(node_op));
++      return share * time_m_execution_time(GetPointerS<operation>(node_op));
+    }
+ }
+ 
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index bbbef6273..6b0fc4d87 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -227,6 +227,11 @@ class AllocationInformation
+    /// every operation of the function belongs to one block of logic that synthesis flattens and re-optimizes
+    bool IsFlatDatapathFunction() const;
+ 
++   /// return the share of its characterized delay credited to this operation of this unit because synthesis flattens
++   /// and re-optimizes the whole state the operation is scheduled in; 1.0 for anything that stands between real
++   /// registers
++   double StateFlatteningShare(unsigned int fu_name, const technology_nodeRef& node_op) const;
++
+    /// return the execution time of the operation corrected by time_multiplier factor
+    double time_m_execution_time(operation* op) const;
+ 

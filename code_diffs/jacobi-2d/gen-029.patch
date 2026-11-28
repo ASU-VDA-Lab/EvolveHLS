@@ -1,0 +1,307 @@
+# jacobi-2d, generation 29
+# commit 6725112f44537bcac523fe6bb47735b31adfec76
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 29
+
+summary: module binding charges a sharing pair only the multiplexers that will survive register binding, discounting every port whose two operands the register allocator can and wants to merge
+
+hypothesis: the reference gen-10 found the one lever in this component that removes units, the cheap-unit bar in weight_computation, which with _w = 1 + two times n_inputs - total_muxes + n_shared against threshold2 = two times n_inputs + n_shared is exactly total_muxes == 0, and it lost because it paid more in multiplexers than it saved in units. Its own closing lesson named the reason: estimate_muxes, with no register binding done, fills regs_in with raw storage value indices, so two operations reading different values on a port are charged a multiplexer there even when both values end up in one register and the port is really driven by that single register. The parent's heuristic in this component, gen-04, is the affinity-driven chordal colouring that merges non-conflicting storage values by StorageValueInformation::get_compatibility_weight. Bring the two together: discount from total_muxes every port on which the two operations read distinct storage values that are never live into the same FSM state, are compatible by are_storage_value_compatible, and carry compatibility weight at least 4, which at this point in the flow means same producing unit type with a common input, or a phi coupling. That is the register-aware multiplexer estimate without running a register binding, and the parent's own colouring, ranking its legal registers by the same weight, is what makes the bet self-fulfilling. The parent is at its latency floor, II=2 and 15382 cycles, and loses on area, 28184.8 um2 with 58976 of estimated multiplexer area, so the gain should land on the unit count and on the interconnect around the units, at identical cycles, states and registers.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 0fc32913b823678c93112f42b66a65d2a2fdbfd4
+
+parent commit: 8382cc811cad703ac4b36cc5836cfc2253e2c388
+
+operator: e2 e19e5358abe53e2b2b11fb6a343f219d237691d0
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.18,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.509705033347; best 0.471418935208
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, costs 0.509705 against a bar of 0.471419, so the generation rejects; it beats the parent 0.513415 by 0.7 percent and the flag search takes it to a tuned 0.496855 with flags/t003, clock_scale=1.18 alone, still above the bar. The mechanism fired and the attribution is unusually clean, but it moved a different quantity from the one it was aimed at. Every entry of fu_counts is identical to the parent's, 145 modules, 90 multiplexers, 34 registers against a lower bound of 34, 1026 flip-flops, 166 storage values, 184 states, 40 control steps and 15382 cycles, so the discount never carried a new pair over the cheap-unit bar and removed no unit at all. What it did was re-route the clique cover onto pairs whose operands share a register: estimated multiplexer area falls 58976 to 55290 and estimated area falls by exactly the same 3686, so the whole estimated movement is interconnect, and synthesis agrees, MUX2_X1 2369 to 2135, down 10 percent. The entire 0.7 percent comes from the critical path, 3.5968 to 3.4425 ns, 4.3 percent, slack 2.02 to 2.18, which is the whole latency term since cycles did not move. Area went the wrong way by 131 um2, 28184.8 to 28315.7, because the glue around the re-routed units grew more than the multiplexers shrank, instances 17967 to 18163 and nets 20343 to 20539. The control settles what the prediction is worth: flags/t008, shared_input_registers=true, makes cdfc run a real preliminary register binding, estimate_muxes then counts registers instead of storage values and the patch stands down by its own has_register_done guard, and that trial costs 0.504195, 1.1 percent better than the predicted discount at the same clock. So the real register information beats the affinity guess, and it is already reachable by a flag the incumbent does not set. The clock curve is a sharp pocket and not a slope: 1.1236 is 0.509705, 1.18 is 0.496855, 1.25 is 0.520216, 1.3 is 0.513805, 1.4 is 0.521244 and 1.5 is 0.525099, with the winner at 1.18 running 134 states, 32 registers, 81 multiplexers, 14422 cycles and 27761.9 um2. fsm_encoding=binary is worth 2.7 percent at clock_scale=1.3, 0.500067 against 0.513805, far more than the 0.006 it was worth at the parent, which fits a node carrying 184 states. The reference trial sits at 0.672302, so none of this is a flag-baseline artefact. The lesson for the next node here: the cheap-unit bar is not what holds the unit count back on this design, since forgiving ports moved the cover without shrinking it, and the affinity weight predicts a register merge well enough to shorten the path but not well enough to beat the real preliminary binding; the next step in this component should spend the real register information rather than a proxy for it.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp, src/HLS/binding/module/cdfc_module_binding.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..2150b942a 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -89,6 +89,18 @@ struct spec_hierarchical_clustering : public hierarchical_clustering<>
+ #define DSP_MARGIN 1.0
+ #define CLOCK_MARGIN 0.97
+ #define OP_THRESHOLD 1000
++/// How much the register binding has to like a pair of storage values before
++/// module binding bets that the pair arrives from one register.
++///
++/// StorageValueInformation::get_compatibility_weight runs from 1 to 8 and is
++/// already the register allocators' own notion of affinity. At this point in
++/// the flow the values it can return are 1 (nothing in common), 2 (same
++/// producing unit type), 3 (one reads the other), 4 (same producing unit type
++/// and a common input) and 5 (one feeds the other's phi). Four is therefore
++/// the first value that says the two storage values are produced alike *and*
++/// already share an input, which is the case the affinity-driven colouring
++/// actively clusters; below it the bet would be a guess.
++#define MODULE_BINDING_MIN_REGISTER_AFFINITY 4
+ 
+ template <typename OutputIterator>
+ struct topological_based_sorting_visitor : public boost::dfs_visitor<>
+@@ -2469,6 +2481,164 @@ bool cdfc_module_binding::can_be_clustered(OpGraph::vertex_descriptor v, const O
+    return true;
+ }
+ 
++void cdfc_module_binding::build_register_conflicts()
++{
++   if(sv_register_conflict_done)
++   {
++      return;
++   }
++   sv_register_conflict_done = true;
++   if(!HLS->Rliv || !HLS->storage_value_information || !HLS->fsm_info)
++   {
++      return;
++   }
++   const auto& svi = HLS->storage_value_information;
++   /// Same relation as conflict_based_register::create_conflict_graph: two
++   /// storage values live into one state are simultaneously alive, so no
++   /// register can hold both and the multiplexer between them is real.
++   for(const auto state : HLS->fsm_info->vertices())
++   {
++      const auto& live = HLS->Rliv->getLiveInFsmVariables(state);
++      const auto live_end = live.end();
++      for(auto k1 = live.begin(); k1 != live_end; ++k1)
++      {
++         if(!svi->is_a_storage_value(state, k1->first, k1->second))
++         {
++            continue;
++         }
++         const auto sv1 = svi->get_storage_value_index(state, k1->first, k1->second);
++         auto k2 = k1;
++         for(++k2; k2 != live_end; ++k2)
++         {
++            if(!svi->is_a_storage_value(state, k2->first, k2->second))
++            {
++               continue;
++            }
++            const auto sv2 = svi->get_storage_value_index(state, k2->first, k2->second);
++            if(sv1 != sv2)
++            {
++               sv_register_conflict[std::make_pair(std::min(sv1, sv2), std::max(sv1, sv2))] = true;
++            }
++         }
++      }
++   }
++}
++
++bool cdfc_module_binding::may_share_one_register(unsigned int sv1, unsigned int sv2)
++{
++   if(sv1 == sv2)
++   {
++      return true;
++   }
++   build_register_conflicts();
++   if(sv_register_conflict.find(std::make_pair(std::min(sv1, sv2), std::max(sv1, sv2))) != sv_register_conflict.end())
++   {
++      /// live at the same time: the register binding cannot merge them
++      return false;
++   }
++   const auto& svi = HLS->storage_value_information;
++   if(!svi->are_storage_value_compatible(sv1, sv2))
++   {
++      /// different kind or width: the conflict graph carries an edge anyway
++      return false;
++   }
++   /// Legal is not enough -- the allocator has to want the merge. The affinity
++   /// weight is what the colouring ranks its legal registers by, so reading the
++   /// same number here is what makes this bet self-fulfilling.
++   return svi->get_compatibility_weight(sv1, sv2) >= MODULE_BINDING_MIN_REGISTER_AFFINITY;
++}
++
++unsigned int cdfc_module_binding::count_register_merged_ports(const connection_relation& con_rel,
++                                                              gc_vertex_descriptor v1, gc_vertex_descriptor v2)
++{
++   if(!HLS->storage_value_information || !HLS->Rliv)
++   {
++      return 0;
++   }
++   /// When a preliminary register binding has already been done, estimate_muxes
++   /// counts registers rather than storage values and there is nothing left to
++   /// discount.
++   if(HLS->Rreg && HLS->Rreg->size() != 0)
++   {
++      return 0;
++   }
++   const auto it1 = con_rel.find(v1);
++   const auto it2 = con_rel.find(v2);
++   if(it1 == con_rel.end() || it2 == con_rel.end())
++   {
++      return 0;
++   }
++   const auto fu = HLS->Rfu;
++   const auto& ports1 = it1->second;
++   const auto& ports2 = it2->second;
++   /// estimate_muxes compares the two operations port by port after undoing a
++   /// commutative swap; the same mapping has to be used here or the discount
++   /// would be read off the wrong pair of operands.
++   const auto actual_port = [](bool swapped, size_t port) -> size_t {
++      if(!swapped)
++      {
++         return port;
++      }
++      if(port == 0)
++      {
++         return 1;
++      }
++      if(port == 1)
++      {
++         return 0;
++      }
++      return port;
++   };
++   const auto swapped1 = fu->get_ports_are_swapped(v1);
++   const auto swapped2 = fu->get_ports_are_swapped(v2);
++   unsigned int merged = 0;
++   const auto n_ports = std::min(ports1.size(), ports2.size());
++   for(size_t port = 0; port < n_ports; ++port)
++   {
++      const auto a1 = actual_port(swapped1, port);
++      const auto a2 = actual_port(swapped2, port);
++      if(a1 >= ports1.size() || a2 >= ports2.size())
++      {
++         continue;
++      }
++      const auto& sources1 = ports1[a1];
++      const auto& sources2 = ports2[a2];
++      /// only a port each side drives from exactly one source can be judged here
++      if(sources1.size() != 1 || sources2.size() != 1)
++      {
++         continue;
++      }
++      const auto& source1 = *sources1.begin();
++      const auto& source2 = *sources2.begin();
++      /// a constant, a parameter or a chained value does not come out of a
++      /// register, so no register merge can remove its multiplexer input
++      if((source1.first != no_phi_no_chained && source1.first != phi) ||
++         (source2.first != no_phi_no_chained && source2.first != phi))
++      {
++         continue;
++      }
++      /// estimate_muxes charges a value whose producer is already bound against
++      /// that module, not against a register
++      if(fu->get_index(source1.second.second) != INFINITE_UINT ||
++         fu->get_index(source2.second.second) != INFINITE_UINT)
++      {
++         continue;
++      }
++      const auto sv1 = source1.second.first;
++      const auto sv2 = source2.second.first;
++      if(sv1 == sv2)
++      {
++         /// the port already agrees and estimate_muxes charges it nothing
++         continue;
++      }
++      if(may_share_one_register(sv1, sv2))
++      {
++         ++merged;
++      }
++   }
++   return merged;
++}
++
+ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::vertex_descriptor v1,
+                                             OpGraph::vertex_descriptor v2, const double mux_time,
+                                             const OpGraph&
+@@ -2518,13 +2688,35 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+       // std::cerr << "total_muxes " << total_muxes << " n_shared " << n_shared << " n_inputs " << n_inputs << " " <<
+       // GET_OP(fsdg, v1) + "-" + GET_OP(fsdg, v2) << std::endl;
+ 
+-      if(total_muxes > n_inputs)
++      /// Charge the pair the multiplexers it will really need.
++      ///
++      /// estimate_muxes counts one multiplexer input per *storage value* a port
++      /// sees, because no register binding has been done yet. Two operations
++      /// that read different values on a port are therefore charged a
++      /// multiplexer there even when the register binding that follows puts
++      /// both values in one register and the port ends up driven by that single
++      /// register. Discount those ports.
++      ///
++      /// The bar this feeds is tight enough for the discount to decide
++      /// something: for a cheap single-cycle unit the veto below is
++      /// _w <= threshold2, which with these two expressions is exactly
++      /// "total_muxes >= 1", so sharing is granted only between two operations
++      /// whose operands agree on every port. Counting a port the registers
++      /// collapse as agreement opens sharing to the pairs that cost a whole
++      /// functional unit and no multiplexer at all, and leaves every pair that
++      /// would really pay for one vetoed as before.
++      const auto merged_ports = count_register_merged_ports(con_rel, v1, v2);
++      const auto effective_muxes = total_muxes > merged_ports ? total_muxes - merged_ports : 0u;
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---merged_ports=" + STR(merged_ports) + " effective_muxes=" + STR(effective_muxes));
++
++      if(effective_muxes > n_inputs)
+       {
+          _w = n_inputs;
+       }
+       else
+       {
+-         _w = 1 + n_inputs + n_inputs - total_muxes;
++         _w = 1 + n_inputs + n_inputs - effective_muxes;
+       }
+       _w += n_shared;
+       threshold2 = threshold1 + n_shared;
+diff --git a/src/HLS/binding/module/cdfc_module_binding.hpp b/src/HLS/binding/module/cdfc_module_binding.hpp
+index 4f15537ac..18129ecbc 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.hpp
++++ b/src/HLS/binding/module/cdfc_module_binding.hpp
+@@ -214,6 +214,28 @@ class cdfc_module_binding : public fu_binding_creator
+ 
+    void initialize_connection_relation(connection_relation& con_rel, const OpVertexSet& all_candidate_vertices);
+ 
++   /**
++    * Collect, once per function, the pairs of storage values that liveness
++    * keeps apart: two values live into the same FSM state can never be held by
++    * one register. This is the same relation the register allocators build in
++    * conflict_based_register::create_conflict_graph, read here, before module
++    * binding, to tell a multiplexer that will be built from one that will not.
++    */
++   void build_register_conflicts();
++
++   /**
++    * Return true when the register binding that follows may put these two
++    * storage values in one register, and is likely to want to.
++    */
++   bool may_share_one_register(unsigned int sv1, unsigned int sv2);
++
++   /**
++    * Count the input ports on which two operations read different storage
++    * values that will nevertheless arrive from the same register.
++    */
++   unsigned int count_register_merged_ports(const connection_relation& con_rel, gc_vertex_descriptor v1,
++                                            gc_vertex_descriptor v2);
++
+    static const int CD_EDGE = 1;
+    static const int COMPATIBILITY_EDGE = 2;
+ 
+@@ -221,6 +243,11 @@ class cdfc_module_binding : public fu_binding_creator
+    CustomUnorderedMap<gc_vertex_descriptor, bool> can_be_clustered_table;
+    CustomUnorderedMapUnstable<std::pair<gc_vertex_descriptor, unsigned int>, bool> is_complex;
+ 
++   /// pairs of storage values that are live together and so cannot share a register
++   CustomUnorderedMapUnstable<std::pair<unsigned int, unsigned int>, bool> sv_register_conflict;
++   /// set once sv_register_conflict holds this function's conflicts
++   bool sv_register_conflict_done{false};
++
+  public:
+    cdfc_module_binding(const ParameterConstRef _parameters, const HLS_managerRef HLSMgr, unsigned int funId,
+                        const DesignFlowManager& design_flow_manager,

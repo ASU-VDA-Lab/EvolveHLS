@@ -1,0 +1,147 @@
+# mvt, generation 13
+# commit 56a7d5b8b7050767c70cef8dfdb895d2bccac400
+
+experiment: polybench-lane-e__nangate45__mvt
+
+itr-count: 13
+
+summary: two values read on one common functional-unit input port may share a register even when different units write them
+
+hypothesis: the register allocator asks get_compatibility_weight for every non-interfering, bitsize-compatible pair of storage values and adds a sharing edge only when the weight is above 1, and the weight is 1 for every pair written by different functional-unit instances, whatever the pair does downstream. The parent capped a chain at 0.75 of the control step and paid for the frequency it bought in registers: 21 to 25 registers, 641 to 769 flip-flops, 773 to 1125 MUX2_X1 and 16289 to 17420 area, so its 0.588904 lost to the bar 0.577351 on the area term alone. The new mechanism is a consumer-port affinity test: for each of the two values it collects the physical input ports its consumers read it on, a port being the functional unit of the consumer, the instance of that unit and the operand position, and lifts the no-reason-to-share verdict from 1 to 2 when the two sets meet. Merging such a pair removes one register and takes one input away from that port multiplexer tree, and adds only one multiplexer in front of the merged register, and in nangate45 a DFF_X1 is about three times a MUX2_X1, so the register saved is the dominant term. It should cut the area term at an unchanged cycle count, since register binding runs after scheduling and cannot move a state.
+
+suite fingerprint: bbf7feed0ac431bb5b2ec3ecb833a4dee872c72c0874bba82e715a16205d14a3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: ee65608d0ba7fdf3dd56bdabad56f55ecc57dc95
+
+parent commit: 7cdd15ed691a648a7f233cbb739317fd9ee2d236
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"WEIGHTED_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.564221878832; best 0.577350829269
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: the mechanism fired and paid for the parent twice over. The attribution trial, the candidate under the incumbent flags, holds every cycle, 2999 cycles over 12 control steps and 19 states at II=2 with iteration latency 6, and 40 storage values as before, but the allocator merged two more of them: registers 25 to 23, flip-flops 769 to 705, MUX2_X1 1125 to 947 and area 17420 to 16894.457, so the area term falls 0.4066 to 0.3944. The merges also shortened the longest path: the critical path is now the controller state register into a soft-float stage register at 3.26 ns, the achieved period 3.533 to 3.2921 ns and the latency term 0.1823 to 0.1699, with 6.708 ns of slack on the nominal clock. Against the incumbent the trade is +0.0142 on area for -0.0257 on latency, score 0.564222 against the bar 0.577351, so this is the first node to beat gen-01. The flag search added more on top: proposal 1, inline_max_cost=200, won at tuned 0.535148, 2999 cycles at a 3.1275 ns period for 16012.669 area, and its numbers are identical to the same flag on the parent compiler, so under that much inlining the new edges admit nothing and the win there is the flag alone. shared_input_registers=true and constmultdiv_score=area both reproduced the attribution trial exactly, and pairing shared_input_registers with the inline threshold cost 0.543387, worse than the threshold alone; the reference trial is 0.705978.
+
+targeted files: src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+index 9b5e76b16..5fe92f58c 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+@@ -40,6 +40,84 @@
+ 
+ #include "config_HAVE_ASSERTS.hpp"
+ 
++#include <tuple>
++
++/// A physical input port of the datapath: the functional unit a consumer operation is bound to, the
++/// instance of that unit, and the operand position the value is read on. Two storage values that
++/// reach the same key feed the very same port of the very same module.
++using consumer_port_key = std::tuple<unsigned int, unsigned int, unsigned int>;
++
++/**
++ * Collect the physical input ports the variable @p var, defined by the operation @p v, is read on.
++ * Only consumers already bound to a known instance are reported: an unbound consumer, or one whose
++ * instance index is not decided yet, says nothing about which port the value reaches.
++ */
++static void collect_consumer_ports(const OpGraph& data, const fu_binding* fu, const HLS_managerConstRef& HLS_mgr,
++                                   unsigned int function_id, unsigned int var, OpGraph::vertex_descriptor v,
++                                   CustomOrderedSet<consumer_port_key>& ports)
++{
++   if(!fu || v == OpGraph::null_vertex() || (data.CGetNodeInfo(v).node_type & TYPE_ENTRY))
++   {
++      return;
++   }
++   const auto succ_it = boost::adjacent_vertices(v, data);
++   for(auto it = succ_it.first; it != succ_it.second; ++it)
++   {
++      const auto succ = *it;
++      if(!fu->is_assigned(succ))
++      {
++         continue;
++      }
++      const auto succ_index = fu->get_index(succ);
++      if(succ_index == INFINITE_UINT)
++      {
++         continue;
++      }
++      const auto succ_unit = fu->get_assign(succ);
++      const auto var_read = HLS_mgr->get_required_values(function_id, succ);
++      for(auto port = 0U; port < var_read.size(); ++port)
++      {
++         if(std::get<0>(var_read[port]) == var)
++         {
++            ports.insert(consumer_port_key(succ_unit, succ_index, port));
++         }
++      }
++   }
++}
++
++/**
++ * Return true when the two variables are read on at least one common physical input port.
++ * Merging such a pair into one register removes one input from that port's multiplexer tree, which
++ * pays for the multiplexer the merge adds in front of the register itself: in an ASIC library a
++ * flip-flop costs about three times a two-input multiplexer of the same width, so the register the
++ * merge saves is the dominant term.
++ */
++static bool share_a_consumer_input_port(const OpGraph& data, const fu_binding* fu, const HLS_managerConstRef& HLS_mgr,
++                                        unsigned int function_id, unsigned int var1, OpGraph::vertex_descriptor v1,
++                                        unsigned int var2, OpGraph::vertex_descriptor v2)
++{
++   if(var1 == var2 || v1 == v2)
++   {
++      return false;
++   }
++   CustomOrderedSet<consumer_port_key> ports1;
++   collect_consumer_ports(data, fu, HLS_mgr, function_id, var1, v1, ports1);
++   if(ports1.empty())
++   {
++      return false;
++   }
++   CustomOrderedSet<consumer_port_key> ports2;
++   collect_consumer_ports(data, fu, HLS_mgr, function_id, var2, v2, ports2);
++   for(const auto& port : ports2)
++   {
++      if(ports1.count(port))
++      {
++         return true;
++      }
++   }
++   return false;
++}
++
+ StorageValueInformation::StorageValueInformation(const HLS_managerConstRef _HLS_mgr, const unsigned int _function_id)
+     : number_of_storage_values(0),
+       HLS_mgr(_HLS_mgr),
+@@ -279,7 +357,10 @@ int StorageValueInformation::get_compatibility_weight(unsigned int storage_value
+             }
+             else
+             {
+-               return 1;
++               /// Written by two instances of the same unit: sharing one register needs a
++               /// multiplexer in front of it, so it is worth it only when it also takes an input
++               /// away from a port downstream.
++               return share_a_consumer_input_port(data, fu, HLS_mgr, function_id, var1, v1, var2, v2) ? 2 : 1;
+             }
+          }
+          auto they_have_common_inputs = false;
+@@ -329,7 +410,9 @@ int StorageValueInformation::get_compatibility_weight(unsigned int storage_value
+          return 2;
+       }
+    }
+-   return 1;
++   /// Written by different units, so the stock heuristic sees no reason to share. It still pays to
++   /// share when the two values are read on one common physical input port.
++   return share_a_consumer_input_port(data, fu, HLS_mgr, function_id, var1, v1, var2, v2) ? 2 : 1;
+ }
+ 
+ int StorageValueInformation::get_max_weight() const

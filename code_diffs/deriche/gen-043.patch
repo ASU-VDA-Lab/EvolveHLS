@@ -1,0 +1,115 @@
+# deriche, generation 43
+# commit 097356d543c03576713b5a5db957182073c3d187
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 43
+
+summary: a called function is shared only when it holds enough operations to be worth the proxy plumbing, so the smallest soft-float operator is replicated per caller instead
+
+hypothesis: fun_dominator_allocation decides sharing with no size term at all: a callee that is not in simple_functions and carries no user constraint becomes one shared instance as soon as two functions call it. The two sides of that trade do not scale together. What sharing saves is one copy of the callee per caller it removes, proportional to how much hardware the callee is. What sharing costs is fixed: a proxy wrapper at the allocation scope, a multiplexer on every input of the shared unit, a proxy stub and a selector in every other caller, and a tech constraint of exactly one instance, pushed by allocation::add_proxy_function_wrapper, which serializes every call to the callee in every caller for the whole run. In this netlist the four shared units are __float_add at 205 operations, __float_sub at 206, __float_div at 296 and __float_mul at 173, and __float_mul is also one FSM state, one cycle and the smallest datapath of the four: it pays the whole plumbing to save the cheapest copy in the design and it gives up the instances module binding would otherwise give kernel_deriche for the four multiplies in its inner loop. Gate the candidate set on the size of the callee, counted as the operations in its behavior, the one size measure available before scheduling, with an interface function always kept because its single instance is what the interface is. At a threshold of 190 operations the gate takes out __float_mul and nothing else that was shared. The metric this should move is latency at weight 0.6 through cycles, since the multiplier stops being a one-instance bottleneck, against an area cost at weight 0.4 of the extra copies; the trace brackets the two ends, all four shared at 60880 cycles and 58330 of area and none shared at 57605 cycles and 71928 of area, and this is the middle point between them.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f9298638d44c932576125046d040840707d11391
+
+parent commit: cdb67e8e0d5d7b591a9a7e1eea084e91690bd1f6
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.52,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.650451874078; best 0.539392698421
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The gate fired on exactly the function it was aimed at and the latency half of the hypothesis is confirmed, but the area price is five times the latency gain and it rejects hard: attribution 0.650451874078 against a bar of 0.539392698421, 20.6 percent worse, with a non-empty rtl.diff in flags/t001. __float_mule8m23b_127nih has no WRAPPED_PROXY_PREF and no PROXY_PREF module any more, while float_add, float_sub and float_div keep both, so the 190 operation threshold split the four units exactly where it was meant to. What it bought is the measured cycle count: 60880 down to 53811, 11.6 percent, with control steps 78 down to 69 and both inner loops at II 3 for an iteration latency of 6, because module binding is no longer held to one multiplier. What it cost is every one of those instances in silicon: datapath_kernel_deriche now holds seven p_float_mule8m23b_127nih instances and datapath_ieee754_expf three more, ten where the incumbent had one, and area goes 58330.609 to 93754.102, up 60.7 percent. Decomposed at the 0.6 and 0.4 weights against the incumbent, the area term rises 0.1392 and the latency term falls 0.0281, a 5 to 1 loss, which is the 0.1111 gap. The finding is that the gate is right in kind and ruinous in degree: on this design an unconstrained soft-float operator is replicated once per concurrent use, not once per caller, so the area a size gate releases is set by the schedule and not by the call graph, and any later node in this component must cap the instance count it hands back rather than simply removing the constraint. A second reading comes free, and it is not this patch: this lineage lacks the call point cap the incumbent carries, so __ieee754_expf is wrapped at the top with a proxy in __internal_expf here, and the period is 3.733 against the incumbent 3.628, the same 2.9 percent gen-40 measured for that cap alone. The tuned score is the attribution score, 0.650451874078 at flags/t001: no proposal beat it, so the flag search added nothing. clock_scale 1.52 is still the peak and the ladder is flatter on this compiler than on the incumbent, 1.38 at 0.650930 and 1.44 at 0.652243 within 0.3 percent, 1.48 at 0.656020 and 1.60 at 0.667994. Three knobs are settled for this pair. inline_max_cost 30 at flags/t009 scores 0.650451874078, the attribution number to every digit, so no function here has a body cost between 30 and 60 and the knob is a no-op downward just as gen-40 showed it is flat from 120 to 200 upward; 120 at flags/t007 is 0.657832, 1.1 percent worse alone, and paired with clock 1.44 at flags/t008 it is 0.682430, 4.9 percent worse, so it does not pair with a tighter clock. fsm_encoding one-hot at flags/t010 is 0.686641, 5.6 percent worse, its first measurement on this pair, so no later node should spend a trial on the state encoding. The reference trial is 0.768424900584.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..280bb6960 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -56,6 +56,7 @@
+ #include "technology_node.hpp"
+ #include "utility.hpp"
+ #include <boost/range/adaptor/reversed.hpp>
++#include <limits>
+ 
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+@@ -112,6 +113,45 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// Smallest called function, in operations, that is worth allocating as a single shared instance.
++///
++/// The dominator allocation below decides sharing with no size term at all: a callee that is not in
++/// simple_functions and carries no user constraint becomes one shared instance as soon as two functions
++/// call it. The two sides of that trade do not scale together. What sharing saves is one copy of the
++/// callee per caller it removes, which is proportional to how much hardware the callee is. What sharing
++/// costs is fixed: a proxy wrapper at the allocation scope, a multiplexer on every input of the shared
++/// unit so the owner and the proxies can drive it, a proxy stub and a selector in every other caller,
++/// and a constraint of exactly one instance (allocation::add_proxy_function_wrapper pushes a tech
++/// constraint of 1), which serializes every call to the callee in every caller for the whole run. A
++/// small callee therefore pays the whole plumbing to save the cheapest copy in the design, and it gives
++/// up the freedom module allocation otherwise has to give one caller as many instances of it as the
++/// schedule can use.
++///
++/// Gate the candidate set on the size of the callee. The number of operations in its behavior is the one
++/// size measure available here, since function allocation runs before scheduling and before any unit of
++/// the callee has been allocated or characterized. A callee under this many operations is left out of
++/// the candidate set: it is never mapped as a shared function and never proxied, every caller
++/// instantiates it directly, and its instance count stays unconstrained.
++///
++/// The threshold is a parameter of the heuristic, not a property of any one design.
++#define CST_fun_sharing_min_operations 190
++
++static size_t callee_operation_count(const HLS_managerRef& HLSMgr, unsigned int called_fu_id)
++{
++   const auto called_fb = HLSMgr->CGetFunctionBehavior(called_fu_id);
++   if(!called_fb)
++   {
++      return std::numeric_limits<size_t>::max();
++   }
++   const auto called_BH = called_fb->CGetBehavioralHelper();
++   if(!called_BH || !called_BH->has_implementation())
++   {
++      /// nothing to count and nothing to replicate: leave the stock decision alone
++      return std::numeric_limits<size_t>::max();
++   }
++   return called_fb->get_levels().size();
++}
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -347,7 +387,19 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                //               std::cerr << "res=" << HLS_C->get_number_fu(called_fu_name, INTERFACE_LIBRARY) << "\n";
+                //               std::cerr << "multiplicity=" << multiplicity << "\n";
+ 
+-               if(simple_functions.find(called_fu_name) == simple_functions.end() &&
++               /// Size gate on sharing. An interface function keeps the stock decision whatever its size,
++               /// because its single instance is what the interface is, not an area trade; every other
++               /// callee has to be big enough that the copy sharing removes is worth the proxy wrapper,
++               /// the input multiplexer, the per-caller stub and the one-instance serialization it
++               /// installs in exchange. A callee under the threshold never enters the candidate set, so
++               /// each caller instantiates it directly and module allocation is free to give a caller as
++               /// many instances of it as the schedule can use.
++               const auto worth_sharing =
++                   called_fu_name.find(STR_CST_interface_parameter_keyword) != std::string::npos ||
++                   callee_operation_count(HLSMgr, called_fu_id) >=
++                       static_cast<size_t>(CST_fun_sharing_min_operations);
++
++               if(worth_sharing && simple_functions.find(called_fu_name) == simple_functions.end() &&
+                   functions_constrained.find(called_fu_id) == functions_constrained.end() &&
+                   ((HLS_C->get_number_fu(called_fu_name, WORK_LIBRARY) == INFINITE_UINT &&
+                     HLS_C->get_number_fu(called_fu_name, INTERFACE_LIBRARY) == INFINITE_UINT) || // without constraints

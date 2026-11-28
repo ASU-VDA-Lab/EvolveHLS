@@ -1,0 +1,99 @@
+# gemm, generation 80
+# commit 97a67c7150457befd4b8528d208447f3f64a731d
+
+experiment: polybench-lane-b__nangate45__gemm
+
+itr-count: 80
+
+summary: scheduling: give the source of a loop-carried dependence its functional unit ahead of every operation that carries none
+
+hypothesis: The parent closes a loop-carried dependence by holding the sink to cs_last_vertex + last_vertex_n_cycles - LP_II, the step its own source finishes at, and gen-73 settled that the deep end of the body is strictly worse, because the overlapped stages are the body over the II and each stage registers everything live across its boundary. So the hold wants to be as shallow as it can be, and what sets its depth is not the sink but the source: one step the source lands later is one step deeper the sink is held and one step longer the body. The forward list pass picks among the operations ready for one functional unit by mobility, asap - alap, and inside a tight recurrence every operation lies on the critical cycle with a mobility near zero, so the comparison falls through to the PrioritySorter tie break and the unit goes to whichever vertex the descriptor order puts first. That tie is free for an operation carrying no loop-carried dependence, which has the whole body to run in and costs nothing by waiting a step, and it is not free for the source of a feedback pair, which costs a hold, and the hold costs body length, and body length costs a stage. So add max_iteration_latency plus LP_II, times CTRL_STEP_MULTIPLIER, to the priority of every pair in toBeScheduled whose two ends are both real: an upper bound on the mobility spread of a body the II has room for, and therefore precedence rather than a nudge. It is only ever a choice between operations ready for the same unit in the same step, so no operation moves earlier than its dependences and a list schedule is valid under any priority at all. The metrics it should move are the iteration latency and with it the control steps, the registers and the area, at the same II.
+
+suite fingerprint: 2a76a06cad7df436a6fa3213486fc9b0052c4a42c8a2411cafbcad58547e4a7a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: e8ef5422c60aa2e4ad424572ae86275982598f39
+
+parent commit: cc11480cfa37650d68661e2c6b11005329f8dd4b
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.65,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":150,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.590885069023; best 0.562606944958
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The rule fires, the netlist does not move, and the identity is exact. hls.log reads II=3 gives 4 loop-carried dependence sources precedence on their unit, by 10000, three times across the re-runs of the II, and then the parent own verdict unchanged: II=3 holds non-PHI loop-carried dependence sink to step 5 of 7, the step its own source asks for, II=3 solution found for loop BB9, Number of control steps: 30. The attribution digest is the parent digest to every digit -- cost 0.590885069023, area 14793.856, 56462 cycles, 30 control steps, 40 states, 34 registers at a 34 lower bound, 612 flip-flops, 31 muxes, 2.531167180829468 ns effective period, BB9 at II=3 over a nine-step body with maxII 7 -- and rtl.sha is 03bc5dcc8cf35509 on both, so the two compilers emitted byte-identical RTL; so did they at the tuned clock, where t003 at clock_scale 1.65 and the parent t004 are both b96230239fd9b689. The negative finding is clean: the step the source of a feedback pair lands in is not decided by the priority queue. Precedence can only matter where two operations are ready for one unit in one step and one has to wait, and all four sources were already at the first step their inputs allowed, so a bonus of 10000, an order of magnitude above any mobility in the body, changed no placement. The tie the mobility comparison leaves to the descriptor order is real but it is not the tie that sets cs_last_vertex: that is set by the float multiply-add chain the recurrence runs through, and the queue never had a say in it. Two corrections for whoever is pointed here next. First, the six-step body gen-73 reasoned about belongs to clock_scale 1.65, not to the incumbent flags: under the attribution configuration, clock_scale 1.9, this compiler and the parent both run a nine-step body, maxII 7, 30 control steps and 56462 cycles, while 1.65 is what buys the six-step body, 25 control steps and 53562 cycles. The body length is a function of maxII and maxII rises with the model clock, so a node that wants a shorter body at the same II should go at max_iteration_latency in compute_minmaxII, which already caps the hold, and not at the priority. Second, the flag search added 3.63 percent and still fell 1.22 percent short of the bar: the winner is proposal 1, clock_scale 1.65, tuned 0.569464397381 against the attribution 0.590885069023 and the bar 0.562606944958, with 53562 cycles, 25 control steps, 26 states, 31 registers at a 31 lower bound, 536 flip-flops, 25 muxes, area 14196.686 and a 2.5885 ns period. clock_scale is monotone below 1.9 on this compiler, 1.65 at 0.569464, 1.7 at 0.580539 and 1.75 at 0.583721, so the knob still wants to be under the incumbent and 1.65 is where it stops. cprf is not monotone and does not compose: 0.8 alone scores 0.580539 at clock_scale 1.9, the unmeasured midpoint 0.85 is worse than both its neighbours at 0.606260, and cprf 0.8 crossed with clock_scale 1.65 or 1.7 is a settled loss at 0.632791, so cprf 0.9 stays. registered_inputs=no with clock_scale 1.7 reproduced the 1.7 trial to sixteen digits at 0.580539, inert here as it was at 1.9 in gen-73. reference 0.728818.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index bd5477907..9331e16ea 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -1038,6 +1038,58 @@ bool parametric_list_based::exec(
+          THROW_UNREACHABLE("");
+    }
+ 
++   /// The source of a loop-carried dependence takes its functional unit ahead of every operation
++   /// that carries none.
++   ///
++   /// The priority above is mobility, asap - alap, and the queue hands the unit to the least
++   /// mobile operation ready for it. That is the right question outside a pipelined loop and the
++   /// wrong one inside the recurrence of one, because inside it every operation lies on the
++   /// critical cycle and has a mobility near zero, so the comparison falls through to the
++   /// PrioritySorter tie break and the unit goes to whichever vertex the descriptor order puts
++   /// first. The recurrence is where that tie is not free. The verification below asks
++   /// cs_first + LP_II >= cs_last + last_vertex_n_cycles of every pair the loop carries, and the
++   /// only answer this pass has for a pair that fails it is to hold the sink to
++   /// cs_last + last_vertex_n_cycles - LP_II and re-run the II: one step the source lands later
++   /// is one step deeper the sink is held, one step longer the body, and the body over the II is
++   /// the number of overlapped stages, each of which registers everything live across its
++   /// boundary. An operation carrying no loop-carried dependence pays nothing for waiting a step
++   /// -- it has the whole body to run in and the II has already bought those steps -- so the
++   /// step the source of a feedback pair wants is the step to give away.
++   ///
++   /// The bonus is (max_iteration_latency + LP_II) * CTRL_STEP_MULTIPLIER, which is an upper
++   /// bound on the mobility spread of a body the II has room for, so it is precedence and not a
++   /// nudge: no mobility difference and no amount of the dynamic metric's ageing inside the body
++   /// can outbid it. It is only ever a choice between operations ready for the same unit in the
++   /// same control step, so it cannot move an operation earlier than its dependences or past a
++   /// full reservation table, and a list schedule is valid under any priority at all: what
++   /// changes is which of two equally ready operations is served first, never what the scheduler
++   /// is allowed to emit. The sources are the pairs whose two ends are both real, the same set
++   /// the feedback check calls feedback_last_vertices; a pair with a null sink is the unrelated
++   /// "scheduled before the last stage" obligation and is left alone.
++   if(LPBB_predicate)
++   {
++      const auto recurrence_precedence = static_cast<int>((max_iteration_latency + LP_II) * CTRL_STEP_MULTIPLIER);
++      auto recurrence_sources = 0u;
++      for(const auto& [last_vertex, first_vertex] : toBeScheduled)
++      {
++         if(last_vertex != OpGraph::null_vertex() && first_vertex != OpGraph::null_vertex())
++         {
++            Priority->operator[](last_vertex) += recurrence_precedence;
++            ++recurrence_sources;
++            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                           "---loop-carried dependence source " + flow_graph.CGetNodeInfo(last_vertex).vertex_name +
++                               " takes its unit first, priority " + STR(Priority->operator()(last_vertex)));
++         }
++      }
++      if(recurrence_sources)
++      {
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                        "---  II=" + STR(LP_II) + " gives " + STR(recurrence_sources) +
++                            " loop-carried dependence source(s) precedence on their unit, by " +
++                            STR(recurrence_precedence));
++      }
++   }
++
+    /// priory queues set up
+    unsigned int n_resources = HLS->allocation_information->get_number_fu_types();
+ #if HAVE_UNORDERED

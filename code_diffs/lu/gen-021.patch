@@ -1,0 +1,134 @@
+# lu, generation 21
+# commit 5c30b8e488f8798ae2d09599c85bcc8f73beec5f
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 21
+
+summary: the connection model charges an arithmetic unit output carry only where a second carry-propagating unit continues it
+
+hypothesis: GetConnectionTime adds output_carry_connection_time, 0.6 times setup+hold, to every connection out of an add, subtract, compare or gep whenever the consumer, or anything it reaches at zero distance in the same basic block, carries delay. On lu that test is true almost everywhere, since GetTimeLatency first is clamped to at least epsilon and the inner loop zero-distance cone is dense, so the charge is categorical in practice. What it models is a carry: the carry-out of an arithmetic unit settles later than its characterized output, so a second unit of the same kind fed by it inside one control step starts its own ripple from that late edge. lu runs its index arithmetic into loads of A and into the soft-float calls, and a BRAM address decoder and a called module first stage are not carry inputs, so there the second term of the chain does not exist and the charge is a second price for a path the characterized delay already covers. One predicate, IsCarryPropagating, now says which operations stand on a carry and both ends of a connection are judged by it; it also replaces the duplicate list in GetToDspRegisterDelay. The merge: gen-10 that a series penalty is charged once where the thing it models really is in series, gen-04 that the gate must be a structural test of the pair the edge stands for rather than a surrogate over a whole cone, gen-03 that on lu a categorical rule has to be replaced rather than asked for room already spent. The metric to move is latency, since the trace shows cost tracks control steps while area sits in one band. The stated risk was the real critical path growing where the schedule packs more into a step.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: e1 d23d527a15024ecd04a217973ff19c26c57dd613 7545729a082393a74feab1bf790bd90dd2bca29d f95219d8d9020702e0f09ca3677cc47989b804d8
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.62,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":160,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.658964261066; best 0.547438634581
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the risk named in the hypothesis is what happened, and the measurement names the path the charge was protecting. The attribution trial scores 0.658964261066 against an incumbent of 0.547438634581, and the patch is not inert: rtl.diff is written. It bought nothing and cost the clock. The candidate runs 89816 cycles in 25 control steps and 25 states, the cycle count and step count every inline_max_cost=120, clock_scale=1.659 row in the trace reports, so not one control step was saved, and area 16200.198 is in the usual band. The loss is the period: the placed critical path is 3.27 ns against about 2.9 ns for the incumbent compiler at these flags, effective_period_ns 3.296, and latency is cycles times that path at weight 0.6. The path is the evidence: it starts at Datapath_i.reg_1.reg_out1 bit 28, an index register, and ends inside p_float_sube8m23b_127nih_68_i0.Datapath_i.reg_5, the called float subtract, exactly the integer-arithmetic-into-called-module connection whose charge this patch removed. MUX2_X1 rose to 901, with 33 muxes and 13 registers. The reading for the tree is that output_carry_connection_time is a load-bearing margin on lu, not a surrogate: a called module input is not a carry input in the library sense, yet the wire into it is long enough that the charge was paying for it, and the list scheduler spends any delay handed to it without reducing the step count, because the lu step count is set by the call filling its step and not by the address chain. A later generation here should take delay out of what sets the step count, not out of the margins around it. The flag search softened the loss but did not reach the bar: tuned 0.599605960439 from proposal 2, flags/t004, inline_max_cost=160 with clock_scale=1.62, at 89186 cycles, 26 control steps, 2.79 ns, area 16024.107 and MUX2_X1 521, the same 521 gen-10 called the best mux count in the trace. The others: 0.630563815545 at flags/t005, 0.639916463846 at flags/t009, 0.664621618093 at flags/t003, 0.666093967877 at flags/t010, 0.666093977440 at flags/t008, 0.668457517695 at flags/t007, 0.681640355036 at flags/t006. That clock_scale=1.75, the best single knob elsewhere in the trace, now costs more than leaving the clock alone is itself a result: this patch has already spent the room a longer modelled period would give. The reference trial is 0.956439899495. All ten trials passed, the design closes its nominal clock with 4.9987 ns of slack and co-simulation passes, so the reject is a real loss and not a verification failure.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..517094991 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2897,6 +2897,25 @@ double AllocationInformation::GetClockPeriodMargin() const
+    return clock_period - ((clock_period * clock_period_resource_fraction) - scheduling_mux_margins - setup_hold_time);
+ }
+ 
++/// An operation whose functional unit carries a ripple from its inputs to its output: the output settles later
++/// than the unit's characterized worst case, and a second unit of the same kind fed by it inside one control step
++/// starts its own ripple from that late edge. output_carry_connection_time prices exactly that path, so one
++/// predicate says which operations stand on it, and both ends of a connection are judged by the same one. An
++/// operation that is not here terminates the ripple instead of continuing it: a memory address decoder, the first
++/// stage of a called module, a register.
++static bool IsCarryPropagating(const ir_nodeRef& tn)
++{
++   if(!tn || tn->get_kind() != assign_stmt_K)
++   {
++      return false;
++   }
++   const auto op1_kind = GetPointerS<const assign_stmt>(tn)->op1->get_kind();
++   return op1_kind == add_node_K || op1_kind == sub_node_K || op1_kind == ternary_add_node_K ||
++          op1_kind == ternary_as_node_K || op1_kind == ternary_sa_node_K || op1_kind == ternary_ss_node_K ||
++          op1_kind == eq_node_K || op1_kind == ne_node_K || op1_kind == gt_node_K || op1_kind == ge_node_K ||
++          op1_kind == lt_node_K || op1_kind == le_node_K || op1_kind == gep_node_K;
++}
++
+ double AllocationInformation::GetConnectionTime(OpGraph::vertex_descriptor first_operation,
+                                                 OpGraph::vertex_descriptor second_operation, bool readP) const
+ {
+@@ -3126,23 +3145,31 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+       if(first_operation != ENTRY_ID && IRM->GetIRNode(first_operation)->get_kind() == assign_stmt_K)
+       {
+          const auto first_operation_tn = IRM->GetIRNode(first_operation);
+-         const auto op1_kind = GetPointerS<const assign_stmt>(first_operation_tn)->op1->get_kind();
+-         if(op1_kind == add_node_K || op1_kind == sub_node_K || op1_kind == ternary_add_node_K ||
+-            op1_kind == ternary_as_node_K || op1_kind == ternary_sa_node_K || op1_kind == ternary_ss_node_K ||
+-            op1_kind == eq_node_K || op1_kind == ne_node_K || op1_kind == gt_node_K || op1_kind == ge_node_K ||
+-            op1_kind == lt_node_K || op1_kind == le_node_K || op1_kind == gep_node_K)
+-         {
++         if(IsCarryPropagating(first_operation_tn))
++         {
++            /// The ripple leaving this unit is charged only where a second unit continues it. The consumer, or
++            /// an operation the consumer reaches at zero distance in the same basic block, has to carry a ripple
++            /// of its own; delay alone is not enough, because an operation that is merely slow ends the path at
++            /// its own inputs rather than starting a second ripple from the late edge. The connection into a
++            /// memory address port, into a called module or into a register is therefore free of this charge,
++            /// and the unit's own characterized delay is the whole price of it.
+             const bool adding_connection = [&]() -> bool {
+-               const auto second_delay = GetTimeLatency(second_operation, fu_binding::UNKNOWN);
+-               if(second_delay.first > epsilon)
++               if(second_operation != ENTRY_ID && second_operation != EXIT_ID &&
++                  IsCarryPropagating(IRM->GetIRNode(second_operation)))
+                {
+-                  return true;
++                  const auto second_delay = GetTimeLatency(second_operation, fu_binding::UNKNOWN);
++                  if(second_delay.first > epsilon)
++                  {
++                     return true;
++                  }
+                }
+                const auto first_bb_index = GetPointerS<const assign_stmt>(IRM->GetIRNode(first_operation))->bb_index;
+                const auto zero_distance_operations = GetZeroDistanceOperations(second_operation);
+                for(const auto zero_distance_operation : zero_distance_operations)
+                {
+-                  if(GetPointerS<const node_stmt>(IRM->GetIRNode(zero_distance_operation))->bb_index == first_bb_index)
++                  if(GetPointerS<const node_stmt>(IRM->GetIRNode(zero_distance_operation))->bb_index ==
++                         first_bb_index &&
++                     IsCarryPropagating(IRM->GetIRNode(zero_distance_operation)))
+                   {
+                      const auto other_delay = GetTimeLatency(zero_distance_operation, fu_binding::UNKNOWN);
+                      if(other_delay.first > epsilon || other_delay.second > epsilon)
+@@ -3493,24 +3520,8 @@ double AllocationInformation::GetToDspRegisterDelay(const unsigned int statement
+    const auto zero_distance_operations = GetZeroDistanceOperations(statement_index);
+    const auto statement_bb_index = GetPointerS<const node_stmt>(IRM->GetIRNode(statement_index))->bb_index;
+    const auto tn = IRM->GetIRNode(statement_index);
+-   const bool is_carry = [&]() -> bool {
+-      if(tn->get_kind() != assign_stmt_K)
+-      {
+-         return false;
+-      }
+-      const auto op1_kind = GetPointerS<const assign_stmt>(tn)->op1->get_kind();
+-      if(op1_kind == add_node_K || op1_kind == sub_node_K || op1_kind == ternary_add_node_K ||
+-         op1_kind == ternary_as_node_K || op1_kind == ternary_sa_node_K || op1_kind == ternary_ss_node_K ||
+-         op1_kind == eq_node_K || op1_kind == ne_node_K || op1_kind == gt_node_K || op1_kind == ge_node_K ||
+-         op1_kind == lt_node_K || op1_kind == le_node_K || op1_kind == gep_node_K)
+-      {
+-         return true;
+-      }
+-      else
+-      {
+-         return false;
+-      }
+-   }();
++   /// the same predicate the connection model uses, so the two cannot drift apart
++   const bool is_carry = IsCarryPropagating(tn);
+    for(const auto zero_distance_operation : zero_distance_operations)
+    {
+       if(CanImplementSetNotEmpty(zero_distance_operation) && get_DSPs(GetFuType(zero_distance_operation)) != 0.0)

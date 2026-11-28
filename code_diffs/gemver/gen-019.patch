@@ -1,0 +1,159 @@
+# gemver, generation 19
+# commit ebb3d3c651614c5abfd7f078b8e94de48fb1045b
+
+experiment: polybench-lane-a__nangate45__gemver
+
+itr-count: 19
+
+summary: keep a ready operation with two whole control steps of dependence slack out of a control step that is already doing work, once, instead of starting every ready operation as early as it fits
+
+hypothesis: the reference node gen-10 is a margin rule: hold the default choice unless the alternative wins by a full strength amount, because a weak deviation costs more in irregular logic than it saves. The list scheduler default is to start a ready operation in the first control step it fits, which is right for an operation on the dependence critical path and wrong for one with slack, since the result of an early operation stays live from the step that writes it to the step that reads it. The origin pays for that on this pair with 53 registers against a lower bound of 15, 155 storage values and 1572 flip-flops. Carrying the margin into the scheduler: compute ALAP minus ASAP per basic block on its own dependence graph, with no resource limit and no partial schedule so the horizon is that block critical path, and move a ready operation to the next control step once when its mobility is at least SLACK_POSTPONE_MARGIN of 2 whole steps, the step already holds a scheduled operation, the operation is not a return, goto, multi-way branch or phi, and a consumer of it is still unscheduled in the block. An operation on the dependence critical path has mobility 0 and never moves, the once per operation cap bounds the slip, and the modulo scheduled blocks are excluded so a loop that pipelines keeps its initiation interval. Area is the metric this should move: fewer values live across a step boundary means fewer flip-flops and a smaller register write multiplexer, at 36 control steps and 17244 cycles unchanged.
+
+suite fingerprint: b89906b735fa86d57ed221f869ccabf2e43efb127dfc9d4b85d512de9facfe6c
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 5c66c9d02757ecd32e02491e554a43f4eaa51b54
+
+operator: e2 8448d2d1629bbf7c5ea1d82485043d279ecd1560
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.6,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.7052496571; best 0.587762402016
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, flags/t001, the patch under the incumbent flags, scores 0.7052496571 against the incumbent 0.587762402016, a loss of 0.1175, or 20.0 percent, and the tuned score 0.705249644609, flags/t005, clock_scale 1.6, improves on it by 1.2e-8, which is the same netlist at a different nominal, so the flag search added nothing. The mechanism fired and did exactly what it was built to do on the metric it was aimed at: flip-flops fall 441 to 389, 11.8 percent, and MUX2_X1 cells fall 1096 to 901, 17.8 percent, the fewest any trial on this pair has reached without shared input registers, with muxes flat at 77. It still lost, and the split says why. Of the 0.1175, latency is 0.1079 and area 0.0096, so 92 percent of the loss is time. Control steps rose 36 to 40 and states 52 to 56, cycles 17244 to 20056, and the effective period rose 3.454566 to 3.929247 ns, 13.7 percent, with all ten worst paths again starting at Controller_i.present_state and ending in the float adder reg_5 or in reg_2 and reg_4 of the top datapath: the same shape gen-06 measured, where four more control steps deepen the FSM decode the path begins in faster than the datapath shrinks. Area rose 17106.461 to 17753.105 in spite of the cell savings, because instances rose 11321 to 12040 and nets 12903 to 13711: the state and enable logic the four extra states need costs more than 52 flip-flops and 195 multiplexer cells save. The generalizable finding is that a schedule cannot buy area through register lifetimes on this design, and the register counts say it outright: registers stayed at 17 against a lower bound of 16 and storage values rose 73 to 76, so the binder was already within one register of optimal and there was no lifetime fat to take. The second finding is sharper and closes the premise. The safeguards worked, the critical path operations never moved, each operation slipped at most one step, and no control step was left empty, and the schedule still lengthened by four steps. ASAP minus ALAP mobility is therefore not a safe measure of slack here: this schedule is resource bound, not dependence bound, with a single BMEMORY_CTRLN and one instance each of the two float units, so an operation holding two whole steps of dependence slack has no real slack at all and delaying it delays the step. A later generation in this component should not read mobility as room. The loops are untouched, BB15 and BB16 still at ii 2 with iteration latency 6, and the design still closes its 5.0 ns nominal clock with 3.07 ns of slack. No proposal beat the attribution trial. The flag trials close three open knobs in this stage: inline_max_cost 400, flags/t006, is byte identical to the attribution trial and inline_max_cost 1000 with clock_scale 1.5, flags/t007, is far worse at 1.120548, so inlining the two float helpers is a large loss, not a way past their call latency; registered_inputs=no, flags/t008, is also byte identical on this compiler; mux_margins 0.2, flags/t009, scores 1.020610, confirming that switching on the controller delay term in the scheduler dependence model buys control steps at a price nothing here repays. The clock sweep is flat, 0.705249651 at 1.5 and 0.711614 at 1.3. The reference trial, flags/t002, stock low-level values, scores 0.872879686929.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..7bfb801f3 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -364,6 +364,26 @@ static bool has_element_in_common(const std::set<std::string>& set1, const std::
+    return false;
+ }
+ 
++/// How much dependence slack a ready operation must hold before the list scheduler leaves it out of
++/// the control step it first fits in.
++///
++/// The default of this scheduler is to start a ready operation as early as it fits. That default is
++/// right for an operation on the dependence critical path and wrong for one with slack: the result
++/// of an early operation stays live in a register from the step that produces it to the step that
++/// reads it, so every step of slack spent early is a step of register lifetime bought for nothing.
++/// The schedule is what sets those lifetimes, and the register binder can only colour the conflict
++/// graph the schedule hands it.
++///
++/// The margin is the strength of evidence the scheduler demands before it departs from that
++/// default, measured in whole control steps of mobility, ALAP minus ASAP on this basic block's own
++/// dependence graph. A margin of 1 is weak evidence: the ASAP and ALAP bounds ignore resources, so
++/// the real schedule is longer than the bounds and one step of modelled slack can already be spent.
++/// A margin of 2 is a full-strength one: an operation still has a whole step of mobility left after
++/// the move, so the move cannot be what puts it on the critical path. An operation with mobility 0
++/// is on the dependence critical path, fails the margin, and never moves, so the length of the
++/// critical path through the basic block is not changed by this rule.
++static constexpr unsigned int SLACK_POSTPONE_MARGIN = 2;
++
+ void parametric_list_based::CheckSchedulabilityConditions(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor& current_vertex,
+     unsigned int current_cycle, double& current_starting_time, double& current_ending_time,
+@@ -1038,6 +1058,39 @@ bool parametric_list_based::exec(
+          THROW_UNREACHABLE("");
+    }
+ 
++   /// Dependence mobility of every operation of this basic block, in whole control steps.
++   ///
++   /// This is ALAP minus ASAP on this basic block's own dependence graph, with no resource limit and
++   /// no partial schedule, so the horizon is this block's critical path and the number is the same
++   /// however many blocks were scheduled before it. It is not the priority: the priority metric in
++   /// force decides the order the ready operations are taken in, while this decides whether an
++   /// operation with slack is taken in this control step at all. It is read by the
++   /// SLACK_POSTPONE_MARGIN rule below.
++   vertex2obj<unsigned int> op_mobility;
++   if(!LPBB_predicate)
++   {
++      ASLAP slack_aslap(HLSMgr, HLS, operations, parameters, CTRL_STEP_MULTIPLIER);
++      slack_aslap.compute_ASAP();
++      slack_aslap.compute_ALAP(ASLAP::ALAP_fast);
++      const auto& slack_asap = slack_aslap.CGetASAP();
++      const auto& slack_alap = slack_aslap.CGetALAP();
++      for(const auto operation : Operations)
++      {
++         if(!slack_asap.is_scheduled(operation) || !slack_alap.is_scheduled(operation))
++         {
++            continue;
++         }
++         const auto asap_cs = slack_asap.get_cstep(operation).second;
++         const auto alap_cs = slack_alap.get_cstep(operation).second;
++         op_mobility[operation] = alap_cs > asap_cs ? (alap_cs - asap_cs) : 0u;
++      }
++   }
++
++   /// Operations already kept out of one control step by the SLACK_POSTPONE_MARGIN rule. The rule
++   /// fires at most once per operation, so an operation can lose at most one control step to it and
++   /// the rule cannot push an operation along in front of the schedule.
++   CustomUnorderedSet<OpGraph::vertex_descriptor> postponed_for_slack;
++
+    /// priory queues set up
+    unsigned int n_resources = HLS->allocation_information->get_number_fu_types();
+ #if HAVE_UNORDERED
+@@ -1496,6 +1549,51 @@ bool parametric_list_based::exec(
+                   continue;
+                }
+ 
++               /// Keep an operation that holds a full-strength margin of dependence slack out of a
++               /// control step that is already doing work, once, so that its result is produced
++               /// nearer the step that reads it and spends fewer steps live in a register.
++               ///
++               /// Four conditions keep the rule from costing a control step. The basic block is not
++               /// being modulo scheduled, so a loop that pipelines keeps the initiation interval it
++               /// found. The step already holds a scheduled operation, so the step the operation
++               /// leaves cannot be an empty one and the schedule always moves forward. The operation
++               /// is an ordinary one, not a return, a goto, a multi-way branch or a phi, each of
++               /// which this scheduler already places by a rule of its own. And a consumer of the
++               /// operation is still unscheduled in this basic block, which is both the register
++               /// lifetime the move shortens and the evidence that the block does not end here.
++               if(!LPBB_predicate && n_scheduled_ops != 0 && !postponed_for_slack.count(current_vertex) &&
++                  !(curr_vertex_type & (TYPE_RET | TYPE_GOTO | TYPE_MULTIIF | TYPE_PHI | TYPE_VPHI)))
++               {
++                  const auto mobility_it = op_mobility.find(current_vertex);
++                  if(mobility_it != op_mobility.end() && mobility_it->second >= SLACK_POSTPONE_MARGIN)
++                  {
++                     bool has_pending_consumer = false;
++                     for(const auto& eo : flow_graph.out_edges(current_vertex))
++                     {
++                        const auto consumer = flow_graph.target(eo);
++                        if(operations.find(consumer) != operations.end() && !schedule.is_scheduled(consumer))
++                        {
++                           has_pending_consumer = true;
++                           break;
++                        }
++                     }
++                     if(has_pending_consumer)
++                     {
++                        postponed_for_slack.insert(current_vertex);
++                        if(black_list.find(fu_type) == black_list.end())
++                        {
++                           black_list.emplace(fu_type, OpVertexSet(&FB->GetOpGraphsCollection()));
++                        }
++                        black_list.at(fu_type).insert(current_vertex);
++                        PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                      "            Scheduling of " + current_info.vertex_name +
++                                          " postponed to the next cycle: it holds " + STR(mobility_it->second) +
++                                          " control steps of dependence slack");
++                        continue;
++                     }
++                  }
++               }
++
+                /// starting time of the operation
+                double current_starting_time;
+ 

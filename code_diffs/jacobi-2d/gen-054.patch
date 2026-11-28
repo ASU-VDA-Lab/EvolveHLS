@@ -1,0 +1,188 @@
+# jacobi-2d, generation 54
+# commit ba4358f5eda826a6eb84c16afa3048206f27b83e
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 54
+
+summary: hold an operation back, step by step, while it runs on a unit with no instance limit, still carries ASAP/ALAP mobility and chains with nothing in the step it would leave
+
+hypothesis: the list scheduler puts every ready operation in the first control step with a free unit, whatever slack it carries. Mobility decides which operation goes first, never whether an operation that has somewhere to go should go now. A value produced before the operation that reads it needs it is held from the step that produced it to the step that reads it, and with BB2 and BB10 pipelined at an initiation interval of 4 against an iteration latency of 17 there are four iterations in flight, so each extra step of a value's life is paid once per iteration in flight. The register binder cannot give that back: it already reaches the clique lower bound, 21 registers on 21, so what the long lives buy is not more registers but wider multiplexers around the ones there are, and the binder puts 35017 of its 130880 estimated area in MUX21 alone. An operation whose functional unit type carries no instance limit never competes for a unit, so holding it back frees no slot anyone else is waiting for and can delay nothing except through its own data successors; on this kernel that is the address and control arithmetic, the gep, shift, add and select nodes that carry most of the 135 storage values. Hold such an operation back while it is a plain data operation, while it has been held back fewer steps than its own ASAP/ALAP mobility, and while no predecessor of it ends in this very control step, where it would chain for free. The mobility bound was meant to keep the block's length fixed. The gain should land in the 0.4 area term through the registers and the multiplexers, at an unchanged cycle count.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9d8ec81f8238b10495861ea3aa3eca9d387586aa
+
+parent commit: 757f33e8ced2b63edd84a1d4d23903a9bffa308b
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.8,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 53.4904160932; best 0.368113867191
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, costs 53.4904160932 against a bar of 0.368113867191, so this is a reject by a factor of 145, and the flag search only brings it to 50.894249035 with flags/t004, cprf=0.8. No proposal comes near the bar: cprf 0.9 costs 55.041778, mux_margins 0.25 costs 81.541518, clock_scale 1.1 costs 54.501580 and with cprf 0.9 costs 56.226019, and fsm_encoding=binary reproduces the attribution trial to sixteen digits, so it stays the no-op it was at gen-25. The reference trial sits at the same 53.4904160932 as the attribution, as it must, since every low-level knob in the incumbent configuration is already the stock value. What the split of that number says is worth keeping. The interconnect half of the hypothesis is confirmed, and it is the first thing in this pair to move it: against the incumbent measured under the same flags, registers fall from 21 to 17 with the clique lower bound falling with them, flip-flops from 579 to 482, allocated multiplexers from 63 to 53, and the binder's estimated multiplexer area from 35017 to 23959. The schedule half is a catastrophe: the iteration latency of BB2 and BB10 goes from 17 to 52 and the initiation interval from 4 to 40 against an unchanged min_ii of 4, control steps from 44 to 185, states from 152 to 275 and cycles from 25302 to 9141838, so both inner loops run essentially unpipelined and the 0.6 latency term, against an origin of 258927 ns, swamps everything; synthesised area even rose, 17597.8 to 18250.8, because the 275 state controller costs more than the registers saved. The error is the bound, not the idea. An operation is allowed to slide by its own ASAP/ALAP mobility, but that mobility is a free move only while everything else stays put. Along a chain of address arithmetic each deferred producer pushes its consumer real start later, the consumer is then deferred again against a mobility still measured from the original ASAP, and the delays add instead of being absorbed; the 35 steps the iteration latency gained is about the sum of the slacks along that chain. The next node in this component should keep lazy issue and budget it globally, against the step the partial schedule actually leaves an operation, recomputed as the schedule fills, rather than against a per-operation slack spent independently, and should exempt the operations feeding the recurrence of the pipelined blocks.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..eab0a6470 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -1012,15 +1012,44 @@ bool parametric_list_based::exec(
+    /// Setting priority
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "   Setting priority...");
+    refcount<priority_data<int>> Priority;
++   /// How many control steps each operation may slide towards the operations
++   /// that read it before it starts to push out the dependence-bounded length
++   /// of this block: its ALAP step minus its ASAP step. The priorities are the
++   /// same difference with the opposite sign, so this is read off the very
++   /// ASAP/ALAP pair that set them rather than from a second estimate. It stays
++   /// empty under a fixed priority, where no mobility was ever computed, and
++   /// the lazy issue rule below is then off rather than working from a bound it
++   /// had to guess.
++   vertex2obj<unsigned int> op_mobility;
++   const auto record_mobility = [&](const ASLAP& aslap) {
++      const auto& mob_asap = aslap.CGetASAP();
++      const auto& mob_alap = aslap.CGetALAP();
++      for(const auto v : aslap.CGetOpGraph().vertices())
++      {
++         if(!mob_asap.is_scheduled(v) || !mob_alap.is_scheduled(v))
++         {
++            continue;
++         }
++         const auto asap_cs = mob_asap.get_cstep(v).second;
++         const auto alap_cs = mob_alap.get_cstep(v).second;
++         op_mobility[v] = alap_cs > asap_cs ? (alap_cs - asap_cs) : 0u;
++      }
++   };
+    switch(parametric_list_based_metric)
+    {
+       case ParametricListBased_Metric::STATIC_MOBILITY:
+-         Priority = refcount<priority_data<int>>(new priority_static_mobility(get_aslap()));
++      {
++         const auto aslap = get_aslap();
++         record_mobility(aslap);
++         Priority = refcount<priority_data<int>>(new priority_static_mobility(aslap));
+          break;
++      }
+       case ParametricListBased_Metric::DYNAMIC_MOBILITY:
+       {
++         const auto aslap = get_aslap();
++         record_mobility(aslap);
+          Priority = refcount<priority_data<int>>(
+-             new priority_dynamic_mobility(get_aslap(), ready_vertices, CTRL_STEP_MULTIPLIER));
++             new priority_dynamic_mobility(aslap, ready_vertices, CTRL_STEP_MULTIPLIER));
+          break;
+       }
+       case ParametricListBased_Metric::STATIC_FIXED:
+@@ -1064,6 +1093,10 @@ bool parametric_list_based::exec(
+    unsigned int already_sch = schedule.num_scheduled();
+    auto initialCycle = current_cycle;
+    CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> infeasable_counter;
++   /// How many control steps the lazy issue rule below has already held each
++   /// operation back. Its own mobility caps this, so the rule terminates and no
++   /// single operation is pushed past the step the dependences allow it.
++   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> lazy_deferrals;
+    while((schedule.num_scheduled() - already_sch) != operations_number)
+    {
+       used_resources.init(current_cycle - initialCycle, LP_II);
+@@ -1302,6 +1335,89 @@ bool parametric_list_based::exec(
+                   black_list.at(fu_type).insert(current_vertex);
+                   continue;
+                }
++
++               /// Lazy issue of the operations no unit limit holds back.
++               ///
++               /// The list scheduler puts every ready operation in the first
++               /// control step with a free unit, whatever slack it carries.
++               /// Mobility decides which operation goes first, never whether an
++               /// operation that has somewhere to go should go now. A value
++               /// produced before the operation that reads it needs it has to
++               /// be held from the step that produced it to the step that reads
++               /// it, and in a block pipelined at an initiation interval well
++               /// below its iteration latency several iterations are in flight
++               /// at once, so every extra step of a value's life is paid once
++               /// per iteration in flight. The register binder cannot give that
++               /// back: it already reaches the clique lower bound, so what the
++               /// long lives buy is not more registers but wider write and read
++               /// multiplexers around the ones there are.
++               ///
++               /// An operation whose functional unit type carries no instance
++               /// limit never competes for a unit. Holding it back frees no slot
++               /// anyone else is waiting for and can delay nothing at all except
++               /// through its own data successors, so it is the one operation
++               /// that may be moved towards its consumers for free. Hold it back
++               /// while three things are true:
++               ///   - it is a plain data operation. A phi, a control operation,
++               ///     a memory access and a call keep the step the stock rules
++               ///     give them, because for those the step is a correctness or
++               ///     a conflict decision rather than a placement.
++               ///   - it has not yet been held back as many steps as its own
++               ///     ASAP/ALAP mobility. That bound is what keeps the rule from
++               ///     lengthening the block: an operation is never pushed past
++               ///     the step the dependences already allowed it, and the count
++               ///     rises every time, so the rule terminates.
++               ///   - no predecessor of it ends in this very control step. Such a
++               ///     predecessor chains into it here at no cost, and moving it
++               ///     on would break that chain and turn the chained value into
++               ///     one more thing to register.
++               if(!op_mobility.empty() && op_mobility.find(current_vertex) != op_mobility.end() &&
++                  HLS->allocation_information->get_number_fu(fu_type) == INFINITE_UINT &&
++                  !(current_info.node_type &
++                    (TYPE_PHI | TYPE_VPHI | TYPE_RET | TYPE_GOTO | TYPE_MULTIIF | TYPE_LOAD | TYPE_STORE |
++                     TYPE_EXTERNAL | TYPE_RW | TYPE_LABEL | TYPE_NOP | TYPE_FIRST_OP | TYPE_LAST_OP)))
++               {
++                  const auto mobility = op_mobility.find(current_vertex)->second;
++                  const auto deferred_it = lazy_deferrals.find(current_vertex);
++                  const auto deferred = deferred_it != lazy_deferrals.end() ? deferred_it->second : 0u;
++                  bool chains_from_this_step = false;
++                  if(deferred < mobility)
++                  {
++                     for(const auto& lazy_ei : flow_graph.in_edges(current_vertex))
++                     {
++                        const auto lazy_from = flow_graph.source(lazy_ei);
++                        if(operations.find(lazy_from) == operations.end())
++                        {
++                           continue;
++                        }
++                        if(flow_graph.CGetNodeInfo(lazy_from).node_type & (TYPE_PHI | TYPE_VPHI))
++                        {
++                           continue;
++                        }
++                        if(schedule.is_scheduled(lazy_from) &&
++                           schedule.get_cstep_end(lazy_from).second == current_cycle)
++                        {
++                           chains_from_this_step = true;
++                           break;
++                        }
++                     }
++                  }
++                  if(deferred < mobility && !chains_from_this_step)
++                  {
++                     lazy_deferrals[current_vertex] = deferred + 1;
++                     PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                   "                  Lazy issue: " + current_info.vertex_name +
++                                       " held back to land nearer the operations that read it (" +
++                                       STR(deferred + 1) + " of " + STR(mobility) + ")");
++                     if(black_list.find(fu_type) == black_list.end())
++                     {
++                        black_list.emplace(fu_type, OpVertexSet(&FB->GetOpGraphsCollection()));
++                     }
++                     black_list.at(fu_type).insert(current_vertex);
++                     continue;
++                  }
++               }
++
+                /// check compatibility
+                bool postponed = false;
+                auto curr_vertex_type = current_info.node_type;

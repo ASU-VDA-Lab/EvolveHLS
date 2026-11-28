@@ -1,0 +1,606 @@
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..67dbfaab9 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -37,10 +37,12 @@
+ #include "liveVariables.hpp"
+ #include "reg_binding.hpp"
+ #include "storage_value_information.hpp"
++#include "structural_objects.hpp"
+ #include "utility.hpp"
+ 
+ #include <boost/graph/sequential_vertex_coloring.hpp>
+ 
++#include <algorithm>
+ #include <vector>
+ 
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+@@ -165,12 +167,107 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+       }
+    }
+ 
+-   /// sequential vertex coloring based on left edge sorting
+-   auto num_colors = boost::sequential_vertex_coloring(
+-       cg,
+-       boost::make_iterator_property_map(vertex_order.begin(), boost::identity_property_map(),
+-                                         boost::graph_traits<conflict_graph>::null_vertex()),
+-       color);
++   /// Sequential coloring over the maximum cardinality search order, with the choice of register
++   /// priced once in register bits.
++   /// A plain first fit takes the lowest conflict free color, so it decides how many registers
++   /// are used but not which values share one, and it prices nothing: not the affinity between
++   /// the values it puts together, and not the bits the register pays for them. Both have a
++   /// price in the same unit. A register is as wide as the widest value bound to it and costs
++   /// that many flip flops, the register file costing the sum over the colors of their widest
++   /// value, so a wide value landing in a narrow register widens it by the whole difference and
++   /// pays its own width twice; the conflict graph puts values of different size in conflict
++   /// only up to the next power of two, so a 23 bit and a 31 bit value may share a register and
++   /// the difference is paid in flip flops, in a wider register input mux and in width
++   /// converters between them. Sharing with an affine value instead removes one distinct source
++   /// from that register's input mux, and a mux source as wide as the value and a register as
++   /// wide as the value are the same order of silicon.
++   /// So each conflict free color is scored in bits: it is credited (w - 1) / (max weight - 1)
++   /// of this value's own width, where w is the strongest compatibility weight between this
++   /// value and the ones that color already holds, and charged max(0, this value's width - the
++   /// current width of the color). The highest score wins, lowest index among equals. A maximal
++   /// weight buys exactly one width of this value, the trivial weight 1 buys nothing, so with
++   /// no affinity anywhere the rule is pure width packing: a color already at least as wide
++   /// wins outright and otherwise the widest color, which gains the fewest bits, wins. A weight
++   /// of 5, two values written by the same bound functional unit instance, is credited 4/7 of
++   /// the width and so may widen a register by that much and no further, which is where affinity
++   /// and width stop agreeing and the choice has to be made in one comparison rather than by
++   /// ranking one key behind the other.
++   /// A new color is still opened under exactly the first fit condition, when no existing color
++   /// is conflict free, so the register count stays where greedy puts it, and the schedule is
++   /// already fixed when register binding runs, so cycles cannot move.
++   const auto& svi = HLS->storage_value_information;
++   const auto BH = HLSMgr->CGetFunctionBehavior(funId)->CGetBehavioralHelper();
++   /// the weight span a full credit is spread over: weight 1 is no affinity at all
++   const auto weight_span = static_cast<unsigned long long>(std::max(1, svi->get_max_weight() - 1));
++   /// the width in bits of every storage value, the same size reg_binding charges a register
++   std::vector<unsigned long long> value_width(cg_num_vertices, 0);
++   for(unsigned int sv_index = 0; sv_index < cg_num_vertices; ++sv_index)
++   {
++      structural_type_descriptor value_type(svi->get_variable(sv_index).first, BH);
++      value_width[sv_index] = STD_GET_SIZE(&value_type);
++   }
++   cg_vertices_size_type num_colors = 0;
++   /// the values bound to each color, read for their compatibility weight to the next value
++   std::vector<std::vector<unsigned int>> color_members;
++   /// the widest value bound to each color so far, what that register costs today
++   std::vector<unsigned long long> color_width;
++   std::vector<bool> is_colored(cg_num_vertices, false);
++   std::vector<bool> conflicting_color;
++   for(unsigned int order_index = 0; order_index < cg_num_vertices; ++order_index)
++   {
++      const auto vx = vertex_order[order_index];
++      const auto vx_index = static_cast<unsigned int>(get(boost::vertex_index, cg, vx));
++      const auto vx_width = value_width[vx_index];
++      /// the colors taken by a value this one conflicts with
++      conflicting_color.assign(num_colors, false);
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         const auto adj_index = static_cast<unsigned int>(get(boost::vertex_index, cg, adj));
++         if(is_colored[adj_index])
++         {
++            conflicting_color[color_vec[adj_index]] = true;
++         }
++      }
++      /// the best scored conflict free color, lowest index among equals
++      bool color_found = false;
++      cg_vertices_size_type chosen_color = 0;
++      long long best_score = 0;
++      for(cg_vertices_size_type c = 0; c < num_colors; ++c)
++      {
++         if(conflicting_color[c])
++         {
++            continue;
++         }
++         auto affinity = 1;
++         for(const auto member : color_members[c])
++         {
++            affinity = std::max(affinity, svi->get_compatibility_weight(vx_index, member));
++         }
++         /// what sharing this register is worth, in bits of this value's own width
++         const auto credit =
++             static_cast<long long>(static_cast<unsigned long long>(affinity - 1) * vx_width / weight_span);
++         /// what it costs: the bits this register would gain by holding this value too
++         const auto added_bits = static_cast<long long>(vx_width > color_width[c] ? vx_width - color_width[c] : 0ull);
++         const auto score = credit - added_bits;
++         if(!color_found || score > best_score)
++         {
++            color_found = true;
++            chosen_color = c;
++            best_score = score;
++         }
++      }
++      if(!color_found)
++      {
++         chosen_color = num_colors;
++         ++num_colors;
++         color_members.resize(num_colors);
++         color_width.resize(num_colors, 0);
++      }
++      color[vx] = chosen_color;
++      color_members[chosen_color].push_back(vx_index);
++      color_width[chosen_color] = std::max(color_width[chosen_color], vx_width);
++      is_colored[vx_index] = true;
++   }
+ 
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+index 9b5e76b16..7934ed74a 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+@@ -40,6 +40,8 @@
+ 
+ #include "config_HAVE_ASSERTS.hpp"
+ 
++#include <tuple>
++
+ StorageValueInformation::StorageValueInformation(const HLS_managerConstRef _HLS_mgr, const unsigned int _function_id)
+     : number_of_storage_values(0),
+       HLS_mgr(_HLS_mgr),
+@@ -97,6 +99,55 @@ std::pair<unsigned int, unsigned int> StorageValueInformation::get_variable(unsi
+    return sv2variable.at(storage_value_index);
+ }
+ 
++/// A consumer port of a value: the functional unit the reading operation is bound to, that unit's
++/// instance index, and the input port the value is read on.
++using consumer_port = std::tuple<unsigned int, unsigned int, unsigned int>;
++
++/// Collect the consumer ports of one value, the ports a single bound functional unit instance reads
++/// it on.
++/// The successors of the defining operation in the data flow graph are the operations that depend on
++/// it, and get_required_values says on which input port each of them reads this variable; a
++/// successor reached by a non data edge reads it on none and contributes nothing. Only an operation
++/// bound to a definite instance counts: without an instance index the reading port is not one port
++/// of one unit, so merging the registers behind it is not known to remove anything.
++static void collect_consumer_ports(const OpGraph& data, const HLS_managerConstRef& HLS_mgr,
++                                   unsigned int function_id, const fu_binding* fu,
++                                   OpGraph::vertex_descriptor v, unsigned int var,
++                                   CustomOrderedSet<consumer_port>& ports)
++{
++   if(v == OpGraph::null_vertex() || (data.CGetNodeInfo(v).node_type & (TYPE_ENTRY | TYPE_EXIT)))
++   {
++      return;
++   }
++   const auto succ_range = boost::adjacent_vertices(v, data);
++   for(auto succ_it = succ_range.first; succ_it != succ_range.second; ++succ_it)
++   {
++      const auto succ = *succ_it;
++      if(data.CGetNodeInfo(succ).node_type & (TYPE_ENTRY | TYPE_EXIT))
++      {
++         continue;
++      }
++      if(!fu->is_assigned(succ))
++      {
++         continue;
++      }
++      const auto consumer_unit = fu->get_assign(succ);
++      const auto consumer_index = fu->get_index(succ);
++      if(consumer_index == INFINITE_UINT)
++      {
++         continue;
++      }
++      const auto var_read = HLS_mgr->get_required_values(function_id, succ);
++      for(unsigned int port = 0; port < var_read.size(); ++port)
++      {
++         if(std::get<0>(var_read[port]) == var)
++         {
++            ports.insert(consumer_port(consumer_unit, consumer_index, port));
++         }
++      }
++   }
++}
++
+ int StorageValueInformation::get_compatibility_weight(unsigned int storage_value_index1,
+                                                       unsigned int storage_value_index2) const
+ {
+@@ -263,6 +314,56 @@ int StorageValueInformation::get_compatibility_weight(unsigned int storage_value
+          return 5;
+       }
+    }
++   /// The compatibility graph edge for two values one functional unit instance reads on the same
++   /// input port.
++   /// Everything this function weighs is on the producer side: fu_unit and fu_unit_index are the
++   /// unit that writes each value, and ssa_read1/ssa_read2 are the inputs of the two writing
++   /// operations. Who *reads* the two values is never looked at. That leaves out the one relation
++   /// that is the exact dual of the weight 5 it already pays, and the dual is worth the same.
++   /// A value needing storage is written into its register and read from it: mux_connection_binding
++   /// adds a data transfer from the register object to (unit, port), so the sources of one input
++   /// port are its distinct register objects, and input_logic wires a direct link when there is one
++   /// source and a mux tree over the sources otherwise. Two values bound to one register are one
++   /// source instead of two, so that port's mux loses one input of the port's width, and at one
++   /// source the mux disappears. The saving is strict rather than a trade: the value has to land in
++   /// some existing color in any case, and wherever it lands its own register's input mux gains the
++   /// same one source, so the only term that differs between the colors is whether the consumer
++   /// port already had that color as a source.
++   /// The weight is 5, the same the function pays for a shared producer instance, because the two
++   /// relations buy the same thing: a shared producer instance spares the register's input mux one
++   /// source, a shared consumer port spares that port's mux one source, each of about the value's
++   /// own width. Reusing an existing tier leaves get_max_weight at 8, so no exchange rate that
++   /// reads this gradient moves; only which pairs have an edge does.
++   /// The lift applies exactly where the gradient is flat today, the two cases that answer 1: two
++   /// values from different instances of one unit, and two values from different units. The tiers
++   /// 2, 3 and 4 are left alone; they are unreachable once module binding has assigned instance
++   /// indices, since fu_unit1_index != INFINITE_UINT settles the same-unit case at 5 or 1 first.
++   /// This only ever raises a weight, so no pair the coloring could share before is refused now,
++   /// and the conflict graph is untouched, so the register count stays at its lower bound and the
++   /// schedule is fixed long before register binding runs.
++   const auto consumer_shared_weight = [&]() -> int {
++      if(!fu)
++      {
++         return 1;
++      }
++      CustomOrderedSet<consumer_port> ports1;
++      collect_consumer_ports(data, HLS_mgr, function_id, fu, v1, var1, ports1);
++      if(ports1.empty())
++      {
++         return 1;
++      }
++      CustomOrderedSet<consumer_port> ports2;
++      collect_consumer_ports(data, HLS_mgr, function_id, fu, v2, var2, ports2);
++      for(const auto& port : ports1)
++      {
++         if(ports2.count(port))
++         {
++            return 5;
++         }
++      }
++      return 1;
++   };
++
+    if(fu)
+    {
+       auto fu_unit1 = varInfo1.fu_unit;
+@@ -279,7 +380,8 @@ int StorageValueInformation::get_compatibility_weight(unsigned int storage_value
+             }
+             else
+             {
+-               return 1;
++               /// different instances of one unit: no shared producer, so the consumer side decides
++               return consumer_shared_weight();
+             }
+          }
+          auto they_have_common_inputs = false;
+@@ -329,7 +431,8 @@ int StorageValueInformation::get_compatibility_weight(unsigned int storage_value
+          return 2;
+       }
+    }
+-   return 1;
++   /// different units, or no module binding yet: no shared producer, so the consumer side decides
++   return consumer_shared_weight();
+ }
+ 
+ int StorageValueInformation::get_max_weight() const
+diff --git a/src/HLS/module_allocation/allocation.cpp b/src/HLS/module_allocation/allocation.cpp
+index d4464fd7d..03d1cd753 100644
+--- a/src/HLS/module_allocation/allocation.cpp
++++ b/src/HLS/module_allocation/allocation.cpp
+@@ -2324,6 +2324,107 @@ DesignFlowStep_Status allocation::InternalExec()
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                      "---Number of complex operations: " + STR(allocation_information->n_complex_operations));
+    }
++
++   /// Replication budget: an instance of a functional unit has to earn its area by serving more
++   /// than one operation.
++   ///
++   /// The candidate list built above leaves almost every library unit at INFINITE_UINT instances,
++   /// and that value is not neutral: module binding reads it as permission to refuse every fold.
++   /// compute_condition1 in cdfc_module_binding is armed only for units whose get_number_fu is
++   /// INFINITE_UINT, and it then drops every compatibility edge whose shared input mux would not
++   /// fit the slack left inside the control step the two operations sit in. A datapath that is one
++   /// chained combinational expression fills its control step in the scheduler's own timing model,
++   /// so no edge survives the filter and the netlist ends up holding exactly one instance per
++   /// operation, however many control steps apart those operations are and however much slack the
++   /// placed design really has against the clock.
++   ///
++   /// A finite constraint changes both halves of that refusal. The clique covering is handed
++   /// max_resources(), so it has to fold the operations of the type onto that many instances, and
++   /// disabling_slack_based_binding switches the mux time filter off, so the fold is allowed to
++   /// spend the margin the post-route period actually carries. What a cap costs is paid in the
++   /// scheduler, which will not admit more than the cap of one type into one control step, so a cap
++   /// below the number of operations of the type that are concurrent in the busiest step buys the
++   /// area back in control steps.
++   ///
++   /// REUSE_PER_INSTANCE is the budget: an instance must carry at least this many operations, so a
++   /// type with n of them may be replicated ceil(n / REUSE_PER_INSTANCE) times. Two is the weakest
++   /// cap that can fold anything, and it is also the cap that leaves the schedule of a design built
++   /// out of repeated identical regions alone: each region holds about half of every type's
++   /// operations, which is exactly the budget, so no step overflows and the fold lands between the
++   /// regions instead.
++   ///
++   /// The cap is taken only where one avoided instance pays for the fold. Putting two operations on
++   /// one unit adds a two way mux in front of each of its inputs, so the unit is worth folding only
++   /// when its own area is more than the muxes an input pair needs; below that the fold is a loss
++   /// whatever the slack is, and that is the part of the stock filter worth keeping. Units that
++   /// already carry a constraint, memory and channel units, proxies, the work and interface
++   /// libraries and anything that is not single cycle are left exactly as they were.
++   static const unsigned int REUSE_PER_INSTANCE = 2;
++   static const unsigned int MUX_PORTS_PER_INSTANCE = 2;
++   for(unsigned int fu_id = 0; fu_id < allocation_information->get_number_fu_types(); ++fu_id)
++   {
++      if(allocation_information->tech_constraints[fu_id] != INFINITE_UINT)
++      {
++         continue;
++      }
++      if(!allocation_information->has_to_be_synthetized(fu_id))
++      {
++         continue;
++      }
++      if(allocation_information->get_number_channels(fu_id) >= 1 ||
++         allocation_information->is_memory_unit(fu_id) ||
++         allocation_information->is_indirect_access_memory_unit(fu_id))
++      {
++         continue;
++      }
++      if(allocation_information->get_worst_number_of_cycles(fu_id) > 1)
++      {
++         continue;
++      }
++      const auto fu_names_it = allocation_information->id_to_fu_names.find(fu_id);
++      if(fu_names_it == allocation_information->id_to_fu_names.end())
++      {
++         continue;
++      }
++      const auto& fu_library = fu_names_it->second.second;
++      if(fu_library == WORK_LIBRARY || fu_library == PROXY_LIBRARY || fu_library == INTERFACE_LIBRARY)
++      {
++         continue;
++      }
++      if(allocation_information->precision_map.find(fu_id) == allocation_information->precision_map.end())
++      {
++         continue;
++      }
++      const auto fu_node = GetPointer<functional_unit>(allocation_information->list_of_FU[fu_id]);
++      if(!fu_node || !fu_node->area_m)
++      {
++         continue;
++      }
++      const auto fu_operations_it = allocation_information->fus_to_node_id.find(fu_id);
++      if(fu_operations_it == allocation_information->fus_to_node_id.end())
++      {
++         continue;
++      }
++      const auto n_operations = static_cast<unsigned int>(fu_operations_it->second.size());
++      if(n_operations < REUSE_PER_INSTANCE)
++      {
++         continue;
++      }
++      const auto fu_area = allocation_information->get_area(fu_id);
++      const auto fold_mux_area =
++          static_cast<double>(MUX_PORTS_PER_INSTANCE) * allocation_information->estimate_mux_area(fu_id);
++      if(fu_area <= fold_mux_area)
++      {
++         continue;
++      }
++      const auto replication_budget = (n_operations + REUSE_PER_INSTANCE - 1) / REUSE_PER_INSTANCE;
++      INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                     "Replication budget " + STR(replication_budget) + " for " + fu_names_it->second.first + ": " +
++                         STR(n_operations) + " operations, area " + STR(fu_area) + " against fold mux area " +
++                         STR(fold_mux_area));
++      allocation_information->tech_constraints[fu_id] = replication_budget;
++   }
++
+    if(!allocation_information->node_id_to_fus.empty() and bb_version == 0)
+    {
+       for(const auto& op : allocation_information->node_id_to_fus)
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..6cbd9e55c 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -63,11 +63,13 @@
+ #include "utility.hpp"
+ #include "xml_document.hpp"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #if !HAVE_UNORDERED
+-PrioritySorter::PrioritySorter(refcount<priority_data<int>> _priority, const OpGraph& _op_graph)
+-    : priority(std::move(_priority)), op_graph(_op_graph)
++PrioritySorter::PrioritySorter(refcount<priority_data<int>> _priority, const OpGraph& _op_graph,
++                               const vertex2int<>* _liveness_delta)
++    : priority(std::move(_priority)), op_graph(_op_graph), liveness_delta(_liveness_delta)
+ {
+ }
+ 
+@@ -79,6 +81,26 @@ bool PrioritySorter::operator()(OpGraph::vertex_descriptor x, OpGraph::vertex_de
+    {
+       return x_priority > y_priority;
+    }
++   /// Equal priority. The list scheduler fills a control step by taking the front of this queue
++   /// until the step's resources or its delay budget are gone, so whoever comes first here gets
++   /// the step and whoever comes last waits, keeping its operands live across the boundary. The
++   /// stock sorter settles that free choice on the operation's name, which carries no cost. Settle
++   /// it instead on the register bits the operation releases: among equally urgent operations the
++   /// one that frees more live bits than it occupies enters the step first, so fewer bits are
++   /// still live when the step closes. At an initiation interval of one every value crossing a
++   /// step boundary is a register, so this is the register count itself. The name still breaks the
++   /// remaining ties, which keeps the order strict and total over distinct vertices.
++   if(liveness_delta)
++   {
++      const auto x_found = liveness_delta->find(x);
++      const auto y_found = liveness_delta->find(y);
++      const auto x_delta = x_found != liveness_delta->end() ? x_found->second : 0;
++      const auto y_delta = y_found != liveness_delta->end() ? y_found->second : 0;
++      if(x_delta != y_delta)
++      {
++         return x_delta > y_delta;
++      }
++   }
+    return op_graph.CGetNodeInfo(x).vertex_name < op_graph.CGetNodeInfo(y).vertex_name;
+ }
+ #endif
+@@ -932,8 +954,36 @@ bool parametric_list_based::exec(
+       THROW_ERROR("Mux margins too constrained");
+    }
+ 
+-   /// The setup+hold time delay
+-   double setup_hold_time = HLS->allocation_information->get_setup_hold_time();
++   /// The setup+hold time delay. Every chaining test in CheckSchedulabilityConditions asks whether
++   /// current_ending_time plus this reservation still fits inside the control step, so this is the
++   /// slice of each step the scheduler keeps for the step boundary itself -- the register it writes
++   /// into, that register's input mux and the controller -- and clock_cycle minus it is the whole
++   /// combinational budget a chain of operations may use. The reservation is a constant while the
++   /// budget it is taken out of is not: clock_cycle is clock_period_resource_fraction times the
++   /// clock period, so every move that widens a step leaves the boundary priced at the width it had
++   /// when the step was narrower, and the chains admitted into the wider step carry wider register
++   /// input muxes that the constant no longer covers. Price the boundary as a share of the step
++   /// instead, by the factor below, which scales the reservation up from the technology value.
++   /// SETUP_HOLD_RESERVATION_FACTOR is that factor. At one it is the stock reservation. Above one
++   /// the combinational budget per step shrinks, so a chain that overran the boundary cost is
++   /// broken across one more control step: the achieved critical path falls with the budget, and
++   /// what it costs is control steps, registers and muxes. That is the exchange this pair rewards.
++   /// A step of the scheduled design is worth about forty cycles of latency, and the achieved
++   /// period tracks the budget almost exactly, so a tenth of a nanosecond off the path buys more
++   /// than the step it costs; and the design keeps the whole of its slack against the nominal
++   /// clock, because the budget only ever gets tighter here.
++   static const double SETUP_HOLD_RESERVATION_FACTOR = 1.25;
++   /// Never price the boundary at the whole step: a reservation that reached clock_cycle would
++   /// leave no combinational budget at all and force one operation per step whatever the clock is.
++   /// Half the step is the cap. The technology value itself is never capped, so at a clock tight
++   /// enough that the stock reservation already passes half the step the factor simply stops
++   /// applying: this parameter may only ever tighten the budget, never loosen it below what the
++   /// stock scheduler would have used, which is what keeps the achieved path bounded by the same
++   /// ceiling as before.
++   const double technology_setup_hold_time = HLS->allocation_information->get_setup_hold_time();
++   double setup_hold_time = std::max(
++       technology_setup_hold_time,
++       std::min(SETUP_HOLD_RESERVATION_FACTOR * technology_setup_hold_time, 0.5 * clock_cycle));
+ 
+    resource_ordering_functor r_functor(HLS->allocation_information);
+    /// The set of resources for which the list of ready operations is not empty
+@@ -1044,8 +1094,13 @@ bool parametric_list_based::exec(
+    priority_compare_functor<int> priority_functors(Priority);
+    PriorityQueues priority_queues(n_resources, priority_functors);
+ #else
+-   PriorityQueues priority_queues(
+-       n_resources, std::set<OpGraph::vertex_descriptor, PrioritySorter>(PrioritySorter(Priority, flow_graph)));
++   /// Register bits released by each operation, which settles the equal priority ties of
++   /// PrioritySorter. It is computed once here and never touched again, because the queues read it
++   /// through their comparator and must keep a fixed order.
++   vertex2int<> liveness_delta;
++   compute_liveness_delta(Operations, liveness_delta);
++   PriorityQueues priority_queues(n_resources, std::set<OpGraph::vertex_descriptor, PrioritySorter>(
++                                                   PrioritySorter(Priority, flow_graph, &liveness_delta)));
+ #endif
+    unsigned int cstep_vuses_others = 0;
+    bool cstep_has_RET_conflict = false;
+@@ -2510,6 +2565,69 @@ bool parametric_list_based::BB_update_resources_use(unsigned int& used_resources
+    }
+ }
+ 
++#if !HAVE_UNORDERED
++void parametric_list_based::compute_liveness_delta(const OpVertexSet& Operations,
++                                                   vertex2int<>& liveness_delta) const
++{
++   const auto IRM = HLSMgr->get_ir_manager();
++   const auto BH = HLSMgr->CGetFunctionBehavior(funId)->CGetBehavioralHelper();
++
++   /// The bits a scalar value costs if it has to be held, memoized. This is the width the register
++   /// binder charges for it: a register is as wide as the widest value bound to it, so one freed
++   /// 64 bit mantissa is not worth the same as one freed 1 bit predicate and a count of values
++   /// would price them the same. A width this model cannot account for is read as no pressure at
++   /// all rather than guessed at.
++   CustomUnorderedMap<unsigned int, int> value_bits;
++   const auto register_bits = [&](unsigned int var) -> int {
++      const auto found = value_bits.find(var);
++      if(found != value_bits.end())
++      {
++         return found->second;
++      }
++      auto bits = 0;
++      const auto sn = var ? GetPointer<const ssa_node>(IRM->GetIRNode(var)) : nullptr;
++      if(sn && !sn->virtual_flag)
++      {
++         const auto size = BH->get_size(var);
++         if(size > 0 && size <= 1024)
++         {
++            bits = static_cast<int>(size);
++         }
++      }
++      value_bits[var] = bits;
++      return bits;
++   };
++
++   for(const auto operation : Operations)
++   {
++      auto delta = 0;
++      /// Bits released. Only a value this operation is certainly the last reader of is counted:
++      /// one whose whole function holds a single use statement, which must then be this operation
++      /// because this operation reads it. Where the end of a live range is not certain nothing is
++      /// credited, so the term never claims a saving it cannot deliver.
++      for(const auto var : getVariablesScalarUse(flow_graph, operation))
++      {
++         const auto sn = var ? GetPointer<const ssa_node>(IRM->GetIRNode(var)) : nullptr;
++         if(sn && sn->CGetUseStmts().size() == 1)
++         {
++            delta += register_bits(var);
++         }
++      }
++      /// Bits occupied: the values this operation starts. A value nothing reads is never held, so
++      /// it is charged nothing.
++      for(const auto var : getVariablesScalarDef(flow_graph, operation))
++      {
++         const auto sn = var ? GetPointer<const ssa_node>(IRM->GetIRNode(var)) : nullptr;
++         if(sn && sn->CGetNumberUses() > 0)
++         {
++            delta -= register_bits(var);
++         }
++      }
++      liveness_delta[operation] = delta;
++   }
++}
++#endif
++
+ void parametric_list_based::add_to_priority_queues(PriorityQueues& priority_queue,
+                                                    std::set<unsigned int, resource_ordering_functor>& ready_resources,
+                                                    OpGraph::vertex_descriptor v) const
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..31e33f098 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -62,12 +62,21 @@ struct PrioritySorter
+    /// The operation graph
+    const OpGraph& op_graph;
+ 
++   /// The register bits each operation releases when it enters a control step, or null when the
++   /// equal priority ties are to be settled on the operation name alone. Owned by the caller,
++   /// which must keep it alive and unchanged for as long as the queues exist: it is read inside
++   /// a std::set comparator, so a value that moved would break the queue ordering.
++   const vertex2int<>* liveness_delta;
++
+    /**
+     * Constructor
+     * @param priority is the priority associated with each vertex
+     * @param op_graph is the operation graph
++    * @param liveness_delta is the register bits each operation releases, used to settle the equal
++    * priority ties; null leaves the stock tie break on the operation name
+     */
+-   PrioritySorter(const refcount<priority_data<int>> priority, const OpGraph& op_graph);
++   PrioritySorter(const refcount<priority_data<int>> priority, const OpGraph& op_graph,
++                  const vertex2int<>* liveness_delta = nullptr);
+ 
+    /**
+     * Compare position of two vertices
+@@ -181,6 +190,17 @@ class parametric_list_based : public SchedulingStep
+     */
+    bool BB_update_resources_use(unsigned int& used_resources, const unsigned int fu_type) const;
+ 
++#if !HAVE_UNORDERED
++   /**
++    * Compute, for every operation, the register bits it releases when it enters a control step:
++    * the bits of the scalar values whose live range it certainly ends, minus the bits of the
++    * scalar values it starts. See the definition for why only a certain end is counted.
++    * @param Operations is the set of operations being scheduled
++    * @param liveness_delta is filled with one signed bit count per operation
++    */
++   void compute_liveness_delta(const OpVertexSet& Operations, vertex2int<>& liveness_delta) const;
++#endif
++
+    /**
+     * Adds the vertex v to the priority queues
+     * @param priority_queue stores ready operations ordered by priority

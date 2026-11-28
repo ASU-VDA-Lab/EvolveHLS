@@ -1,0 +1,89 @@
+# gesummv, generation 41
+# commit 90d86306cccd3eee6e288c8c9b5925e4289e5851
+
+experiment: polybench-lane-a__nangate45__gesummv
+
+itr-count: 41
+
+summary: charge the controller delay to every operation chained onto a predecessor in this control step, instead of only to multi-cycle external calls
+
+hypothesis: cannotBeChained3 in parametric_list_based.cpp is bambu own rule that a chained operation must fit in its step together with the setup time, the multiplexers in front of the register that takes its result, and the delay the FSM needs to drive that register. The gate handed the rule only to multi-cycle external calls, so every ordinary chained operation was fitted with the controller term dropped and the scheduler chained arithmetic and loads as if present_state were free. The parent measured that it is not free: all ten of its critical paths ran from present_state to a merged register and the synthesized period came out 3.13 percent above what the model predicted. Sibling gen-06 scaled phi_extra_time by one and a half and was inert, because GetConnectionTime of a statement with no PHI attached is zero and 1.5 times zero is zero; EstimateControllerDelay is floored at one and a half setup hold times, so an additive charge cannot be inert the same way. The rule is deadlock safe because it only fires when current_starting_time exceeds ccst, so an operation that leads a control step is always exempt and a refused operation simply starts the next step. Should shorten the critical path and so the effective period, at the cost of some control steps.
+
+suite fingerprint: 88e682cbd7cd09ac0fd50d614c79a0d98678d2ec66c92c07df3c05a65d23c682
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 80ebd3f2a31205968e4b1595d232e58f83485ce2
+
+parent commit: 00a073ee877da41802a8f911248c9cd39f182c7c
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"G","inline_max_cost":250,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"WEIGHTED_TS","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.713012330092; best 0.537770254364
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism is real and the area it buys is real, but it doubled the loop initiation interval and the latency weight took all of it back. The attribution trial scores 0.713012330092 against the incumbent at 0.537770254364, so the patch under the incumbent flags is 32.6 percent worse and the generation rejects; the tuned score is the same 0.713012330092 because the attribution trial won the search outright and none of the eight proposals beat it, all ten trials completing with none failed and none dropped. The split is exact against the origin at area 17255.686 and latency 190390 nanoseconds. Area fell 16148.327 to 14050.386, a ratio of 0.935833 down to 0.814248, worth 0.4 times 0.121585 equals 0.048634 of score. Latency rose 51862 to 122901 nanoseconds, a ratio of 0.272400 up to 0.645522, costing 0.6 times 0.373122 equals 0.223873 of score: 0.223873 against 0.048634 is the whole 0.175242 gap. The cause is localised. Control steps barely moved, 15 to 16, and states actually fell 21 to 18, but the pipelined loop in BB6 went from II 2 to II 4 at an unchanged minII of 2 and an unchanged iteration latency of 6, so cycles went 15568 to 30274, a clean doubling. The charge lands on every chained operation including the ones inside a pipelined loop body, where one refused chaining does not cost one control step, it costs one initiation interval on every iteration. gen-16 already found that per block clock budgets must leave pipelined loop bodies alone, and this patch broke exactly that rule and paid exactly that price. The second fact is that the de-chaining did not shorten the real path at all: the effective period went up, 3.33133 to 4.059625. The ten reported critical paths still all start at present_state, but they now end inside the floating point adder at p_float_adde8m23b_127nih_55_i0.Datapath_i.reg_0 and reg_5 instead of at top level merged registers, so the controller term the patch charges is not sitting on the path it was meant to shorten. Registers went 18 to 20 against a lower bound of 13, storage values 34 to 40, flip flops 545 to 578 and MUX2_X1 1008 to 1096, so the area win is not in the register file: it is the II 4 schedule sharing functional units that an II 2 schedule has to duplicate. Four facts for the tree from the flag trials, all measured on the patched compiler. mux_margins 0.1 is the worst row at 1.033725, so the operand side fsm_correction stacks with this register side charge and wrecks the schedule rather than complementing it. registered_inputs yes costs 0.843237 and with one-hot 0.855601, so widening the PI registered exemption does not win the cycles back. clock_scale 1.8 costs 0.822391, which says the scheduled budget is now genuinely tight, where on the unpatched compiler gen-39 measured 1.9 at rel 1.000. And fsm_encoding one-hot costs 0.722689 at both inline_max_cost 250 and 200, while inline_max_cost 200 paired with constmultdiv_score area and with constmul_kcm_enable false each score exactly the attribution 0.713012330092, so the inline point that was worth rel 0.985 on the unpatched compiler is inert here. The next step is to keep the charge but exempt pipelined loop bodies, or to charge it only where the chain actually ends at a top level register. Verification passed with 5.940375 nanoseconds of slack on the scaled clock, so the longer path is a cost in the score and not a timing failure.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..5f8e67526 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -477,8 +477,31 @@ void parametric_list_based::CheckSchedulabilityConditions(
+          return;
+       }
+    }
+-   cannotBeChained3 = (current_starting_time > ccst) && (curr_vertex_type & TYPE_EXTERNAL) && !is_pipelined &&
+-                      n_cycles > 1 &&
++   /// A chained operation must leave room for the controller, not only an external call.
++   ///
++   /// This test is bambu's own rule: an operation chained onto a predecessor in this
++   /// control step has to fit in the step together with the setup time, the
++   /// multiplexers in front of the register that takes its result, and the delay the
++   /// FSM needs to produce the select and the enable of that register. The gate below
++   /// used to hand the rule only to multi-cycle external calls, so every ordinary
++   /// chained operation was fitted with the controller term dropped: the scheduler
++   /// chains arithmetic and loads as if present_state were free. It is not. The
++   /// register a chained value lands in is selected by present_state through the state
++   /// decoder, so the real path of the last operation of a chain runs
++   /// present_state -> decoder -> input multiplexer -> register, and a schedule built
++   /// without the first two legs asks for a period it cannot close.
++   ///
++   /// Charge every chained operation the same controller delay the external-call rule
++   /// already charges. The rule cannot make an operation unschedulable, so the list
++   /// scheduler still terminates: it only ever fires when current_starting_time > ccst,
++   /// that is when the operation is being chained onto something, while an operation
++   /// that leads a control step starts at the step boundary and is exempt. A refused
++   /// operation starts the next control step instead.
++   ///
++   /// is_operation_PI_registered stays in the gate: when the unit registers its own
++   /// inputs the multiplexer and its select sit behind that register, not on this
++   /// step's path, so there is nothing to charge here.
++   cannotBeChained3 = (current_starting_time > ccst) && !is_pipelined &&
+                       !HLS->allocation_information->is_operation_PI_registered(flow_graph, current_vertex, fu_type);
+    if(cannotBeChained3)
+    {
+@@ -507,7 +530,13 @@ void parametric_list_based::CheckSchedulabilityConditions(
+       cannotBeChained3 = false;
+       if(is_chained)
+       {
+-         cannotBeChained3 = current_ending_time - (n_cycles - 1) * clock_cycle + setup_hold_time + phi_extra_time +
++         /// n_cycles is unsigned and the gate no longer guarantees n_cycles > 1, so the
++         /// offset that folds a multi-cycle operation back into its last step has to be
++         /// taken explicitly: it is zero for a combinational or single-cycle operation,
++         /// whose ending time already lies in this step.
++         const double multi_cycle_offset =
++             n_cycles > 1 ? (static_cast<double>(n_cycles) - 1.0) * clock_cycle : 0.0;
++         cannotBeChained3 = current_ending_time - multi_cycle_offset + setup_hold_time + phi_extra_time +
+                                 HLS->allocation_information->EstimateControllerDelay() >
+                             current_cycle_ending_time;
+       }

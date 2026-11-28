@@ -1,0 +1,70 @@
+# deriche, generation 67
+# commit 05d80d50cb84fa5ea04f665235a33ea93029e9cd
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 67
+
+summary: the computed list priority discounts the height it inherits from a successor by a fifth per step, so an operation is ranked by the work hanging immediately below it instead of by its distance from the sink
+
+hypothesis: the height the parent gives every operation is the longest remaining path to a sink of the region, summed with no discount, so the quantity that separates two ready operations is mostly how far each sits from the end of the region. Near the top of a region every operation inherits the same long chain, the differences collapse onto depth, and the ready list of one functional unit type degenerates to program order -- the very thing the computed priority was introduced to replace. The regions here are shallow: BB6 and BB15 both run at iteration latency 6, and past the back edge or the end of the region the list scheduler has no freedom left, so the far end of a chain cannot tell which of two ready operations should go first. Multiply the inherited term by 0.8 once per step. A successor six steps away is then worth about a quarter of its own time and the priority becomes local: how much work hangs immediately below this operation. The discount has to sit on the inherited term, not on the time of the operation itself, because a weight on the own-time term multiplies every height by that same weight and leaves the order exactly as it was. The metric it should move is the control step count, and through it both cycles and the state count the controller has to decode, at no cost in area.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f9298638d44c932576125046d040840707d11391
+
+parent commit: 98809ebc21a6d2f6425a11876f3b88bc50addf99
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.36,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.562727464169; best 0.539392698421
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The discount reached the netlist and recovered most of what gen-39 lost, but the branch is still behind where it was. Attribution 0.562727464169 against a bar of 0.539392698421, 4.3 percent short; 0.9 percent ahead of the parent at 0.567873663802, but behind gen-12 at 0.560612 and well behind gen-20 at 0.548049. The mechanism did what the hypothesis said and no more: the schedule shortened by two control steps, 78 to 76, and two states, 92 to 90, which is the local ranking pulling work out of the tail of the regions. The cycles it bought are two, 60880 to 60878, because BB6 and BB15 both come out at II 3 on an iteration latency of 6 with min_ii 3, unchanged, so the loops are at their recurrence bound and the ready-list order is not what sets their rate. The two states are worth more on the path: 3.94 to 3.906 ns, with the worst endpoint moving off the expf sub-module onto the float adder reg_10, the start still present_state. Area went the other way, 58017.527 to 58216.227, up 0.34 percent, at an identical 195 muxes, 35 registers against a lower bound of 34, 222 storage values, 272 modules and zero performance conflicts. The direction is right and nearly exhausted: a shallower discount would do less, and a deeper one costs the depth ordering the list scheduler still needs. The flag search added 1.2 percent on top: clock_scale=1.36 at flags/t009 won with 0.556040271365, 60887 cycles at 3.771 ns and 59445.945 area, so the tuned score is 0.556040271365 and it is still a reject. Four results the search settles. mux_margins is the wrong lever for this critical path and it is not marginal about it: any non-zero value makes the scheduler charge EstimateControllerDelay on every chained data-flow edge, chaining collapses, and 0.25 at flags/t003 costs 206076 cycles over 197 control steps and 225 states with 82 performance conflicts, 1.081891474287, worse than the origin itself; 1.0 at flags/t004 is 1.130533517967 and 0.25 with clock_scale 1.33 at flags/t006 is 1.186291802339. No later node on this pair should spend a trial on mux_margins. cprf 0.9 at flags/t007, 0.563931114200, and clock_scale 1.33 at flags/t005, 0.564308260637, give the bit-identical schedule -- 60887 cycles, 76 steps, 90 states, 208 muxes, 12 conflicts -- so on this scheduler the two knobs are one move and only the synthesis target separates them, while cprf 0.75 with clock 1.33 at flags/t008 overshoots badly at 0.683604337121. The clock optimum moved up from the 1.33 the trials of the parent pointed at to 1.36, 0.556040 against 0.564308. inline_max_cost=120 with clock 1.33 at flags/t010 is 0.566627847376 and no longer pays. The reference trial is 0.756057644135.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index 33a409889..413d17086 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -1036,6 +1036,20 @@ bool parametric_list_based::exec(
+          /// step. A priority read from the constraints file always wins over the computed one.
+          CustomUnorderedMap<OpGraph::vertex_descriptor, double> op_height;
+          {
++            /// How much of a successor's height an operation inherits, per step of the chain.
++            ///
++            /// The height was summed with no discount, so an operation carries the whole path below it and
++            /// the priority is set by distance from the sink rather than by urgency: near the top of a
++            /// region every operation inherits the same long chain, and the ready list falls back to
++            /// program order among the operations of one functional unit type. The loops of a region are
++            /// only a few control steps deep -- the scheduler has no freedom past the back edge or the end
++            /// of the region -- so the far end of a chain is not what decides which of two ready
++            /// operations should go first. Discounting the inherited term once per step makes the priority
++            /// local: an operation is ranked by the work that hangs immediately below it, and a successor
++            /// six steps away is worth about a quarter of its own time. The discount has to sit on the
++            /// inherited term and not on the operation's own time, because a weight on the operation's own
++            /// time scales every height by that same weight and leaves the order untouched.
++            constexpr double successor_discount = 0.8;
+             /// Time charged to one operation: its execution time, or the control steps it occupies when it
+             /// spans more than one.
+             const auto op_time = [&](const OpGraph::vertex_descriptor v) -> double {
+@@ -1077,7 +1091,7 @@ bool parametric_list_based::exec(
+                            successor_height = std::max(successor_height, height_it->second);
+                         }
+                      }
+-                     op_height[current.first] = successor_height + op_time(current.first);
++                     op_height[current.first] = successor_discount * successor_height + op_time(current.first);
+                      continue;
+                   }
+                   if(visited.find(current.first) != visited.end())

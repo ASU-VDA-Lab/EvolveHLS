@@ -1,0 +1,141 @@
+# lu, generation 33
+# commit fc70d01d64b908e236b830ff56623498bc53352d
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 33
+
+summary: the design gets one spare instance of a wildcard-pinned callee, and it goes to the callee with the smallest body among those with two or more call points
+
+hypothesis: a wildcard constraint pins every callee to one instance, and that single number is read by two consumers at once: it is the cap module binding may not exceed, and it is the divisor the caller delay model uses for the operand multiplexer behind the call, AllocationInformation::get_connection_time charging estimate_muxNto1_delay(prec, max_number_of_operations(fu) / get_number_fu(fu)). One instance is the right cap and the wrong divisor for every callee with more than one call point, which is charged a full 2-to-1 multiplexer on its result path even though its call points sit in sibling loops that can never be active in the same control step. gen-08 raised the budget of every callee at once and handed the scheduler a second instance of each; gen-11 removed the cap and the binder built a second float subtract for 28.5 percent more area. The multiplexer saving is worth one spare module, not one per callee, so hand out exactly one and spend it where a built spare would cost the least: the callee with the fewest operations in its body, among those with at least two call points, since below two call points estimate_muxNto1_delay already returns zero. On kernel_lu that is the multiply, 173 modules and a single combinational state against the subtract 206 modules and two states, so the multiply goes to two and the subtract keeps its pin of one. The budget stays finite, so module binding still has a cap and covers both call points with one instance. The metric to move is latency through the critical path, 2.79 ns on the parent and ending in the subtract reg_9; the risk is the one gen-08 measured, that the same number is what parametric_list_based reads for resource availability and the scheduler spends the spare on a longer schedule.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: dc9fed6d93617d40f8fe7c59fd21fee9bead3b93
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.659048430921938,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":160,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.621947340739; best 0.547438634581
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.621947340739 against an incumbent of 0.547438634581, so the compiler change is live and loses under the incumbent flags. It is not inert: score reports RTL changed, with the diff in flags/t001. The mechanism fired exactly as written and the selection is visible in the log, which reads Constraining function __float_mule8m23b_127nih with 2 resources, __float_sube8m23b_127nih with 1 and __float_divSRT4e8m23b_127nih with 1, then Upgraded function constraints for kernel_lu with 2 resources of the multiply. At inline_max_cost 120 the divide is a call too, so there were three candidates: the divide has one call point and was never eligible, and the multiply won the spare over the subtract on body size, which is what the rule is for. The spare landed on the wrong unit. The critical path of the measured run goes from kernel_lu reg_1 into p_float_sube8m23b_127nih reg_9 at 2.92 ns with 5.33 ns of slack, so the period is set by the subtract, and cancelling the multiply operand multiplexer bought nothing on the step that matters: the estimated multiplexer area is 16587, the same number the incumbent carries. What the spare did cost is the risk gen-08 named. The run takes 89816 cycles in 25 control steps and 25 states with 16287.446 of area, 33 muxes, 13 registers, 354 flip flops and 124 modules, and co-simulation passes. The flag search found nothing better than a configuration that switches the patch off: the winner is flags/t004, inline_max_cost=160, at a tuned score of 0.599605925307, which is the parent gen-06 attribution score to every digit, because at 160 the divide is inlined into kernel_lu and the netlist returns to the parent, spare multiply instance and all. The reference trial is 0.880330890542. Ten trials were measured, none dropped and none failed. The clock ladder answered the gen-14 question in the negative: tightening to 1.62 gives 0.643569776822, to 1.58 gives 0.681640349047, and loosening to 1.70 gives 0.640673373082, all worse than the attribution, so on this lineage a cancelled multiplexer behind the multiply is not worth a tighter step. inline_max_cost=140 with clock 1.62 reproduces 120 with clock 1.62 to every digit, so the divide inlines somewhere between 140 and 160, and constmultdiv_score=delay reproduces the attribution exactly, so that axis is dead on this design. The lesson for this component is that one spare is the right budget and the body size is the wrong way to aim it: the spare must go to the callee whose operand multiplexer sits on the path that sets the period, which on kernel_lu is the subtract, not the cheapest module.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..c51f3b853 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,22 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++namespace
++{
++   /// Number of call points from which a pinned callee starts costing its caller an operand multiplexer.
++   /// AllocationInformation::get_connection_time charges the caller
++   /// estimate_muxNto1_delay(prec, max_number_of_operations(fu) / get_number_fu(fu)) on the connection behind a
++   /// call, and that estimate is zero until the ratio reaches two, so a callee with fewer call points than this
++   /// pays nothing for its pin and has nothing to gain from a spare instance.
++   constexpr size_t MUX_CHARGING_CALL_POINTS = 2U;
++
++   /// Instance budget handed to the one callee that receives the design's spare instance. Two takes the ratio
++   /// above back to one for a callee with two call points, which cancels the whole multiplexer the pin was
++   /// charging, and the budget stays finite: a finite cap still leaves module binding a bounded number of
++   /// cliques to cover the call points with, and only an unbounded one lets it replicate the callee outright.
++   constexpr unsigned SPARE_INSTANCE_BUDGET = 2U;
++} // namespace
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -147,6 +163,65 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       }
+    }
+ 
++   /// Pick the one callee that may hold a spare instance under a plain wildcard constraint.
++   ///
++   /// A wildcard pins every callee to one instance, and that single number is read by two consumers at once: it
++   /// is the cap module binding may not exceed, and it is the divisor the caller's delay model uses for the
++   /// operand multiplexer behind the call. One instance is the right cap, and it is the wrong divisor for every
++   /// callee with more than one call point, which is charged a full N-to-1 multiplexer on its result path even
++   /// when its call points sit in basic blocks that can never be active in the same control step. Raising the
++   /// budget of every such callee cancels that multiplexer on all of them at once and hands the scheduler a
++   /// second instance of each to spend on a longer schedule. The saving is worth one spare module, not one per
++   /// callee, so hand out exactly one. It goes to the callee whose module is the cheapest to duplicate, measured
++   /// by the number of operations in its body, because that is the one whose spare costs the least area if
++   /// module binding ever decides to build it, and the one whose resource bound the scheduler can move with the
++   /// least to lose. Every other callee keeps the pin of one.
++   unsigned int spare_instance_fid = 0;
++   {
++      CustomUnorderedSet<CallGraph::vertex_descriptor> reachable_vertices;
++      std::transform(reached_from_all.begin(), reached_from_all.end(),
++                     std::inserter(reachable_vertices, reachable_vertices.end()),
++                     [&](unsigned int fid) { return CGM.GetVertex(fid); });
++      const auto reachable_cg = CGM.CGetCallSubGraph(reachable_vertices);
++      auto TM = HLSMgr->get_ir_manager();
++      size_t spare_body_size = 0;
++      for(const auto fun_id : reached_from_all)
++      {
++         const auto fu_name = functions::GetFUName(fun_id, HLSMgr);
++         auto* decl_node = GetPointer<function_val_node>(TM->GetIRNode(fun_id));
++         if(fu_name.find(STR_CST_interface_parameter_keyword) != std::string::npos || TM->is_top_function(decl_node))
++         {
++            continue;
++         }
++         const auto FB = HLSMgr->CGetFunctionBehavior(fun_id);
++         if(!FB->CGetBehavioralHelper()->has_implementation())
++         {
++            continue;
++         }
++         size_t n_call_points = 0;
++         for(const auto& ie : reachable_cg.in_edges(CGM.GetVertex(fun_id)))
++         {
++            n_call_points += reachable_cg.CGetEdgeInfo(ie).direct_call_points.size();
++         }
++         if(n_call_points < MUX_CHARGING_CALL_POINTS)
++         {
++            continue;
++         }
++         const auto body_size = static_cast<size_t>(FB->GetOpGraph(FunctionBehavior::CFG).num_vertices());
++         if(!spare_instance_fid || body_size < spare_body_size)
++         {
++            spare_instance_fid = fun_id;
++            spare_body_size = body_size;
++         }
++      }
++      if(spare_instance_fid)
++      {
++         INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                        "---Spare instance goes to " + functions::GetFUName(spare_instance_fid, HLSMgr) + " with " +
++                            STR(spare_body_size) + " operations");
++      }
++   }
++
+    // manage function constraints first
+    CustomOrderedSet<unsigned int> functions_constrained;
+    if(parameters->isOption(OPT_function_constraints))
+@@ -178,7 +253,10 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = 1;
++                  /// Only the one callee chosen above, and only under a plain wildcard: a named constraint keeps
++                  /// its documented meaning of exactly one instance.
++                  num_resources =
++                      (splitted.at(0) == "*" && funid == spare_instance_fid) ? SPARE_INSTANCE_BUDGET : 1U;
+                }
+                else if(splitted.size() == 2)
+                {

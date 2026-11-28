@@ -1,0 +1,102 @@
+# covariance, generation 13
+# commit a81732f62ff1c36af927e6007197d4bd41c1ea10
+
+experiment: polybench-lane-c__nangate45__covariance
+
+itr-count: 13
+
+summary: module binding chooses among its ten binding solutions on the area-time product -- estimated area scaled by the share of the scheduled clock budget that solution sharing multiplexers overrun -- instead of on estimated area alone
+
+hypothesis: cdfc_module_binding builds up to ten binding solutions for each function, re-running register binding at the top of every iteration so that which sources share a multiplexer tree changes, and keeps the one with the smallest estimated area, total_area_muxes + total_resource_area. It already computes the other half of the trade and throws it away: as each clique is committed it subtracts the multiplexer delay that clique adds from the remaining slack of every operation in it and propagates that along the chaining relation, so slack_time holds, per operation, the room the control step has left once the sharing is paid for. Where that has gone negative the solution has put more multiplexer delay on a chain than the step can hold, and the backend pays it back as a longer achieved period -- on every cycle of the run, whereas the area a share saves is paid once. gen-10 measured that exchange rate on this pair: 0.58 percent of area was worth only 1.58 percent of period, a 2.7-to-one loss. So score a solution by its estimated area times one plus the fraction of the scheduler own clock budget it overruns, taking the worst overrun over the function because one chain sets the period. Every slack starts at or above zero, so the debt is the solution own doing, and a solution that stays inside the budget scores exactly its area, which is the stock objective. Expected: the kept solution puts its multiplexers where there is slack, the achieved period falls, and because binding runs inside the soft-float callees too a shorter internal path lowers what the caller is charged for a call -- the route by which gen-07 took two control steps out of the caller.
+
+suite fingerprint: 4788c5c85abead32be066eefdf253cacc9a3029ab62c95face76788733db8808
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: d06edb3cecc85f5f3c2ac01675f7c768a1e384b9
+
+parent commit: af7637f43f4a353200a55e1406f897f9b5025c8b
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.88,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"SRT4","inline_max_cost":100,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.674458962706; best 0.657936180141
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: rejected by 2.5 percent, and the log says why -- the mechanism is computed, is not small, and never discriminates. The attribution trial, the patch under the incumbent flags, scores 0.674458962706 against a bar of 0.657936180141. The flag search added 0.0084 on top: tuned is 0.666082262471 from proposal 8, enable_fsmx=false, and the reference trial with stock low-level values is 1.03471487581. The new figure of merit is real -- the log reads "Iteration 0 area 305765, worst multiplexer slack debt 0.96242939366600511 of a 9.1180000000000003 budget, area-time 338039.31712593616", so the kernel binding overruns the scheduler clock budget by 10.6 percent on its tightest chain. But the debt is the same number in every iteration of all three functions that reach the clique covering: 0 twice for the two small ones at area 152153 and 105057, and 0.96242939366600511 three times for the kernel. Area times one plus a constant is monotone in area, so the product ranks the solutions in exactly the stock order and keeps the same one, iteration 1 at area 302079 over iteration 0 at 305765. The patch is therefore exactly inert and the score is the parent, not the change. The arithmetic confirms it: gen-08 alone scored 0.666529 at clock_scale 1.9 with enable_fsmx false, and this patch at 1.88 with enable_fsmx false scores 0.666082, a gap of 0.00045 that the clock_scale step covers; the remaining 0.0084 of the attribution score is the enable_fsmx=true the driver adopted on the incumbent compiler, which costs that much on this one. Every structural number is the parent: 39241 cycles, 29 control steps, 33 states, 500 modules, 52 muxes, 27 registers, 64 storage values, II 2 equal to min_ii on both BB16 and BB18, 100 performance conflicts, and all ten worst paths still running from Controller_i.present_state into p_float_adde8m23b_127nih_265_i0 registers at 3.69 to 3.83 ns. The result closes its clock with 5.53 ns of slack and simulation passes, so this is a scored reject, not a FAIL. Of the other seven proposals none beat the attribution trial: constmultdiv_score=atp and inline_max_cost=150 both reproduce 0.674458962706 to the digit and so are inert on this pair, clock_scale 1.9 and the two pairs carrying it all land on 0.686119869812, 1.86 costs 0.687463251556 and 1.8 costs 0.706005697267, which settles that 1.88 is the floor of that knob here. The lesson for the next node in this component is precise: the worst debt over a function is pinned by a clique the binder has no freedom over. The soft-float adder is a WORK_LIBRARY unit with a finite module count, so disabling_slack_based_binding is true for it, its clique is forced identically in every iteration, and the max over the function is set by it and nothing else. Take the sum of the debts rather than the max, or take the max only over the cliques where disabling_slack_based_binding is false, and the metric would see the freedom the binder actually has.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..43defd1e4 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -1721,7 +1721,12 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+       const auto starting_time_initial = starting_time;
+ 
+       auto fu_best = fu_binding::create_fu_binding(HLSMgr, funId, parameters);
+-      double total_area_best = 0;
++      /// The figure of merit the iteration loop selects on, replacing the estimated area it used to
++      /// select on: that area scaled by the share of the scheduled clock budget the solution's
++      /// sharing multiplexers overrun. See the comment where it is computed, at the end of the loop
++      /// body. The estimated area itself is still carried, in total_area_muxes_best and
++      /// total_resource_area_best.
++      double area_time_best = 0;
+       size_t total_modules_allocated_best = 0;
+       double total_resource_area_best = 0;
+       double total_area_muxes_best = 0;
+@@ -2258,10 +2263,45 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+                                FB->CGetBehavioralHelper()->GetFunctionName() + "_" + res_id_string + " with " +
+                                STR(partition.second.size()) + " vertices");
+          }
+-         if(iteration == 0 || total_area_best > total_area_muxes + total_resource_area)
++         /// Select this iteration's solution on area and time, not on area alone.
++         ///
++         /// The loop above builds a different binding every iteration -- register binding is re-run
++         /// at the top of each one, so which sources share a multiplexer tree changes -- and every
++         /// one of them is feasible. Choosing between them on estimated area alone discards a
++         /// number this pass has already computed: as each clique is committed, the multiplexer
++         /// delay it adds is subtracted from the remaining slack of every operation in it and
++         /// propagated along the chaining relation, so slack_time holds, for every operation, the
++         /// room the schedule has left after this solution's sharing is paid for. Where that has
++         /// gone negative, the solution has put more multiplexer delay on a chain than the control
++         /// step can hold, and the backend pays the overrun back as a longer achieved period -- on
++         /// every cycle of the run, whereas the area a share saves is paid for once.
++         ///
++         /// So score a solution by the area-time product: its estimated area scaled by the fraction
++         /// of the scheduler's own clock budget it overruns. The debt is the worst overrun over the
++         /// function, not their sum, because one chain sets the period. Every slack starts at or
++         /// above zero -- the initial budget is clamped there and is only ever lowered to another
++         /// operation's -- so the debt is this solution's own doing, and a solution that stays
++         /// inside the budget scores exactly its area, which is the stock objective.
++         double worst_slack_debt = 0.0;
++         for(const auto operation : sdg.CGetOperations())
++         {
++            const auto slack_it = slack_time.find(operation);
++            if(slack_it != slack_time.end() && slack_it->second < 0.0)
++            {
++               worst_slack_debt = std::max(worst_slack_debt, -slack_it->second);
++            }
++         }
++         const auto area_this_iteration = total_area_muxes + total_resource_area;
++         const auto area_time_this_iteration =
++             area_this_iteration * (1.0 + (clock_budget > 0.0 ? worst_slack_debt / clock_budget : 0.0));
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                        "---Iteration " + STR(iteration) + " area " + STR(area_this_iteration) +
++                            ", worst multiplexer slack debt " + STR(worst_slack_debt) + " of a " + STR(clock_budget) +
++                            " budget, area-time " + STR(area_time_this_iteration));
++         if(iteration == 0 || area_time_best > area_time_this_iteration)
+          {
+             fu_best = fu;
+-            total_area_best = total_area_muxes + total_resource_area;
++            area_time_best = area_time_this_iteration;
+             total_modules_allocated_best = total_modules_allocated;
+             total_resource_area_best = total_resource_area;
+             total_area_muxes_best = total_area_muxes;

@@ -1,0 +1,115 @@
+# durbin, generation 10
+# commit 4ddb9a22556b9f0cc0c7f7a95a2be988ea043ba1
+
+experiment: polybench-lane-c__nangate45__durbin
+
+itr-count: 10
+
+summary: the register fan-in the concentration rule may build is capped at two writers, past which a new writer goes to the shallowest open colour instead of the deepest
+
+hypothesis: the parent concentrates register writers with no bound: among the colours of equal affinity that already hold a value from this writer it takes the one with the most distinct writers. mux_connection_binding adds one data transfer per (writing functional-unit instance to register) pair, each one an input of that register input multiplexer and each one a select the controller decodes out of the present state, so the number of such pairs is set by how many writers must land somewhere and does not move with where they land. What the unbounded rule does decide is that the unavoidable writers pile onto the register that already has the most, which builds one deep input multiplexer and one wide enable decode; all ten worst paths of every node on this path run from Controller present_state into a datapath register input, 3.64 ns on the grandparent and 3.24 to 3.27 ns on the parent. MAX_REGISTER_FANIN caps the concentration at two writers and sends the next one to the shallowest open colour, so the mux input total and the register count hold while the worst register input path gets shorter. It should cut the achieved period at equal cycles and leave area flat, so latency falls.
+
+suite fingerprint: e6db299bd98b6775f8756a094385c2d1f6df0c64fd64ee84b2863713a08d8962
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: fc8dc035567d99300169ce5e3e6d0a9555c411f9
+
+parent commit: fc8dc035567d99300169ce5e3e6d0a9555c411f9
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.8,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.8,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.798207830703; best 0.773849076495
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial flags/t001, the candidate under the incumbent flags, scored 0.798208 against the incumbent bar of 0.773849, and the tuned score is the same 0.798208 because no proposal beat it: the winner of the search is the attribution trial itself and the flag search added nothing on top. The reference trial on stock low-level values scored 0.941456. The cap did what it was built to do on the interconnect and lost on timing anyway. Against the incumbent run gen-07/flags/t001 at the same flags the schedule is untouched as designed, 5443 cycles, 31 control steps, 48 states and 67 storage values in both, the register count held at 71 register_SE and DFF_X1 at 2182, and the multiplexing shrank: muxes 63 to 62, MUX2_GATE 67 to 66, MUX2_X1 4613 to 4374, down 5.2 percent, so the total mux input count fell rather than merely moving. But area did not follow it down, 34630.008 to 34710.070, up 0.23 percent, and the achieved period rose 5.6 percent, 3.2992 ns to 3.4851 ns. Latency is cycles times period, so the 0.6 latency weight gave back 0.0235 of cost and the 0.4 area weight another 0.0008, a net 0.0244 and exactly the gap. The worst paths name the cause: all ten run from Controller present_state bit 0 to Datapath reg_5.reg_out1 at 3.45 ns, the same register input path, so spilling the third writer to a shallow register traded one deep multiplexer for selects spread over more registers, and the present_state decode that drives them got wider rather than shorter. This is the grandparent failure in new clothing: spreading what writes the registers loads the controller, and on durbin the controller, not the multiplexer depth, is the limit. The lesson for this direction is that the parent concentration rule is not a knob to loosen; the next step should shorten the enable decode itself rather than redistribute the writers. The flag search found nothing: clock_scale 1.9 at flags/t003 scored 0.803751 and 2.0 at flags/t004 0.813002, so the loose side of the clock loses here as 1.4 and 1.65 did on the parent and 1.8 still stands; inline_max_cost 200 at flags/t006 scored 0.803027, while inline_max_cost 20 at flags/t005, constmultdiv_score delay at flags/t007 and constmul_kcm_enable false at flags/t008 each scored 0.7982078307031302, bit-identical to the attribution trial, so those three knobs change no RTL on this design and need not be proposed again.
+
+targeted files: src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp b/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
+index 157a8d4aa..ceddcde87 100644
+--- a/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
+@@ -51,6 +51,15 @@
+ /// no color yet, and the empty slot of the compaction map
+ static const unsigned int NO_COLOR = std::numeric_limits<unsigned int>::max();
+ 
++/// How many distinct writers the concentration rule may pile onto one register. The distinct
++/// writers of a register are the inputs of its input multiplexer and the selects the controller
++/// decodes for it out of the present state, so this is the fan-in, the multiplexer depth and the
++/// enable decode of the worst register input path. The number of (writer -> register) pairs is set
++/// by how many writers have to land somewhere and does not move with this threshold: only where
++/// they land does. Up to the threshold a writer shares a decode that already exists; past it a new
++/// writer goes to the shallowest open register instead of deepening the deepest one.
++static const unsigned int MAX_REGISTER_FANIN = 2;
++
+ /**
+  * @brief Recolor the conflict graph by register affinity, under the DSATUR register count.
+  *
+@@ -78,9 +87,10 @@ static const unsigned int NO_COLOR = std::numeric_limits<unsigned int>::max();
+  * number of distinct writers of a register, not the number of values in it, is what the
+  * interconnect and the controller pay for. Among the colors of equal affinity this takes, in
+  * order: a color that already holds a value written by the same functional-unit instance, which
+- * adds no multiplexer input and no new select; then the color with the most distinct writers,
+- * which concentrates the selects that must exist and leaves every other register single-writer and
+- * multiplexer-free; then the lowest color index.
++ * adds no multiplexer input and no new select; then the color with the most distinct writers, but
++ * only up to MAX_REGISTER_FANIN, which concentrates the selects that must exist and leaves every
++ * other register single-writer and multiplexer-free while no register grows a deep input
++ * multiplexer, and past the threshold the shallowest color instead; then the lowest color index.
+  *
+  * Any free color is a legal color: create_conflict_graph puts an edge between every incompatible
+  * pair, so a color free of conflicts holds only values this one may share a register with.
+@@ -158,10 +168,12 @@ static unsigned int recolor_by_affinity(const std::vector<std::vector<unsigned i
+ 
+       /// the highest affinity first; then the register that already has this writer, so the value
+       /// costs no multiplexer input and no new select; then the register with the most writers, so
+-      /// the selects stay concentrated and the other registers stay single-writer
++      /// the selects stay concentrated and the other registers stay single-writer, but only while
++      /// the fan-in stays within MAX_REGISTER_FANIN: a register already at the threshold is the
++      /// worst input path in the datapath, so a further writer goes to the shallowest one instead
+       auto chosen = NO_COLOR;
+       auto chosen_new_writer = 0U;
+-      auto chosen_writers = 0U;
++      auto chosen_rank = 0LL;
+       for(auto c = 0U; c < max_colors; ++c)
+       {
+          if(taken[c])
+@@ -169,7 +181,13 @@ static unsigned int recolor_by_affinity(const std::vector<std::vector<unsigned i
+             continue;
+          }
+          const auto new_writer = writers[c].count(sv_writer[next]) ? 0U : 1U;
+-         const auto distinct_writers = static_cast<unsigned int>(writers[c].size());
++         /// the fan-in this color would have once the value is in it
++         const auto fanin = static_cast<unsigned int>(writers[c].size()) + new_writer;
++         /// within the threshold the deepest color wins, past it the shallowest, and every color
++         /// within the threshold outranks every color past it
++         const auto rank = (fanin <= MAX_REGISTER_FANIN) ?
++                               static_cast<long long>(fanin) :
++                               (static_cast<long long>(MAX_REGISTER_FANIN) - static_cast<long long>(fanin));
+          const auto better = [&]() {
+             if(chosen == NO_COLOR || affinity[c] > affinity[chosen])
+             {
+@@ -183,13 +201,13 @@ static unsigned int recolor_by_affinity(const std::vector<std::vector<unsigned i
+             {
+                return new_writer < chosen_new_writer;
+             }
+-            return distinct_writers > chosen_writers;
++            return rank > chosen_rank;
+          }();
+          if(better)
+          {
+             chosen = c;
+             chosen_new_writer = new_writer;
+-            chosen_writers = distinct_writers;
++            chosen_rank = rank;
+          }
+       }
+       if(chosen == NO_COLOR)

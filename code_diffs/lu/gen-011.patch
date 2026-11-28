@@ -1,0 +1,142 @@
+# lu, generation 11
+# commit 2d9d50b352d6d2447d10856cfb133be5b57d1348
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 11
+
+summary: a wildcard function constraint pins a callee only when two of its direct call points share a basic block, so a callee whose call points are one per basic block is left unconstrained
+
+hypothesis: the experimental setup passes a wildcard function constraint, so this step pins every callee of kernel_lu to one instance. That pin is not only an area budget: it is what makes AllocationInformation::get_connection_time take its finite branch and charge the caller estimate_muxNto1_delay of prec and max_number_of_operations over get_number_fu on the connection behind every call. On lu the subtract and the multiply each have two direct call points, lu.c:49 and lu.c:55, and they sit in the two sibling inner loops, so a full 2-to-1 multiplexer level is charged on the float result path even though the list scheduler fills the control steps of one basic block at a time and the two call points can therefore never select in the same control step. The charge is an artefact of the pin, not of the hardware, the same shape as the floating point guard gen-06 found standing in for a timing threshold. Keep the pin only where the call points can really contend, that is two or more direct call points inside one basic block, and leave a callee whose call points are one per basic block unconstrained. Unconstrained is INFINITE_UINT, so get_connection_time skips the multiplexer branch outright instead of charging a smaller multiplexer, and parametric_list_based leaves the unit out of its resource table instead of reading a different finite bound from it: that is what gen-08 asked for, taking the multiplexer out of the connection time without handing the scheduler a different finite resource count. The metric to move is latency: a cheaper connection behind the float result lets the call chain into the control step gen-05 opened, and a control step saved in the innermost loop is worth about fifteen thousand cycles here. Area should move little, because module binding covers two call points in different basic blocks with one instance, as gen-08 saw when its spare copy was never built. The risks are that memory allocation now counts two instances of each helper, and that the binder builds the second copy after all.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+operator: e2 dc9fed6d93617d40f8fe7c59fd21fee9bead3b93
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.659048430921938,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":120,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.653909455958; best 0.547438634581
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.653909455958 against an incumbent of 0.547438634581, so the compiler change loses badly under the incumbent flags, and the tuned score 0.547438634581 only ties the incumbent rather than beating it. The patch is live: score reports RTL changed, with the diff in flags/t001. The schedule went where the hypothesis aimed. The candidate runs 74906 cycles in 23 control steps and 23 states, the same cycle count and the same 23 steps the incumbent reaches, so nothing was lost on the schedule. Area is the whole loss and it is large: 21143.809 against the incumbent 16454.229, 28.5 percent up, with modules 126 against 124 and 12964 instances against 10381. The cell counts say what was built: FA_X1 1076 against 571 and HA_X1 812 against 618, close to double the adder cells of one float datapath. The critical path names it outright. The incumbent path ends in p_float_sube8m23b_127nih_68_i0, a single instance, while the candidate has two equal 2.98 ns paths ending in fu_kernel_lu_424822_424843 and fu_kernel_lu_424822_424893, two separate subtract instances. So the pin is not only what charges the multiplexer, it is also what stops module binding from replicating the callee, and two call points sitting in different basic blocks did not stop the binder from giving each one its own soft float unit. The multiplexer the patch was aimed at barely moved either: muxes fall only from 32 to 30 and estimated multiplexer area is 16587 in both, so the connection charge was never what held this design back. The longer path follows, 2.98 ns against 2.70 ns and an effective period of 3.0218 ns against 2.7514 ns, which turns the same 74906 cycles into 226353 ns of latency against 206087 ns. Slack is 5.27 ns and co-simulation passes, so the design still closes its 5.0 ns nominal clock. The flag search found the one configuration that undoes the damage: the winner is flags/t008, function_proxy=true, at 0.547438634581, which restores the single p_float_sube8m23b_127nih_68_i0 instance, area 16454.229 and the 23 step schedule, reproducing the incumbent to every digit. None of the other seven proposals helped: inline_max_cost at 100 and at 140 and constmultdiv_score=delay all reproduce the attribution score exactly, 160 gives 0.638005, and clock_scale at 1.62 and at 1.70 give 0.640110 and 0.657523. The reference trial is 0.807047662706. The lesson for this component is that on a single caller design the one instance pin does two jobs at once, charging a multiplexer the schedule never needs and forbidding a replication the binder would otherwise take, and the second job is worth far more here than the first: a later generation must keep the callee pinned for binding and attack the connection time charge where the binder cannot see it, or take the proxy path that flags/t008 shows holds the single instance without the pin.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..3e91efc56 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,14 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++namespace
++{
++   /// Number of direct call points of one callee inside one basic block above which the call points can contend for
++   /// the callee. Below it the schedule already serializes them, because a control step never spans two basic
++   /// blocks, so a shared instance costs the caller nothing it does not already pay.
++   constexpr size_t CONTENDING_CALL_POINTS = 2U;
++} // namespace
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -147,6 +155,55 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       }
+    }
+ 
++   /// For every reachable function, the largest number of direct call points it has inside one basic block of one
++   /// caller, and whether anything reaches it other than a direct call. A wildcard constraint is read against these
++   /// numbers below: bambu's list scheduler fills the control steps of one basic block at a time, so two call points
++   /// in two different basic blocks can never occupy the same control step and can never need two instances of the
++   /// callee. Two call points in one basic block can.
++   CustomMap<unsigned int, size_t> max_calls_in_one_bb;
++   CustomOrderedSet<unsigned int> not_only_directly_called;
++   {
++      CustomUnorderedSet<CallGraph::vertex_descriptor> reachable_vertices;
++      std::transform(reached_from_all.begin(), reached_from_all.end(),
++                     std::inserter(reachable_vertices, reachable_vertices.end()),
++                     [&](unsigned int fid) { return CGM.GetVertex(fid); });
++      const auto reachable_cg = CGM.CGetCallSubGraph(reachable_vertices);
++      const auto call_TM = HLSMgr->get_ir_manager();
++      for(const auto fun_id : reached_from_all)
++      {
++         size_t max_in_one_bb = 0;
++         for(const auto& ie : reachable_cg.in_edges(CGM.GetVertex(fun_id)))
++         {
++            const auto& info = reachable_cg.CGetEdgeInfo(ie);
++            if(info.indirect_call_points.size() || info.function_addresses.size())
++            {
++               not_only_directly_called.insert(fun_id);
++            }
++            /// one in-edge is one caller, so the basic block indices below are all of the same function
++            CustomMap<unsigned int, size_t> calls_per_bb;
++            for(const auto call_id : info.direct_call_points)
++            {
++               const auto call_stmt = GetPointer<const node_stmt>(call_TM->GetIRNode(call_id));
++               if(!call_stmt)
++               {
++                  /// a call point whose basic block cannot be read: assume it contends
++                  not_only_directly_called.insert(fun_id);
++                  continue;
++               }
++               ++calls_per_bb[call_stmt->bb_index];
++            }
++            for(const auto& bb_calls : calls_per_bb)
++            {
++               if(bb_calls.second > max_in_one_bb)
++               {
++                  max_in_one_bb = bb_calls.second;
++               }
++            }
++         }
++         max_calls_in_one_bb[fun_id] = max_in_one_bb;
++      }
++   }
++
+    // manage function constraints first
+    CustomOrderedSet<unsigned int> functions_constrained;
+    if(parameters->isOption(OPT_function_constraints))
+@@ -174,6 +231,30 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                                      (splitted.at(0).size() > 1 && splitted.at(0).at(0) == '*' &&
+                                       fu_name.find(splitted.at(0).substr(1)) == 0)))
+             {
++               /// A wildcard constraint is the blanket "do not replicate functions" the experimental setup asks for.
++               /// It is written as a pin of one instance, and that pin is not only an area budget: it is also what
++               /// makes AllocationInformation::get_connection_time take its finite branch and charge the caller
++               /// estimate_muxNto1_delay(prec, max_number_of_operations(fu) / get_number_fu(fu)) on the connection
++               /// behind every call to the callee. That multiplexer is charged from the call-point count alone,
++               /// without asking whether two call points can ever select in the same control step. They cannot when
++               /// they sit in different basic blocks, because the list scheduler fills the control steps of one
++               /// basic block at a time. For such a callee the pin buys no area the schedule was not already going
++               /// to give, and costs a multiplexer level on the caller's critical path that the hardware never
++               /// builds a need for. Leave it unconstrained: unconstrained is INFINITE_UINT, so get_connection_time
++               /// skips the multiplexer branch outright rather than charging a smaller multiplexer, and the
++               /// scheduler leaves the unit out of its resource table rather than reading a different finite bound
++               /// from it. Anything that is not a plain direct call, and any callee with two call points in one
++               /// basic block, keeps the pin. A named constraint keeps its documented meaning untouched.
++               const auto wildcard = splitted.at(0) == "*" || (splitted.at(0).size() > 1 && splitted.at(0).at(0) == '*');
++               const auto calls_in_one_bb =
++                   max_calls_in_one_bb.count(funid) ? max_calls_in_one_bb.at(funid) : CONTENDING_CALL_POINTS;
++               if(wildcard && splitted.size() == 1 && !not_only_directly_called.count(funid) &&
++                  calls_in_one_bb < CONTENDING_CALL_POINTS)
++               {
++                  INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                                 "---Not pinning " + fu_name + ": no basic block holds two of its call points");
++                  continue;
++               }
+                functions_constrained.insert(funid);
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)

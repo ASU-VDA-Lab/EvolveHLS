@@ -1,0 +1,589 @@
+diff --git a/src/HLS/binding/register/reg_binding.cpp b/src/HLS/binding/register/reg_binding.cpp
+index e243fdfe8..cc5be34d0 100644
+--- a/src/HLS/binding/register/reg_binding.cpp
++++ b/src/HLS/binding/register/reg_binding.cpp
+@@ -31,13 +31,17 @@
+ 
+ #include "Parameter.hpp"
+ #include "behavioral_helper.hpp"
++#include "commandport_obj.hpp"
+ #include "custom_set.hpp"
+ #include "dbgPrintHelper.hpp"
+ #include "function_behavior.hpp"
+ #include "generic_obj.hpp"
++#include "graph.hpp"
+ #include "hls.hpp"
+ #include "hls_device.hpp"
+ #include "hls_manager.hpp"
++#include "ir_helper.hpp"
++#include "ir_manager.hpp"
+ #include "liveVariables.hpp"
+ #include "math_function.hpp"
+ #include "register_obj.hpp"
+@@ -163,59 +167,166 @@ void reg_binding::specialise_reg(structural_objectRef& reg, unsigned int r)
+    }
+ }
+ 
++/// Mark the registers that need no write enable.
++///
++/// A register with an enable is a register_SARSE: on a technology with no enabled flip-flop cell
++/// the enable is a 2:1 multiplexer in front of every bit, fed back from the output, and one more
++/// output bit in the controller table. A register that is written in every cycle in which anything
++/// reads it does not need either: it can be a register_STD, a plain flip-flop that latches its
++/// input unconditionally.
++///
++/// That sentence is the whole condition, and the previous version of this function did not test
++/// it. It took "written in" from the liveness live-out sets and then asked that every predecessor
++/// of every state that reads a value be a state the value is live out of -- but that is one of the
++/// liveness dataflow equations. A value live in to a state is live out of every predecessor of
++/// that state by construction, so the clause held for every value with a contiguous live range and
++/// the test decided nothing. What was left deciding were the side guards, and the condition kept a
++/// counterexample in hand: a configuration that reshapes the FSM into more registers simulates
++/// with writes past the end of its address space.
++///
++/// The controller knows the answer exactly, so ask the controller. The write enable of a register
++/// is a commandport whose activations are the FSM transitions it fires on: connection binding adds
++/// one (source state, target state) activation for every data transfer into the register, so the
++/// activation set is precisely the set of edges on which this register's input multiplexer carries
++/// a value for it and the enable latches that value.
++///
++/// A plain flip-flop latches on every edge instead. On an edge the enable was going to fire on it
++/// therefore stores the same value as before; on an edge the enable was not going to fire on it
++/// stores whatever the multiplexer leaves on its input, which is harmless exactly when nothing
++/// reads the register in the state that edge leads to. So the enable is removable when every edge
++/// that enters a state reading this register is an edge the enable fires on. It is the edges that
++/// decide and not the names: no value has to be matched against an activation, because an edge the
++/// enable fires on already carries whatever that edge's target is entitled to read.
++///
++/// Three guards remain. First, a state the FSM may hold for more than one cycle, or that is not a
++/// clock step at all, breaks the one cycle of memory the argument rests on, so a done or running
++/// variable latency transition, a self loop, a multi unbounded controller or a dummy state
++/// disqualifies the register; a component with a fixed multi cycle latency is not excluded, since
++/// the FSM walks its states one cycle each and the last of them is the cycle the value is written.
++/// Second, an activation gated by a condition port is a conditional write, which a plain flip-flop
++/// cannot reproduce, and it is exactly the variable latency case the stock comment warned about.
++/// Third, parameters are left alone: their first storage value is written from a primary input
++/// port rather than from a cycle the controller names.
+ void reg_binding::compute_is_without_enable()
+ {
+-   std::map<std::pair<unsigned int, unsigned int>, unsigned int> n_in;
+-   std::map<std::pair<unsigned int, unsigned int>, unsigned int> n_out;
+-   for(const auto v : HLS->fsm_info->vertices())
++   /// states the FSM may stay in for more than one cycle, and states that are not real steps
++   CustomOrderedSet<FSMInfo::state_descriptor> unsafe_states;
++   for(const auto state_and_data : HLS->fsm_info->verticesWithData())
+    {
+-      const auto dummy_offset = HLS->fsm_info->getState(v).isDummy ? 1U : 0U;
+-      const auto& live_in = HLS->Rliv->getLiveInFsmVariables(v);
+-      for(const auto& li : live_in)
++      const auto state = state_and_data.first;
++      if(state_and_data.second.isDummy || HLS->fsm_info->getMuCtrls().count(state))
+       {
+-         if(n_in.find(li) == n_in.end())
+-         {
+-            n_in[li] = 1U + dummy_offset;
+-         }
+-         else
+-         {
+-            n_in[li] = n_in[li] + 1U + dummy_offset;
+-         }
++         unsafe_states.insert(state);
++         continue;
+       }
+-      const auto& live_out = HLS->Rliv->getLiveOutFsmVariables(v);
+-      for(const auto& lo : live_out)
++      for(const auto succ : HLS->fsm_info->successorsWithData(state))
+       {
+-         if(!n_out.count(lo))
+-         {
+-            n_out[lo] = 1 + dummy_offset;
+-            if(live_in.count(lo))
+-            {
+-               n_out[lo] = 2 + dummy_offset;
+-            }
+-         }
+-         else
++         if(succ.target == state || succ.data.edgeFSMType == doneVariableLatencyOpEdgeCondition ||
++            succ.data.edgeFSMType == runningVariableLatencyOpEdgeCondition)
+          {
+-            n_out[lo] = n_out[lo] + 1 + dummy_offset;
++            unsafe_states.insert(state);
++            break;
+          }
+       }
+    }
+ 
++   /// the states each (variable, stage) pair is read in
++   std::map<std::pair<unsigned int, unsigned int>, CustomOrderedSet<FSMInfo::state_descriptor>> read_in;
++   for(const auto v : HLS->fsm_info->vertices())
++   {
++      for(const auto& li : HLS->Rliv->getLiveInFsmVariables(v))
++      {
++         read_in[li].insert(v);
++      }
++   }
++
++   const auto IRM = HLSMgr->get_ir_manager();
+    for(auto i = 0U; i < get_used_regs(); i++)
+    {
++      if(context_switch_regs.count(i))
++      {
++         continue;
++      }
++      const auto reg_obj = GetPointer<register_obj>(get(i));
++      const auto enable_port = reg_obj ? GetPointer<commandport_obj>(reg_obj->get_wr_enable()) : nullptr;
++      if(!enable_port)
++      {
++         continue;
++      }
++      /// the FSM edges this register's own write enable fires on, taken from its activations
++      CustomOrderedSet<std::pair<FSMInfo::state_descriptor, FSMInfo::state_descriptor>> written_edges;
++      const auto unconditional = [&]() {
++         for(const auto& act : enable_port->get_activations())
++         {
++            const auto src = std::get<0>(act);
++            if(std::get<2>(act).second != gc_null_vertex() || unsafe_states.count(src))
++            {
++               /// the write is gated by a condition port, or fires out of a state the FSM may hold
++               return false;
++            }
++            if(std::get<1>(act) == FSMInfo::invalidState)
++            {
++               /// fires on every transition out of the source state
++               for(const auto succ : HLS->fsm_info->successors(src))
++               {
++                  written_edges.insert(std::make_pair(src, succ));
++               }
++            }
++            else
++            {
++               written_edges.insert(std::make_pair(src, std::get<1>(act)));
++            }
++         }
++         return !written_edges.empty();
++      }();
++      if(!unconditional)
++      {
++         continue;
++      }
+       const auto all_woe = [&]() {
+-         const auto& store_vars_set = get_vars(i);
+-         for(const auto& sv : store_vars_set)
++         for(const auto& sv : get_vars(i))
+          {
+-            if(n_in.find(sv) == n_in.end() || n_in.find(sv)->second != 1 || n_out.find(sv) == n_out.end() ||
+-               n_out.find(sv)->second != 1)
++            const auto varNode = IRM->GetIRNode(sv.first);
++            if(!varNode || !ir_helper::IsSsaName(varNode) || ir_helper::IsParameter(varNode))
+             {
+                return false;
+             }
++            const auto read_it = read_in.find(sv);
++            if(read_it == read_in.end())
++            {
++               /// never read out of the register, so it constrains nothing
++               continue;
++            }
++            for(const auto state : read_it->second)
++            {
++               if(unsafe_states.count(state))
++               {
++                  return false;
++               }
++               auto predecessors = 0U;
++               for(const auto pred : HLS->fsm_info->predecessors(state))
++               {
++                  ++predecessors;
++                  if(!written_edges.count(std::make_pair(pred, state)))
++                  {
++                     /// the FSM can arrive here by an edge that does not write this register
++                     return false;
++                  }
++               }
++               if(predecessors == 0U)
++               {
++                  /// read where nothing has written it yet
++                  return false;
++               }
++            }
+          }
+          return true;
+       }();
+       if(all_woe)
+       {
++         INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, HLS->output_level,
++                        "---Register " + STR(i) +
++                            " is written on every edge into every state that reads it: no write enable");
+          is_without_enable.insert(i);
+       }
+    }
+@@ -253,10 +364,9 @@ void reg_binding::add_to_SM(structural_objectRef clock_port, structural_objectRe
+ 
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug, "reg_binding::add_registers - Start");
+ 
+-   /// TO BE FIX
+-   /// this optimization when pipelined components are used since they may produce multiple values
+-   // compute_is_without_enable();
+    compute_context_switch_registers();
++   /// after the context switch registers, which keep their enable whatever the liveness says
++   compute_is_without_enable();
+ 
+    /// define boolean type for command signals
+    all_regs_without_enable = get_used_regs() != 0;
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..06bbcc511 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -117,6 +117,22 @@ struct cs_ordering_functor
+    }
+ };
+ 
++/// Which of the two performance criteria of resource_ordering_functor decides first, and so
++/// which functional unit claims an operation that several units can implement.
++///
++/// false is the stock order: after the memory controllers, the unit with the smallest worst
++/// execution time wins and its area only breaks a tie, so every unbound operation is
++/// implemented by the fastest variant the library offers whether the control step needs the
++/// speed or not -- and here it does not, since bambu schedules against 0.8 x 4.233 ns while
++/// the implemented path closes at about 2.15 ns, leaving half of every step unused.
++///
++/// true prices that spare time instead: the cheapest unit that can do the operation is offered
++/// it first and its execution time only breaks a tie. The fallback is intact and costs no
++/// control step, because exec()'s black list is per fu type: an operation the cheap unit
++/// cannot close in this step stays in the fast unit's priority queue and is scheduled there in
++/// the same step, when that fu type comes up later in this same order.
++static const bool AREA_BEFORE_EXECUTION_TIME = true;
++
+ /**
+  * Functor used to compare which of two resources has to be considered first in the scheduling
+  */
+@@ -135,7 +151,15 @@ struct resource_ordering_functor
+     * functor function used to compare two resources with respect to their performances
+     * @param a is the first resource
+     * @param b is the second resource
+-    * @return true when a is faster than b
++    * @return true when a has to be considered before b
++    *
++    * This order is not only cosmetic: add_to_priority_queues() queues an operation that is not
++    * bound to a single unit on *every* unit of its can_implement_set(), and the unit that
++    * implements it is whichever fu type exec() pops first out of ready_resources -- this set.
++    * So this comparison is the unit-selection heuristic of the list scheduler, and the two
++    * performance criteria below are ordered by AREA_BEFORE_EXECUTION_TIME. Memory controllers
++    * keep their place at the front either way, and the unit name stays the final tie-break so
++    * the order is still strict and reproducible.
+     */
+    bool operator()(const unsigned int& a, const unsigned int& b) const
+    {
+@@ -157,8 +181,13 @@ struct resource_ordering_functor
+       double we_b = all->get_worst_execution_time(b);
+       double wa_a = all->get_area(a);
+       double wa_b = all->get_area(b);
+-      return ((wm_a > wm_b) || (wm_a == wm_b && we_a < we_b) || (wm_a == wm_b && we_a == we_b && wa_a < wa_b) ||
+-              (wm_a == wm_b && we_a == we_b && wa_a == wa_b && aFunName < bFunName));
++      /// first performance criterion, then the second one
++      const double w1_a = AREA_BEFORE_EXECUTION_TIME ? wa_a : we_a;
++      const double w1_b = AREA_BEFORE_EXECUTION_TIME ? wa_b : we_b;
++      const double w2_a = AREA_BEFORE_EXECUTION_TIME ? we_a : wa_a;
++      const double w2_b = AREA_BEFORE_EXECUTION_TIME ? we_b : wa_b;
++      return ((wm_a > wm_b) || (wm_a == wm_b && w1_a < w1_b) || (wm_a == wm_b && w1_a == w1_b && w2_a < w2_b) ||
++              (wm_a == wm_b && w1_a == w1_b && w2_a == w2_b && aFunName < bFunName));
+    }
+ };
+ 
+@@ -522,6 +551,103 @@ const double parametric_list_based::EPSILON = 0.000000001;
+ 
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
++/// Scale of the recurrence term of the list priority, and the largest recurrence height that
++/// term is applied to.
++///
++/// For scheduler=list2 the priority is priority_static_mobility: ASAP minus ALAP, computed by
++/// ASLAP over flow_graph -- FLSAODG, the graph the feedback edges are *not* in. The operation
++/// that produces a loop-carried value, whose control step the loop pipelining test
++/// `cs_first + LP_II < cs_last + last_vertex_n_cycles` below measures, therefore carries no
++/// standing at all in the ready queue: it looks like any other operation with slack, the
++/// greedy scan puts it late, cs_last grows and the first-fit II scan has to settle above
++/// minII. exec() lifts every operation a recurrence runs through by the cycle height of the
++/// longest chain from it to a feedback source, so the head of a recurrence goes first and the
++/// chain is scheduled compactly and early. This scale is large enough that the height decides
++/// first and the stock mobility only orders operations of equal height; the cap keeps the
++/// product inside int on a pathological block.
++#define RECURRENCE_PRIORITY_SCALE (1000 * CTRL_STEP_MULTIPLIER)
++#define RECURRENCE_PRIORITY_MAX_HEIGHT 1000u
++
++/// How many operations of a block must take turns on one instance of a functional unit before
++/// the list priority of an operation that unit can implement is allowed to decide anything.
++///
++/// The lift above is a claim on a scarce resource: what a high priority buys an operation is
++/// the right to be popped out of a ready queue before its competitors and so to take the one
++/// free instance of its functional unit. Where the unit is not scarce there is no competition
++/// to win. add_to_priority_queues() queues an unbound operation on every unit of its
++/// can_implement_set(), and an unconstrained unit -- get_number_fu() == INFINITE_UINT -- always
++/// has a free instance, so such an operation is scheduled in the first step its dependences and
++/// the chaining test allow whatever its standing in the queue. Lifting it cannot move its
++/// control step; it can only move the operations it is popped ahead of, which is the assignment
++/// churn the unconditional lift paid for: the whole of a loop-pipelined block reordered by
++/// height, 43.6 percent more 2:1 multiplexer cells and 1.45 percent of achieved period, against
++/// not one control step and not one unit of II.
++///
++/// So count the users, which is the only way to know that a resource is really shared: per
++/// finitely constrained unit, how many operations of this block demand it -- exactly the count
++/// compute_minmaxII() builds for resMII -- and lift a recurrence operation only where one of
++/// the units that can implement it has at least this many users per instance. The soft-float
++/// proxies this design caps at one instance, the units resMII is witnessed by, keep the lift and
++/// the recurrence still claims them before anything else does; the integer and address
++/// arithmetic, which queues for nothing, goes back to the stock mobility.
++#define MIN_USERS_PER_INSTANCE_FOR_PRIORITY_LIFT 2u
++
++/// Scale of the data-transfer term of the lift, and the transfer count it saturates at.
++///
++/// The lift above orders the operations that queue for a scarce unit by recurrence height and
++/// nothing else, and two operations of equal height are handed the one free instance in the
++/// order of their names. They are not interchangeable. The reference node measured what the
++/// steering network actually pays and found the asymmetry nothing in the stock code looks at:
++/// a value reaching a port through a multiplexer input costs one entry in the FSM output table
++/// per *data transfer* it carries, conn_binding::specialise_mux() sizes every multiplexer of
++/// the tree to the target port width, and the total the controller pays for a steering point is
++/// the number of transfers named at it -- so of two alternatives a stock rule treats as
++/// symmetric, the one carrying fewer data transfers is the cheap one, and the costly position
++/// belongs to it.
++///
++/// In this queue the costly position is the early one, and it is costly exactly for a heavily
++/// transferred value. The number of transfers a result carries is the number of consumers that
++/// read it: each one is a mux input at the port it arrives on and one activation the controller
++/// decodes. Scheduling the producer early makes its result a storage value that is held in a
++/// register from that control step until the last of those reads, so it is live across more
++/// steps, overlaps more ranges that the register allocator would otherwise have coloured
++/// together, and is named as a distinct source at every port it feeds. Scheduling it as late as
++/// its recurrence height allows shortens that range from the front and leaves more of its reads
++/// to the chaining the reference node describes from the other side -- a chained producer
++/// forwards its result in the one state it is computed, where a register is read in every state
++/// its consumers run in.
++///
++/// So price the transfers under the height: among the operations competing for one instance, the
++/// instance goes first to the one whose result the steering network has to name in the fewest
++/// places.
++///
++/// What that place in the queue is worth is this scale, and the first value tried for it was a
++/// weight that could not pay for itself: one eighth of a cycle of recurrence height, chosen so
++/// that the whole saturated term stayed under one cycle and the ordering by height was untouched
++/// by construction. On this design that made the term unable to order anything at all. The
++/// operations that queue for any one of the single-instance soft-float proxies lie on one chain
++/// of data dependences, so the height of each is the height of the next plus the cycle latency
++/// of a multi-cycle floating-point unit: the gaps between the competitors are several cycles
++/// wide and a tie never happens, so a term bounded by one cycle orders no pair and reaches the
++/// netlist as nothing but a renaming of two wires.
++///
++/// Price a transfer in the same unit as the height instead: one data transfer is worth one cycle
++/// of recurrence height, so the saturated term spans the whole seven cycles and can carry an
++/// operation across the gap between two heights. The exchange rate is what is being measured --
++/// a result read in n places costs the controller n output-table entries and holds a register
++/// live from its control step to the last of those reads, against the n cycles of recurrence
++/// slack given up by letting it go second -- and seven is the range over which that trade is
++/// allowed to decide. The term is written as a credit for the transfers an operation does *not*
++/// carry rather than a debit for the ones it does: at this scale a debit could drive a lifted
++/// operation's priority below the stock mobility of the operations off every recurrence and
++/// schedule it after all of them, which is a different change from the one being made here. The
++/// credit form is the same ordering among the lifted operations, shifted by a constant, and
++/// leaves the lift non-negative. The stock mobility still orders a pair of equal height and
++/// equal transfer count.
++#define TRANSFER_PRIORITY_MAX_TRANSFERS 7u
++/// one cycle of recurrence height per data transfer
++#define TRANSFER_PRIORITY_SCALE RECURRENCE_PRIORITY_SCALE
++
+ enum ResourceAttribute
+ {
+    NONE = 0,
+@@ -1038,6 +1164,192 @@ bool parametric_list_based::exec(
+          THROW_UNREACHABLE("");
+    }
+ 
++   /// Recurrence-aware priority, in a loop-pipelined block only.
++   ///
++   /// What prices a loop-pipelined block is its II, and what sets II is the loop pipelining
++   /// test at the end of this function: for every feedback pair of toBeScheduled it demands
++   /// cs_first + LP_II >= cs_last + last_vertex_n_cycles, so the control step of the feedback
++   /// edge's *source* -- the operation that produces the loop-carried value -- is the whole
++   /// constraint. The priority built above cannot see it: ASLAP computes mobility over
++   /// flow_graph, from which the feedback edges are absent, so a recurrence looks like any
++   /// other chain with slack and the greedy queue schedules its tail late.
++   ///
++   /// Charge the recurrence what the recurrence costs instead. For each operation take the
++   /// cycle height of the longest chain of data dependences from it to a feedback source, zero
++   /// for an operation no recurrence runs through, and lift its priority by that height. The
++   /// head of a recurrence then goes first, the chain is packed as early as the dependences
++   /// allow, cs_last falls and the first-fit II scan can settle lower; everything off every
++   /// recurrence keeps its stock mobility and fills in behind. Outside a loop-pipelined block
++   /// there is no feedback pair and no II to price, so the stock priority stands -- which is
++   /// also the gating the chaining relaxation of this component asked for, in the other sign.
++   if(LPBB_predicate)
++   {
++      CustomUnorderedSet<OpGraph::vertex_descriptor> recurrence_tails;
++      for(const auto& [last_vertex, first_vertex] : toBeScheduled)
++      {
++         if(last_vertex != OpGraph::null_vertex() && first_vertex != OpGraph::null_vertex() &&
++            operations.find(last_vertex) != operations.end())
++         {
++            recurrence_tails.insert(last_vertex);
++         }
++      }
++      if(!recurrence_tails.empty())
++      {
++         /// How many operations of this block take turns on each finitely constrained functional
++         /// unit: the same count compute_minmaxII() builds for resMII, over the same set of
++         /// operations. An unconstrained unit is not counted at all, since it is never scarce.
++         CustomUnorderedMap<unsigned int, unsigned int> constrained_fu_users;
++         for(const auto operation : Operations)
++         {
++            const auto count_user = [&](unsigned int fu) {
++               if(HLS->allocation_information->get_number_fu(fu) != INFINITE_UINT)
++               {
++                  ++constrained_fu_users[fu];
++               }
++            };
++            unsigned int bound_fu_type;
++            if(HLS->allocation_information->is_vertex_bounded_with(operation, bound_fu_type))
++            {
++               count_user(bound_fu_type);
++            }
++            else
++            {
++               for(const auto fu : HLS->allocation_information->can_implement_set(operation))
++               {
++                  count_user(fu);
++               }
++            }
++         }
++         /// Whether this operation ever has to queue: true when some unit that can implement it
++         /// is scarce, that is finitely constrained and demanded by at least
++         /// MIN_USERS_PER_INSTANCE_FOR_PRIORITY_LIFT operations of this block per instance. False
++         /// when every candidate unit is unconstrained or has an instance for each of its users,
++         /// and then the priority of this operation decides nothing about its control step.
++         const auto queues_for_a_scarce_unit = [&](OpGraph::vertex_descriptor operation) {
++            const auto is_scarce = [&](unsigned int fu) {
++               const auto instances = HLS->allocation_information->get_number_fu(fu);
++               if(instances == INFINITE_UINT || instances == 0)
++               {
++                  return false;
++               }
++               const auto users_it = constrained_fu_users.find(fu);
++               return users_it != constrained_fu_users.end() &&
++                      users_it->second >= MIN_USERS_PER_INSTANCE_FOR_PRIORITY_LIFT * instances;
++            };
++            unsigned int bound_fu_type;
++            if(HLS->allocation_information->is_vertex_bounded_with(operation, bound_fu_type))
++            {
++               return is_scarce(bound_fu_type);
++            }
++            for(const auto fu : HLS->allocation_information->can_implement_set(operation))
++            {
++               if(is_scarce(fu))
++               {
++                  return true;
++               }
++            }
++            return false;
++         };
++         /// longest chain, in cycles, from an operation to a feedback source
++         CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> recurrence_height;
++         /// operations whose successors have already been put on the stack
++         CustomUnorderedSet<OpGraph::vertex_descriptor> expanded;
++         std::vector<OpGraph::vertex_descriptor> to_settle;
++         const auto is_data_successor = [&](const OpGraph::edge_descriptor& oe) {
++            return (flow_graph.GetSelector(oe) & DFG_SELECTOR) &&
++                   operations.find(flow_graph.target(oe)) != operations.end();
++         };
++         for(const auto seed : Operations)
++         {
++            if(recurrence_height.find(seed) != recurrence_height.end())
++            {
++               continue;
++            }
++            to_settle.push_back(seed);
++            while(!to_settle.empty())
++            {
++               const auto current = to_settle.back();
++               if(recurrence_height.find(current) != recurrence_height.end())
++               {
++                  to_settle.pop_back();
++                  continue;
++               }
++               if(expanded.find(current) == expanded.end())
++               {
++                  /// first visit: queue the data successors above it and come back to it
++                  expanded.insert(current);
++                  for(const auto& oe : flow_graph.out_edges(current))
++                  {
++                     const auto target = flow_graph.target(oe);
++                     if(is_data_successor(oe) && recurrence_height.find(target) == recurrence_height.end() &&
++                        expanded.find(target) == expanded.end())
++                     {
++                        to_settle.push_back(target);
++                     }
++                  }
++                  continue;
++               }
++               /// second visit: flow_graph is feedback-less, so every data successor of an
++               /// expanded operation is settled by now and the longest chain behind it is known
++               unsigned int behind = 0;
++               for(const auto& oe : flow_graph.out_edges(current))
++               {
++                  const auto target = flow_graph.target(oe);
++                  if(is_data_successor(oe) && recurrence_height.find(target) != recurrence_height.end())
++                  {
++                     behind = std::max(behind, recurrence_height.at(target));
++                  }
++               }
++               const auto on_recurrence = behind > 0 || recurrence_tails.find(current) != recurrence_tails.end();
++               recurrence_height[current] =
++                   on_recurrence ?
++                       behind + std::max(1u, HLS->allocation_information->GetCycleLatency(current)) :
++                       0u;
++               to_settle.pop_back();
++            }
++         }
++         for(const auto operation : Operations)
++         {
++            const auto height_it = recurrence_height.find(operation);
++            if(height_it == recurrence_height.end() || height_it->second == 0)
++            {
++               continue;
++            }
++            const auto height = std::min(height_it->second, RECURRENCE_PRIORITY_MAX_HEIGHT);
++            if(!queues_for_a_scarce_unit(operation))
++            {
++               /// nothing to win in the queue: the stock mobility stands
++               INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                              "---recurrence height " + STR(height) + " not lifted, no scarce unit, for " +
++                                  flow_graph.CGetNodeInfo(operation).vertex_name);
++               continue;
++            }
++            /// How many data transfers this operation's result carries: one per consumer that
++            /// reads it, counted over the whole function and over the feedback edges too, since a
++            /// loop-carried read is a transfer the steering network pays for like any other. Only
++            /// the scalar data edges are counted; an aggregate edge is a dependence through
++            /// memory and carries no value into a port.
++            const auto data_transfers = [&]() {
++               unsigned int transfers = 0;
++               for(const auto& oe : flow_graph_with_feedbacks.out_edges(operation))
++               {
++                  if(flow_graph_with_feedbacks.GetSelector(oe) & (DFG_SCA_SELECTOR | FB_DFG_SCA_SELECTOR))
++                  {
++                     ++transfers;
++                  }
++               }
++               return std::min(transfers, TRANSFER_PRIORITY_MAX_TRANSFERS);
++            }();
++            Priority->operator[](operation) +=
++                static_cast<int>(height) * RECURRENCE_PRIORITY_SCALE +
++                static_cast<int>(TRANSFER_PRIORITY_MAX_TRANSFERS - data_transfers) * TRANSFER_PRIORITY_SCALE;
++            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                           "---recurrence height " + STR(height) + " carrying " + STR(data_transfers) +
++                               " data transfers for " + flow_graph.CGetNodeInfo(operation).vertex_name);
++         }
++      }
++   }
++
+    /// priory queues set up
+    unsigned int n_resources = HLS->allocation_information->get_number_fu_types();
+ #if HAVE_UNORDERED

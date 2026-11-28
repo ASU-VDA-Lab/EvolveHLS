@@ -1,0 +1,79 @@
+# mvt, generation 36
+# commit 7df02946ef3b31240b451f24964d9c0b80edfaba
+
+experiment: polybench-lane-e__nangate45__mvt
+
+itr-count: 36
+
+summary: one rung of the register affinity ladder is worth four members of a register instead of one, so the bipartite allocator groups values by what they have in common rather than filling registers evenly
+
+hypothesis: under register_allocation=BIPARTITE_MATCHING the only thing steering register assignment is register_filter_clique::sharing_cost, which charges a value joining a register the sum over its current members of 1 + max_weight - compatibility_weight. Writing a = max_weight - weight for a pair affinity deficit, 0 for a perfect pair and 7 for an unrelated one, the stock cost is exactly |C| + sum(a): one unit per member already there, one unit per rung of deficit. The two terms sit on the same scale, so one extra member in a register trades one for one against one rung of affinity, and the assignment comes out evenly filled instead of grouped by what the values share. The strong rungs are the ones that pay here: rungs 6, 7 and 8 mean two values feed the same port of the same complex operation and rung 5 means they come out of the same functional unit instance, so in both cases one input register can feed that port, which removes a multiplexer, and the two values have the same width, so the register does not grow. shared_input_registers is in the incumbent configuration precisely to make rungs 6 to 8 reachable, and gen-26 established that on nangate45 flip-flops and per-bit MUX2_X1 are what the area is made of. The one parameter of this cost is the exchange rate between its two terms, implicit at 1 today. At 4 a single rung outweighs four members, which for 52 storage values in 25 registers orders the assignment by affinity first and leaves occupancy as the tie-break. The metric is area, which is what is left of the cost at this operating point. Latency should not move: the register count is fixed by the largest live set and by the interference graph, and neither is touched.
+
+suite fingerprint: bbf7feed0ac431bb5b2ec3ecb833a4dee872c72c0874bba82e715a16205d14a3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 808511e250f0bc0108e8e8ce990862b8f9e2d7e9
+
+parent commit: 4959f50a3b02bc4b77275a7b6a2c837e7a2a21db
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.484046693258; best 0.460863380111
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired, moved the netlist hard in the direction it was aimed at, and paid for it on the other side. The attribution trial scores 0.484046693258 against a bar of 0.460863380111, 5.0 percent above it, so reject; no proposal beat the attribution trial, so the tuned score is the same 0.484046693258 and the tuned configuration is the incumbent one. Nothing moved in time: 2925 cycles, 10 control steps, 11 states and II 2 with iteration latency 4 on BB6, exactly the incumbent numbers, and the aggregates that would show a changed schedule or a changed module binding are the incumbent ones too -- modules 811, performance conflicts 812, estimated resource area 429728, estimated mux area 14744, registers 25, storage values 52, easy bound 156 of 818. So the credit belongs to register binding alone, and the same 52 values sit in the same 25 registers, only regrouped. Against the bar run the regrouping is large and exactly two-sided: MUX2_X1 falls 551 to 421, 130 cells and the lowest multiplexer count any compiler change has reached at the incumbent configuration, while flip-flops rise 466 to 622, HA_X1 564 to 604 and instances 9502 to 10209, for 14613.774 to 15614.199 of area, 6.8 percent. That is the gen-23 trade run backwards once more, 130 multiplexers bought with 156 flip-flops, and gen-26 settled that on nangate45 the flip-flop is the expensive side. The reading is sharper than a plain reject, because it isolates why: the affinity ladder says nothing about width. Ordering by affinity first does buy the multiplexers it was aimed at, but it overrides the width packing that produced the incumbent 466 flip-flops, since a register costs its widest member and grouping by shared ports regroups values of mixed width. Affinity and width are competing terms of the same cost, measured separately now, and on nangate45 width wins. The obvious successor is the crossover: gen-26 REGISTER_WIDTH_GROWTH_COST and this REGISTER_AFFINITY_SCALE in the same sharing_cost, where the width term holds the flip-flops down while the affinity scale takes the multiplexers to 421; both are parameters of one cost function and both have now been shown to reach the netlist. The flip closes the one axis gen-26 left open, and closes it against the pre-run. channels=MEM_ACC_N1:2 alone costs 0.860047918602 on this compiler, 78 percent above the attribution trial, against the pre-run 0.957 that had made it look like the best untouched knob in the space; the pre-run read it on the stock single-channel-friendly configuration and it does not survive clock_scale 2.0 with BIPARTITE_MATCHING. The four knobs measured under the flip all stay in that ruined range and only order themselves within it -- shared_input_registers=false 0.840861202267, enable_fsmx=true 0.848169613694, the flip alone 0.860047918602, fsm_encoding=one-hot 0.871530350869, registered_inputs=yes 0.882521558270 -- so no reading about those knobs survives the flip, and the one conclusion to carry forward is that channels is dead at this operating point and no successor should spend a flip on it. The reference trial is 0.912624120844.
+
+targeted files: src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+index 573ff2f64..72dedbfbe 100644
+--- a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
++++ b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+@@ -41,6 +41,18 @@
+ 
+ #include <filesystem>
+ 
++/// How many members of a register one rung of the affinity ladder is worth.
++///
++/// sharing_cost is the arc cost of the min-cost assignment that places each live value into a register. Written in
++/// terms of the affinity deficit a = max_weight - compatibility_weight, which is 0 for a perfect pair and 7 for an
++/// unrelated one, the stock cost of putting a value into a register holding the members C is |C| + sum(a): one unit
++/// for every member already there, one unit for every rung of deficit. The two terms are on the same scale, so one
++/// extra member in a register is traded against one rung of affinity, and the assignment comes out evenly filled
++/// rather than grouped by what the values have in common. This constant is the exchange rate between the two, 1 in
++/// the stock cost and the only parameter of it. At 4 one rung outweighs four members, so with the register count
++/// fixed the assignment is ordered by affinity and occupancy is only the tie-break.
++static constexpr size_t REGISTER_AFFINITY_SCALE = 4;
++
+ template <typename vertex_type>
+ struct register_filter_clique : public filter_clique<vertex_type>
+ {
+@@ -64,9 +76,17 @@ struct register_filter_clique : public filter_clique<vertex_type>
+       for(auto v2 : candidate_clique)
+       {
+          auto vv2 = static_cast<unsigned>(v2);
+-         auto deltaCost = 1 + max_weight - HLS->storage_value_information->get_compatibility_weight(vv1, vv2);
+-         THROW_ASSERT(deltaCost > 0, "unexpected value");
+-         acc_cost += static_cast<size_t>(deltaCost);
++         /// Affinity deficit of the pair, 0 when the two values share everything the ladder can see and max_weight - 1
++         /// when they share nothing. The ladder itself is unchanged: what the unit that drives a value, the phi that
++         /// reads it, the inputs it shares and the complex-operation port it feeds are worth, relative to each other,
++         /// is exactly what it was.
++         auto deltaWeight = max_weight - HLS->storage_value_information->get_compatibility_weight(vv1, vv2);
++         THROW_ASSERT(deltaWeight >= 0, "unexpected value");
++         /// One for the member itself, the scale for how far short of a perfect pair it is. The member term is what
++         /// keeps registers from filling up and is left at 1; the scale is what decides whether it or the affinity
++         /// decides the assignment.
++         auto deltaCost = 1 + REGISTER_AFFINITY_SCALE * static_cast<size_t>(deltaWeight);
++         acc_cost += deltaCost;
+       }
+       return acc_cost;
+    }

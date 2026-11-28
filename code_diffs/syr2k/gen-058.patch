@@ -1,0 +1,178 @@
+# syr2k, generation 58
+# commit e1c8a57fb555c89412747e6f496c59219bdba992
+
+experiment: polybench-lane-e__nangate45__syr2k
+
+itr-count: 58
+
+summary: binding gives a storage value the legal register that already holds the most values written by the same functional unit instance, instead of the lowest numbered legal register
+
+hypothesis: mux_connection_binding wires a register input with add_data_transfer of the producing fu_obj into the reg_obj, and conn_binding keys the incoming connections of that input by the source object, conn_variables indexed by target then by src, so two storage values written by the same unit instance and bound to one register are a single input of that register multiplexer, while two written by different instances are two inputs. Stock chordal colouring is blind to this: it takes the lowest legal colour, so which values share a register, and with it how wide every register input multiplexer is, falls out of the vertex index. This patch keeps the maximum cardinality search order and keeps the rule that a new colour is opened only when every colour in use conflicts, which is what first fit does too, so no register is traded away; it changes only the choice among the legal colours, preferring the one that already holds the most values written by the same unit instance, with ties and values whose writer is a phi or unknown keeping the lowest colour. Decomposing the incumbent run shows latency is cycles times the measured effective period, so 60 percent of the cost rides on the critical path, and all ten of its top paths end in a datapath register, which is exactly what a narrower register input multiplexer shortens. Register binding runs after scheduling, so cycles and control steps cannot move: the expectation was fewer MUX2 cells and a shorter period at an unchanged 64822 cycles.
+
+suite fingerprint: a53491eb0e96632d251d63f41ce99dd5978b53659b3a46724ea13aac2f21e66f
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9ccff91323fba137d66b77d6cdb0e5ed415bba1f
+
+parent commit: 9ccff91323fba137d66b77d6cdb0e5ed415bba1f
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.76,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.55747528971; best 0.55747528971
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism is live but inert on syr2k, and the attribution score ties the bar exactly, 0.55747528971 against 0.55747528971, so it is not strictly better and this rejects. The tuned score is the same 0.55747528971 because the attribution trial won the search and no proposal beat it. Unlike gen-13, which left no rtl.diff at all, this generation has one, and what it holds is the whole finding: the only lines that differ are two wire names, the float adder start signal going from suffix i00 to i01 and the float multiplier start signal from i01 to i00, with their or gates. That is a unique id order swap, proof that the new code ran, and nothing else in the Verilog moved: reg_0, reg_11 and every MUX feeding them are untouched, so the colouring this produced is the stock colouring. The digest agrees with the incumbent run to full precision: area 14401.772, 919 MUX2_X1, 619 DFF_X1, 8668 instances, 28 muxes, 21 registers against a lower bound of 20, 34 storage values, 64822 cycles in 21 control steps, effective period 3.1713067736151945 ns, 10239 nets, every cell count equal. The reason the preference never fires is the density of the conflict graph on this design: 34 storage values share 21 registers, so most registers hold one or two values, and with the liveness edges plus the edge that every pair of incompatible bit size carries, the legal set at each step of the maximum cardinality search is almost always a single colour, which leaves nothing to choose between. The lesson for this direction is that re-ranking the legal colours cannot pay on syr2k: a register binding move here has to change which colours are legal, as gen-07 did, or change how many storage values there are, not reorder a choice the graph has already made. The flag search confirmed the configuration sits at an optimum and that this patch does not reshape it: shared_input_registers True cost 0.567522, clock_scale 1.68 cost 0.564110 and 1.80 cost 0.588474, and the pairings were worse than either knob alone, 1.80 with shared_input_registers 0.581933 and 1.68 with it 0.578337, so narrower register inputs and shared input registers do not compound. clock_scale 1.72, which was bit identical to 1.76 on the incumbent compiler, is now a hair behind it, 0.557475291538871 against 0.5574752897102004, the one number here that is not an exact tie. The reference trial with stock low level values cost 0.814746.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..f97cbc5b4 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -31,16 +31,20 @@
+ #include "behavioral_helper.hpp"
+ #include "cpu_time.hpp"
+ #include "dbgPrintHelper.hpp"
++#include "fu_binding.hpp"
+ #include "function_behavior.hpp"
+ #include "hls.hpp"
+ #include "hls_manager.hpp"
+ #include "liveVariables.hpp"
++#include "op_graph.hpp"
+ #include "reg_binding.hpp"
+ #include "storage_value_information.hpp"
+ #include "utility.hpp"
+ 
+ #include <boost/graph/sequential_vertex_coloring.hpp>
+ 
++#include <limits>
++#include <map>
+ #include <vector>
+ 
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+@@ -165,12 +169,111 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+       }
+    }
+ 
+-   /// sequential vertex coloring based on left edge sorting
+-   auto num_colors = boost::sequential_vertex_coloring(
+-       cg,
+-       boost::make_iterator_property_map(vertex_order.begin(), boost::identity_property_map(),
+-                                         boost::graph_traits<conflict_graph>::null_vertex()),
+-       color);
++   /// For each storage value, the functional unit instance that writes it, as the pair <unit, instance>.
++   /// mux_connection_binding connects the producing unit to the register of every storage value that unit
++   /// writes with add_data_transfer(fu_obj, reg_obj, ...), and conn_binding keys the incoming connections of
++   /// a register input by that *source object*: conn_variables[<reg, port, index>][src].insert(data). So two
++   /// storage values written by the same unit instance and bound to the same register are one input of that
++   /// register's multiplexer, and two written by different instances are two inputs.
++   const auto cfg = HLSMgr->CGetFunctionBehavior(funId)->GetOpGraph(FunctionBehavior::CFG);
++   const auto& ssa2def = cfg.CGetGraphInfo().SSA2Def;
++   /// the writer of a value that no bound operation produces: a phi result, which is written by whichever
++   /// register feeds the phi rather than by a unit, or a variable with no defining operation in this graph
++   const std::pair<unsigned int, unsigned int> unknown_writer(std::numeric_limits<unsigned int>::max(),
++                                                              std::numeric_limits<unsigned int>::max());
++   std::vector<std::pair<unsigned int, unsigned int>> sv_writer(cg_num_vertices, unknown_writer);
++   for(unsigned int sv = 0; sv < cg_num_vertices; ++sv)
++   {
++      const auto def = ssa2def.find(HLS->storage_value_information->get_variable(sv).first);
++      if(def == ssa2def.end())
++      {
++         continue;
++      }
++      if(cfg.CGetNodeInfo(def->second).node_type &
++         (TYPE_ENTRY | TYPE_EXIT | TYPE_PHI | TYPE_VPHI | TYPE_GOTO | TYPE_LABEL | TYPE_RET))
++      {
++         continue;
++      }
++      const auto unit = HLS->Rfu->get_assign(def->second);
++      const auto instance = HLS->Rfu->get_index(def->second);
++      if(instance == INFINITE_UINT)
++      {
++         continue;
++      }
++      sv_writer[sv] = std::make_pair(unit, instance);
++   }
++
++   /// Sequential colouring in the maximum cardinality search order computed above. A value takes a colour
++   /// that none of its already coloured conflicting values holds, and a new colour is opened only when every
++   /// colour in use conflicts with it, which is exactly what first edge colouring does, so the register count
++   /// is not traded away here. What changes is the choice among the colours that are legal: stock colouring
++   /// takes the lowest one, so which values end up sharing a register, and therefore how wide every register's
++   /// input multiplexer is, falls out of the vertex index. Prefer instead the legal colour that already holds
++   /// the most values written by the same unit instance as this one, since each of those is a multiplexer
++   /// input this value then does not add. Ties, and a value whose writer is unknown, keep the lowest colour,
++   /// which reproduces the stock choice wherever the preference says nothing.
++   const auto no_color = std::numeric_limits<cg_vertices_size_type>::max();
++   for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
++   {
++      color[boost::vertex(vindex, cg)] = no_color;
++   }
++   cg_vertices_size_type num_colors = 0;
++   /// for each colour in use, how many of its values each unit instance writes
++   std::vector<std::map<std::pair<unsigned int, unsigned int>, unsigned int>> color_writers;
++   std::vector<bool> conflicting;
++   for(unsigned int i = 0; i < cg_num_vertices; ++i)
++   {
++      const auto vx = vertex_order[i];
++      const auto vx_index = static_cast<unsigned int>(get(boost::vertex_index, cg, vx));
++      conflicting.assign(static_cast<size_t>(num_colors), false);
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         const auto adj_color = color[adj];
++         if(adj_color != no_color)
++         {
++            conflicting[static_cast<size_t>(adj_color)] = true;
++         }
++      }
++      const auto& writer = sv_writer[vx_index];
++      auto chosen = no_color;
++      unsigned int chosen_shared = 0;
++      for(cg_vertices_size_type c = 0; c < num_colors; ++c)
++      {
++         if(conflicting[static_cast<size_t>(c)])
++         {
++            continue;
++         }
++         unsigned int shared = 0;
++         if(writer != unknown_writer)
++         {
++            const auto same = color_writers[static_cast<size_t>(c)].find(writer);
++            if(same != color_writers[static_cast<size_t>(c)].end())
++            {
++               shared = same->second;
++            }
++         }
++         if(chosen == no_color || shared > chosen_shared)
++         {
++            chosen = c;
++            chosen_shared = shared;
++         }
++      }
++      if(chosen == no_color)
++      {
++         chosen = num_colors;
++         ++num_colors;
++         color_writers.resize(static_cast<size_t>(num_colors));
++      }
++      color[vx] = chosen;
++      if(writer != unknown_writer)
++      {
++         ++color_writers[static_cast<size_t>(chosen)][writer];
++      }
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Storage value " + STR(vx_index) + " takes register " + STR(chosen) + ", sharing its writer " +
++                         (writer == unknown_writer ? "none" : STR(writer.first) + ":" + STR(writer.second)) +
++                         " with " + STR(chosen_shared) + " value(s) already there");
++   }
+ 
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));

@@ -1,0 +1,151 @@
+# lu, generation 31
+# commit ceb97149349e2a3b187645ebf6f59fe850991936
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 31
+
+summary: the multiplexer charged behind a shared unit counts only the operations that can hold it in the same control step, the ones in the producer own basic block
+
+hypothesis: gen-08 named the lever and the price. AllocationInformation::get_connection_time charges the producer of a value estimate_muxNto1_delay(prec, max_number_of_operations(fu) / get_number_fu(fu)), and lu calls the float subtract from lu.c:49 and lu.c:55, so the ratio is 2 and a full mux_time_unit_raw(32) level sits behind every float result. gen-08 drove that ratio to 1 by budgeting the callee a spare instance, won 3.3 percent of critical path, 3.007772 to 2.91 ns, and paid the control step gen-05 had bought, 24 back to 26 and 74276 cycles back to 89186, because get_number_fu is also the resource count parametric_list_based reads. Its closing lesson was to take the multiplexer out of the connection time without touching that count. Those two call sites sit in sibling loops BB2 and BB11, and a control step belongs to one basic block, so they never hold the unit together: a user reached in another state is steered by the controller enabling its destination register, which costs nothing on the chained path, while only users that can be live in the same step need a combinational selection. So keep the instance budget and shrink the numerator instead, counting the operations mapped on the unit that live in the producer own basic block. The metric to move is latency through the cycle count: the call result would carry about one mux_time_unit_raw(32) less of modelled connection delay, and kernel_lu schedules with 0.264 ns of its own slack, so the inner loop address arithmetic and store could chain behind the call and drop a control step from 23. The price is a longer achieved path, which at 5.54 ns of slack against the 8.295 ns constraint cannot miss the 5.0 ns nominal clock.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+operator: e2 f670c3af0436b87b879707df1cc8ed76ad207735
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.62,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":160,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.547438634581; best 0.547438634581
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.547438634581 against an incumbent of 0.547438634581, equal to the last digit, so the compiler change does not clear the bar and the generation rejects. The equality is not a near miss, it is proof the patch is inert on this design: the attribution run flags/t001 hashes to rtl.sha ac2c04ec39fa84ea, the same RTL the incumbent compiler emits under the same flags in gen-11 flags/on-incumbent, with the same 74906 cycles, 23 control steps, 23 states, 13 registers, 32 multiplexers, 31 storage values, 16454.229 area and 2.70 ns path at 5.54 ns of slack. The narrower count compiles and runs, but no scheduling decision in lu turns on it. The reason is that the term it shrinks is not a boundary anywhere in this kernel: the float call is a bounded multi-cycle module whose successors start in a new state regardless of what the connection behind it is charged, so removing about one mux_time_unit_raw(32) from the modelled path leaves every control step where it was. It also means gen-08 was right about its numbers and wrong about their cause, because its 3.3 percent path gain came from the spare instance the binder received and not from this delay term, which can be driven to zero on its own with no effect at all. The flag search found nothing new either: the winner is flags/t003, inline_max_cost=160 with clock_scale=1.62, at 0.530709203208, the same 74276 cycles, 15936.857 area and 2.65 ns path that gen-19 t008, gen-27 t003, gen-28 t003, gen-29 t004 and gen-30 t003 all measured on the incumbent compiler, so the tuned score is the known flag win on an unchanged compiler and not a result of the patch. The reference trial, the incumbent high-level values with stock low-level values, is 0.768496212948. Co-simulation passes and the design closes its 5.0 ns nominal clock. The lesson for this component is to stop spending generations on the connection time of the float call: the instance budget, not the multiplexer charge, is what moves this design, and the next move should be the operand side of the shared unit or the call latency itself.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp src/HLS/module_allocation/allocation_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 6355f9961..b057527c2 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -1168,6 +1168,50 @@ unsigned int AllocationInformation::max_number_of_operations(unsigned int fu) co
+    return static_cast<unsigned int>(fus_to_node_id.find(fu)->second.size());
+ }
+ 
++unsigned int AllocationInformation::contending_number_of_operations(unsigned int fu, unsigned int statement_index) const
++{
++   THROW_ASSERT(fu < get_number_fu_types(), "functional unit id not meaningful");
++   const auto fu_ops = fus_to_node_id.find(fu);
++   THROW_ASSERT(fu_ops != fus_to_node_id.end(), "no operation can be mapped on the given functional unit");
++   if(statement_index == ENTRY_ID || statement_index == EXIT_ID)
++   {
++      return static_cast<unsigned int>(fu_ops->second.size());
++   }
++   const auto stmt = GetPointer<const node_stmt>(IRM->GetIRNode(statement_index));
++   if(!stmt)
++   {
++      return static_cast<unsigned int>(fu_ops->second.size());
++   }
++   const auto bb_index = stmt->bb_index;
++   const auto key = std::make_pair(fu, bb_index);
++   const auto cached = contending_operations.find(key);
++   if(cached != contending_operations.end())
++   {
++      return cached->second;
++   }
++   unsigned int n_contending = 0;
++   for(const auto op_id : fu_ops->second)
++   {
++      if(op_id == ENTRY_ID || op_id == EXIT_ID)
++      {
++         continue;
++      }
++      const auto op_stmt = GetPointer<const node_stmt>(IRM->GetIRNode(op_id));
++      if(op_stmt && op_stmt->bb_index == bb_index)
++      {
++         ++n_contending;
++      }
++   }
++   /// the asking operation is itself mapped on the unit, so an empty count can only come from an operation whose
++   /// mapping is not in this map yet; keep the single user the caller would otherwise divide by zero with
++   if(n_contending == 0)
++   {
++      n_contending = 1;
++   }
++   contending_operations[key] = n_contending;
++   return n_contending;
++}
++
+ bool AllocationInformation::is_one_cycle_direct_access_memory_unit(unsigned int fu_type) const
+ {
+    technology_nodeRef current_fu = get_fu(fu_type);
+@@ -3086,7 +3130,18 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+                const auto n_resources = get_number_fu(fu_type);
+                if(n_resources != INFINITE_UINT)
+                {
+-                  auto ret = estimate_muxNto1_delay(get_prec(fu_type), max_number_of_operations(fu_type) / n_resources);
++                  /// The steering behind a shared unit is charged here as a multiplexer tree whose inputs are the
++                  /// operations sharing one instance. Only the operations that can hold the unit in the same control
++                  /// step need a combinational selection: a control step belongs to one basic block, so a user in
++                  /// another basic block is reached in another state, where the controller enables its destination
++                  /// register and the selection costs no delay on the chained path. Counting the whole function
++                  /// charges a full multiplexer level to call sites in sibling loops that can never be active
++                  /// together, which is the level this design pays behind every float result. Count the contending
++                  /// operations, the ones in the producer's own basic block, and leave the instance budget alone:
++                  /// get_number_fu is also what the list scheduler reads for resource availability, and widening it
++                  /// buys the shorter path back with a control step.
++                  auto ret = estimate_muxNto1_delay(
++                      get_prec(fu_type), contending_number_of_operations(fu_type, first_operation) / n_resources);
+                   if(ret != 0.0)
+                   {
+                      connection_time += ret;
+@@ -3492,6 +3547,7 @@ void AllocationInformation::Initialize()
+    single_bool_test_select_node_units.clear();
+    simple_gep_node.clear();
+    connection_times.clear();
++   contending_operations.clear();
+    std::tie(DSP_x_db, DSP_y_db) = InitializeDSPDB(this);
+ }
+ 
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..403f733dc 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -208,6 +208,10 @@ class AllocationInformation
+    /// Cached connection times between scheduled operations.
+    mutable CustomMap<std::pair<unsigned int, unsigned int>, double> connection_times;
+ 
++   /// Cached contention counts, keyed by (functional unit, basic block). Cleared with fus_to_node_id, the map it
++   /// counts over.
++   mutable CustomMap<std::pair<unsigned int, unsigned int>, unsigned int> contending_operations;
++
+    /// store DSP x sizes
+    std::vector<unsigned int> DSP_x_db;
+ 
+@@ -392,6 +396,17 @@ class AllocationInformation
+     */
+    unsigned int max_number_of_operations(unsigned int fu) const;
+ 
++   /**
++    * return the number of operations mapped on the same functional unit that can contend for it in the same control
++    * step as the given operation, that is the ones living in its own basic block. A control step belongs to a single
++    * basic block, so operations mapped on the unit from other basic blocks are steered by the controller state and
++    * never by a combinational multiplexer on the chained path.
++    * @param fu is the functional unit id
++    * @param statement_index is the operation whose contention set is asked for
++    * @return the number of operations mapped on fu that live in the basic block of statement_index, at least one
++    */
++   unsigned int contending_number_of_operations(unsigned int fu, unsigned int statement_index) const;
++
+    /**
+     * This method returns the min or the max value of the execution
+     * time/power consumption/initiation time for a vertex.

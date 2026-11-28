@@ -1,0 +1,106 @@
+# jacobi-2d, generation 73
+# commit 59b056e6888646bc8801091dfbbab9b367cd8071
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 73
+
+summary: measure the minimum slack over the callee's last control step alone, so the arrival a caller is charged for a call stops being the whole clock budget by arithmetic
+
+hypothesis: the one behavioural consumer of setMinimumSlack is estimate_call_delay, which reads it as clock budget minus the arrival of the called module and hands that to every caller as the delay the call puts into the control step it occupies. The window that minimum ranged over was every control step of the function, and on a list schedule that window makes the number meaningless: the scheduler chains work into a control step until the step is full, so some step somewhere always ends with a slack of about zero, the minimum over all of them is about zero, and the credit comes out at the whole clock budget again, the uninformative value the parent's lever was built to replace. gen-63 measured exactly that and proved its node inert: 0.00067257 ns of a 5 ns budget on the five-step leaf and on the top, so the arrival was 4.99933 and the cap at the end of estimate_call_delay returned it to the budget. What a caller's control step really has to hold is the arrival of the values that leave the module, and those are the operations of the callee's last control step; the steps before it are closed by the callee's own registers and never cross a caller's step. So this tunes the window the existing minimum ranges over, from every control step down to the last BOUNDARY_CSTEPS = 1 of them. Nothing else moves: the same slack expression, the same floor on a negative slack, the same reduction, the same consumer, and a single-step function reports what it reported before. A call credited well under the budget lets the address arithmetic and the loads around a call share the call's control step, so control steps and states fall and with them the registers and the iteration latency: latency 0.6 through the iteration latency and the II, area 0.4 through the states, muxes and registers.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9d8ec81f8238b10495861ea3aa3eca9d387586aa
+
+parent commit: 8cc2079324a2132d5b39fb5dbe52ea11e89d85f6
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.12,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.728106792628; best 0.368113867191
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, costs 0.728107 against a bar of 0.368114, so the candidate rejects; the tuned score is 0.544805 with flags/t004, proposal 2, registered_inputs=no with clock_scale 1.12, and no proposal beat the bar either. The reference trial is the attribution trial here, the incumbent low-level values being the stock ones, and costs the same 0.728107. The lever is no longer inert and the measurement says so exactly: the minimum slack the scheduler reports rises from 0.00067257 ns to 4.856859 ns of the 5 ns budget, so the call is credited 0.143 ns plus its call-site multiplexer instead of the whole budget, and the netlist moves. Against the parent's 0.849387 the attribution trial is 14.3 percent better, and better on both terms at once: cycles 100502 to 63062, control steps 64 to 40, states 100 to 62, II 19 to 12 on both loops against min_ii 4, iteration latency 27 to 15, storage values 309 to 183, registers 19 to 17, muxes 69 to 64, area 18859.1 to 17196.4. It still closes the nominal clock with 1.626 ns of slack, so the gain is paid for. It is not nearly enough: the bar wants another 49 percent, and the remaining 63062 cycles are the shared leaf's own cycle count, which this lever cannot touch. Three findings for the nodes after this one. First, registered_inputs is now inert on this compiler, flags/t003 scoring 0.728107 bit for bit the attribution trial and flags/t005 and flags/t006 both scoring 0.617558, where in every generation from gen-55 to gen-63 it was the single best lever, worth 35 percent; the input register was buying what the slack measurement now buys, and the two are the same gain. The whole tuned gain is the clock scale alone. Second, the tuned winner at clock_scale 1.12 is bit for bit the gen-57 and gen-63 winner, 0.544805 with 43222 cycles and 17760.82 of area, so at a 5.6 ns budget the patch is inert again and the credit it wins is spent at the nominal period only. Third, cprf below 1.0 costs about 3.5 percent and 0.9 and 0.8 are indistinguishable, flags/t007 0.753534 and flags/t008 0.753534, while mux_margins=0.2 costs 39 percent at flags/t009 1.011350; neither is worth another trial. flags/t010, inline_max_cost at the top of its domain, reproduces gen-63's 0.673450 exactly, which confirms that deleting the calls and pricing them are independent routes and that the inlining route is still the better one on this branch.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..be34aa8c0 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -522,6 +522,15 @@ const double parametric_list_based::EPSILON = 0.000000001;
+ 
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
++/// How many control steps at the end of a function's schedule the minimum slack is measured over.
++///
++/// The minimum slack is the arrival of the called module that estimate_call_delay charges to every
++/// caller's control step, so the window that minimum ranges over should be the part of the schedule
++/// a caller's step really holds: the steps the module's outputs leave in. 1 is the last control
++/// step alone; the value this replaces was effectively the whole schedule, which on a list schedule
++/// always contains a full step and so always reports about zero.
++#define BOUNDARY_CSTEPS 1u
++
+ enum ResourceAttribute
+ {
+    NONE = 0,
+@@ -2791,7 +2800,37 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+       }
+    }
+ 
+-   /// Find the minimum slack
++   /// Find the minimum slack over the module's boundary control steps.
++   ///
++   /// The one consumer of this number is AllocationInformation::estimate_call_delay, which reads it
++   /// as (clock budget - the arrival of the called module) and hands that to every caller as the
++   /// delay the call puts into the control step it occupies. The window the minimum used to range
++   /// over was every control step of the function, and on a list schedule that window makes the
++   /// number meaningless: the scheduler chains work into a control step until the step is full, so
++   /// some step somewhere always ends with a slack of about zero, and the minimum over all of them
++   /// is about zero whatever the module's ports actually look like. The arrival then comes out at
++   /// the whole clock budget again, which is the uninformative value the credit was meant to
++   /// replace.
++   ///
++   /// What a caller's control step really has to hold is the arrival of the values that leave the
++   /// module, and those are the operations of the callee's last control step. The steps before it
++   /// are closed by the callee's own registers and never cross a caller's step, so the tight
++   /// operation that lives in one of them is not the caller's to pay for.
++   ///
++   /// So the window is a parameter, and this tunes it: the minimum ranges over the last
++   /// BOUNDARY_CSTEPS control steps of the schedule instead of all of them. Everything else is
++   /// unchanged -- the same slack expression, the same floor on a negative slack, the same minimum,
++   /// the same consumer -- and a single-step function, where the last control step is the only one,
++   /// reports exactly what it reported before.
++   unsigned int last_cstep = 0;
++   bool any_operation = false;
++   for(const auto& operation : ending_time)
++   {
++      const auto endControlStep = HLS->Rsch->get_cstep_end(operation.first).second;
++      last_cstep = any_operation ? std::max(last_cstep, endControlStep) : endControlStep;
++      any_operation = true;
++   }
++   const auto window_first_cstep = last_cstep >= (BOUNDARY_CSTEPS - 1) ? (last_cstep - (BOUNDARY_CSTEPS - 1)) : 0u;
+    double min_slack = std::numeric_limits<double>::max();
+    for(auto operation : ending_time)
+    {
+@@ -2799,6 +2838,10 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+ 
+       double endingTime = operation.second;
+       const auto endControlStep = HLS->Rsch->get_cstep_end(operation.first).second;
++      if(endControlStep < window_first_cstep)
++      {
++         continue;
++      }
+       double slack = double(endControlStep + 1) * clock_cycle - endingTime + realClock - clock_cycle -
+                      HLS->allocation_information->get_setup_hold_time();
+       if(slack < 0)

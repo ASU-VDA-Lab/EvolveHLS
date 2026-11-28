@@ -1,0 +1,155 @@
+# cholesky, generation 3
+# commit f0dc449378267093a7afa1911c8cdba1cfea1a21
+
+experiment: polybench-lane-c__nangate45__cholesky
+
+itr-count: 03
+
+summary: equal-mobility operations are ordered by the longest dependence chain still waiting on them instead of by vertex name
+
+hypothesis: scheduler=list0 is the default OPT_scheduling_priority, so the live priority is priority_dynamic_mobility, whose value is asap_cstep - alap_cstep. ASLAP divides both bounds by CTRL_STEP_MULTIPLIER before storing them (ASLAP.cpp: ASAP.set_execution(level, cur_start / ctrl_step_multiplier)), so mobility is a whole number of control steps and a 32-step schedule yields only a few tens of distinct priorities. Every tie then falls through to PrioritySorter, which orders by vertex_name (parametric_list_based.cpp:82) -- a lexicographic accident. The incumbent run says the ordering is what is left to win: it reports minimum slack 5e-10 against its 4.4366 ns HLS budget, so the list scheduler is packing its own estimate full and is bound by which operation claims a contended unit, not by the clock. So when two equal-mobility operations compete for the last free unit or memory channel in a control step, give it to the one with the longer chain still waiting on it. Encoded by scaling the mobility term and the per-control-step aging increment by the same factor 64 and putting the capped remaining depth in the low six bits, so mobility ordering and aging are bit-for-bit unchanged and only exact ties move. It should cut control steps and with them cycles, at no area cost, since nothing about the delay model or the feasibility tests changes.
+
+suite fingerprint: 260acf2d92ac68bf3667aff87dc9c14d6d01b9cfc753a51ffbd2dc0a6ed9e964
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f120694eae3db0cdb6417efdfb20b81d32540161
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.95,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":32,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":600,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.726984853085; best 0.683178304049
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the tie-break reached the scheduler and moved the schedule the wrong way. Control steps rose 32 -> 34 and the FSM 33 -> 35 states, so cycles rose 60914 -> 68684 (+12.8%), while the synthesized critical path held at 2.1848 ns against the incumbent 2.1619 (+1.1%) and area barely moved, 27359.961 -> 27382.307 (+0.1%), with slack 2.2518 ns of the 5.0 ns nominal. Attribution 0.726985 against the bar 0.683178 is 6.4% worse, so this rejects. The flag search added 5.3% back but not enough: the winner was proposal 4, inline_max_cost=600 with clock_scale=0.95, at 0.688421, and it is instructive -- it recovered exactly the two control steps the patch had lost (32 steps, 60914 cycles, the incumbent counts) and then gained nothing, paying 27594.574 of area (+0.9%) for them, so it still sits 0.8% above the bar and is not adopted. inline_max_cost=600 alone, =1000 and =350 all lost, which retires the gen-01 reading that more inlining was worth 10%: that win belonged to the pre-gen-02 delay model, not to this compiler. The reference trial, stock low-level values, scored 0.982304. The diagnosis of the loss is the metric, not the idea: counting the remaining chain in graph edges ignores how long each operation takes, and the inlined soft-float datapath on this kernel is a long tail of cheap bit-level operations (90 ui_select_node_FU, 167 ui_shl_node_FU, 178 ui_shr_node_FU) whose edge-count depth is large, so the tie-break systematically promoted them ahead of the few multi-cycle operations -- sqrt, the as divider, the BRAM accesses -- that actually set the length of the step. Mobility already carries criticality in time through ALAP; an edge count is the wrong unit to refine it with. The next step from this node is the same mechanism with the chain weighted by estimated execution time or cycle latency instead of edge count, which is the classic longest-remaining-path priority and would order the multi-cycle operations first.
+
+targeted files: src/HLS/scheduling/priority.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/priority.cpp b/src/HLS/scheduling/priority.cpp
+index 5fa28cd2d..18ccd67ac 100644
+--- a/src/HLS/scheduling/priority.cpp
++++ b/src/HLS/scheduling/priority.cpp
+@@ -31,6 +31,19 @@
+ #include "op_graph.hpp"
+ #include "schedule.hpp"
+ 
++#include <algorithm>
++#include <vector>
++
++/**
++ * Scale factor applied to the mobility term and to the aging increment of the dynamic
++ * priority. The mobility bounds are whole control steps, so a schedule of a few tens of
++ * steps only ever produces a few tens of distinct priorities and ties are the common case;
++ * every tie is then resolved by vertex name, which is an arbitrary order. Scaling both the
++ * mobility term and the aging increment by the same factor leaves their relative ordering
++ * untouched and frees the low order part of the value to carry a meaningful tie-break.
++ */
++#define PRIORITY_TIE_SCALE 64
++
+ priority_static_mobility::priority_static_mobility(const ASLAP& aslap)
+ {
+    const auto& asap = aslap.CGetASAP();
+@@ -50,20 +63,91 @@ priority_static_mobility::priority_static_mobility(const ASLAP& aslap)
+ 
+ priority_dynamic_mobility::priority_dynamic_mobility(const ASLAP& aslap, const OpVertexSet& _ready_nodes,
+                                                      unsigned int _ctrl_step_multiplier)
+-    : ready_nodes(_ready_nodes), ctrl_step_multiplier(_ctrl_step_multiplier)
++    : ready_nodes(_ready_nodes), ctrl_step_multiplier(_ctrl_step_multiplier * PRIORITY_TIE_SCALE)
+ {
+    const auto& asap = aslap.CGetASAP();
+    const auto& alap = aslap.CGetALAP();
+ 
+    const auto& data = aslap.CGetOpGraph();
++
++   /// The operations of the current scheduling problem: ASAP is computed only for them.
++   const auto in_problem = [&](const OpGraph::vertex_descriptor v) -> bool { return asap.is_scheduled(v); };
++
++   /// Topological order of the operations of the current problem, by Kahn's algorithm on the
++   /// dependence edges that stay inside the problem. An operation left out because of a cycle
++   /// keeps a null depth, so an unexpected graph degrades to the plain mobility priority.
++   vertex2obj<size_t> missing_predecessors;
++   std::vector<OpGraph::vertex_descriptor> topological_order;
+    for(const auto v : data.vertices())
+    {
+-      if(!asap.is_scheduled(v))
++      if(!in_problem(v))
++      {
++         continue;
++      }
++      size_t predecessors = 0;
++      for(const auto& ei : data.in_edges(v))
++      {
++         if(in_problem(data.source(ei)))
++         {
++            ++predecessors;
++         }
++      }
++      missing_predecessors[v] = predecessors;
++      if(predecessors == 0)
++      {
++         topological_order.push_back(v);
++      }
++   }
++   for(size_t index = 0; index < topological_order.size(); ++index)
++   {
++      for(const auto& ei : data.out_edges(topological_order[index]))
++      {
++         const auto target = data.target(ei);
++         if(in_problem(target) && --missing_predecessors[target] == 0)
++         {
++            topological_order.push_back(target);
++         }
++      }
++   }
++
++   /// Length, in dependence edges, of the longest chain of the problem that still waits on
++   /// each operation. One reverse sweep of the topological order is enough.
++   vertex2obj<int> remaining_depth;
++   for(const auto v : data.vertices())
++   {
++      if(in_problem(v))
++      {
++         remaining_depth[v] = 0;
++      }
++   }
++   for(auto it = topological_order.rbegin(); it != topological_order.rend(); ++it)
++   {
++      int depth = 0;
++      for(const auto& ei : data.out_edges(*it))
++      {
++         const auto target = data.target(ei);
++         if(in_problem(target) && (remaining_depth(target) + 1) > depth)
++         {
++            depth = remaining_depth(target) + 1;
++         }
++      }
++      remaining_depth[*it] = depth;
++   }
++
++   for(const auto v : data.vertices())
++   {
++      if(!in_problem(v))
+       {
+          continue;
+       }
+       /// Note that usually high priority in list based means low mobility.
+-      operator[](v) = static_cast<int>(asap.get_cstep(v).second - alap.get_cstep(v).second);
++      const auto mobility = static_cast<int>(asap.get_cstep(v).second - alap.get_cstep(v).second);
++      /// Equal mobility is the common case, the bounds being whole control steps. Break the tie
++      /// in favour of the operation with the longest chain still waiting on it, so that a unit or
++      /// a memory channel contended inside a control step never goes to an off-critical operation
++      /// first. The depth is capped, so the tie-break can never outweigh one step of mobility.
++      const auto tie_break = std::min(remaining_depth(v), PRIORITY_TIE_SCALE - 1);
++      operator[](v) = (mobility * PRIORITY_TIE_SCALE) + tie_break;
+    }
+ }
+ 

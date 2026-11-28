@@ -1,0 +1,108 @@
+# 3mm, generation 8
+# commit 3173fc0d4b0ef64435b101f30b427b70d531c6f9
+
+experiment: polybench-lane-a__nangate45__3mm
+
+itr-count: 08
+
+summary: widen the wildcard single-instance constraint to the smallest bound that stops the connection time charging a shared function unit for its own output fan-out
+
+hypothesis: fun_dominator_allocation writes one number as a function's resource count and that number does two jobs. The first is the instance cap. The second is a divisor: AllocationInformation::get_connection_time charges every edge leaving a constrained unit estimate_muxNto1_delay(prec, max_number_of_operations(fu) / n_resources), so a unit with k call sites and a count of one is charged ceil(log2(k)) levels of a full-width multiplexer on its result path. That multiplexer is the shared unit's output fan-out, not a tree the value passes through; the input multiplexer sharing really costs is charged separately, on the edges entering the unit. On 3mm both soft-float callees have three call sites, so each is charged two 32-bit multiplexer levels, and the kernel's schedule sits at 9.947 ns of its 10 ns budget, with 0.053 ns of scheduler slack. Writing instead the smallest count that leaves max_number_of_operations/n_resources at one, 1 + call_sites/2, makes that term zero and should hand the freed budget to the SDC scheduler, cutting control steps and so cycles. The count stays finite, so cdfc_module_binding keeps disabling_slack_based_binding and its condition 1 can never withhold a compatibility edge between the call sites: the clique covering still settles each unit on a single instance and area should not move. This continues gen-01, which unbundled the register stage from the same record; this unbundles the cap's value from the delay the schedule is charged.
+
+suite fingerprint: 97baef6aa35c5ace43ad547b8a12e709783f9f374dbbad8ccb2386d94659c873
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 60c7520e2f82deeff98ab698a4fe5c2f85f2a351
+
+parent commit: 60c7520e2f82deeff98ab698a4fe5c2f85f2a351
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.3780796489; best 0.3780796489
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.3780796489001757 against 0.3780796489001757 for the incumbent, equal to every digit, and the tuned score is the same number because the attribution trial won the search. The patch is inert on this design. It did reach the compiler: the log now reads Constraining function __float_mule8m23b_127nih with 2 resources and Upgraded function constraints for kernel_3mm with 2 resources, where the incumbent read 1. Nothing downstream moved. rtl_fingerprint a471247f6eb7603a is the incumbent's, and every digest column is identical: 17900 cycles, 30 control steps, 40 states, 248 modules, 51 muxes, 365 MUX2_X1, 301 DFF_X1, 14422.521 um2, 35017 of estimated multiplexer area, 3.635 ns effective period. The scheduler slack is 0.053305359148112075 ns, the incumbent's to sixteen digits, which is the measurement that identifies the failure: had the output fan-out charge been on the binding chain, zeroing it would have moved that number. It was not. The two soft-float calls are never chained into one control step on 3mm, the mul and the add each owning a step of the three-step iteration latency, so the connection time between them is slack the schedule never spends and the term at allocation_information.cpp:3072 is charged on an edge that does not bind. The safety half of the hypothesis held exactly as argued: the bound of 2 kept the count finite, cdfc_module_binding kept disabling_slack_based_binding, and the clique covering still placed each callee on one instance, so area is unchanged to the microgram. The flag search added nothing: the winner was the attribution trial at 0.378080 and no proposal beat it. fsm_encoding=auto (flags/t005) and registered_inputs=no (flags/t007) were both byte-identical at 0.378080, the second confirming the wider bound did not re-publish the constraint record and so did not bring gen-01's register stage back. enable_fsmx=true (flags/t004) cost 4.0 percent at 0.393079, constmultdiv_score=atp (flags/t006) 13.2 percent at 0.427950 and function_proxy=true (flags/t003) 13.4 percent at 0.428800, so clearing disable_function_proxy, the one knob that opens this step's dormant dominator sharing path, is a loss on a kernel whose callees have a single caller. The reference trial scores 0.702317. The lesson for this component is that on 3mm the resource count's delay job is dead alongside its register job: the register stage has been at its floor since gen-01, one instance is what the binder chooses when it is free to choose, and the cap's delay charge is off the critical chain, so fun_dominator_allocation has no live lever left on this design.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index 005806ca3..edbda1a29 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -125,6 +125,27 @@ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__bui
+  */
+ static constexpr unsigned int MIN_SHARED_INPUT_MUX_LEVELS = 3;
+ 
++/**
++ * The number this step writes as a function's resource count does a second, unrelated job. Besides
++ * capping the instances, it is the divisor AllocationInformation::get_connection_time uses on every
++ * edge leaving the unit: it charges estimate_muxNto1_delay(prec, max_number_of_operations(fu) /
++ * n_resources), so a function with k call sites and a count of one is charged ceil(log2(k)) levels of
++ * a full-width multiplexer on its result path. That multiplexer is the shared unit's output fan-out,
++ * not a tree the value passes through; the input multiplexer the sharing really costs is charged
++ * separately, on the edges entering the unit. The spurious charge is paid in the scheduler's budget,
++ * where it is what stops one more operation being chained into a control step.
++ *
++ * Write instead the smallest count that leaves max_number_of_operations/n_resources at one, which
++ * makes estimate_muxNto1_delay return zero. The count stays finite, so cdfc_module_binding keeps
++ * disabling_slack_based_binding and its condition 1 can never withhold a compatibility edge between
++ * the call sites: the clique covering still settles the unit on a single instance, and only the
++ * delay the schedule is charged for moves.
++ */
++static unsigned int sharing_instance_bound(size_t n_call_sites)
++{
++   return 1U + static_cast<unsigned int>(n_call_sites / 2);
++}
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -197,6 +218,19 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       return n_levels >= MIN_SHARED_INPUT_MUX_LEVELS;
+    };
+ 
++   /// The resource count actually written for a function. An explicit --constraints=name=N is the
++   /// user's number and is passed through untouched; the implicit single instance of the wildcard
++   /// form is widened to the smallest bound that stops the connection time charging the unit's
++   /// output fan-out as a multiplexer tree.
++   const auto instance_count_to_publish = [&](const std::string& fu_name, unsigned int num_resources) {
++      if(num_resources != 1)
++      {
++         return num_resources;
++      }
++      const auto sites_it = fu_call_sites.find(fu_name);
++      return sharing_instance_bound(sites_it == fu_call_sites.end() ? size_t(0) : sites_it->second);
++   };
++
+    /// Every constraint this step decides, published or not: the instance cap is propagated to the
+    /// callers from here, so holding a record back from HLSMgr->global_resource_constraints asks only
+    /// for the register stage to be dropped, never for an instance more.
+@@ -250,15 +284,17 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                {
+                   THROW_ERROR("unexpected --constraints format");
+                }
+-               fun_constraints[std::make_pair(fu_name, WORK_LIBRARY)] = std::make_pair(num_resources, 1);
++               const auto published_resources = instance_count_to_publish(fu_name, num_resources);
++               fun_constraints[std::make_pair(fu_name, WORK_LIBRARY)] = std::make_pair(published_resources, 1);
+                if(num_resources != 1 || shared_inputs_need_registers(fu_name))
+                {
+                   HLSMgr->global_resource_constraints[std::make_pair(fu_name, WORK_LIBRARY)] =
+-                      std::make_pair(num_resources, 1);
++                      std::make_pair(published_resources, 1);
+                }
+ 
+                INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
+-                              "Constraining function " + fu_name + " with " + STR(num_resources) + " resources");
++                              "Constraining function " + fu_name + " with " + STR(published_resources) +
++                                  " resources");
+             }
+          }
+       }

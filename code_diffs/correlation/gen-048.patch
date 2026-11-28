@@ -1,0 +1,108 @@
+# correlation, generation 48
+# commit c363ffaf41f43b4364a6b9b9dbda6a0b3fd16436
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 48
+
+summary: price the state-steered address multiplexer of a chained load on a shared asynchronous array instead of banning the chain
+
+hypothesis: gen-41 proved that under the SIMPLE timing model every controller and connection estimate the scheduler can charge is exactly zero, so the only scheduling move left in this subtree is one that changes which operations share a step. One structural ban is left that exists only because of that blindness. An asynchronous array reads combinationally, and when more references share it than it has channels its address port is reached through a multiplexer the controller steers from the current state; the state is constant for the whole step, so that select is stable the moment the step opens and the only extra time a chained access really pays is the mux tree on the data side of the address. The model cannot see the tree, so the stock rule refuses the chain outright and every address computation closes a control step and pays a register boundary at its end. Charge the tree with estimate_muxNto1_delay at the address width over the references one port carries, a library quantity that is characterized and not estimated, so unlike EstimateControllerDelay it survives SIMPLE, and admit the load only when the priced access still closes before the step boundary with its setup time. A load that starts at a step boundary is charged nothing, so nothing can become unschedulable, and the companion ban on chaining a memory access behind another memory access is left alone. It should fold control steps out of the address arithmetic, which moves cycles, the 0.6 term, and the registers between those steps, the 0.4 one; this pair priced the direction already, with no_chaining true costing 7.4 times the bar.
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+parent commit: 55bff3453b7151ef51318b8cd0af0e00cb963ad7
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.600729300385; best 0.59560305933
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, scores 0.600729 against the bar of 0.595603, so this rejects, and the tuned score is the same 0.600729 because no proposal beat the attribution trial. The patch is exactly inert: trial t001 produced rtl.sha b6ae16b7d8ec5ecb, the parent fingerprint, with 37 control steps, 54 states, 30402 cycles, 18 registers against a lower bound of 17, 78 muxes, 1818 MUX2_X1 and 777 DFF_X1 cells, 32629.955 of area, an effective period of 4.288455 ns and 0.047815 ns of scheduler slack, which are the parent numbers to the digit, the ten worst paths still Controller present_state bit 2 into a reg_2 or reg_3 input at 4.22 to 4.25 ns. The price admitted no load, and the netlist cannot say which of the two ways it failed: either no load from an over-referenced asynchronous array ever became a candidate with its address produced inside the step, or the priced access never closed the step with 0.047815 ns of slack left in the critical one. What the resource summary does say is that the rule reaches a small part of this kernel: the three ARRAY_1D_STD_DISTRAM_NN_SDS units are all it covers, while the arrays this kernel takes as parameters have addresses unknown at compile time and go through the one BMEMORY_CTRLN, an indirect-access unit whose chaining is banned by the untouched memory-behind-memory rule, not by this one. The flag search is where this generation pays for itself, and it closes three questions. no_chain_memories true costs 0.646684 at 50 control steps, 103 states, 33871 cycles, 22 registers and 33559.094 of area, 7.7 per cent over the attribution: memory chaining is worth that much on correlation and the stock rules already take it, so the chains that carry this design are not the asynchronous ones this price covers. constmultdiv_score area, atp and delay each reproduce the attribution score to all digits, so that knob whole domain is now measured and it is inert on this design. cprf 0.95 costs 0.622721 and cprf 0.8 costs 0.612670, and with clock_scale already at the top of its domain at 2.0 the per-step budget is now measured in both directions from the scheduling side as well as the per-function side gen-33 closed. mux_margins 0.25 costs 0.604404 and clock_scale 1.9 costs 0.604404, both landing on the 39 control step netlist with 30454 cycles, 32127.217 of area, 19 registers and 1.8004 ns of scheduler slack, the same slack plateau no_chain_memories falls to: taking room away buys 1.5 per cent of area for 0.2 per cent of cycles and still loses, because latency is the 0.6 term. The reference trial scores 0.893026. The lesson for this component is that the chaining bans worth attacking on this pair are the indirect-access ones, where a single BMEMORY_CTRLN serializes the parameter arrays, and not the asynchronous ones; and that with the budget now spent in both directions and the priority metric proven inert by the pre-run, a scheduling node here has to change which operations contend for that controller, not what any of them is charged.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..6af0879a4 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -420,14 +420,59 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    {
+       return;
+    }
+-   asyncCond = (current_starting_time > ccst) && (curr_vertex_type & TYPE_LOAD) &&
+-               HLS->allocation_information->is_one_cycle_direct_access_memory_unit(fu_type) &&
+-               (!HLS->allocation_information->is_readonly_memory_unit(fu_type) ||
+-                (!HLS->Param->isOption(OPT_rom_duplication) || !parameters->getOption<bool>(OPT_rom_duplication))) &&
+-               ((HLSMgr->Rmem->get_maximum_references(HLS->allocation_information->is_memory_unit(fu_type) ?
+-                                                          HLS->allocation_information->get_memory_var(fu_type) :
+-                                                          HLS->allocation_information->get_proxy_memory_var(fu_type))) >
+-                HLS->allocation_information->get_number_channels(fu_type));
++   /// Price the state-steered address multiplexer of a shared asynchronous array, instead of
++   /// refusing to chain the load behind it.
++   ///
++   /// An asynchronous array reads combinationally, so a load from it ends in the control step it
++   /// starts in. When more references share the unit than it has channels, each of its address
++   /// ports is reached through a multiplexer whose select the controller drives from the current
++   /// state. That select is a decode of a state which is constant for the whole step, so it is
++   /// already stable when the step opens: what arrives late when the address is computed inside
++   /// this very step is the multiplexer's *data* input, and the only extra time the access really
++   /// pays is the mux tree itself. The model cannot see that tree -- GetConnectionTime is zero
++   /// whenever logic and connection estimation is off -- so the stock rule bans the chain
++   /// outright, with the result that every address computation closes a control step and pays a
++   /// register boundary at its end even where the tree is one level of two-input multiplexers.
++   ///
++   /// Charge the tree and let the ordinary fit test decide. The depth is the one this unit's own
++   /// sharing builds, the references spread over the channels it has, and the delay is the
++   /// library's own multiplexer delay at the width of the address path, a quantity that is
++   /// characterized and not estimated, so it survives a simple timing model. The load is admitted
++   /// only when the priced access still closes before the step boundary with its setup time, which
++   /// is the same condition the unchained case has to meet, and it is refused otherwise exactly as
++   /// before. A load that starts at the step boundary is charged nothing and keeps the stock
++   /// behaviour, so no operation can become unschedulable. The companion ban on chaining a memory
++   /// access behind another memory access is left alone: two accesses in one step share port
++   /// timing this price does not describe.
++   const auto chained_shared_async_load =
++       (current_starting_time > ccst) && (curr_vertex_type & TYPE_LOAD) &&
++       HLS->allocation_information->is_one_cycle_direct_access_memory_unit(fu_type) &&
++       (!HLS->allocation_information->is_readonly_memory_unit(fu_type) ||
++        (!HLS->Param->isOption(OPT_rom_duplication) || !parameters->getOption<bool>(OPT_rom_duplication))) &&
++       ((HLSMgr->Rmem->get_maximum_references(HLS->allocation_information->is_memory_unit(fu_type) ?
++                                                  HLS->allocation_information->get_memory_var(fu_type) :
++                                                  HLS->allocation_information->get_proxy_memory_var(fu_type))) >
++        HLS->allocation_information->get_number_channels(fu_type));
++   if(chained_shared_async_load)
++   {
++      const auto memory_var = HLS->allocation_information->is_memory_unit(fu_type) ?
++                                  HLS->allocation_information->get_memory_var(fu_type) :
++                                  HLS->allocation_information->get_proxy_memory_var(fu_type);
++      const auto references = HLSMgr->Rmem->get_maximum_references(memory_var);
++      const auto channels = std::max(1u, HLS->allocation_information->get_number_channels(fu_type));
++      /// the references one address port has to carry, which is the width of its multiplexer
++      const auto port_inputs = static_cast<unsigned int>((references + channels - 1) / channels);
++      const auto address_mux_delay =
++          HLS->allocation_information->estimate_muxNto1_delay(HLSMgr->get_address_bitsize(), port_inputs);
++      current_starting_time += address_mux_delay;
++      current_ending_time += address_mux_delay;
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Chained load on a shared asynchronous array pays " + STR(port_inputs) +
++                         " address multiplexer inputs: " + STR(address_mux_delay));
++      asyncCond = current_ending_time + setup_hold_time + phi_extra_time +
++                      (complex_op ? scheduling_mux_margins : 0) >
++                  current_cycle_ending_time;
++   }
+    if(asyncCond)
+    {
+       return;

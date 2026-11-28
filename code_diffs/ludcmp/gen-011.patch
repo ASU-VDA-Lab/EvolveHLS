@@ -1,0 +1,140 @@
+# ludcmp, generation 11
+# commit ff7892127348ba3c384f3d0f2ee4224da40c60b5
+
+experiment: polybench-lane-a__nangate45__ludcmp
+
+itr-count: 11
+
+summary: function allocation charges each wildcard-defaulted callee by the call multiplexer it carries and splits only the widest one, and only when the second copy is cheap
+
+hypothesis: a bare --constraints wildcard gives every called function the same one instance, so a callee reached from two call points and one reached from four are charged the same, and the widest functional unit input multiplexer in the design is the one the allocator never pays for: with a single instance every call point is one more source on that unit data inputs. The parent won by cutting register input multiplexer depth; the same depth sits one level up, at the shared unit inputs, and that is where the reference node principle carries over, score each candidate by what it costs in the netlist instead of taking the blanket default. So each wildcard-defaulted callee is charged here by two things, the multiplexer it carries, that is its direct call point count, and what a second copy costs, that is its body against the combined body of the thread. Exactly one callee may be given a second instance: the one with the most call points, with the larger body as the tie break, since of two units multiplexed equally wide the slower one holds the longer path through that multiplexer. Two gates bound the cost: the multiplexer must be at least two levels deep, four call points or more, below which the split saves no level, and the second copy must be at most an eighth of the thread, so a heavy unit is never duplicated to save one mux level. A count that was actually asked for is never touched. This should cut the critical path through a shared unit input multiplexer at an unchanged cycle count, and on a design whose only callees are heavy it should change nothing at all.
+
+suite fingerprint: 32ed6bc127d8bc0235a81306b0ec940456e2865e26797def4a5b2cb09941a31d
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 7e09824bfe5273edc3848d2f033ae1e701a6ba12
+
+parent commit: 9966df8c4dba58b44ba031f147c68f158bcc8d12
+
+operator: e2 915c3cfc9a7391a2edd69d750e5fefa60b283828
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.4,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":true,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.571595729923; best 0.568632531131
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patched compiler under the incumbent flags, costs 0.571596 against the incumbent bar of 0.568633, so the generation rejects by 0.002963. The patch did not fire, and that is the finding. The new rule ran and declined: ludcmp is a single kernel whose only callees are the three soft-float functions, __float_divSRT4 at 2 direct call points and __float_mul and __float_sub at 4 each, so the widest multiplexer is a tie between mul and sub that the larger body breaks toward sub, and sub body is about a quarter of the thread, so the one-eighth gate refused the second instance. The hls.log of the attribution trial shows the three Constraining function lines at 1 resource and no Splitting the call multiplexer line. The netlist is therefore the parent one exactly: 59051 cycles over 55 control steps and 87 states, 20 registers against a lower bound of 20, 82 muxes, 23408.531 um2, effective period 2.917506 ns at 5.19 ns of slack, II 2 at iteration latency 6 on all four inner loops. The 0.002963 gap to the incumbent is not this patch doing: this branch was cut from gen-07, and gen-08 is the node that earned the lower bar. What the generation did buy is flag evidence. The tuned score is 0.566870, from proposal 1, clock_scale 1.4 alone, which is below the incumbent bar: it pays 703 more cycles, 59754, for a shorter path, 2.868018 ns, and less area, 23127.637 um2, at an unchanged 55 control steps, 20 registers and 82 muxes. The clock scale has a sharp local minimum there, 1.35 costing 0.574752, 1.45 costing 0.568212 and the incumbent 1.6209 costing 0.571596. The reference trial, the incumbent high-level values on stock low-level values, costs 0.766812. Three proposals closed off directions for this component. registered_inputs=auto costs 0.675831 alone and 0.708118 with clock_scale 1.4, so the automatic call multiplexer rule in buildFSM is worse than no here, not a cheaper yes. inline_max_cost 400 and 1000 give the identical cost 0.997185, back at the origin: inlining the soft-float bodies into the kernel destroys the design, and 400 already saturates. function_proxy=true scores 0.571596, bit for bit the attribution, so that knob moves nothing on a single-caller kernel. All 10 trials passed, none failed and none were dropped. The next step in this component should not look for more instances: on a single-kernel design the only allocator decision that reaches the netlist is the blanket one-instance cap, and it is already at its optimum.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..92d27912d 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -149,6 +149,9 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ 
+    // manage function constraints first
+    CustomOrderedSet<unsigned int> functions_constrained;
++   /// the callees whose instance count was not asked for but defaulted by a
++   /// bare wildcard, ordered by function id so the choice below is stable
++   std::map<unsigned int, std::string> wildcard_defaulted;
+    if(parameters->isOption(OPT_function_constraints))
+    {
+       auto tmp_string = parameters->getOption<std::string>(OPT_function_constraints);
+@@ -179,6 +182,12 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                if(splitted.size() == 1)
+                {
+                   num_resources = 1;
++                  /// a bare wildcard asks for no count in particular: this one
++                  /// instance is a default, not a request, so it may be revised
++                  if(splitted.at(0) == "*")
++                  {
++                     wildcard_defaulted[funid] = fu_name;
++                  }
+                }
+                else if(splitted.size() == 2)
+                {
+@@ -204,6 +213,76 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+          }
+       }
+    }
++   /// Split the single widest call multiplexer.
++   /// A bare wildcard gives every called function the same one instance, so a
++   /// function reached from two call points and a function reached from four
++   /// are charged the same, and the widest functional unit input multiplexer
++   /// in the design is the one nobody pays for: with a single instance every
++   /// call point is one more source on that unit's data inputs. So the
++   /// callees the wildcard defaulted to one instance are charged here by two
++   /// things, the multiplexer they carry, that is their direct call point
++   /// count, and what a second copy costs, that is their body against the
++   /// combined body of the thread. Exactly one of them is given a second
++   /// instance: the one with the most call points, with the larger body as
++   /// the tie break, because of two units multiplexed equally wide the slower
++   /// one holds the longer path through that multiplexer. Two gates keep the
++   /// cost bounded. The multiplexer must be at least two levels deep, four
++   /// call points or more, since below that the split saves no level; and the
++   /// extra copy must be at most an eighth of the thread, so a heavy unit is
++   /// never duplicated to save one mux level. Every other callee keeps the
++   /// defaulted single instance, and a count that was actually asked for is
++   /// never touched.
++   if(wildcard_defaulted.size())
++   {
++      auto reached_subset = [&]() {
++         CustomUnorderedSet<CallGraph::vertex_descriptor> subset;
++         for(const auto f_id : reached_from_all)
++         {
++            subset.insert(CGM.GetVertex(f_id));
++         }
++         return subset;
++      }();
++      const auto reached_cg = CGM.CGetCallSubGraph(reached_subset);
++      size_t total_body = 0;
++      for(const auto f_id : reached_from_all)
++      {
++         total_body += HLSMgr->CGetFunctionBehavior(f_id)->get_levels().size();
++      }
++      unsigned int widest_id = 0;
++      std::string widest_name;
++      size_t widest_points = 0;
++      size_t widest_body = 0;
++      for(const auto& [cand_id, cand_name] : wildcard_defaulted)
++      {
++         /// the width of the input multiplexer a single instance must carry
++         size_t call_points = 0;
++         for(const auto& ie : reached_cg.in_edges(CGM.GetVertex(cand_id)))
++         {
++            call_points += reached_cg.CGetEdgeInfo(ie).direct_call_points.size();
++         }
++         const auto cand_body = HLSMgr->CGetFunctionBehavior(cand_id)->get_levels().size();
++         if(call_points > widest_points || (widest_id && call_points == widest_points && cand_body > widest_body))
++         {
++            widest_points = call_points;
++            widest_body = cand_body;
++            widest_id = cand_id;
++            widest_name = cand_name;
++         }
++      }
++      /// four call points are two multiplexer levels: below that a second
++      /// instance saves no level and only costs a module
++      const size_t split_min_call_points = 4;
++      /// and the module it costs must be small against what is already there
++      const size_t split_body_share = 8;
++      if(widest_id && widest_points >= split_min_call_points && total_body &&
++         widest_body * split_body_share <= total_body)
++      {
++         HLSMgr->global_resource_constraints[std::make_pair(widest_name, WORK_LIBRARY)] = std::make_pair(2U, 1U);
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                        "Splitting the call multiplexer of " + widest_name + ": " + STR(widest_points) +
++                            " call points over 2 resources");
++      }
++   }
+    if(!parameters->isOption(OPT_top_functions_names))
+    {
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,

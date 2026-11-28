@@ -1,0 +1,67 @@
+# covariance, generation 10
+# commit 592286032d469bcbcf7395782ebc58750b968baf
+
+experiment: polybench-lane-c__nangate45__covariance
+
+itr-count: 10
+
+summary: module binding lowers the cut-off below which a functional unit is held too small to share, from two multiplexers of its own width to one
+
+hypothesis: cond2 in cdfc_module_binding refuses the compatibility edge outright for every single-cycle, unlimited-count, non-proxy unit whose area is under 2.0 times the area of one 2:1 multiplexer of its own width, because the weight test it is paired with, _w not above threshold2, is satisfied whenever sharing needs any multiplexer at all. Such a pair never reaches the clique solver. The constant 2.0 is the break-even for a binary operation whose two operands each need their own multiplexer, and it ignores n_shared -- the operands that hold the same variable for every operation in the clique and so need no multiplexer. Covariance address arithmetic reads the same base pointers and loop indices over and over, so the true break-even is below 2.0, and the units in the band from 1.0 to 2.0 multiplexer areas never reach the accurate test, slack_based_filtering select_candidate_to_remove, which weighs the estimated multiplexer area against the real clique size and n_shared. Lower the cut-off to 1.0, the break-even under one shared operand, and leave that band to the accurate test. Expected: fewer instances of the small single-cycle integer units, so less area, paid for with more 2:1 multiplexers, and the cycle count unchanged, because binding runs after scheduling and edges are added only between operations the FSM does not place in conflict.
+
+suite fingerprint: 4788c5c85abead32be066eefdf253cacc9a3029ab62c95face76788733db8808
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: d06edb3cecc85f5f3c2ac01675f7c768a1e384b9
+
+parent commit: d06edb3cecc85f5f3c2ac01675f7c768a1e384b9
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.9,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"SRT4","inline_max_cost":100,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.664375649403; best 0.659753144435
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: rejected by 0.70 percent, with the area half of the hypothesis confirmed and the timing half paying for it. The attribution trial -- the patch under the incumbent flags -- scores 0.664375649403 against a bar of 0.659753144435. The flag search added nothing on top: tuned equals attribution at 0.664375649403 because no proposal beat it, and the reference trial with stock low-level values is 0.987269482723. Area falls from the incumbent 19486.627 to 19373.312, down 0.58 percent, while MUX2 cells rise from 1275 to 1433 and HLS muxes from 52 to 61, so the cut-off really was refusing shares that pay for themselves -- the 158 extra multiplexer cells cost less area than the units they replaced. What kills it is where those multiplexers landed. Cycles, control steps, registers and flip-flops are exactly the parent values of 39241, 29, 24 and 697, so binding moved nothing in the schedule, as predicted, and the whole latency change is the achieved period: the worst path grows from 3.75 to 3.81 ns and the effective period from 3.7824 to 3.841948, up 1.58 percent and paid on all 39241 cycles. Latency 150771 ns against the origin 226893.331 is a ratio of 0.66446 and area is 0.66425, so at weights 0.6 and 0.4 the 1.58 percent period rise outweighs the 0.58 percent area saving by 2.7 to one. All ten worst paths still run from Controller_i.present_state into the shared soft-float adder registers, so the new multiplexers went onto the one chain that sets the cost. That is the rule this generation pins for the pair: cycles are frozen for a binding change, so latency is the period alone, and a binding trade needs area to fall by 1.5 times whatever the period rises. The result closes its clock with 5.658 ns of slack and simulation passes, so this is a scored reject, not a FAIL. The flip is settled too: register_allocation=BIPARTITE_MATCHING alone scores 0.719490749476, 8.3 percent worse than the attribution trial, so its pre-run one-knob row of 0.967 does not transfer and the driver did not adopt it. Of the knobs carried with it, fsm_encoding=binary reproduces auto exactly, so auto already resolves to binary, and one-hot costs 2.7 percent more at 0.738731080068; inline_max_cost 150 and 250 are both identical to 100, confirming that knob is dead on this pair; enable_fsmx=True is again the best relative move at 0.698835798085, 2.9 percent under the flip alone; clock_scale 1.85 gives 0.714106310084. The next step in this direction is to keep the extra sharing off that one chain rather than to give it back: the digest counts 112 performance_conflicts, pairs the CLOCK_MARGIN 0.97 execution-frame test refuses outright, and the scheduler reports 0.0384 ns of slack against its 9.5 ns budget while the achieved path is 3.81 ns, so the HLS timing model gating these shares is about 2.5 times pessimistic and gates them in the wrong places.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..1a4a3bf23 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -84,7 +84,25 @@ struct spec_hierarchical_clustering : public hierarchical_clustering<>
+ };
+ #endif
+ 
+-#define DEFAULT_SMALL_NORMALIZED_RESOURCE_AREA 2.0
++/// Area, counted in 2:1 multiplexers of the unit's own width
++/// (compute_normalized_area returns resource_area / mux_area), under which a
++/// functional unit is held too small to be worth sharing. The condition built
++/// on it, cond2, drops the compatibility edge outright -- it is checked only
++/// against a weight that any sharing needing a multiplexer already satisfies --
++/// so the pair never reaches the clique solver at all.
++///
++/// The break-even this guards is one unit saved against the multiplexers the
++/// share must pay for. Charging two of them per binary operation assumes both
++/// operands differ across the clique; an operand that is the same variable for
++/// every operation in it needs no multiplexer, and n_shared counts exactly
++/// those. One shared operand puts the break-even at one multiplexer, not two,
++/// and the accurate test -- slack_based_filtering::select_candidate_to_remove,
++/// which weighs the estimated multiplexer area against the real clique size
++/// and n_shared -- is never reached by a unit this cut-off has already
++/// refused. Keep the cut-off only where sharing cannot pay under any amount of
++/// operand sharing, below one multiplexer, and leave the band above it to that
++/// test.
++#define DEFAULT_SMALL_NORMALIZED_RESOURCE_AREA 1.0
+ #define MODULE_BINDING_MUX_MARGIN 1.0
+ #define DSP_MARGIN 1.0
+ #define CLOCK_MARGIN 0.97

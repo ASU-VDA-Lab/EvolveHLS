@@ -1,0 +1,97 @@
+# gemm, generation 44
+# commit 55dda24cb4322f828f1d3eb66952ef708e229c48
+
+experiment: polybench-lane-b__nangate45__gemm
+
+itr-count: 44
+
+summary: module_allocation: stop charging a pipelined load's fetch stage again in the cycle its registered output is read, so whoever consumes the datum can share that cycle
+
+hypothesis: The cycles left on this pair are held by II=3 on BB9, and the parent's log says the binder is the recurrence and not the resource: 'Minimum II=2 for (BB9) due to multi-cycles operations' and then minII=3, so resMII is 2 and recMII is 3. That recurrence is load C i j, the inlined float add, store C i j, and it costs three steps because of a double count in this component. BMEMORY_CTRLN declares its LOAD with cycles=2 initiation_time=1 and a bram_load_latency of two, and both schedulers price a DFG edge out of a pipelined unit as the connection time plus cycles-minus-one whole clock periods plus the stage period, sdc_scheduling2 line 294 and parametric_list_based line 816. The last two terms say wait every cycle but the last, then spend the stage period of that last one. For an arithmetic unit cut into equal stages that is right. For a memory it is not: the address leaves the datapath, crosses the address multiplexer and reaches the array in the first cycle, and what the second cycle reads is the array's own output register, delayed_out1 in the controller's Verilog. The address-to-array path has already been paid by the time the last cycle starts, so charging the stage period again inside it puts the whole fetch in front of the consumer, and the add and the store cannot share the cycle the loaded value arrives in. What is really in series with the consumer there is the path out of that register, the multiplexer picking this load's channel among the loads sharing it, and GetConnectionTime already adds exactly that a few blocks above, capped at two and a half setup-hold times. So the fetch is charged twice and the output path once. Take the fetch stage back out of the connection time and leave the output path: an edge out of a pipelined multi-cycle load then costs cycles-minus-one clock periods plus the output multiplexer, which is where the datum becomes available. Scope it to pipelined multi-cycle loads, because a one-cycle load has no earlier stage to have spent, a store hands no datum over, and a non-pipelined multi-cycle unit is priced through its execution time and not through this formula. Subtract after the merge clamp, because the register belongs to the unit the datum leaves and not to whether the two operations can be merged. This is the parent's boundary seen from the other side: there a shared callee was credited as combinational and the caller chained its full depth into one of its own steps until the callee was given a register mid-body; here a unit that already has that register is credited as if it did not, and its consumers are pushed out of the cycle that register drives. The metric this should move is latency through the cycle count: recMII should fall from 3 to 2 and the II with it, which is 500 inner loops of 30 iterations, about 28 percent of the cycles. It should cost period, because the add and the store now settle after the memory output inside one cycle, and it should cost nothing in area beyond what the shorter schedule saves.
+
+suite fingerprint: 2a76a06cad7df436a6fa3213486fc9b0052c4a42c8a2411cafbcad58547e4a7a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 7c30f9eaf0d0136d4cb7d9f236bec5be5e727c22
+
+parent commit: 7c30f9eaf0d0136d4cb7d9f236bec5be5e727c22
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.85,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":150,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.584865417858; best 0.564287344166
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The mechanism did exactly what it predicted and the prediction was not enough, because the II the model no longer forbids is one the scheduler still cannot build. hls.log line 262 reads minII=2 where the parent read minII=3, so the modelled recurrence through the memory did fall from three steps to two, and with it the iteration latency of BB9 from 6 to 5, control steps 25 to 22, states 26 to 23 and performance conflicts 49 to 27. Lines 264 to 267 say what happened next: 'II=2 holds non-PHI loop-carried dependence sink kernel_gemm_424822_424907 to step 4 of 5, the step its own source asks for', then 'II=2 cannot hold non-PHI loop-carried dependence sink kernel_gemm_424822_424907 to step 6 of 5', then 'II=3 solution found'. At II=2 the sink wants step 6 of a five-step iteration, so it falls off the end of the window and the hold gen-35 added cannot place it; the II stayed 3 and the cycles only fell 53562 to 51862, 3.17 percent, all of it the shorter body and the three steps saved, none of it the II. The cost arrived in full: the add and the store now settle after the memory output inside one cycle and the period went 2.6277539 to 3.0280693 ns, 15.2 percent, with the ten worst paths no longer touching the shared callee at all. They run reg_0 to reg_9 and reg_21 inside kernel_gemm's own datapath at 2.99 and 2.88 ns, which is the chain this patch created. Area is the one place it paid outright, 13843.172 to 13602.974, 1.73 percent, with instances 8639 to 8541, nets 10100 to 9972, storage values 54 to 50 and registers 32 to 30 at a lower bound of 30, all of it the 23-state FSM in place of the 26-state one. Latency 140748 to 157042 ps, 11.58 percent worse at weight 0.6, against 1.73 percent of area at weight 0.4, so attribution is 0.584865 against the bar 0.564287, 3.65 percent worse. The flag search then turned it over. Proposal 5, clock_scale 1.85, is the winner at tuned 0.556395, 1.40 percent below the incumbent and the lowest score ever measured on this pair, because it keeps this patch's 22-step 51862-cycle schedule and closes it at 2.7095197 ns with 13533.282 of area: latency 140523 ps against the incumbent's 140748, a wash, for 2.24 percent less area. So the patch buys area at unchanged latency once the clock is retuned by one notch, and the whole of its loss at the bar is that the clock peak moved from 1.9 to 1.85 while the attribution trial is judged at the old peak. clock_scale is a low-level knob, so no flip could have carried it and the decision has to rest on 1.9, where 1.95 is 0.600971 and the curve is steeper on the high side than the parent found it. The other knobs are settled rather than open. registered_inputs no reproduces the attribution trial to sixteen digits, so auto already means no for this function and the knob the parent called never-moved is a no-op here, while registered_inputs yes is 0.724340 and paired with 1.95 is 0.767006, 24 and 31 percent worse, which is a handshake register in front of a module that is already two cycles deep. timing_model SIMPLE is 0.639573, 9.4 percent worse, far worse than the 0.4 percent it cost at gen-31: dropping the connection and controller estimates now removes the load output multiplexer term this patch leans on, so those estimates are load-bearing on this node. enable_fsmx false is 0.591025 and is no longer the runner-up it was. For the next node pointed here: minII is 2 and the only thing between this pair and II=2 is five steps of iteration latency where the carried sink needs six, so a scheduling node that shortens BB9's body by one step, or moves where that sink is held, converts this patch's 3 percent into about 28 percent; and a module_allocation node should know the clock peak under this patch is 1.85, not 1.9. reference 0.876059, identical to the parent's, as it must be, since the reference trial runs the stock low-level values. RTL changed, diff in flags/t001.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..5296e2c05 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3166,6 +3166,56 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+          connection_time = std::max(connection_time, connection_offset);
+       }
+ 
++      /// A pipelined multi-cycle load hands its data over from a register, so the stage that fetched it is not in
++      /// series with whoever consumes it.
++      ///
++      /// Both schedulers price a dependence out of a pipelined unit as
++      /// `connection_time + (cycles - 1) * clock_period + stage_period` (sdc_scheduling2 and
++      /// parametric_list_based, the DFG edge delay). The two terms after the connection time say "wait the whole
++      /// cycles but the last, then spend `stage_period` of the last one". For an arithmetic unit pipelined into
++      /// equal stages that is right: every stage is as deep as every other, so the depth left in the final cycle
++      /// is the stage period. For a memory it is a double count. `BMEMORY_CTRLN` declares its LOAD with
++      /// `cycles="2" initiation_time="1"` and a `bram_load_latency` of two: the address leaves the datapath,
++      /// crosses the address multiplexer and reaches the array in the first cycle, and the array's own output
++      /// register (`delayed_out1` in the controller's Verilog) is what the second cycle reads. The
++      /// address-to-array path has already been paid for by the time the last cycle starts. Charging the stage
++      /// period again inside that cycle puts the whole fetch in front of the consumer.
++      ///
++      /// What is really in series with the consumer in the last cycle is the path out of that register -- the
++      /// multiplexer that picks this load's channel among the loads sharing it, and nothing else -- and this
++      /// function has already added exactly that, a few blocks above, as the load's own output multiplexer term
++      /// (capped at two and a half setup-hold times). So the fetch stage is charged twice and the output path
++      /// once. Take the fetch stage back out and leave the output path: an edge out of a pipelined multi-cycle
++      /// load then costs `(cycles - 1) * clock_period + output multiplexer`, which is where the datum actually
++      /// becomes available.
++      ///
++      /// This is the same boundary the parent found on the other side of a module. There, one shared instance of
++      /// a callee was credited as combinational and the caller chained its full depth into one of its own steps
++      /// until the callee was given a register in the middle of its body; here a unit that already has that
++      /// register is credited as if it did not, and its consumers are pushed out of the cycle the register
++      /// drives. Only pipelined multi-cycle loads are in scope: a one-cycle load has no earlier stage to have
++      /// spent, a store produces no datum to hand over, and a non-pipelined multi-cycle unit is priced through
++      /// its execution time and not through this formula at all. Subtract after the merge clamp, because the
++      /// register is a property of the unit the datum leaves, not of whether the two operations can share one.
++      if(first_operation != ENTRY_ID && first_operation != EXIT_ID && behavioral_helper->IsLoad(first_operation) &&
++         CanImplementSetNotEmpty(first_operation))
++      {
++         const auto load_fu_type = GetFuType(first_operation);
++         if(get_initiation_time(load_fu_type, first_operation) > 0 && get_cycles(load_fu_type, first_operation) > 1)
++         {
++            const auto fetch_stage = GetTimeLatency(first_operation, load_fu_type, 0).second;
++            if(fetch_stage > 0.0)
++            {
++               connection_time -= fetch_stage;
++               INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                              "---Load " + STR(first_operation) + " hands its data over from a register after " +
++                                  STR(get_cycles(load_fu_type, first_operation)) +
++                                  " cycles: removing the fetch stage " + STR(fetch_stage) +
++                                  " charged again in the last one");
++            }
++         }
++      }
++
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "<--Computed overall connection time " + STR(first_operation) + "-->" + STR(second_operation) +
+                          ": " + STR(connection_time));

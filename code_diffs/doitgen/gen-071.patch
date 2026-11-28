@@ -1,0 +1,227 @@
+# doitgen, generation 71
+# commit f70e13f1d157ccb1ae2b5520e27058864e0d19bd
+
+experiment: polybench-lane-f__nangate45__doitgen
+
+itr-count: 71
+
+summary: the bipartite register allocator counts register crowding in multiplexer leaves instead of writers, charging nothing for a value whose own functional unit instance already writes the candidate register
+
+hypothesis: the parent concluded that the crowding penalty can only redistribute a fixed total, on the reading that the total multiplexer input count over all registers is fixed by the 35 storage values and the 17 columns. That premise is wrong, and the register allocator is where it breaks. mux_connection_binding::input_logic keys the sources of a register input port by the source object, and fu_binding::bind keeps one funit_obj per unit and index pair, so every writer bound to the same instance arrives on one wire and is one leaf of the tree, and a source set of size one takes the direct-connection path with no multiplexer and no selector at all. The leaf count of a register is therefore the number of distinct instances writing it, not the number of values it holds. The new mechanism records the unit and index of each storage value in sv_source and charges the convex term of the parent and its lateness term against the distinct instances the candidate register already has, at SHARED_SOURCE_CROWDING, 0.0, when the instance of the arriving value is already one of them. Under module_binding=UNIQUE each unbounded operation has its own instance, but every memory read of one array is bound to index 0 of its memory unit, so the reads of A, C4 and sum in doitgen are a few instances feeding many storage values, and pulling the reads of one array together collapses that register tree to a direct connection. It should cut the multiplexer instances and the MUX2_X1 cells and shorten the effective period, because the state decode in front of a register has fewer select terms to compute, at an unchanged schedule and an unchanged column count.
+
+suite fingerprint: 1885dba8ecddb1abf15ae28ad9bbfc5cf9e1bc0879ae88b3d015d2f8d66532ea
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 37243dec84146c8e9f9af5e7541f1d496430dfed
+
+parent commit: ce76e6ca1bac896f3c3a25dc868f0970c5c86236
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":250,"memory_policy":"ALL_BRAM","module_binding":"UNIQUE","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.900272160796; best 0.616291166991
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: attribution 0.900272 against a bar of 0.616291, so the compiler change lands 46 percent above the incumbent and this is a reject; tuned 0.695864 from proposal 8, inline_max_cost=250 with clock_scale=2.0, trial t010, with the reference trial at 0.946464. The mechanism is live and it did everything it was built to do except the one thing that mattered. Against the parent it merged the leaves as predicted: multiplexer instances fell 21 to 17, MUX2_X1 cells 633 to 442, storage values 35 to 30, registers 17 to 15, flip-flops 482 to 418, control steps 19 to 17 and cycles 17282 to 16022, with area down from 13910.471 to 13218.072. The premise the parent worked from was indeed wrong and the total multiplexer input count is not fixed by the storage values and the columns: concentrating the reads of one memory unit into one column removed four multiplexer instances and 191 MUX2_X1 cells outright. It lost on the period anyway, 3.14 to 3.95 ns, and that is the whole of the regression, since latency weighs 0.6 and a 7 percent shorter cycle count cannot pay for a 26 percent longer period. The path says why: all ten worst paths still start at Controller_i.present_state bit 5 and now end 3.91 ns later in reg_5 and reg_0 of the inlined sub-function, worse than the 3.09 ns the parent measured. Charging nothing for a writer whose instance is already there takes the mux leaf away but hands its whole job to the write enable, because a column that absorbs every read of one memory unit must assert its enable in each of those states, so the one-hot OR off present_state grows as fast as the mux tree shrinks, and an enable term sits in series with the register exactly as a select term does. The flag rows confirm which side the design pays on: fsm_encoding=auto and fsm_encoding=binary both scored 0.836285, 7.1 percent better than the attribution and identical to each other, so auto picks binary and narrowing the state register is worth more than anything the allocator did; enable_fsmx=False alone was 0.861254 and with either encoding 0.917244, so the two do not compose. shared_input_registers=true scored 0.900272, and with fsm_encoding=auto 0.836285, to every digit the same as without it, so the consumer-side compatibility weights stay inert on this design and the producer-side source identity is the only structure in the arc costs. The winner is the one point where the mechanism paid: at inline_max_cost=250 and clock_scale=2.0, 0.695864 against 0.721 for those same flags in gen-69 and gen-70, with 26 registers, 17 multiplexers, 455 MUX2_X1 cells, 15392 cycles and a 2.53 ns period, and there the critical path finally leaves the controller for reg_13 to reg_23 at 2.49 ns. The next step from this node should charge a shared-source writer for the enable states it adds while still crediting it the mux leaf it saves, rather than charging it nothing.
+
+targeted files: src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+index 50c13c7b2..1450a593f 100644
+--- a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
++++ b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+@@ -32,6 +32,7 @@
+ #include "cdfc_module_binding.hpp"
+ #include "clique_covering.hpp"
+ #include "cpu_time.hpp"
++#include "fu_binding.hpp"
+ #include "function_behavior.hpp"
+ #include "hls.hpp"
+ #include "hls_constraints.hpp"
+@@ -45,6 +46,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <filesystem>
++#include <set>
+ #include <vector>
+ 
+ /// How much more a value produced late in its control step pays for joining a register
+@@ -63,6 +65,17 @@ static constexpr double LATE_WRITE_PENALTY = 8.0;
+ /// that are still thin while keeping every tree shallow.
+ static constexpr double CROWD_CONVEXITY = 1.0;
+ 
++/// What fraction of the crowding penalty a value pays for joining a register that is
++/// already written by the very functional unit instance that produces it.
++/// mux_connection_binding keys the sources of a register's input port by the source
++/// object, and fu_binding keeps one funit_obj per (unit, index) pair, so two writers bound
++/// to the same instance arrive on the same wire: they are one leaf of the multiplexer
++/// tree, and a register all of whose writers come from one instance takes the
++/// srcs.size() == 1 path and gets a direct connection, with no multiplexer and no selector
++/// at all. Such a writer adds no leaf and nothing new for the select decode to tell apart,
++/// so it is charged nothing for crowding.
++static constexpr double SHARED_SOURCE_CROWDING = 0.0;
++
+ template <typename vertex_type>
+ struct register_filter_clique : public filter_clique<vertex_type>
+ {
+@@ -83,12 +96,20 @@ struct register_filter_clique : public filter_clique<vertex_type>
+       size_t acc_cost = 0;
+       auto max_weight = HLS->storage_value_information->get_max_weight();
+       auto vv1 = static_cast<unsigned>(v1);
++      /// the distinct functional unit instances that already write the candidate register,
++      /// and whether the arriving value's own instance is one of them
++      const auto my_source = vv1 < sv_source.size() ? sv_source[vv1] : 0ULL;
++      std::set<unsigned long long> clique_sources;
++      bool source_already_there = false;
+       for(auto v2 : candidate_clique)
+       {
+          auto vv2 = static_cast<unsigned>(v2);
+          auto deltaCost = 1 + max_weight - HLS->storage_value_information->get_compatibility_weight(vv1, vv2);
+          THROW_ASSERT(deltaCost > 0, "unexpected value");
+          acc_cost += static_cast<size_t>(deltaCost);
++         const auto source2 = vv2 < sv_source.size() ? sv_source[vv2] : 0ULL;
++         clique_sources.insert(source2);
++         source_already_there = source_already_there || source2 == my_source;
+       }
+       /// Every writer a register already has costs the new value one more multiplexer
+       /// level in front of the register: mux_connection_binding gives a register port
+@@ -109,10 +130,30 @@ struct register_filter_clique : public filter_clique<vertex_type>
+       /// nobody avoided. The convex term is charged to every value, late or early, and
+       /// is what keeps the trees shallow; the lateness term only chooses among the
+       /// columns that are still thin.
+-      const auto writers = candidate_clique.size();
++      ///
++      /// Count that crowding in multiplexer leaves rather than in writers. The parent
++      /// charged the candidate register's occupancy, on the reading that the total
++      /// multiplexer input count is fixed by the storage values and the columns, so the
++      /// penalty could only move the trees around and not shorten them. It is not fixed.
++      /// mux_connection_binding keys a register input port's sources by the source object
++      /// and fu_binding keeps one funit_obj per (unit, index) pair, so a register's leaf
++      /// count is the number of distinct functional unit instances writing it, not the
++      /// number of values it holds: every memory read of one array is bound to one
++      /// instance of its memory unit, so pulling those reads together collapses that
++      /// register's tree to a direct connection and takes its selector out of the state
++      /// decode entirely. Charge the convex term and the lateness against the leaves the
++      /// register already has, and charge SHARED_SOURCE_CROWDING of the whole penalty when
++      /// the arriving value's own instance is already one of them, because then it adds no
++      /// leaf and no new select term and only widens an enable the state decode already
++      /// computes.
++      const auto leaves = clique_sources.size();
+       const auto lateness = vv1 < sv_lateness.size() ? sv_lateness[vv1] : 0.0;
+-      const auto crowding_weight = CROWD_CONVEXITY * static_cast<double>(writers > 0 ? writers - 1 : 0) +
+-                                   LATE_WRITE_PENALTY * lateness;
++      auto crowding_weight = CROWD_CONVEXITY * static_cast<double>(leaves > 0 ? leaves - 1 : 0) +
++                             LATE_WRITE_PENALTY * lateness;
++      if(source_already_there)
++      {
++         crowding_weight *= SHARED_SOURCE_CROWDING;
++      }
+       const auto crowding_penalty = static_cast<double>(acc_cost) * crowding_weight;
+       return acc_cost + static_cast<size_t>(std::lround(crowding_penalty));
+    }
+@@ -120,8 +161,9 @@ struct register_filter_clique : public filter_clique<vertex_type>
+    {
+       return false;
+    }
+-   register_filter_clique(const hlsRef _HLS, const std::vector<double>& _sv_lateness)
+-       : HLS(_HLS), sv_lateness(_sv_lateness)
++   register_filter_clique(const hlsRef _HLS, const std::vector<double>& _sv_lateness,
++                          const std::vector<unsigned long long>& _sv_source)
++       : HLS(_HLS), sv_lateness(_sv_lateness), sv_source(_sv_source)
+    {
+    }
+ 
+@@ -132,6 +174,12 @@ struct register_filter_clique : public filter_clique<vertex_type>
+    /// for each storage value, the fraction of its control step already spent when the
+    /// value is produced; 0 for a value that is available at the step boundary
+    const std::vector<double>& sv_lateness;
++
++   /// for each storage value, the identity of the physical source that writes it: the
++   /// functional unit instance its defining operation is bound to. Two storage values with
++   /// the same identity arrive on the same wire and are one leaf of the multiplexer tree in
++   /// front of whatever register they share.
++   const std::vector<unsigned long long>& sv_source;
+ };
+ 
+ WeightedCliqueRegisterBindingSpecialization::WeightedCliqueRegisterBindingSpecialization(
+@@ -190,28 +238,48 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+    /// that is available at the step boundary has the whole step. Taken from the schedule's
+    /// ending time, so chaining is accounted for.
+    std::vector<double> sv_lateness(number_of_storage_values, 0.0);
++   /// Which physical source writes each storage value: the functional unit instance its
++   /// defining operation is bound to, as its (unit, index) pair. mux_connection_binding
++   /// keys a register input port's sources by the source object, and fu_binding keeps one
++   /// funit_obj per (unit, index), so two storage values with the same pair arrive on the
++   /// same wire and are a single leaf of the multiplexer tree in front of whatever register
++   /// they share. A storage value whose source cannot be identified gets an id of its own,
++   /// so it is never taken to share a leaf with anything.
++   std::vector<unsigned long long> sv_source(number_of_storage_values, 0ULL);
+    {
+       const auto clock_period = HLS->HLS_C->get_clock_period() * HLS->HLS_C->get_clock_period_resource_fraction();
+-      if(HLS->Rsch && clock_period > 0.0)
++      const auto dfg = FB->GetOpGraph(FunctionBehavior::DFG);
++      /// the operation defining each scalar value, and the vertex carrying that operation
++      CustomUnorderedMap<unsigned int, unsigned int> var2def;
++      CustomUnorderedMap<unsigned int, OpGraph::vertex_descriptor> def2vertex;
++      for(const auto op : dfg.vertices())
+       {
+-         const auto dfg = FB->GetOpGraph(FunctionBehavior::DFG);
+-         /// the operation defining each scalar value
+-         CustomUnorderedMap<unsigned int, unsigned int> var2def;
+-         for(const auto op : dfg.vertices())
++         const auto statement_index = dfg.CGetNodeInfo(op).GetNodeId();
++         def2vertex[statement_index] = op;
++         for(const auto def : getVariablesScalarDef(dfg, op))
+          {
+-            const auto statement_index = dfg.CGetNodeInfo(op).GetNodeId();
+-            for(const auto def : getVariablesScalarDef(dfg, op))
+-            {
+-               var2def[def] = statement_index;
+-            }
++            var2def[def] = statement_index;
++         }
++      }
++      /// ids for the unidentifiable sources; the real ones carry the top bit, so the two
++      /// ranges cannot collide
++      unsigned long long next_private_source = 1ULL;
++      for(auto vi = 0U; vi < number_of_storage_values; ++vi)
++      {
++         sv_source[vi] = next_private_source++;
++         const auto def_it = var2def.find(HLS->storage_value_information->get_variable(vi).first);
++         if(def_it == var2def.end())
++         {
++            continue;
+          }
+-         for(auto vi = 0U; vi < number_of_storage_values; ++vi)
++         if(HLS->Rfu && HLS->Rfu->is_assigned(def_it->second))
++         {
++            const auto unit = static_cast<unsigned long long>(HLS->Rfu->get_assign(def_it->second));
++            const auto index = static_cast<unsigned long long>(HLS->Rfu->get_index(def2vertex.at(def_it->second)));
++            sv_source[vi] = (1ULL << 63) | (unit << 32) | index;
++         }
++         if(HLS->Rsch && clock_period > 0.0 && HLS->Rsch->is_scheduled(def_it->second))
+          {
+-            const auto def_it = var2def.find(HLS->storage_value_information->get_variable(vi).first);
+-            if(def_it == var2def.end() || !HLS->Rsch->is_scheduled(def_it->second))
+-            {
+-               continue;
+-            }
+             const auto steps = HLS->Rsch->GetEndingTime(def_it->second) / clock_period;
+             sv_lateness[vi] = std::min(1.0, std::max(0.0, steps - std::floor(steps)));
+          }
+@@ -287,7 +355,7 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+          register_clique->writeDot(FB->GetDotPath() / "HLS_RegisterBinding.dot");
+       }
+       /// performing clique covering
+-      register_filter_clique<unsigned> fc(HLS, sv_lateness);
++      register_filter_clique<unsigned> fc(HLS, sv_lateness, sv_source);
+       register_clique->exec(fc);
+       /// vertex to clique map
+       CustomUnorderedMap<unsigned, unsigned int> v2c;

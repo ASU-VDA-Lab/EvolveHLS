@@ -1,0 +1,465 @@
+diff --git a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+index 573ff2f64..ad0395b82 100644
+--- a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
++++ b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+@@ -38,8 +38,46 @@
+ #include "liveVariables.hpp"
+ #include "reg_binding.hpp"
+ #include "storage_value_information.hpp"
++#include "structural_objects.hpp"
+ 
++#include <algorithm>
+ #include <filesystem>
++#include <vector>
++
++/**
++ * Compatibility weight at which two storage values are written by the very same functional unit
++ * instance, or are a phi and one of its own inputs. Such a pair reaches a register over a single
++ * wire, so binding both to the same register does not add an input to its write multiplexer.
++ * @see StorageValueInformation::get_compatibility_weight
++ */
++static constexpr int SAME_SOURCE_WEIGHT = 5;
++
++/// width in bits of each storage value, indexed by storage value
++using storage_value_bits = std::vector<unsigned long long>;
++
++/**
++ * Width in bits of every storage value of this function.
++ *
++ * A register is as wide as the widest storage value bound to it, and the flip-flop count of the
++ * datapath is the sum of those widths: reg_binding::compute_bitsize takes the maximum over the
++ * variables of a register and reg_binding::get_bitsize is what number_ff adds up. The same width
++ * sizes the register's write multiplexer, since one input of that multiplexer carries the whole
++ * word. This reads the width from the very type reg_binding reads it from, so the price below and
++ * the silicon that follows cannot disagree.
++ */
++static storage_value_bits compute_storage_value_bits(const FunctionBehaviorConstRef FB, const hlsRef HLS,
++                                                     const unsigned int number_of_storage_values)
++{
++   storage_value_bits sv2bits(number_of_storage_values, 0ULL);
++   const auto helper = FB->CGetBehavioralHelper();
++   for(auto sv = 0U; sv < number_of_storage_values; ++sv)
++   {
++      const auto var = HLS->storage_value_information->get_variable(sv).first;
++      structural_type_descriptor var_type(var, helper);
++      sv2bits[sv] = STD_GET_SIZE(&var_type);
++   }
++   return sv2bits;
++}
+ 
+ template <typename vertex_type>
+ struct register_filter_clique : public filter_clique<vertex_type>
+@@ -55,32 +93,89 @@ struct register_filter_clique : public filter_clique<vertex_type>
+    {
+       return candidate_clique.size();
+    }
++   /**
++    * Cost of binding the storage value v1 to the register holding candidate_clique.
++    *
++    * The cost prices the growth of the register write multiplexer, not the number of values the
++    * register already holds. A value that reuses a source already bound to the register comes in
++    * over a wire that is there anyway, so it is charged the minimum whatever the register holds;
++    * otherwise it is charged for the values it does not share a source with, priced by the closest
++    * relation it has to the register.
++    *
++    * Those inputs are then priced in cells rather than counted, because a multiplexer input is as
++    * wide as the register it feeds. A register is as wide as the widest value bound to it, so one
++    * input of the write multiplexer of a 32 bit register is 32 multiplexer cells and one input of
++    * a 1 bit register is one, and a value wider than the register it joins turns on the flip-flops
++    * it widens the register by and widens every input already on that multiplexer with them. The
++    * width of the register after the join prices the inputs the join adds, and the widening it
++    * forces is paid once for the register's own flip-flops and once for every value already there.
++    *
++    * In a function whose storage values are all one width this is the price above multiplied by
++    * that width, and nothing else: sharing_cost is an arc cost of a linear sum assignment whose
++    * every solution is a perfect matching, so scaling every arc by one constant leaves the
++    * assignment it chooses exactly where it was.
++    */
+    virtual size_t sharing_cost(C_vertex v1, const CustomUnorderedSet<C_vertex>& candidate_clique,
+                                const CustomUnorderedMap<C_vertex, vertex_type>&) const override
+    {
+-      size_t acc_cost = 0;
+-      auto max_weight = HLS->storage_value_information->get_max_weight();
+-      auto vv1 = static_cast<unsigned>(v1);
++      /// a register with nothing in it costs nothing, as with the plain member count: it is sized
++      /// by its only value and holds the flip-flops that value needs wherever it is put
++      if(candidate_clique.empty())
++      {
++         return 0;
++      }
++      const auto max_weight = HLS->storage_value_information->get_max_weight();
++      const auto vv1 = static_cast<unsigned>(v1);
++      size_t foreign_sources = 0;
++      int best_weight = 1;
++      /// the width of the register as it stands, the widest value in it
++      unsigned long long clique_bits = 0;
+       for(auto v2 : candidate_clique)
+       {
+-         auto vv2 = static_cast<unsigned>(v2);
+-         auto deltaCost = 1 + max_weight - HLS->storage_value_information->get_compatibility_weight(vv1, vv2);
+-         THROW_ASSERT(deltaCost > 0, "unexpected value");
+-         acc_cost += static_cast<size_t>(deltaCost);
++         const auto vv2 = static_cast<unsigned>(v2);
++         const auto weight = HLS->storage_value_information->get_compatibility_weight(vv1, vv2);
++         THROW_ASSERT(weight > 0 && weight <= max_weight, "unexpected value");
++         if(weight < SAME_SOURCE_WEIGHT)
++         {
++            ++foreign_sources;
++         }
++         best_weight = std::max(best_weight, weight);
++         clique_bits = std::max(clique_bits, value_bits(vv2));
+       }
+-      return acc_cost;
++      /// the inputs the join adds to the write multiplexer: one for every value it does not share
++      /// a source with, priced by its closest relation to the register, and the minimum of one
++      /// when every value in the register is written by the very same source as v1, which reaches
++      /// it over a wire that is there anyway
++      const auto mux_inputs =
++          foreign_sources == 0 ? size_t(1) : foreign_sources * static_cast<size_t>(1 + max_weight - best_weight);
++      /// the register is as wide as the widest value it holds once v1 is in it
++      const auto joined_bits = std::max(clique_bits, value_bits(vv1));
++      const auto widening = joined_bits - clique_bits;
++      /// every input the join adds carries the whole word, and the bits the join widens the
++      /// register by are flip-flops it turns on plus one more cell on every input already there
++      return mux_inputs * static_cast<size_t>(joined_bits) +
++             static_cast<size_t>(widening) * (1 + candidate_clique.size());
+    }
+    bool is_filtering() const override
+    {
+       return false;
+    }
+-   register_filter_clique(const hlsRef _HLS) : HLS(_HLS)
++   register_filter_clique(const hlsRef _HLS, const storage_value_bits& _sv2bits) : HLS(_HLS), sv2bits(_sv2bits)
+    {
+    }
+ 
+  private:
+    /// HLS data structure of the function to be analyzed
+    const hlsRef HLS;
++
++   /// width in bits of every storage value of this function
++   const storage_value_bits& sv2bits;
++
++   /// width in bits of one storage value, at least one bit so that a join is never free
++   unsigned long long value_bits(unsigned int sv) const
++   {
++      return sv < sv2bits.size() ? std::max(sv2bits[sv], 1ULL) : 1ULL;
++   }
+ };
+ 
+ WeightedCliqueRegisterBindingSpecialization::WeightedCliqueRegisterBindingSpecialization(
+@@ -203,7 +298,8 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+          register_clique->writeDot(FB->GetDotPath() / "HLS_RegisterBinding.dot");
+       }
+       /// performing clique covering
+-      register_filter_clique<unsigned> fc(HLS);
++      const auto sv2bits = compute_storage_value_bits(FB, HLS, number_of_storage_values);
++      register_filter_clique<unsigned> fc(HLS, sv2bits);
+       register_clique->exec(fc);
+       /// vertex to clique map
+       CustomUnorderedMap<unsigned, unsigned int> v2c;
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..1b901c675 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -57,6 +57,8 @@
+ #include "utility.hpp"
+ #include <boost/range/adaptor/reversed.hpp>
+ 
++#include <algorithm>
++
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+                                                    const HLSFlowStep_Type _hls_flow_step_type)
+@@ -112,6 +114,144 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/**
++ * @brief Depth of a binary tree over n leaves, that is ceil(log2(n)) for n >= 1 and 0 for n < 2.
++ */
++static unsigned tree_depth(unsigned long long n)
++{
++   unsigned depth = 0;
++   for(unsigned long long reach = 1; reach < n; reach <<= 1)
++   {
++      ++depth;
++   }
++   return depth;
++}
++
++/**
++ * @brief The demand one instance of a called function has to meet at one time, over the one it supplies.
++ *
++ * Direct call points that sit in different basic blocks of the caller are in different control steps, so
++ * they are served one after the other by one instance and never ask for a second one. The demand a single
++ * instance really has to meet at one time is therefore the greatest number of call points inside one basic
++ * block, which is the demand over the supply when the supply is the single instance this pass writes.
++ *
++ * @param TM is the IR manager
++ * @param call_points are the statement indices of the direct calls on one call graph edge
++ * @return the greatest number of those call points sharing a basic block
++ */
++static unsigned concurrent_call_demand(const ir_managerRef& TM, const CustomOrderedSet<unsigned int>& call_points)
++{
++   CustomMap<unsigned int, unsigned> calls_per_block;
++   for(const auto call_id : call_points)
++   {
++      const auto stmt = GetPointer<const node_stmt>(TM->GetIRNode(call_id));
++      if(stmt)
++      {
++         ++calls_per_block[stmt->bb_index];
++      }
++   }
++   unsigned demand = 0;
++   for(const auto& [bb_index, calls] : calls_per_block)
++   {
++      demand = std::max(demand, calls);
++   }
++   return demand;
++}
++
++/**
++ * @brief Picks the callees whose merge is as deep as the body it feeds, with the instance count it asks for.
++ *
++ * A bare wildcard pattern carries no count of its own, so this pass says what the count is, and it says the
++ * same flat 1 for every callee it reaches: one instance, whatever queues for it. The queue is not free on the
++ * path. The calls a caller issues to one shared instance reach its parameter ports through a selection
++ * multiplexer whose select is decoded from the state register, so the merge builds, in front of every port,
++ * one multiplexer of as many inputs as the demand over the supply: ceil(log2(demand)) multiplexer levels
++ * behind one state decode. Breaking the merge removes that prefix and builds a module instead, so it is only
++ * worth doing where the prefix is as deep as the body it feeds.
++ *
++ * The body's own depth needs no estimate, only a floor: n operations of bounded fan-in cannot be arranged in
++ * fewer than ceil(log2(n+1)) dependence levels. Comparing the prefix against that floor can therefore only
++ * ever break a merge in front of a body that is genuinely shallow -- which is what the hard-coded
++ * simple_functions exemption above says by name, said here by measurement instead -- and a deep body, which
++ * every soft-float callee is, keeps its single instance. Only a leaf of the call graph is weighed, since
++ * duplicating a callee that calls others duplicates its whole subtree, and the demand is taken at the caller
++ * that issues most of it at once, because the count this pass writes is one count for every caller.
++ *
++ * @param HLSMgr is the HLS manager
++ * @param CGM is the call graph manager
++ * @param reachable are the functions reached from the roots of this synthesis
++ * @param output_level is the output level of the caller, used by INDENT_OUT_MEX
++ * @return the functional unit names whose merge is at least as deep as their body, each with the number of
++ *         instances its concurrent demand asks for
++ */
++static CustomMap<std::string, unsigned> merges_as_deep_as_their_body(const HLS_managerRef& HLSMgr,
++                                                                     const CallGraphManager& CGM,
++                                                                     const CustomOrderedSet<unsigned int>& reachable,
++                                                                     int output_level)
++{
++   const auto& CG = CGM.GetCallGraph();
++   const auto TM = HLSMgr->get_ir_manager();
++   /// functional unit name -> (greatest concurrent demand over its callers, operations in its body)
++   CustomMap<std::string, std::pair<unsigned, unsigned long long>> weighed;
++   for(const auto caller_id : reachable)
++   {
++      for(const auto& eo : CG.out_edges(CGM.GetVertex(caller_id)))
++      {
++         const auto callee_vertex = CG.target(eo);
++         const auto callee_id = CGM.get_function(callee_vertex);
++         if(callee_id == caller_id || !reachable.count(callee_id))
++         {
++            continue;
++         }
++         /// a callee that calls others carries its whole subtree into every instance of itself
++         if(CG.out_degree(callee_vertex))
++         {
++            continue;
++         }
++         const auto callee_name = functions::GetFUName(callee_id, HLSMgr);
++         if(callee_name.find(STR_CST_interface_parameter_keyword) != std::string::npos)
++         {
++            continue;
++         }
++         const auto callee_FB = HLSMgr->CGetFunctionBehavior(callee_id);
++         if(!callee_FB->CGetBehavioralHelper()->has_implementation())
++         {
++            continue;
++         }
++         const auto body_operations = static_cast<unsigned long long>(callee_FB->get_levels().size());
++         if(!body_operations)
++         {
++            continue;
++         }
++         const auto demand = concurrent_call_demand(TM, CG.CGetEdgeInfo(eo).direct_call_points);
++         auto& entry = weighed[callee_name];
++         entry.first = std::max(entry.first, demand);
++         entry.second = body_operations;
++      }
++   }
++   CustomMap<std::string, unsigned> chosen;
++   for(const auto& [callee_name, demand_and_body] : weighed)
++   {
++      const auto& [demand, body_operations] = demand_and_body;
++      /// one call point per basic block builds no selection at all, so there is nothing to break
++      if(demand < 2)
++      {
++         continue;
++      }
++      const auto merge_levels = tree_depth(demand) + 1;
++      const auto body_levels = tree_depth(body_operations + 1);
++      INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                     "---Merge of " + callee_name + " selects between " + STR(demand) +
++                         " calls at once, so it is " + STR(merge_levels) + " levels deep in front of a body of " +
++                         STR(body_operations) + " operations, at least " + STR(body_levels) + " levels deep");
++      if(merge_levels >= body_levels)
++      {
++         chosen[callee_name] = demand;
++      }
++   }
++   return chosen;
++}
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -153,6 +293,8 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+    {
+       auto tmp_string = parameters->getOption<std::string>(OPT_function_constraints);
+       const auto funcs_values = string_to_container<std::vector<std::string>>(tmp_string, ",");
++      /// where a constraint names no count of its own, this pass says what that count is
++      const auto shallow_bodies = merges_as_deep_as_their_body(HLSMgr, CGM, reached_from_all, output_level);
+       for(auto fun_resources : funcs_values)
+       {
+          if(!fun_resources.empty() && fun_resources.at(0) == '=')
+@@ -178,7 +320,13 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = 1;
++                  /// a constraint naming the function itself, with no count, asked for a single
++                  /// instance and keeps it. A bare wildcard asked for no count at all, so the
++                  /// callee stays shared unless the selection the merge builds in front of its one
++                  /// instance is as deep as the body that selection feeds
++                  const auto is_wildcard = !splitted.at(0).empty() && splitted.at(0).at(0) == '*';
++                  const auto shallow = shallow_bodies.find(fu_name);
++                  num_resources = (is_wildcard && shallow != shallow_bodies.end()) ? shallow->second : 1;
+                }
+                else if(splitted.size() == 2)
+                {
+diff --git a/src/HLS/module_allocation/allocation.cpp b/src/HLS/module_allocation/allocation.cpp
+index d4464fd7d..18541cb70 100644
+--- a/src/HLS/module_allocation/allocation.cpp
++++ b/src/HLS/module_allocation/allocation.cpp
+@@ -1350,6 +1350,26 @@ bool allocation::check_generated_bambu(structural_managerRef structManager_obj,
+    return false;
+ }
+ 
++/**
++ * @brief The operations whose constant operand is a value on a data port, and nothing more.
++ *
++ * An addition, a subtraction, their ternary forms and the six integer comparisons are carry-propagating
++ * units whatever their second operand is: characterising the constant into the unit trims the carry chain
++ * but leaves an adder or a comparator standing, and a synthesiser handed the same unit with that constant
++ * tied to one port trims it in exactly the same way. So the characterisation of such a constant is a
++ * choice, and it may be declined.
++ *
++ * Every other constant this pass sees is structural rather than a value, and declining it would build a
++ * different circuit: a constant shift or bit extraction is wiring where a variable one is a barrel shifter
++ * or a multiplexer tree, a constant multiplication is lowered to shifts and additions where a variable one
++ * is a multiplier array, and a constant address offset is an immediate where a variable one is an adder.
++ * None of those is touched.
++ */
++static const CustomOrderedSet<std::string> value_constant_operations = {
++    "add_node",        "sub_node",        "ternary_add_node", "ternary_as_node", "ternary_sa_node",
++    "ternary_ss_node", "eq_node",         "ne_node",          "lt_node",         "le_node",
++    "gt_node",         "ge_node"};
++
+ DesignFlowStep_Status allocation::InternalExec()
+ {
+    const auto& HLS_C = HLS->HLS_C;
+@@ -1832,6 +1852,77 @@ DesignFlowStep_Status allocation::InternalExec()
+                      "---Resource constraint on " + tv.first + ": " + STR(tv.second));
+    }
+ 
++   /// A constant is characterised into its unit only where that characterisation is exclusive.
++   ///
++   /// A functional unit type below is keyed by the widest of its input precisions and by the constant
++   /// operand its operations read, so an operation whose second operand is a constant is given a type of
++   /// its own, keyed by that constant's value. Two operations of the same kind and the same resized
++   /// precision reading different constants therefore have no type in common, and no cost model is ever
++   /// asked whether they should share a module: the compatibility graph of module binding draws its
++   /// vertices from one type, so a class of operations split here stays split in the netlist.
++   ///
++   /// The characterisation is worth that where it is exclusive -- where the class holds one constant
++   /// binding and so one type already -- and only there. Where the class holds two or more, the operations
++   /// that fold a constant are typed as if their unit were constrained, which is the one path
++   /// GetNodeTypePrec already has for leaving a constant out of a type: the whole class lands on the
++   /// general unit, module binding is handed the class whole, and the constant each operation really reads
++   /// is tied off at its port instead.
++   ///
++   /// This only ever merges types, so it can only add compatibility edges and never remove one. Where the
++   /// binding cost model refuses every edge it adds, the netlist does not move: a general unit with a
++   /// constant tied to one port is folded by the synthesiser into the very unit the characterisation named.
++   const auto declined_constant_characterizations = [&]() -> CustomOrderedSet<unsigned int> {
++      CustomOrderedSet<unsigned int> declined;
++      for(const auto& queued : vertex_to_analyse_partition)
++      {
++         if(!value_constant_operations.count(queued.first))
++         {
++            continue;
++         }
++         /// widest input precision -> the constant bindings of the class, and the operations folding one
++         std::map<unsigned long long,
++                  std::pair<CustomOrderedSet<HLS_manager::io_binding_type>, CustomOrderedSet<unsigned int>>>
++             classes;
++         for(const auto vert : queued.second)
++         {
++            const auto vert_node_id = g.CGetNodeInfo(vert).GetNodeId();
++            if(!vert_node_id || vert_node_id == ENTRY_ID || vert_node_id == EXIT_ID)
++            {
++               continue;
++            }
++            node_kind_prec_infoRef node_info(new node_kind_prec_info());
++            HLS_manager::io_binding_type constant_id;
++            allocation_information->GetNodeTypePrec(vert, g, node_info, constant_id, false);
++            if(node_info->input_prec.empty())
++            {
++               continue;
++            }
++            auto& one_class =
++                classes[*std::max_element(node_info->input_prec.begin(), node_info->input_prec.end())];
++            one_class.first.insert(constant_id);
++            if(std::get<0>(constant_id))
++            {
++               one_class.second.insert(vert_node_id);
++            }
++         }
++         for(const auto& one_class : classes)
++         {
++            /// one binding is one type: the class is whole and the characterisation costs it nothing
++            if(one_class.second.first.size() < 2)
++            {
++               continue;
++            }
++            INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                           "---Class " + queued.first + " at precision " + STR(one_class.first) + " reads " +
++                               STR(one_class.second.first.size()) + " constant bindings, so the " +
++                               STR(one_class.second.second.size()) +
++                               " of its operations folding one are typed on the general unit");
++            declined.insert(one_class.second.second.begin(), one_class.second.second.end());
++         }
++      }
++      return declined;
++   }();
++
+    std::string bambu_provided_resource;
+    for(const auto& lib_name : TechM->get_library_list())
+    {
+@@ -1963,8 +2054,12 @@ DesignFlowStep_Status allocation::InternalExec()
+ 
+                if(!isMemory)
+                {
++                  /// a constrained unit never carries its operations' constants into its type; neither does
++                  /// a unit whose type the constant would split away from a class that could share it
++                  const auto declined_characterization = declined_constant_characterizations.count(vert_node_id) != 0;
+                   allocation_information->GetNodeTypePrec(vert, g, node_info, constant_id,
+-                                                          tech_constraint_value != INFINITE_UINT);
++                                                          tech_constraint_value != INFINITE_UINT ||
++                                                              declined_characterization);
+                }
+                else
+                {

@@ -1,0 +1,83 @@
+# deriche, generation 14
+# commit 91466eb33a3d1fba8d32ea276e02d0b2252658e8
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 14
+
+summary: a shared function is placed in the lowest caller that is itself instantiated once, because one caller instance builds one callee instance however many call points it has
+
+hypothesis: fun_dominator_allocation decides where a shared function instance lives by climbing the call graph dominator tree until it reaches a function the flow instantiates exactly once, and it estimates that count by adding, for each call graph edge, the instances of the caller multiplied by the number of direct call points on that edge. The weight is therefore one instance per direct call point. The netlist refutes it: datapath_kernel_deriche holds exactly one p_internal_expf for the eight expf call points of the source, with out_MUX_148 merging their operands, and one WRAPPED_PROXY_PREF_float_adde for thirteen call points. Module binding gives one unit per caller, not one per call point, so the stock weight over-counts, makes every multiply called function look un-hostable, and hoists shared instances further up than they have to go. The consequence is in the incumbent RTL: datapath_kernel_deriche instantiates WRAPPED_PROXY_PREF_ieee754_expf and WRAPPED_PROXY_PREF_int32_to_floate with their start port and their select tied to zero, so kernel_deriche never calls either and hosts them only so the cold expf chain can proxy back up to them. Capping the call points charged per caller at MAX_INSTANCES_PER_CALLER of one, the count module binding actually produces, should sink those two into their single user and drop two instances and four proxy modules out of the top level datapath, whose mux block is the largest in the design at 132696 units of estimated area. The hot float adder, subtracter, multiplier and divider have real callers in both kernel_deriche and the expf chain, so their common dominator stays kernel_deriche and the single instance bound that sets minII of eight on BB2 and BB9 does not move. The move is area and critical path, not cycles.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 417bc6c4d1e372baa625520169e65a3641dc70a0
+
+parent commit: 417bc6c4d1e372baa625520169e65a3641dc70a0
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.38,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.564415817205; best 0.555157783825
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.564416 against a bar of 0.555158, so the compiler change is 1.67 percent worse than the incumbent and rejects. The tuned score is 0.540326, from proposal 4, clock_scale 1.38 at flags/t006, which is 2.67 percent below the bar and the best number measured on this pair, but it is a clock result and the attribution trial is what the compiler is judged on. The mechanism fired exactly as the hypothesis said and the RTL shows it: the two instances kernel_deriche hosted but never called are gone from datapath_kernel_deriche, p_ieee754_expf now sits inside datapath_internal_expf and p_int32_to_floate inside datapath_ieee754_expf as plain private instances, and the four proxy modules WRAPPED_PROXY_PREF_ieee754_expf, PROXY_PREF_ieee754_expf, WRAPPED_PROXY_PREF_int32_to_floate and PROXY_PREF_int32_to_floate are no longer generated at all. The four hot float operators stayed shared at kernel_deriche scope as predicted. What the hypothesis got wrong is the price. Everything bambu decides is identical to the incumbent: control steps 79, states 93, cycles 60881, modules 272, muxes 201, flip-flops 1027, estimated area 249776, estimated mux area 132696, performance conflicts 0, registers 35, storage values 222, and FA_X1 1643, HA_X1 1527 and DFF_X1 2073 in the cells. The placement is a pure hierarchy move with no effect on the schedule, so the whole difference is synthesis side, and it went the wrong way: the achieved period rises 3.816978 ns to 3.912122 ns, up 2.49 percent, which is the entire loss, while area is nearly flat at 58229.793 to 58515.477, up 0.49 percent. The deleted bus mergers do show up as 144 fewer MUX2_X1, 3963 to 3819, but total cells rise 38624 to 38847 and nets 43806 to 44029. The timing report names the cause: the critical path now starts at the controller present state of the sunk expf instance, two hierarchy levels down inside p_internal_expf, and ends in the top level shared subtracter, so sinking a function lengthens the proxy path its own callees still need back up to the shared units at the top. Sinking is only worth it when the sunk function proxies nothing upward, which is the next thing to try. On the flags, inline_max_cost did not repeat the 3.3 percent it was worth on gen-10 and gen-12: 120 at flags/t003 scores 0.564718, a trade of 2.0 percent area, 58515.477 to 57323.797, against 1.5 percent period, 3.912122 ns to 3.970410 ns, and 300 at flags/t009 scores exactly the same, so the knob buckets at or below 120. The clock_scale ladder is 1.30 at 0.558300, 1.38 at 0.540326, 1.45 at 0.564416 and 1.52 at 0.554699: still not monotone, and the 1.38 spike that gen-09 asked to have re-measured has flipped sign, from 0.571566 above its own 1.45 to 0.540326 below it, so that spike is a synthesis artefact of the hierarchy and not a stable property of the knob. The reference trial is 0.768466.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..d220f1d2d 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,23 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// How many instances of a called function one instance of its caller is charged for.
++///
++/// num_instances below estimates how many copies of a function the flow would build if that function were not shared,
++/// and the estimate is the only thing that decides where a shared instance is allowed to live: the dominator walk
++/// climbs until it reaches a function whose estimate is exactly one. The stock weight charges one instance per direct
++/// call point, so a caller with two call points of a function is charged two copies of it. Module binding does not
++/// work that way. It binds every call point of one function, in one caller, to a single functional unit and merges
++/// their operands with a multiplexer, so what one caller instance really builds is one callee instance whatever the
++/// number of call points. Charging the call points raw therefore makes every multiply called function look as if it
++/// were instantiated several times, which disqualifies it as a host and hoists the shared instance further up the
++/// dominator tree than it has to go -- often to the top function, which may not call it at all and then carries it,
++/// its selector and its proxy ports for the sole benefit of a caller further down.
++///
++/// The cap is the count module binding actually produces. One is the smallest value and the one the netlist shows; a
++/// larger cap only puts the estimate back towards the stock over-count.
++static const unsigned int MAX_INSTANCES_PER_CALLER = 1;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -408,13 +425,16 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                const auto tgt_fu_name = functions::GetFUName(CGM.get_function(tgt), HLSMgr);
+                const auto n_call_points =
+                    static_cast<unsigned int>(subgraph.CGetEdgeInfo(eo).direct_call_points.size());
++               /// One caller instance builds one callee instance however often it calls it, see
++               /// MAX_INSTANCES_PER_CALLER. A caller with no direct call point builds none and is still charged none.
++               const auto charged_instances = std::min(n_call_points, MAX_INSTANCES_PER_CALLER);
+                if(num_instances.find(tgt_fu_name) == num_instances.end())
+                {
+-                  num_instances[tgt_fu_name] = cur_instances * n_call_points;
++                  num_instances[tgt_fu_name] = cur_instances * charged_instances;
+                }
+                else
+                {
+-                  num_instances[tgt_fu_name] += cur_instances * n_call_points;
++                  num_instances[tgt_fu_name] += cur_instances * charged_instances;
+                }
+             }
+          }

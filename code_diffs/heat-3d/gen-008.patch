@@ -1,0 +1,135 @@
+# heat-3d, generation 8
+# commit 2cc9862f369fa8904b1c08c2e0c4a24aeec0d291
+
+experiment: polybench-lane-c__nangate45__heat-3d
+
+itr-count: 08
+
+summary: the wildcard function constraint grants a leaf callee a second instance only where its calls sit in one basic block, so replication is bought where it can overlap and nowhere else
+
+hypothesis: On the path origin to gen-03 the score moved because gen-03 made the static schedule compact, 64 control steps to 56 and 126 FSM states to 78, which cut registers, muxes and area by 24.5 percent and paid for a 20.5 percent cycle loss; the direction the path rewards is area through a tighter static schedule. In function_allocation the one decision with a path to the netlist on a single-kernel design is the instance budget the default experimental setup wildcard function constraint grants each callee: stock writes num_resources = 1 without counting anything, so all six float additions of the heat-3d stencil body queue through one float_add module and the operands of the whole nine-operation expression stay live across that queue. Count instead, for every reachable function, the largest number of direct call points it has inside a single basic block of a single caller, since calls in one basic block are the only ones the scheduler can place in overlapping control steps, while calls in different basic blocks are already in different states, where a second instance can never serve two at once and is pure area. Grant one instance per three overlapping call points, stop at two, and keep at one any callee that calls further functions, which would drag its own callees into every copy, or that touches a global, which would take its memory ports along. Should move cycles down by halving the longest queue in the loop body and keep registers flat because the operand live window shortens with it; area should rise by at most one soft-float adder. Capped at two because gen-03 has already removed the register fat that paid for replication earlier, registers 34 to 30 and FSM states 126 to 78, so a third module would be bought with area that no longer comes back.
+
+suite fingerprint: a620ab047ce83d55db7247ee97fffb166b92d1d40e969bca044d44b0fe286139
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: efca1ca46ecb6cf52d030eeb37756f9eab52c0d2
+
+parent commit: efca1ca46ecb6cf52d030eeb37756f9eab52c0d2
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.1201482875357027,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.605168034496; best 0.63026890214
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: The attribution trial, the candidate under the incumbent flags, costs 0.605168 against the incumbent 0.630269, so the compiler change alone clears the bar and the generation is accepted. The tuned score is the same 0.605168: no proposal beat the attribution trial, so the flag search added nothing. The budget did exactly what the hypothesis said; hls.log reads 'Constraining function __float_adde8m23b_127nih with 2 resources' and 1 resource for __float_sub and __float_mul, so only the adder, with six call points in the stencil body against three subtractions and four multiplications, was replicated. Both inner loops fell to initiation interval 8, which the report names as their min_ii, so the second adder is enough to reach the dependence bound: cycles 70642 to 58642, a factor 0.830, and latency a factor 0.870 at a critical path of 3.09 to 3.14 ns with 2.42 ns of slack still unused. Area rose 23352.1 to 26413.5 square micrometres, a factor 1.131, from the extra adder and the longer control path, 56 control steps to 64, 78 FSM states to 126, registers 30 to 34, flip-flops 898 to 937, muxes 135 to 136. Under the scored weights, latency 0.6 and area 0.4, the 13.0 percent latency win outweighs the 13.1 percent area loss for a 4.0 percent net gain. The node reaches exactly gen-01 cycle count, 58642, at 26413.5 square micrometres instead of 30847.8, so the concurrency test and the cap of two buy the same dependence bound with 14 percent less area than gen-01 reuse-scaled budget of three, two and two instances did. Of the six proposals, constmultdiv_score=area (t003) and inline_max_cost=200 (t007) left the RTL unchanged and tied at 0.605168, enable_fsmx=false (t004) and its pair with constmultdiv_score=area (t005) cost 0.610072, clock_scale=1.14 (t008) 0.616947, and function_proxy=true (t006) 0.685493, and that last one drops the wildcard constraint altogether and hands the sharing to the dominator analysis and proxies, which is 13 percent worse than the blanket budget this patch tunes. The reference trial, stock low-level values under the incumbent high-level ones, scored 0.755952.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..d5788588c 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -147,6 +147,77 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       }
+    }
+ 
++   /// Where a callee is called from, not just how often. Two calls sitting in one basic block
++   /// are the ones the scheduler can put in overlapping control steps; calls spread over
++   /// different basic blocks are already in different states, so a second instance of the
++   /// callee can never serve two of them at once and would be pure area. Count, for every
++   /// reachable function, the largest number of direct call points it has inside a single
++   /// basic block of a single caller, and record which callees may be replicated at all.
++   const auto& whole_call_graph = CGM.GetCallGraph();
++   CustomMap<unsigned int, unsigned int> max_overlapping_calls;
++   CustomOrderedSet<unsigned int> replicable_functions;
++   {
++      const auto stmt_manager = HLSMgr->get_ir_manager();
++      for(const auto f_id : reached_from_all)
++      {
++         const auto f_vertex = CGM.GetVertex(f_id);
++         CustomOrderedMap<std::pair<unsigned int, unsigned int>, unsigned int> calls_per_block;
++         for(const auto& ie : whole_call_graph.in_edges(f_vertex))
++         {
++            const auto caller_id = CGM.get_function(whole_call_graph.source(ie));
++            for(const auto call_id : whole_call_graph.CGetEdgeInfo(ie).direct_call_points)
++            {
++               const auto call_stmt = GetPointer<const node_stmt>(stmt_manager->GetIRNode(call_id));
++               if(!call_stmt)
++               {
++                  /// a call point that is not a statement cannot be proven to overlap anything
++                  continue;
++               }
++               ++calls_per_block[std::make_pair(caller_id, call_stmt->bb_index)];
++            }
++         }
++         unsigned int overlapping = 0;
++         for(const auto& block_calls : calls_per_block)
++         {
++            overlapping = block_calls.second > overlapping ? block_calls.second : overlapping;
++         }
++         max_overlapping_calls[f_id] = overlapping;
++         /// Only a call-graph leaf is cheap to replicate: a callee that calls further functions
++         /// would drag its own callees into every copy. A leaf that reads or writes a global
++         /// would take its memory ports along, so it stays single as well.
++         const auto f_behavior = HLSMgr->CGetFunctionBehavior(f_id);
++         if(whole_call_graph.out_degree(f_vertex) == 0 && !f_behavior->get_has_globals())
++         {
++            replicable_functions.insert(f_id);
++         }
++      }
++   }
++
++   /// A wildcard constraint is a blanket policy, not a count asked for one function, and
++   /// reading it as "one instance of every called function" is a decision taken before
++   /// anything is known about where the calls are: every call to a multi-cycle leaf helper
++   /// then queues through one module, and the operands of the expression around it stay live
++   /// across that queue. Grant a second instance only where the calls can actually overlap,
++   /// one instance per CALLS_PER_INSTANCE call points in the same basic block, and stop at
++   /// MAX_LEAF_INSTANCES: a further module is bought with area that the shorter live ranges
++   /// no longer give back. An explicit per-function constraint still gets exactly what it
++   /// asked for.
++   constexpr unsigned int CALLS_PER_INSTANCE = 3;
++   constexpr unsigned int MAX_LEAF_INSTANCES = 2;
++   const auto blanket_instance_budget = [&](unsigned int f_id) -> unsigned int {
++      if(!replicable_functions.count(f_id))
++      {
++         return 1;
++      }
++      const auto overlapping = max_overlapping_calls.count(f_id) ? max_overlapping_calls.at(f_id) : 0u;
++      const auto budget = overlapping / CALLS_PER_INSTANCE;
++      if(budget < 1)
++      {
++         return 1;
++      }
++      return budget > MAX_LEAF_INSTANCES ? MAX_LEAF_INSTANCES : budget;
++   };
++
+    // manage function constraints first
+    CustomOrderedSet<unsigned int> functions_constrained;
+    if(parameters->isOption(OPT_function_constraints))
+@@ -160,6 +231,8 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+             fun_resources = fun_resources.substr(1);
+          }
+          const auto splitted = string_to_container<std::vector<std::string>>(fun_resources, "=");
++         /// a pattern, so a policy over whatever it matches, not a count for one function
++         const auto is_blanket = !splitted.empty() && !splitted.at(0).empty() && splitted.at(0).at(0) == '*';
+          auto TM = HLSMgr->get_ir_manager();
+          for(auto funid : reached_from_all)
+          {
+@@ -178,7 +251,7 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = 1;
++                  num_resources = is_blanket ? blanket_instance_budget(funid) : 1;
+                }
+                else if(splitted.size() == 2)
+                {

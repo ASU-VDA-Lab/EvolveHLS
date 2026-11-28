@@ -1,0 +1,264 @@
+# syrk, generation 32
+# commit 9846ac6a4324be642d186167675eafbd03684aa7
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 32
+
+summary: parametric_list_based holds back a ready operation that would open a live range and close none, when its own remaining dependence chain is shorter than the longest one left in the block
+
+hypothesis: the three references all paid for a value at a port. gen-21 counted the interconnect sharing builds at every data input port instead of once, gen-04 moved a value into the register whose occupants it shares a producer with, and gen-23 tried to free two narrow values from a size class and found the conflict graph of this design is not constrained by the predicate at all: the 18 registers sit one colour above a liveness lower bound of 17, so it is liveness, not compatibility, that sets the register count here. Liveness is made in scheduling, and a list scheduler places every ready operation in the earliest step its operands allow, which is the placement that keeps each result live for as long as possible. Counted over all operand ports in the currency gen-21 established, the pressure an operation adds when it is placed now is one value for the result it defines against the operand values that die with it, so an operation that defines a value and kills none of its operands is one whose placement raises pressure and whose result would be shorter-lived one step later. The gate postpones exactly those, once each, and only when the operation already has company in this control step and its own remaining dependence chain is strictly shorter than the longest one still in the block, so the step it waits is a step the block spends on another chain. It stays out of the modulo scheduler, where overlapped iterations need the registers by construction. Expected: fewer storage values and one register fewer, so area and the controller-to-write-port path, with the cycle count untouched because the gate never delays the chain that closes a block
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 173c1594def084164bdd878477242d49779432d4
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: e1 5152515135e388c4a49bcda6e5388461d240629f afe84de51e6b892101b4ba133b5aafdd2f2c4fa5 00eb2a620c173478c5c2ebcd52b0c042d003e436
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 1.58346886299; best 0.551839999176
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the gate is a soft no_chaining and it costs an order of magnitude in cycles. Attribution 1.58346886299 against the bar 0.551839999176 rejects, 187 percent above it and 58 percent above the origin itself, the worst scored node of this pair. The run says exactly where it went: 233803 cycles against 23410, 26 control steps against 15 and 28 states against 13, with 38 storage values against 26, 19 registers over a liveness lower bound of 18 against 18 over 17, 484 flip-flops against 452, 29 HLS muxes against 18, MUX2_X1 1123 against 551, estimated mux area 18430 against 14744, area 15447.951 against 12382.034, and a critical path of 1.58 ns at 8.38 slack against 3.381058 -- the path collapsed to the per-operation floor. That is the no_chaining row gen-25 measured from the other side (288599 cycles, path 2.075, area 17907.121, cost 2.352), so the mechanism did not shorten live ranges, it stopped producers and consumers sharing a state, which creates a storage value and a control step for every pair it separates. Pressure went up, not down, because a value that was chained and free now needs a register. The fault is in the guard, and it is a unit error worth recording: longest_remaining_chain compares dependence chains counted in operations, one step each, while chaining packs a whole chain into one control step -- the origin fits 95 operations in 15 steps. So almost every operation had a chain strictly shorter than the longest and the one-step budget was never a step the block was going to spend; the gate fired nearly everywhere and each firing broke a chain. A pressure-aware scheduler on this pair must measure slack in the scheduled clock, as the chaining model does, not in dependence hops, and it must refuse to postpone across a chainable edge at all. Given no_chaining itself costs 2.352 here, the room for that is small and this direction is spent on syrk. Tuned 1.58346886299 is the attribution trial at flags/t001, so no proposal beat the compiler change, and the four closed three knobs. registered_inputs=auto at t004 is digit-identical to t001, so auto resolves to no on this root function and that knob is now closed at all three values, yes having cost 87 percent at gen-30. cprf=0.95 at t005 is digit-identical too, which closes the upper end of cprf the way clock_scale 1.99 closed the clock, and leaves gen-06 0.9 at 0.854 against gen-25 0.9 at 1.59 as the unstable middle of that knob. fsm_encoding=one-hot at t003 is 1.6226609376 and the pair of it with cprf 0.95 at t006 is the same number to ten digits, so one-hot is 2.5 percent worse on a netlist whose state count nearly doubled, it does not interact with the scheduled clock, and the encoding question is closed on this pair for the sixth time. Reference 1.6406024487866135
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..2956d54ec 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -522,6 +522,61 @@ const double parametric_list_based::EPSILON = 0.000000001;
+ 
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
++/**
++ * Longest remaining dependence chain of an operation, in control steps.
++ *
++ * The chain is followed over the scalar data flow edges inside one block, and
++ * every operation on it is charged its own cycle latency, at least one step.
++ * The value is therefore a lower bound on the number of control steps the
++ * block still needs once this operation starts: an operation whose chain is
++ * strictly shorter than the longest remaining one cannot be what closes the
++ * block, so one step of delay given to it is a step the block was going to
++ * spend anyway.
++ *
++ * The graph is the feedback-less dependence graph, so it is acyclic and the
++ * recursion terminates; the entry put in the table before the descent only
++ * guards against an unexpected cycle.
++ *
++ * @param flow_graph is the feedback-less dependence graph
++ * @param operations is the set of operations of the block being scheduled
++ * @param allocation_information is where the cycle latency of an operation is read
++ * @param v is the operation
++ * @param memo caches the height of every operation already visited
++ * @return the height of v in control steps
++ */
++static unsigned int dfg_chain_height(const OpGraph& flow_graph,
++                                     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations,
++                                     const AllocationInformationConstRef& allocation_information,
++                                     OpGraph::vertex_descriptor v,
++                                     CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int>& memo)
++{
++   const auto memoized = memo.find(v);
++   if(memoized != memo.end())
++   {
++      return memoized->second;
++   }
++   memo[v] = 0;
++   unsigned int successors_height = 0;
++   for(const auto& eo : flow_graph.out_edges(v))
++   {
++      if((flow_graph.GetSelector(eo) & DFG_SCA_SELECTOR) == 0)
++      {
++         continue;
++      }
++      const auto target = flow_graph.target(eo);
++      if(operations.find(target) == operations.end())
++      {
++         continue;
++      }
++      successors_height =
++          std::max(successors_height, dfg_chain_height(flow_graph, operations, allocation_information, target, memo));
++   }
++   const auto own_height = std::max(1u, static_cast<unsigned int>(allocation_information->GetCycleLatency(v)));
++   const auto height = own_height + successors_height;
++   memo[v] = height;
++   return height;
++}
++
+ enum ResourceAttribute
+ {
+    NONE = 0,
+@@ -1058,6 +1113,110 @@ bool parametric_list_based::exec(
+    CustomUnorderedSet<OpGraph::vertex_descriptor> RW_stmts;
+    compute_RW_stmts(RW_stmts, flow_graph, HLSMgr, funId);
+ 
++   /**
++    * Register pressure of a placement.
++    *
++    * What a value costs the netlist is not one thing: a value that crosses a
++    * state boundary takes a register, one input on that register's write
++    * multiplexer, and one input on the multiplexer of every functional-unit
++    * port that reads it. That cost is paid per port, and it is paid for as
++    * long as the value is live, so the arrangement to prefer among equally
++    * fast ones is the one that keeps fewer values live at once: on this
++    * datapath the register count sits one colour above the number of values
++    * live together, so it is liveness, and not the compatibility of two
++    * values, that decides how many registers the binder has to build.
++    *
++    * Liveness is made here. A list scheduler places every ready operation in
++    * the earliest step its operands allow, which is the placement that keeps
++    * each result live for as long as possible: the result is born as early as
++    * it can be and still waits for the consumer that needs it. The pressure
++    * an operation adds when it is placed now is one value for the result it
++    * defines, against the operand values that die with it -- counted over all
++    * of its operand ports, since an operand with another consumer still to
++    * come does not die here whatever this operation does.
++    *
++    * So an operation that defines a value and kills none of its operands is
++    * an operation whose placement raises pressure, and holding it one step
++    * back shortens the live range of its result by that step without
++    * lengthening any other. Below, such an operation is postponed, but only
++    * when its own remaining dependence chain is strictly shorter than the
++    * longest one left in the block, so that the step it waits is a step the
++    * block spends on another chain anyway and the schedule cannot grow.
++    */
++   const auto raises_register_pressure = [&](OpGraph::vertex_descriptor v) -> bool {
++      /// a value this block reads is a value that has to be kept somewhere
++      bool defines_value = false;
++      for(const auto& eo : flow_graph.out_edges(v))
++      {
++         if((flow_graph.GetSelector(eo) & DFG_SCA_SELECTOR) == 0)
++         {
++            continue;
++         }
++         if(operations.find(flow_graph.target(eo)) != operations.end())
++         {
++            defines_value = true;
++            break;
++         }
++      }
++      if(!defines_value)
++      {
++         return false;
++      }
++      /// one operand port at a time: does the value read there die here?
++      for(const auto& ei : flow_graph.in_edges(v))
++      {
++         if((flow_graph.GetSelector(ei) & DFG_SCA_SELECTOR) == 0)
++         {
++            continue;
++         }
++         const auto from_vertex = flow_graph.source(ei);
++         if(operations.find(from_vertex) == operations.end())
++         {
++            continue;
++         }
++         if(flow_graph.CGetNodeInfo(from_vertex).node_type & (TYPE_PHI | TYPE_VPHI))
++         {
++            continue;
++         }
++         bool dies_here = true;
++         for(const auto& eu : flow_graph.out_edges(from_vertex))
++         {
++            if((flow_graph.GetSelector(eu) & DFG_SCA_SELECTOR) == 0)
++            {
++               continue;
++            }
++            const auto consumer = flow_graph.target(eu);
++            if(consumer == v)
++            {
++               continue;
++            }
++            /// a consumer in another block outlives this one by construction
++            if(operations.find(consumer) == operations.end() || !schedule.is_scheduled(consumer))
++            {
++               dies_here = false;
++               break;
++            }
++         }
++         if(dies_here)
++         {
++            /// this operation is the last reader of that value: placing it now
++            /// ends a live range instead of opening one
++            return false;
++         }
++      }
++      return true;
++   };
++
++   /// the remaining dependence chain of every operation of this block
++   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> chain_height;
++   for(const auto op : Operations)
++   {
++      dfg_chain_height(flow_graph, operations, HLS->allocation_information, op, chain_height);
++   }
++   /// an operation is held back at most once, so the delay the gate can add to
++   /// a block is bounded and an operation cannot be starved
++   CustomUnorderedSet<OpGraph::vertex_descriptor> pressure_postponed;
++
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "   Starting scheduling...");
+    resource_table<LPBB_predicate> used_resources;
+    bool LPBB_satisfied = !LPBB_predicate;
+@@ -1092,6 +1251,18 @@ bool parametric_list_based::exec(
+       /// scheduled in this control step for some reasons Index is the functional unit type
+       CustomMap<unsigned int, OpVertexSet> black_list;
+ 
++      /// The longest dependence chain still left in this block: the block
++      /// cannot end before the operation carrying it does, so one step given
++      /// to any shorter chain is a step the block spends on this one anyway
++      unsigned int longest_remaining_chain = 0;
++      for(const auto op : Operations)
++      {
++         if(!schedule.is_scheduled(op))
++         {
++            longest_remaining_chain = std::max(longest_remaining_chain, chain_height.at(op));
++         }
++      }
++
+       /// Adding information about operation still live
+       auto live_vertex_it = live_vertices.begin();
+       PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "         Considering live vertices...");
+@@ -1302,6 +1473,31 @@ bool parametric_list_based::exec(
+                   black_list.at(fu_type).insert(current_vertex);
+                   continue;
+                }
++               /// Register pressure: hold back an operation whose placement here
++               /// would open a live range and close none, when its own chain is
++               /// not what the block is waiting for. The gate stays out of the
++               /// modulo scheduler, where overlapping iterations need the
++               /// registers by construction; it needs an operation already
++               /// scheduled in this step, so it never leaves a step empty; it
++               /// leaves the control operations where the controller expects
++               /// them; and it holds an operation back only once.
++               if(!LPBB_predicate && n_scheduled_ops > 0 &&
++                  (current_info.node_type & (TYPE_PHI | TYPE_VPHI | TYPE_RET | TYPE_MULTIIF)) == 0 &&
++                  !pressure_postponed.count(current_vertex) &&
++                  chain_height.at(current_vertex) < longest_remaining_chain && raises_register_pressure(current_vertex))
++               {
++                  INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                 "---" + current_info.vertex_name + " opens a live range and closes none, chain " +
++                                     STR(chain_height.at(current_vertex)) + " against the longest remaining " +
++                                     STR(longest_remaining_chain) + ": postponed by one control step");
++                  pressure_postponed.insert(current_vertex);
++                  if(black_list.find(fu_type) == black_list.end())
++                  {
++                     black_list.emplace(fu_type, OpVertexSet(&FB->GetOpGraphsCollection()));
++                  }
++                  black_list.at(fu_type).insert(current_vertex);
++                  continue;
++               }
+                /// check compatibility
+                bool postponed = false;
+                auto curr_vertex_type = current_info.node_type;

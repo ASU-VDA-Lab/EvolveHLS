@@ -1,0 +1,131 @@
+# nussinov, generation 54
+# commit d80258614612298726e94f0afd53e5b3cba79e68
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 54
+
+summary: stop separating two operations the SDC refinements found at one control step when they sit in different basic blocks and so in different states
+
+hypothesis: sdc_schedule ends with two post-solution refinements that add a -1 precedence constraint, one control step of separation, between operations the SDC solution placed at the same relative control step: cond1 between two indirect RW or external operations, which on nussinov are the soft-float calls, and between an RW operation and an indirect load or store, and cond2 between an unbounded operation and a multi-cycle one. Both hazards read as properties of one state. An unbounded operation makes buildFSM create a dummy wait state holding everything executing in its own state, and buildFSM builds the FSM one basic block at a time, one state per control step inside a basic block, so two operations share a state only when they share a basic block as well as a step. The refinements test only the step, and a relative control step in sdc_schedule is shared by every basic block of the loop. nussinov is the case that should expose this: the j loop body is four if regions, each with its own max_score soft-float compare, so mutually exclusive calls land on the same relative step in different basic blocks and are pushed apart for a state they can never share. gen-06 showed a tune of what the SDC reserves is inert here and only which constraints exist moves the schedule, and gen-38 asked for the schedulability condition that bars an operation from a step a call occupies. Adding the same-basic-block test should drop those constraints and cut control steps at a nearly unchanged period, so cycles and latency fall.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 4151e1a35aaad417932b3d85d409aee0c7a4ff24
+
+parent commit: 08abf74b88c5c4c9253d8f9e1dd8503c7416091e
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.3,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.8,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":150,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.859306589506; best 0.724772632101
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the premise is wrong and the measurement says why. The attribution trial flags/t001, the candidate under the incumbent flags, scores 0.859306589506 against the bar 0.724772632101, so the compiler change loses 18.6 percent, and the tuned score 0.804231319998 from flags/t009 does not reach the bar either, so nothing is adopted. The constraints are not redundant. Against the incumbent compiler under these same flags, measured as the gen-51 attribution trial, control steps rise 25 to 30 and states 24 to 29, cycles rise 55689 to 97227, and performance_conflicts rise 0 to 45, which is the finding: dropping a cross-basic-block separation does not free a step, it leaves two operations that share a functional unit or the memory controller at the same relative step across the whole loop, and a later pass pays for that at a higher price in states. The same-state reasoning about buildFSM is sound and still beside the point, because the conflict these refinements prevent is a shared-resource conflict over the loop, not a collision inside one state. The patch did move the two metrics it was aimed at, in the expected direction and for nothing: the realized period falls 3.0436 to 2.3332 ns and area falls 13745.816 to 13703.522, 0.3 percent, with flip-flops 613 to 647, muxes 36 to 33 and registers 24 to 27, but latency is cycles times period and goes 169497 to 226834 ns, 33.8 percent worse. The flag search found no way back: the winner flags/t009, cprf 0.8 with clock_scale 1.3, recovers to 0.804231 at 110471 cycles, 31 control steps and a 1.7685 ns period, still far above the bar. cprf is newly measured on this pair and it is the one real find here, 0.9 alone costing 0.817857 against the attribution 0.859307, a 4.8 percent gain from a knob no earlier generation proposed, worth proposing again on an undamaged schedule. The rest lost: fsm_encoding one-hot 0.911640 and with clock_scale 1.25 0.910152, both worse here although one-hot won on gen-52; fsm_encoding binary was inert at 0.859307, identical to the attribution trial; clock_scale 1.05 0.863171 and 1.25 0.970361; no_chain_memories true 1.216737, the worst trial. The reference trial flags/t002 was 0.857562. Carry forward for scheduling on this pair: the SDC post-solution refinements are load-bearing and must not be narrowed by where an operation sits, and a scheduling change here should still target which edges CanBeChained admits rather than these resource separations.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..09b2c7e15 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -145,6 +145,9 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+    sdc_solver solver;
+    /// Map operation-stage to variable index
+    CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> operation_to_varindex;
++   /// Basic block of every variable, used by the post-solution refinements below to tell whether two
++   /// operations scheduled at the same relative control step can really end up in the same state.
++   std::map<unsigned int, unsigned int> varindex_to_bb;
+ 
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Computing variables");
+    /// Compute variables
+@@ -158,6 +161,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                          allocation_information->get_fu_name(allocation_information->GetFuType(loop_operation)).first +
+                          ")  " + ": " + STR(next_var_index));
+       operation_to_varindex[loop_operation] = next_var_index;
++      varindex_to_bb[next_var_index] = filtered_op_graph.CGetNodeInfo(loop_operation).bb_index;
+       next_var_index++;
+    }
+ 
+@@ -488,6 +492,30 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+    }
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Added sorting constraints");
+ 
++   /// True when two operations scheduled at the same relative control step can really share a control state.
++   ///
++   /// The refinements below separate a pair of operations by one control step because the two cannot be
++   /// carried out by the same state: an unbounded operation makes the FSM builder add a dummy wait state that
++   /// holds everything executing in its own state, and two indirect RW or external operations contend for the
++   /// one memory or interface handshake that state drives. Both hazards are properties of a *state*, not of a
++   /// step number. The FSM is built one basic block at a time, and inside a basic block one state per control
++   /// step, so two operations share a state only when they share a basic block as well as a step. A relative
++   /// control step here, on the other hand, is shared by every basic block of the loop, so the pair tested
++   /// below is very often one whose members sit in different basic blocks -- in nussinov's inner loop, in
++   /// mutually exclusive branches of the same if -- and can never be entered by the FSM at the same time.
++   /// Separating such a pair buys no safety and only pushes operations into later control steps, which the
++   /// loop pays on every iteration. Keep the separation where the two can meet in one state and drop it
++   /// elsewhere: this changes which constraints exist, not what any of them costs.
++   const auto may_share_a_state = [&](unsigned int first_varindex, unsigned int second_varindex) -> bool {
++      const auto first_bb = varindex_to_bb.find(first_varindex);
++      const auto second_bb = varindex_to_bb.find(second_varindex);
++      if(first_bb == varindex_to_bb.end() || second_bb == varindex_to_bb.end())
++      {
++         return true;
++      }
++      return first_bb->second == second_bb->second;
++   };
++
+    std::map<unsigned, int> vals;
+    bool restart_sdc_solver;
+    do
+@@ -539,6 +567,13 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                if(visited.find(op) == visited.end() &&
+                   (indirect_rw_ext_operations.find(op) != indirect_rw_ext_operations.end()))
+                {
++                  if(!may_share_a_state(op_varindex, op))
++                  {
++                     INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                    "---Skipping RW/RW precedence refinement between " + STR(op_varindex) + " and " +
++                                        STR(op) + " because they sit in different basic blocks");
++                     continue;
++                  }
+                   if(rel_position_map.count(op_varindex) == 0 || rel_position_map.count(op) == 0)
+                   {
+                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+@@ -562,6 +597,13 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                }
+                else if(op != op_varindex && (indirect_ld_st_operations.find(op) != indirect_ld_st_operations.end()))
+                {
++                  if(!may_share_a_state(op_varindex, op))
++                  {
++                     INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                    "---Skipping RW/load-store precedence refinement between " + STR(op_varindex) +
++                                        " and " + STR(op) + " because they sit in different basic blocks");
++                     continue;
++                  }
+                   if(rel_position_map.count(op_varindex) == 0 || rel_position_map.count(op) == 0)
+                   {
+                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+@@ -613,6 +655,14 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+             {
+                if(op != op_varindex && (op_multicycles.find(op) != op_multicycles.end()))
+                {
++                  if(!may_share_a_state(op_varindex, op))
++                  {
++                     INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                    "---Skipping unbounded/multi-cycle precedence refinement between " +
++                                        STR(op_varindex) + " and " + STR(op) +
++                                        " because they sit in different basic blocks");
++                     continue;
++                  }
+                   if(rel_position_map.count(op_varindex) == 0 || rel_position_map.count(op) == 0)
+                   {
+                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,

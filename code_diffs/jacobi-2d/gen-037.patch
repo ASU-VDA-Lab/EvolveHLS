@@ -1,0 +1,75 @@
+# jacobi-2d, generation 37
+# commit e1b4a798781ac6e3e1a23db10a9deb6aa1298e1f
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 37
+
+summary: credit a call six tenths of the control step instead of the whole of it, so the cheap work around a call may share the step it occupies
+
+hypothesis: estimate_call_delay credits every call to a synthesized function the entire clock budget, and add_library writes that number into the WORK_LIBRARY operation as the execution time of a combinational call and the stage period of a pipelined one. The caller reads it as the path the called module puts into its control step, so a call fills its step by rule and nothing may share it. On jacobi-2d the whole inner body is calls -- four float adds and one float multiply per point -- so every link of the chain buys a step of its own and the iteration latency is 14 at II=2. That credit is also the one delay no clock knob can reach: it is a fraction of the budget, so stretching the budget stretches the credit with it, which is why clock_scale saturated at 1.30 and 1.45 with identical 14742 cycles. The measured timing says the credit is about twice the truth: the worst path of the incumbent runs controller present_state through one float adder stage and takes 3.09 ns of a 6.5 ns budget. This patch tunes the credit to CALL_DELAY_BUDGET_SHARE = 0.6 of the budget. Above one half it still refuses two call stages in one step, which the same report says would cost 5.2 ns of adder alone and miss the 5.0 ns nominal clock; what it admits is the address arithmetic and the converters around a call. It should cut control steps, and with them the pipeline registers, which are the larger term: area is 0.306 of the 0.422 cost against 0.116 for latency.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f8344361c3e61c813e1aed4421c834004cf8cb12
+
+parent commit: 1ef22b7cb87f360c71d6b78bc77eedd25b2ca533
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.18,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.41637649928; best 0.420178437079
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: the attribution trial, the candidate under the incumbent flags, costs 0.41637649928 against an incumbent bar of 0.420178437079 -- strictly below, so the patch is accepted, and it is the first node since gen-30 to change the RTL at all, after three inert ones; rtl.diff was written beside flags/t001. The mechanism fired where it was aimed and in both terms at once. Control steps fall 38 to 34 and states 180 to 132; the iteration latency of both pipelined loops falls 14 to 12 while II stays 2, which is right, because II is pinned by the memory -- five references over four channels -- and never was the call delay. Cycles fall 14742 to 14102 and area 22372.729 to 21953.779. The area is bought where the hypothesis said it would be: a shorter pipeline keeps fewer values live, so storage values fall 125 to 105, registers 31 to 27 and multiplexers 89 to 78, at 771 flip-flops and an unchanged 146 modules -- this patch shares no extra unit, it only shortens the schedule. The guard held: the worst path still runs controller present_state through exactly one float adder stage to its internal register, 3.52 ns with 2.94 ns of slack, so no step carries two call stages and the design closes the 5.0 ns nominal clock with 1.48 ns to spare. The flag search added the rest, and its finding is that clock_scale is a live knob again: the winner is flags/t005, clock_scale 1.18 alone, tuned 0.407035256123, holding the same 14102 cycles and 34 control steps at 21929.838 of area and a 3.24 ns path. Before this patch 1.30 and 1.45 were indistinguishable at 14742 cycles; now the optimum has moved down to 1.18, because the budget no longer only scales the call credit, it also sets how much real work may join a call step. The rest ranks the same way: 1.12 costs 0.412378011265, 1.6 0.418920649478, 1.45 0.42053133564, timing_model=SIMPLE alone 0.420531338361 and with 1.45 0.419776245491, while fsm_encoding=one-hot is much the worst probe at 0.437903367462 alone and 0.44899886189 at 1.45 -- 132 states are still far too many for one-hot. The reference trial with stock low-level values sits at 0.476568649676, so none of this is a flag-baseline artefact. The share of 0.6 is the smallest that cannot put two calls in one step; what this node leaves open is where the cliff between 0.5 and 0.6 really is, and what the same argument does to the memory operations, which still take whole steps of their own.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..82aaa0b4c 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2743,10 +2743,33 @@ double AllocationInformation::get_correction_time(unsigned int fu, const std::st
+    return res_value;
+ }
+ 
++/// The share of one control step that a call to a synthesized function is
++/// credited with, as the delay of the called module.
++///
++/// add_library writes this number into the WORK_LIBRARY operation of every
++/// function it synthesizes: it is the execution time of a combinational call,
++/// and the stage period of a pipelined one. The caller's scheduler then reads
++/// it as the path the called module puts into the control step it occupies.
++/// Crediting the whole budget is a categorical statement -- a call fills its
++/// step and nothing may share it -- rather than a measurement, and it is the
++/// one delay in the model that no clock knob can reach: the credit is a
++/// fraction of the budget, so stretching the budget stretches the credit with
++/// it and the schedule does not move.
++///
++/// The share below is what the called module really takes. The call under it
++/// still cannot share a step with a second call, which is the case worth
++/// refusing: two call stages in one step put two whole modules on one path.
++/// What it does admit is the cheap work around a call -- the address
++/// arithmetic, the converters, the assignments -- which has to buy a control
++/// step of its own under a full-budget credit, and every such step is paid
++/// again by each value that a deeper pipeline keeps live.
++static const double CALL_DELAY_BUDGET_SHARE = 0.6;
++
+ double AllocationInformation::estimate_call_delay() const
+ {
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Estimating call delay");
+-   double clock_budget = HLS_C->get_clock_period_resource_fraction() * HLS_C->get_clock_period();
++   double clock_budget =
++       CALL_DELAY_BUDGET_SHARE * HLS_C->get_clock_period_resource_fraction() * HLS_C->get_clock_period();
+    double scheduling_mux_margins = parameters->getOption<double>(OPT_scheduling_mux_margins) * mux_time_unit(32);
+    auto dfp_P =
+        parameters->isOption(OPT_disable_function_proxy) && parameters->getOption<bool>(OPT_disable_function_proxy);

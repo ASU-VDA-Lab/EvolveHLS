@@ -1,0 +1,68 @@
+# mvt, generation 10
+# commit 3c592558fbe69db95599efd80ff31648a347feb0
+
+experiment: polybench-lane-e__nangate45__mvt
+
+itr-count: 10
+
+summary: two storage values may share a register when they need the same register width, whatever their type
+
+hypothesis: the register allocator returns 21 registers in kernel_mvt against a liveness lower bound of 16, and twenty of the 21 are 32 bits wide, for 641 flip-flops. The lower bound counts only simultaneously live values, so the five extra registers must come from the other source of conflict graph edges: are_storage_value_compatible refuses to let two storage values share a register unless they agree on type class, isInt1 == isInt2 && isReal1 == isReal2, and only then compares widths. A register is a bit container and nothing else: reg_binding::compute_bitsize sizes it to the widest value bound to it, specialise_reg resizes only its ports, and every read and write of it is a data_transfer carrying its own variable and its own precision, so whether a value is a signed integer, a real or neither never reaches the register. On mvt the 32-bit values should split into at least three such classes, the signed loop counters, the unsigned address computations and the single-precision floats, and two of them could then never share a register even with disjoint live ranges and identical width. This patch applies one granularity to every type instead, the power-of-two width class the test already trusted for values that are neither signed nor real, and lets liveness decide the rest. It should move area: each register the colouring then saves removes 32 flip-flops from the top module, against at most one more input on the register that absorbs the value, and there is 6.18 ns of slack to pay for a wider input mux.
+
+suite fingerprint: bbf7feed0ac431bb5b2ec3ecb833a4dee872c72c0874bba82e715a16205d14a3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: ee65608d0ba7fdf3dd56bdabad56f55ecc57dc95
+
+parent commit: e62fda6d2b1ad6311ac83d1ac85deb68b4f17a56
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"WEIGHTED_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.577350829269; best 0.577350829269
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the design did not change at all. The attribution trial reports rtl_fingerprint bdc55732aba5ba8b, the same string gen-01 and gen-08 recorded, and every number with it is the incumbent: 21 registers against the same LB:16, 641 flip-flops, 38 storage values, 71 modules, 19 states, II=2 on BB6 with iteration latency 6, 2999 cycles, 16289.04 of area, a 3.79 ns path, DFF_X1 714 and MUX2_X1 773. So the attribution score is 0.577350829269 against the bar of 0.577350829269: equal, not strictly below, hence reject. The finding is why, and it is worth more than the patch. The hypothesis assumed mvt carries three type classes, but soft-float lowering has already erased the distinction this test keys on: isInt is true only for signed integers and isReal only for reals, and the single-precision values reach the out-of-line adder and multiplier as unsigned bit patterns, not as reals. The digest fu_counts show the result, a datapath that is almost entirely unsigned: UUdata_converter_FU 94 against IUdata_converter_FU 6 and UIdata_converter_FU 7, with ui_and 103, ui_shr 98, ui_shl 95, ui_or 56 and ui_select 54 against six signed shifts and one signed compare. Every 32-bit storage value in kernel_mvt was therefore already in the ceil_pow2 branch this patch generalised, so the relaxed test removed no edge, and the one register that is not 32 bits wide is the 1-bit one, which ceil_pow2 keeps apart under the old rule and the new one alike. That pins the component: the register conflict graph on this design is already liveness plus a single 1-bit against 32-bit width split, so no relaxation of storage value compatibility can reduce registers on mvt, and the 21 against 16 gap is the DSATUR greedy order and the live ranges themselves, since the lower bound is only the largest live-in set. The next lever in binding here is the colouring heuristic or what is live, not which pairs are allowed to share. The flag search added nothing: the winner was the attribution trial itself at 0.5773508293 and no proposal beat it. inline_max_cost=200 scored 0.5943214142, reproducing the stock inline row exactly as in gen-08, which also confirms the same conclusion holds in the inlined regime where there are far more values per function. enable_fsmx, moved for the first time in this pair, cost more both alone at 0.5961455524 and on top of inline 200 at 0.5933289315, so it is not a direction to revisit. fsm_encoding=binary scored 0.5773508293 on identical RTL, which settles the one encoding this pair had never tried alone. The reference trial, stock low-level values, scored 0.9355752116. Slack is 6.18 ns against the nominal clock and simulation passed 1/1.
+
+targeted files: src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+index 9b5e76b16..2fd7998f9 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+@@ -366,16 +366,19 @@ bool StorageValueInformation::are_storage_value_compatible(unsigned int storage_
+    const auto var2_nid = get_variable(storage_value_index2);
+    const auto varInfo1 = vw2info.at(var1_nid.first);
+    const auto varInfo2 = vw2info.at(var2_nid.first);
+-   const auto isInt1 = varInfo1.isInt;
+-   const auto isInt2 = varInfo2.isInt;
+-   const auto isReal1 = varInfo1.isReal;
+-   ;
+-   const auto isReal2 = varInfo2.isReal;
+    const auto size1 = varInfo1.size;
+    const auto size2 = varInfo2.size;
+-   const auto are_value_bitsize_compatible =
+-       isInt1 == isInt2 && isReal1 == isReal2 &&
+-       (((isInt1 && isInt2) || (isReal1 && isReal2)) ? size1 == size2 : ceil_pow2(size1) == ceil_pow2(size2));
++   /// A register is a bit container, so what two values must agree on to share one is the width of that
++   /// container and nothing else: reg_binding::compute_bitsize sizes a register to the widest value bound to it
++   /// and specialise_reg resizes only its ports, while every read and write of it is a data_transfer carrying
++   /// its own variable and its own precision. Whether a value is a signed integer, a real, or neither therefore
++   /// never reaches the register, and sorting the values into one class per type only forbids sharing: two
++   /// values that need exactly the same register are kept apart because one is a counter and the other a float.
++   /// So apply one granularity to every type -- the power-of-two width class this test already trusted for the
++   /// values that are neither signed nor real -- and let liveness alone decide the rest. The conflict graph then
++   /// carries the live-range edges plus the edges between genuinely different register widths, which is what the
++   /// coloring's own lower bound already assumes it is colouring.
++   const auto are_value_bitsize_compatible = ceil_pow2(size1) == ceil_pow2(size2);
+ 
+    if(!are_value_bitsize_compatible)
+    {

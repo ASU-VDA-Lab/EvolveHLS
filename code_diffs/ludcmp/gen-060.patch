@@ -1,0 +1,85 @@
+# ludcmp, generation 60
+# commit aab29ebae097d4702c3aac6954e80c92b7daa547
+
+experiment: polybench-lane-a__nangate45__ludcmp
+
+itr-count: 60
+
+summary: a multiplexer is charged the area of the bits the datapath really carries, instead of the area of the power-of-two library part the lookup rounded up to
+
+hypothesis: the parent replaced a flat bound with the quantity the rule is really about, and this component holds the same shape of flat bound on the area side, which gen-15 and gen-28 both named as the lever left here. estimate_muxNto1_area prices a sharing by calling resize_1_8_pow2 on the width and charging the library multiplexer of the next power of two. The round-up is needed for the lookup, since the library characterizes a multiplexer only at 1, 8, 16, 32 and 64 bits, but not for the charge: a 2-to-1 multiplexer is one mux cell per bit and nothing else, so its area is linear in the bus, and a 24 bit mantissa billed as 32, or a 35 bit address billed as 64, is an over-charge of up to a factor of two. That number is not a report: slack_based_filtering drops a sharing clique as soon as mux_area plus area_resource reaches clique_size times area_resource, so an inflated multiplexer area refuses sharings that really pay. The run shows the gap, estimated_mux_area 27645 of estimated_area 134863, 20.5 percent, against 2709 um2 of MUX2_X1 out of 23605 in the netlist, 11.5 percent. So the library unit is looked up at the rounded width and then scaled to the real one, area only, because a multiplexer delay is one mux cell whatever the width of the bus. Module binding runs after scheduling, so this cannot move cycles: it should take modules below 162 and area below 20800 um2.
+
+suite fingerprint: 32ed6bc127d8bc0235a81306b0ec940456e2865e26797def4a5b2cb09941a31d
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 7e09824bfe5273edc3848d2f033ae1e701a6ba12
+
+parent commit: 7850d6a68273d11a4cbbcd328e31426b6841cb11
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":false,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":true,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.553244499219; best 0.527661756019
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The patch is a no-op and the premise is refuted, not the conclusion. The attribution trial costs 0.553244499219 against the bar of 0.527661756019, 0.025583 above it, and that is the parent own attribution to sixteen digits. It is the parent design, not an approximation: area 21064.807, 59754 cycles over 55 control steps and 87 states, period 2.949013 ns with 3.051 ns of slack, 1312 MUX2_X1, 98 muxes, 162 modules, 547 flip-flops, 20 registers against a lower bound of 20, 123 storage values, 12 performance conflicts, estimated_mux_area 27645 of estimated_area 134863. The flag trials agree: clock_scale 2.0 costs 0.494802007603 and 1.3 costs 0.558416, the numbers gen-52 recorded. estimated_mux_area did not move by one unit, so the scaling never fired, and the reason is upstream of this file. get_prec reads precision_map, allocation.cpp fills it with the largest input precision, and GetNodeTypePrec builds those precisions through resize_1_8_pow2 at five places, so the width is already a power of two before it reaches the area model and the guard datapath_prec below library_prec is false for every allocated unit. The lesson for this component is that the datapath width is lost when the unit is named and specialized in allocation.cpp, not when it is priced in allocation_information.cpp, so charging a structure by the bits it really carries has to be done at GetNodeTypePrec and the specialization after it; every estimator downstream of precision_map, mux area, mux delay and connection time alike, reads a quantity rounded once already. The 1.8x gap between the model 20.5 percent multiplexer area and the netlist 11.5 percent is real and still unexplained; it is not this round-up. No proposal beat the bar: the best trial is clock_scale 2.0 at 0.494802007603, proposal 1, trial flags/t003, all four inner loops at II 1 with iteration latency 4, 39442 cycles over 45 control steps and 81 states, 20402.201 um2 at a 3.760 ns period with 6.24 ns of slack. Five knobs of this stage were measured on this pair for the first time. registered_inputs yes costs 0.673165 alone and 0.631950 at clock_scale 2.0, the worst two of the ten, so registering the shared unit inputs does not break the multiplexer trees; bram_high_latency 3 costs 0.577079; timing_model EC at clock_scale 2.0 costs 0.584058, worse than SIMPLE there by 0.089; rom_duplication true and no_async_memories true both return 0.553244499219, the attribution design to sixteen digits, so neither reaches this design. The reference trial at stock low-level values costs 0.902837789356. All 10 trials passed, none failed, none were dropped and the proposals parsed.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..bfcd06b30 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -1000,8 +1000,29 @@ double AllocationInformation::estimate_muxNto1_area(unsigned long long fu_prec,
+    {
+       return 0;
+    }
+-   fu_prec = resize_1_8_pow2(fu_prec);
+-   const double ret = static_cast<double>(mux_ins - 1) * mux_area_unit_raw(fu_prec);
++   /// The library only characterizes a multiplexer at a power-of-two width, so the lookup below has to round the
++   /// width up to find one. Charging that rounded width is a different thing: a 2-to-1 multiplexer is one mux cell
++   /// per bit it carries and nothing else, so its area is exactly linear in the bits of the bus, and a bus that
++   /// bit-value analysis left at 24 or 35 bits is billed here as 32 or 64. The over-charge is up to a factor of two
++   /// and it falls on every bus that is not a power of two, which in a soft-float datapath is nearly all of them:
++   /// mantissas, exponents and the address arithmetic of a two-dimensional array.
++   ///
++   /// That number is not a report. It is the quantity module binding weighs a sharing against -- slack_based_filtering
++   /// drops a clique as soon as the multiplexers it adds cost as much as the copies of the unit it saves -- so an
++   /// inflated mux area refuses sharings that really do pay and leaves the extra instances in the netlist. So the
++   /// library unit is looked up at the rounded width, as it must be, and then scaled to the width the datapath
++   /// really carries.
++   ///
++   /// Only the area is scaled. A multiplexer's delay is the delay of one mux cell whatever the width of the bus,
++   /// since the bits run in parallel, so estimate_muxNto1_delay is right to read the rounded width and is left alone.
++   const auto datapath_prec = fu_prec;
++   const auto library_prec = resize_1_8_pow2(fu_prec);
++   double mux_unit_area = mux_area_unit_raw(library_prec);
++   if(datapath_prec > 0 && datapath_prec < library_prec)
++   {
++      mux_unit_area *= static_cast<double>(datapath_prec) / static_cast<double>(library_prec);
++   }
++   const double ret = static_cast<double>(mux_ins - 1) * mux_unit_area;
+    THROW_ASSERT(ret != 0.0, "unexpected condition");
+    return ret;
+ }
+@@ -2244,9 +2265,9 @@ double AllocationInformation::mux_area_unit_raw(unsigned long long fu_prec) cons
+ 
+ double AllocationInformation::estimate_mux_area(unsigned int fu_name) const
+ {
+-   auto fu_prec = get_prec(fu_name);
+-   fu_prec = resize_1_8_pow2(fu_prec);
+-   return estimate_muxNto1_area(fu_prec, 2);
++   /// the unit's own width is passed through, not the rounded one: estimate_muxNto1_area rounds it for the library
++   /// lookup and then scales back to the bits the datapath really carries, and rounding it here would hide them
++   return estimate_muxNto1_area(get_prec(fu_name), 2);
+ }
+ 
+ double AllocationInformation::estimate_controller_delay_fb() const

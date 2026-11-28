@@ -1,0 +1,68 @@
+# jacobi-1d, generation 37
+# commit cd4cffe4f98ab7e8f79ec5c2c013f0cde0b94231
+
+experiment: polybench-lane-b__nangate45__jacobi-1d
+
+itr-count: 37
+
+summary: calibrate output_carry_connection_ratio, the share of a setup-hold time charged as connection time when a carry-chain producer feeds an operation ending in the same control step, from a flat 0.6 up to 3.0
+
+hypothesis: latency is scored as cycles times the achieved period, the achieved period is 2.5413 ns against 6.2087 ns of slack, and both loops run at ii 1, so the 1442 cycles are pinned by the 1120 memory-bound iterations and not by the depth of the schedule. The achieved period is therefore the one latency lever left, and one path sets it: the netlist holds 1111 FA_X1 and 815 HA_X1 cells and all ten worst paths run from one datapath register to another at 2.48 to 2.50 ns, a carry chain as wide as the inlined soft-float mantissa. Every other class in the netlist is one gate deep, 242 ui_shl, 242 ui_shr, 260 ui_and, 237 UUdata_converter, 126 ui_select, 122 ui_or. The delay model does not see that difference, and gen-18 and gen-28 showed that a uniform change to credited delay is absorbed by clock_scale and cprf, which the flag search already tunes, so only a relative change can act. output_carry_connection_time is the one weight in this component charged to a carry-chain producer and to nobody else: GetConnectionTime adds it when the first operation is an add, a sub, a ternary add or subtract, a comparison or a gep and the consumer ending in the same step has non-zero delay, and the list based scheduler reads that number when it decides whether the consumer may start in the producer step. nangate45 defines no OutputCarryConnectionRatio, so the live value was the stock fallback 0.6 times the 0.1431 ns setup-hold time, 0.086 ns, about a thirtieth of what a mantissa-wide nangate45 carry chain really costs, so the scheduler chained behind an adder as cheaply as behind a wire. At 3.0 the charge is 0.43 ns, still far under the real cost and inside the 1.2859 ns the fullest step held unused, so one carry connection per step stays affordable and ii 1 is not at risk, while a second and a third carry producer can no longer be stacked into the step that builds the 2.5 ns path. Expected to move latency through the achieved period, with area flat to slightly up from the registers of a deeper pipeline.
+
+suite fingerprint: d35d6f0a0d73c586fb19dafb22ae792460e9c82759986a7cdfbe412dec6fbea3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: d5f14d3267d684706996f034983e7ca109e103fd
+
+parent commit: 5547d76dbaccea622f1ae0f30ca86ef2d2e67655
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.75,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.85,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":400,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.473800098816; best 0.34864924763
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism did what the hypothesis said and the exchange rate was wrong. The extra carry charge pushed the schedule from 22 control steps to 26 and the iteration latency from 8 to 10 while ii stayed 1 on both loops, and the achieved period fell 9.6 percent, 2.5413 ns to 2.2962 ns, which confirms the 2.5 ns path was carry chaining inside one step. Latency gained less than that because cycles rose from 1442 to 1522, more than the pipeline fill the hypothesis allowed for: 1522 times 2.2962 is 3494 ns against 1442 times 2.5413, 3665 ns, 4.7 percent better. Area paid 37.8 percent for it, 25092.8 up to 34577.6 um2. The four extra steps cost 29 more registers, 82 to 111, then 410 more flip-flops, 1489 to 1899, and 63 more muxes, 160 to 223, lifting sequential area from 4247 to 5481 um2 and total instances from 15375 to 20616. At latency 0.6 and area 0.4 the attribution score rose from the parent 0.3718 to 0.4738, well above the 0.34865 bar, so reject. No proposal beat the attribution trial: of the ten measured trials the search returned the attribution trial itself as its best, so the tuned score equals the attribution score at 0.4738 and the reference trial is 1.2908; registered_inputs yes, clock_scale 1.8, distram_threshold 32 and 2048, rom_duplication, no_async_memories and inline_max_cost 250 and 120 all failed to recover the area. The reusable finding for this pair is the exchange rate itself: a deeper schedule here buys period at about 2400 um2 per control step, some 9500 um2 for 170 ns, which no period gain of this size can repay, so further work on the achieved period must shorten the carry path inside a step rather than move it to another step.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..e448d8fe6 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -104,6 +104,16 @@ AllocationInformation::InitializeDSPDB(const AllocationInformation* allocation_i
+ 
+ static const double epsilon = 0.000000001;
+ 
++/// Calibrated replacement for NUM_CST_allocation_default_output_carry_connection_ratio, the ratio of
++/// the setup-hold time charged as connection time when a carry-chain producer (an add, a sub, a
++/// ternary add/subtract, a comparison or a gep) feeds an operation that ends in the same control
++/// step. It is the only weight in this component that separates a carry chain from plain one-gate
++/// logic, so unlike a uniform scaling of the credited delays it is not absorbed by clock_scale and
++/// cprf. Stock 0.6 charges a ripple carry barely more than a wire; a carry chain as wide as an
++/// inlined soft-float mantissa costs over an order of magnitude more than that in a standard cell
++/// library, so the ratio is raised while staying well inside the slack a control step holds.
++static const double tuned_output_carry_connection_ratio = 3.0;
++
+ namespace
+ {
+    unsigned int computeMuxTreeLevels(unsigned int mux_ins)
+@@ -3428,9 +3438,8 @@ void AllocationInformation::Initialize()
+    output_carry_connection_time =
+        parameters->IsParameter("OutputCarryConnectionRatio") ?
+            parameters->GetParameter<double>("OutputCarryConnectionRatio") * get_setup_hold_time() :
+-       has_output_carry_connection_ratio ?
+-           output_carry_connection_ratio * get_setup_hold_time() :
+-           NUM_CST_allocation_default_output_carry_connection_ratio * get_setup_hold_time();
++       has_output_carry_connection_ratio ? output_carry_connection_ratio * get_setup_hold_time() :
++                                           tuned_output_carry_connection_ratio * get_setup_hold_time();
+    fanout_coefficient = parameters->IsParameter("FanOutCoefficient") ?
+                             parameters->GetParameter<double>("FanOutCoefficient") :
+                             NUM_CST_allocation_default_fanout_coefficent;

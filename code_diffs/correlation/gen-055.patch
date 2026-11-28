@@ -1,0 +1,167 @@
+# correlation, generation 55
+# commit 837b997056e36cac4093b187f96b6d403112a9ff
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 55
+
+summary: per-operation execution frames in module binding: a shared functional unit imposes no common frame on the operations bound to it, so each one pays the operand multiplexer the sharing inserts and not the latest operand arrival among its clique
+
+hypothesis: three places in cdfc_module_binding charge a candidate pair or a formed clique one common execution frame. The admission test crosses the starting offset of one operation with the whole chain of the other; weight_computation charges each operation of a pair the gap up to the latest starting time of the pair before it compares the remaining slack with the multiplexer delay; and the binding stage pulls every member of a clique up to the latest starting time in that clique and propagates it through update_slack_starting_time to everything chained behind it. These operations sit in different control steps, the unit is combinational and single-channel, and operations_are_in_conflict has already refused the overlapping pairs, so one instance never runs two of them inside one frame: each keeps its own operand arrival time in its own step, and all the sharing adds to its path is the multiplexer in front of the instance. Charging the frame per operation and per clique member recharges what the control step pays once however many operations are chained inside it. That is the same double count gen-02 removed from the delay model, here in the sharing decision, and it grows exactly as chaining grows, so the 28 percent cycle win gen-02 bought with clock_scale 2.0 is paid for in refused sharing. Charge each operation its own chain plus the multiplexer instead, keeping the controller decode as a per-operation floor whenever the sharing builds a multiplexer at all. Binding runs after scheduling, so cycles cannot move; the gain has to come from area, because the clique covering keeps the iteration of lowest estimated resource-plus-multiplexer area and can only lower that estimate once more edges are legal, and the netlist has 5.5 ns of slack on the 10 ns clock to absorb the extra multiplexer levels
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+parent commit: 66632f2c16a51a02e4edd0d783930cc2804f8c4f
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.602662041565; best 0.59560305933
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, scores 0.602662 against the bar of 0.595603, 1.2 percent worse, and the tuned score is the same 0.602662 because no proposal beat it, so the compiler change loses on its own. The hypothesis is wrong twice over. First, the admission test it was aimed at was already refusing nothing on this design: performance_conflicts is 0 in the bar run as well as here, so rewriting that test changed no edge, and the whole netlist difference comes from the per-operation frame in weight_computation and in the clique binding. Second, where it did change the binding, there was no sharing to unlock. Modules hold at 188 and bambu mux objects at 78, exactly the bar, so the clique covering found no fewer instances: correlation on this configuration inlines its soft-float operators into bit-level integer units, easy binding has already placed 103 of 222 operations, and can_be_clustered rejects the rest as too small, so the units cdfc actually shares are not where the area is. What moved is the assignment inside the same instance count, and it traded the wrong way: 45 fewer synthesised MUX2 cells, 1797 down to 1752, for 2.05 percent more critical path, 4.3631 ns to 4.4525 ns, with area flat at 32376.2 against 32323.8, up 0.16 percent. Cycles are frozen at 29648 and control steps at 36, as a post-scheduling pass requires, so the 0.6-weighted latency rises with the period alone and accounts for nearly all of the 0.00706 of cost lost. Timing was never at risk: 5.55 ns of slack remains on the 10 ns nominal clock, and every reported critical path runs from a present_state bit into a register or into the SRT4 divider, so they are controller-decode paths and not the operand multiplexer paths this patch lengthened. None of the five proposals beat the attribution trial: registered_inputs=no at t003 and constmultdiv_score=delay at t007 reproduced it exactly, shared_input_registers=False alone at t004 and together with registered_inputs=no at t005 scored 0.604161, and clock_scale=1.9 at t006 scored 0.605232. The reference trial, with stock low-level values, scores 0.918922. The finding for this component is that module binding is not the area lever on this design: with 188 modules and 78 muxes invariant under every frame model tried, the next step should leave the compatibility graph alone and attack the operand multiplexer network itself in mux_connection_binding, or the register and storage-value side where gen-07 did find its 3.9 percent of path
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..bd3a20b99 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -1388,27 +1388,34 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+                   allocation_information->get_cycles(fu_s1, *cv2_it, sdg) <= 1)
+                {
+                   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Checking for execution frames");
+-                  if(clock_cycle <
+-                     (setup_hold_time + starting_time[*cv1_it] + ending_time[*cv2_it] - starting_time[*cv2_it]))
++                  /// Per-operation execution frame.
++                  /// These two operations sit in different control steps -- operations_are_in_conflict has
++                  /// already refused the ones that overlap -- and the unit is combinational and
++                  /// single-channel, so one instance never has to run both inside one frame. Each keeps its
++                  /// own operand arrival time in its own step; all the sharing adds to its path is the
++                  /// operand multiplexer in front of the instance. Crossing one operation's starting time
++                  /// with the other's chain charges a step's frame once per pair, which is exactly the
++                  /// overhead the control step pays once however many operations are chained inside it.
++                  /// So charge each operation its own chain -- ending_time is the end of the chain the
++                  /// operation belongs to inside its step -- plus the multiplexer the sharing inserts, and
++                  /// refuse the sharing only when that does not fit the step.
++                  if(clock_cycle < (setup_hold_time + ending_time[*cv1_it] + mux_time))
+                   {
+                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                     "---Performance based problem in sharing " + cv1_info.vertex_name + "(" +
+                                         cv1_info.GetOperation() + ")" + cv2_info.vertex_name + "(" +
+                                         cv2_info.GetOperation() + ")=" + STR(clock_cycle) + "<" +
+-                                        STR(setup_hold_time + starting_time[*cv1_it] + ending_time[*cv2_it] -
+-                                            starting_time[*cv2_it]));
++                                        STR(setup_hold_time + ending_time[*cv1_it] + mux_time));
+                      ++n_performance_conflicts;
+                      continue;
+                   }
+-                  if(clock_cycle <
+-                     (setup_hold_time + starting_time[*cv2_it] + ending_time[*cv1_it] - starting_time[*cv1_it]))
++                  if(clock_cycle < (setup_hold_time + ending_time[*cv2_it] + mux_time))
+                   {
+                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                     "---Performance based problem in sharing " + cv1_info.vertex_name + "(" +
+                                         cv1_info.GetOperation() + ")" + cv2_info.vertex_name + "(" +
+                                         cv2_info.GetOperation() + ")=" + STR(clock_cycle) + "<" +
+-                                        STR(setup_hold_time + starting_time[*cv2_it] + ending_time[*cv1_it] -
+-                                            starting_time[*cv1_it]));
++                                        STR(setup_hold_time + ending_time[*cv2_it] + mux_time));
+                      ++n_performance_conflicts;
+                      continue;
+                   }
+@@ -2158,17 +2165,14 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level,
+                               "---Sharing degree for " + allocation_information->get_string_name(fu_unit) + "_" +
+                                   STR(num) + " = " + STR(clique.size()));
+-               /// compute maximum starting time
+-               double max_starting_time = 0.0;
+-               for(const auto current_vert : clique)
+-               {
+-                  max_starting_time = std::max(max_starting_time, starting_time[current_vert]);
+-               }
+-               if(max_starting_time < controller_delay && total_muxes > 0)
+-               {
+-                  max_starting_time = controller_delay;
+-               }
+-               INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---max_starting_time=" + STR(max_starting_time));
++               /// Per-operation execution frame: the instance imposes no common frame on its clique.
++               /// Every operation bound here runs in its own control step, with its own operand arrival
++               /// time; sharing adds the operand multiplexer to its path and nothing else. Pulling each
++               /// operation up to the clique's latest starting time charges one step's frame to every
++               /// member and, through update_slack_starting_time, to everything chained behind it, so a
++               /// deeply chained schedule loses its slack to sharing it never pays for. The multiplexer's
++               /// select does come from the controller, so an operation whose operands arrive before the
++               /// state is decoded still waits for the decode -- that floor is per operation too.
+                bool first_vertex = true;
+                bool first_vertex_has_negative_slack = false;
+ 
+@@ -2177,9 +2181,17 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+                for(const auto current_vert : clique)
+                {
+                   const auto& node_info = sdg.CGetNodeInfo(current_vert);
++                  auto own_starting_time = starting_time[current_vert];
++                  if(own_starting_time < controller_delay && total_muxes > 0)
++                  {
++                     own_starting_time = controller_delay;
++                  }
++                  const auto frame_delay = (own_starting_time - starting_time[current_vert]) + mux_time_estimation;
++                  INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                 "---own_starting_time=" + STR(own_starting_time) +
++                                     " frame_delay=" + STR(frame_delay));
+                   if(!first_vertex && (!disabling_slack_based_binding &&
+-                                       ((slack_time[current_vert] - (max_starting_time - starting_time[current_vert]) -
+-                                         mux_time_estimation) < 0 ||
++                                       ((slack_time[current_vert] - frame_delay) < 0 ||
+                                         first_vertex_has_negative_slack) &&
+                                        clique.size() > 1))
+                   {
+@@ -2214,13 +2226,12 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+                                            allocation_information->get_string_name(fu_unit) + "(" + STR(num) + ")");
+                      }
+                   }
+-                  slack_time[current_vert] = slack_time[current_vert] -
+-                                             (max_starting_time - starting_time[current_vert]) - mux_time_estimation;
++                  slack_time[current_vert] = slack_time[current_vert] - frame_delay;
+                   if(slack_time[current_vert] < 0)
+                   {
+                      first_vertex_has_negative_slack = true;
+                   }
+-                  starting_time[current_vert] = max_starting_time;
++                  starting_time[current_vert] = own_starting_time;
+                   to_update.insert(current_vert);
+                   update_slack_starting_time(fdfg, to_update, slack_time, starting_time, false, true, false);
+                   /*
+@@ -2536,14 +2547,15 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+    }
+    // std::cerr << "_w=" << _w << std::endl;
+ 
+-   double max_starting_time = std::max(starting_time.find(v1)->second, starting_time.find(v2)->second);
+-   if(max_starting_time < controller_delay && total_muxes > 0)
+-   {
+-      max_starting_time = controller_delay;
+-   }
++   /// Per-operation execution frame: neither operation waits for the other's operands, so neither
++   /// pays the gap up to the pair's latest starting time. What each one does wait for, once the
++   /// sharing builds a multiplexer, is the controller decoding the state that drives its select.
++   const auto controller_floor = total_muxes > 0 ? controller_delay : 0.0;
+    double v1_slack, v2_slack;
+-   v1_slack = slack_time.find(v1)->second - (max_starting_time - starting_time.find(v1)->second);
+-   v2_slack = slack_time.find(v2)->second - (max_starting_time - starting_time.find(v2)->second);
++   v1_slack = slack_time.find(v1)->second -
++              std::max(0.0, controller_floor - starting_time.find(v1)->second);
++   v2_slack = slack_time.find(v2)->second -
++              std::max(0.0, controller_floor - starting_time.find(v2)->second);
+ 
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                   "---cond1=" + (cond1 ? std::string("T") : std::string("F")) +

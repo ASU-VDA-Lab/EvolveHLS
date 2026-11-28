@@ -1,0 +1,105 @@
+# gesummv, generation 9
+# commit 88bd07fc4aace4fdd0e43587846849125e3b058a
+
+experiment: polybench-lane-a__nangate45__gesummv
+
+itr-count: 09
+
+summary: break list scheduler priority ties by how many consumers wait on the result of an operation, instead of by the name of the operation
+
+hypothesis: with scheduler=list2 the priority is priority_static_mobility, ASAP minus ALAP in milli-steps. ASLAP computes ALAP with unlimited resources, so two operations that a resource constraint will later serialize carry the same ASAP and the same ALAP and tie, and PrioritySorter then breaks the tie on vertex_name, which is alphabetical order and says nothing about cost. On gesummv the ties sit exactly where the constraints bite: three memory reads over two channels, which is the resMII of 2 for BB6, and two float multiplies over the single multiplier instance. gen-07 sized register sharing by how much of the schedule a register is already occupied; the same idea inside scheduling says run first the operation whose result several consumers wait on, and last the operation whose result only one consumer reads, because the single use value is then produced next to its use and is held for fewer states, while delaying a shared value stalls every consumer and buys nothing. The x element of the inner loop feeds both multiplies and the A and B elements feed one each, so fan-out separates them where mobility cannot. The mechanism adds 100 milli-steps of priority per consumer beyond the first, capped at two, so the bonus never reaches a fifth of a control step and never overrules real urgency. It should cut storage values and registers, now 60 and 33 against a lower bound of 22, at unchanged cycles.
+
+suite fingerprint: 88e682cbd7cd09ac0fd50d614c79a0d98678d2ec66c92c07df3c05a65d23c682
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 39c6dd3fa0aa733a642a012a8e296b2bb5ed1f24
+
+parent commit: 39c6dd3fa0aa733a642a012a8e296b2bb5ed1f24
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"G","inline_max_cost":300,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"WEIGHTED_TS","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.646931968198; best 0.646931968198
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert, and this is the third scheduling generation in a row to be inert. The attribution trial scores 0.646931968198295 against the incumbent at 0.646931968198295, equal to eighteen digits, and every digest number is the one the incumbent reported: area 17777.047, cycles 15396, effective period 4.840263216123015, 13 control steps, 33 registers against a lower bound of 22, 36 muxes, 626 flip-flops, 60 storage values, 948 MUX2_X1 cells, estimated mux area 18430 and scheduler slack 5e-10. The ten worst paths are the same ten, 4.77 to 4.80 nanoseconds, each starting at bit 2 of the controller present_state register and ending on reg_13, reg_14 or reg_17, with 5.16 nanoseconds of slack on the 5 nanosecond nominal clock. The tuned score is the same 0.646932 because the attribution trial won the search outright and none of the eight proposals beat it; the reference trial is 0.975455. The build did take the patch: the compiled object and the installed bambu are both newer than the edited source, and the flag trials reproduce the numbers of the incumbent to the digit, including the identical failure of constmultdiv_score delay at inline_max_cost 300, which failed on the incumbent compiler too and is therefore a deterministic property of that flag point and not a flaky trial. Why nothing moved, and the lesson for the tree. The bonus is bounded at 200 milli-steps out of the 1000 that one control step is worth, so it can only reorder operations that already tie or nearly tie on mobility, and on this design that is not where the cost lives. The pre-run says so outright and the tree should stop paying to hear it again: scheduler list0, list1, list2 and sdc all cost exactly 1.000, so replacing the entire scheduling algorithm does not move this design and no choice made inside one of them can. The cause is that the 13 step schedule is chaining bound, not resource bound. clock_scale 2.0 hands the scheduler a 10 nanosecond budget against a 5 nanosecond nominal clock, inline_max_cost 300 flattens the soft float multiply add into about 690 bit level operations, and the scheduler packs them until slack is 5e-10, so the step an operation lands in is fixed by its dependence chain and that budget, not by which of two ready operations the queue hands over first. gen-03 was inert because whole step ALAP slack does not exist here, gen-06 was inert on phi_extra_time, and this one is inert on priority order: three of the four levers that list2 exposes are now measured dead on gesummv, and the fourth, the clock budget, is a flag and already sits at its optimum. Four numbers the trials bought. inline_max_cost 250 on the incumbent compiler is 0.697248, which fixes the value gen-07 could only bracket as a 6.7 percent jump; it is 7.8 percent. That region does not improve when crossed with the knobs that were nearest neutral at 300: 250 with constmultdiv_score delay is 0.694394, 250 with fsm_encoding one-hot is 0.708929, and 250 with no_chain_memories is 0.732254, all worse than 250 alone and all far from the 0.574 the same value reached on the gen-08 compiler, which settles that 0.574 belongs to the gen-08 function allocation patch and not to the flag. no_chain_memories true at inline_max_cost 300 is 0.666364, 3.0 percent worse. fsm_encoding one-hot is 0.656072 and enable_fsmx is 0.659372, both exactly what they scored on the incumbent compiler, which is the cleanest confirmation available that the netlist did not move. The next scheduling generation should not spend itself inside list2; the open question left on this pair is the single float multiplier instance that pins minII to 2, which lives in function_allocation and module_allocation.
+
+targeted files: src/HLS/scheduling/priority.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/priority.cpp b/src/HLS/scheduling/priority.cpp
+index 5fa28cd2d..15fd1f3ec 100644
+--- a/src/HLS/scheduling/priority.cpp
++++ b/src/HLS/scheduling/priority.cpp
+@@ -31,6 +31,19 @@
+ #include "op_graph.hpp"
+ #include "schedule.hpp"
+ 
++#include <algorithm>
++
++/// Priority granted to an operation per data consumer it has beyond the first, in the
++/// milli-step units the ASAP and the ALAP schedules are expressed in. The list scheduler
++/// builds its ASLAP with a control step multiplier of 1000, so a whole control step of
++/// urgency is 1000 of these and this weight is a tenth of one.
++static constexpr unsigned int FANOUT_PRIORITY_WEIGHT = 100;
++
++/// Largest number of extra consumers the bonus is paid for. With the weight above the
++/// bonus can never reach a fifth of a control step, so it orders operations the mobility
++/// metric already calls equally urgent and never overrules a real step of urgency.
++static constexpr unsigned int FANOUT_PRIORITY_CAP = 2;
++
+ priority_static_mobility::priority_static_mobility(const ASLAP& aslap)
+ {
+    const auto& asap = aslap.CGetASAP();
+@@ -44,7 +57,43 @@ priority_static_mobility::priority_static_mobility(const ASLAP& aslap)
+          continue;
+       }
+       /// Note that usually high priority in list based means low mobility.
+-      operator[](v) = static_cast<int>(asap.get_cstep(v).second - alap.get_cstep(v).second);
++      auto priority_value = static_cast<int>(asap.get_cstep(v).second - alap.get_cstep(v).second);
++
++      /// Mobility alone cannot order two operations that a resource constraint will
++      /// separate. The ALAP this metric reads is computed with unlimited resources, so
++      /// operations the allocation will serialize - the reads of one loop body over a
++      /// bounded number of memory channels, the multiplications over a single multiplier
++      /// instance - come out with the same ASAP and the same ALAP and tie. The list
++      /// scheduler then falls back on the operation name, which is alphabetical order and
++      /// carries no information about what the choice costs.
++      ///
++      /// Order those ties by how many consumers wait on the result. An operation whose
++      /// value only one other operation reads is the one to push back: its single consumer
++      /// cannot be the bottleneck, and every step the operation moves later is one step
++      /// less that its value is held in a register before it is read. An operation several
++      /// consumers read is the one to run first: delaying it stalls all of them, so it
++      /// buys nothing and keeps every other operand of those consumers live in the
++      /// meantime. The last consumer fixes the lifetime of a shared value anyway, and that
++      /// is set by the resource constraint, not by where this metric puts the producer.
++      ///
++      /// The bonus is bounded well below one control step on purpose. It is a tie-break,
++      /// not a second objective: an operation with real urgency over another, a whole
++      /// control step of it or even a fifth of one, keeps it whatever its fan-out.
++      unsigned int data_successors = 0;
++      for(const auto& oe : data.out_edges(v))
++      {
++         if(data.GetSelector(oe) & DFG_SELECTOR)
++         {
++            ++data_successors;
++         }
++      }
++      if(data_successors > 1)
++      {
++         priority_value +=
++             static_cast<int>(FANOUT_PRIORITY_WEIGHT * std::min(data_successors - 1, FANOUT_PRIORITY_CAP));
++      }
++
++      operator[](v) = priority_value;
+    }
+ }
+ 

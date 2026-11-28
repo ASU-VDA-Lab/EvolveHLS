@@ -1,0 +1,173 @@
+# syr2k, generation 12
+# commit 1331765a2176637c73dabc7209f8ba3320d84a58
+
+experiment: polybench-lane-e__nangate45__syr2k
+
+itr-count: 12
+
+summary: module_allocation charges a bounded multi-cycle callee the measured occupancy of its last control step instead of its worst step divided by its step count
+
+hypothesis: gen-02 found that the caller was charged the callee worst control step a second time as if it were the last step, and that cutting the charge to call_delay over minCycles freed 9.6 percent of the cycles at no area cost while the measured critical path fell. call_delay over minCycles is only a proxy for the quantity the caller actually waits for, which is the occupancy of the callee last control step, the path from that step registers to the callee outputs, because that is the only part of the callee that shares a clock period with whatever the caller chains behind the call. The callee own schedule holds the starting and the ending time of every one of its operations, so measure that step instead of guessing it: take the step in which the last operation that spends time ends, take the largest ending time in it, and put it on the scale estimate_call_delay uses, that is minus the clock period less the budget plus one setup and hold time, floored at the callee controller delay and capped at the worst step. On syr2k the callee that matters is __float_adde8m23b_127nih, two states with a worst step of 9.04 of a 9.72 ns budget in gen-02 run; its first state carries the exponent compare, the mantissa alignment and the 24-bit add and its second the normalization and the rounding, so the last step should measure below the 4.52 ns the proxy charged and the dependent add and store should chain further into the adder final cycle. __float_mule8m23b_127nih has one state, so its last step is its worst step and the one-cycle charge does not move, which is correct. Cycles should fall or hold; no functional unit is added or removed, so area should move only through the states and storage values a shorter schedule drops. The risk is that the adder last state is the heavier one, in which case the tail rises above 4.52 ns and the schedule lengthens.
+
+suite fingerprint: a53491eb0e96632d251d63f41ce99dd5978b53659b3a46724ea13aac2f21e66f
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9ccff91323fba137d66b77d6cdb0e5ed415bba1f
+
+parent commit: dd6a06b41cf82f481c78ccf122ba853f05d7edd4
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.6,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.590853219657; best 0.557475290167
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the hypothesis is answered and it is the wrong way round. The attribution score is 0.590853 against the incumbent bar of 0.557475, 6.0 percent worse, and the tuned score 0.574277, won by clock_scale 1.6, does not reach the bar either, so the flag search cannot pay for the compiler change. The measured last step came out above gen-02 call_delay over minCycles, not below it: the adder last state is the heavier one, the operation gen-02 let chain into the adder final cycle no longer chains, and the patch lands on exactly the netlist gen-09 reached from the scheduling side by refusing that same chaining outright. The digests are bit-identical to gen-09: 64822 cycles, 14893.074 area, 3.453860323281411 ns effective period, cost 0.5908532196572827, against the incumbent shorter period at the same 64822 cycles. Two unrelated mechanisms, one schedule, which is itself the finding: the chaining into a call last cycle is a single degree of freedom, gen-02 bought it and both gen-09 and this node give it back. Control steps stay 21 and states 19, so nothing was won in whole cycles; the kernel datapath did move, three register write enables disappear and several register widths change in rtl.diff, and the measured path is 3.41 ns with 1.594 ns of scheduler slack. Four of the seven proposals produced no result at all, every one of them a clock_scale of 1.9 or 2.0 alone or paired, so this tail does not survive a longer budget. registered_inputs=no and fsm_encoding=binary were bit-identical to the attribution trial, which repeats what gen-02 saw: once the call tail is fixed those two knobs are inert on this design. Reference 0.806531. The direction to stop pursuing is the tail: gen-02 took the whole of it, and the remaining pessimism in a call is inside the callee own step estimate, where the one-state multiplier is charged 6.28 of a 9.72 ns budget while the whole netlist worst path is 3.41 ns.
+
+targeted files: src/HLS/module_allocation/add_library.cpp, src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/add_library.cpp b/src/HLS/module_allocation/add_library.cpp
+index b46ab5689..f0b097d3f 100644
+--- a/src/HLS/module_allocation/add_library.cpp
++++ b/src/HLS/module_allocation/add_library.cpp
+@@ -228,7 +228,22 @@ DesignFlowStep_Status add_library::InternalExec()
+                /// The worst step is already paid by one of the clk * (minCycles - 1) full cycles
+                /// in front of the tail; amortize it over the callee's steps instead, and never go
+                /// below the callee's own controller delay, which its last step must pay anyway.
++               ///
++               /// call_delay / minCycles is only a proxy for what the caller actually waits for:
++               /// the occupancy of the callee's *last* control step, the path from that step's
++               /// registers to the callee's outputs. The callee's own schedule holds the starting
++               /// and the ending time of each of its operations, so measure that step instead of
++               /// guessing it, and keep the proxy for when the schedule cannot provide it.
+                auto tail_delay = call_delay / static_cast<double>(minCycles);
++               const auto measured_tail =
++                   HLS->allocation_information ? HLS->allocation_information->estimate_call_tail_delay() : -1.0;
++               if(measured_tail >= 0.0)
++               {
++                  INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                 "---Measured call tail delay " + STR(measured_tail) + " replaces the amortized " +
++                                     STR(tail_delay));
++                  tail_delay = measured_tail;
++               }
+                const auto tail_floor =
+                    HLS->allocation_information ? HLS->allocation_information->EstimateControllerDelay() : 0.0;
+                if(tail_delay < tail_floor)
+@@ -240,7 +255,7 @@ DesignFlowStep_Status add_library::InternalExec()
+                   tail_delay = call_delay;
+                }
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+-                              "---Amortized call tail delay " + STR(tail_delay) + " over " + STR(minCycles) +
++                              "---Call tail delay " + STR(tail_delay) + " over " + STR(minCycles) +
+                                   " steps (worst step was " + STR(call_delay) + ")");
+                return clk * (minCycles - 1) + tail_delay;
+             }
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..60cb56e17 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2793,6 +2793,75 @@ double AllocationInformation::estimate_call_delay() const
+    return call_delay;
+ }
+ 
++double AllocationInformation::estimate_call_tail_delay() const
++{
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Estimating call tail delay");
++   if(!hls || !hls->Rsch)
++   {
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--No schedule to measure");
++      return -1.0;
++   }
++   const auto clock_period = HLS_C->get_clock_period();
++   const auto clock_budget = HLS_C->get_clock_period_resource_fraction() * clock_period;
++   if(clock_budget <= 0.0)
++   {
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--No clock budget");
++      return -1.0;
++   }
++   const auto& Rsch = hls->Rsch;
++   /// The control step in which the last operation that spends time ends, and that step's
++   /// occupancy. An operation whose ending time equals its starting time has no datapath of its
++   /// own, so it cannot set the occupancy of the step it sits in.
++   bool measured = false;
++   unsigned int last_step = 0;
++   double last_step_occupancy = 0.0;
++   for(const auto operation : op_graph.vertices())
++   {
++      const auto operation_index = op_graph.CGetNodeInfo(operation).GetNodeId();
++      if(operation_index == ENTRY_ID || operation_index == EXIT_ID || !Rsch->is_scheduled(operation_index))
++      {
++         continue;
++      }
++      const auto ending_time = Rsch->GetEndingTime(operation_index);
++      if(ending_time <= Rsch->GetStartingTime(operation_index))
++      {
++         continue;
++      }
++      const auto step = Rsch->get_cstep_end(operation_index).second;
++      const auto occupancy = ending_time - static_cast<double>(step) * clock_budget;
++      if(occupancy < 0.0 || occupancy > clock_budget)
++      {
++         /// the ending times are not on the control step grid this measure assumes
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "<--Ending time " + STR(ending_time) + " is off the control step grid of step " + STR(step));
++         return -1.0;
++      }
++      if(!measured || step > last_step)
++      {
++         measured = true;
++         last_step = step;
++         last_step_occupancy = occupancy;
++      }
++      else if(step == last_step && occupancy > last_step_occupancy)
++      {
++         last_step_occupancy = occupancy;
++      }
++   }
++   if(!measured)
++   {
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--No operation spends time in this schedule");
++      return -1.0;
++   }
++   /// estimate_call_delay() reports the worst step as clock_budget - minimumSlack, where the slack
++   /// of an operation is (step + 1) * clock_budget - ending_time + clock_period - clock_budget -
++   /// setup_hold_time; put the last step's occupancy on that same scale.
++   const auto tail_delay = last_step_occupancy - (clock_period - clock_budget) + get_setup_hold_time();
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                  "<--Estimated call tail delay " + STR(tail_delay) + " from the occupancy " +
++                      STR(last_step_occupancy) + " of control step " + STR(last_step));
++   return tail_delay;
++}
++
+ double AllocationInformation::compute_normalized_area(unsigned int fu_s1) const
+ {
+    double mux_area = estimate_mux_area(fu_s1);
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..f54f454fe 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -771,6 +771,17 @@ class AllocationInformation
+     */
+    double estimate_call_delay() const;
+ 
++   /**
++    * Measure, on this function's own schedule, the occupancy of the control step in which its
++    * last time-consuming operation ends. estimate_call_delay() returns this function's *worst*
++    * control step, but a caller that chains an operation into the cycle where the call finishes
++    * only has to wait for the *last* step, that is for the path from the last step's registers to
++    * the outputs.
++    * @return the last step's delay on the same scale as estimate_call_delay(), or a negative
++    * value when the schedule cannot provide it
++    */
++   double estimate_call_tail_delay() const;
++
+    /**
+     * Checks if the functional unit has to be shared
+     * @param fu_name is the id of the functional unit.

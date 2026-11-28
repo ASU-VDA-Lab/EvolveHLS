@@ -1,0 +1,231 @@
+diff --git a/src/HLS/binding/interconnection/mux_connection_binding.cpp b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+index bcaf78c71..85aaf332c 100644
+--- a/src/HLS/binding/interconnection/mux_connection_binding.cpp
++++ b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+@@ -1480,6 +1480,42 @@ unsigned int mux_connection_binding::input_logic(const conn_binding::ConnectionS
+       }
+    }
+ 
++   /// Order the sources inside each of the two groups above by how many data transfers they carry, fewest
++   /// first.
++   ///
++   /// The loop below takes two objects off the front of to_allocate, builds one 2:1 multiplexer from them
++   /// and pushes the multiplexer onto the back, so every original source is consumed before any
++   /// multiplexer is, and the sources popped earliest sit at level 0, the point of the tree furthest from
++   /// the target. Only the first of the two gets the selector asserted for it: the loop over obj2var[first]
++   /// calls add_activation for every transfer of that source, while the loop over obj2var[second] does not,
++   /// so the second input is the silent default and costs no decode at all. The width of the decode the
++   /// controller has to build for a selector is therefore the number of transfers of the first input, and
++   /// the path out of present_state into a datapath register runs through that decode and then through
++   /// every level of the tree above the multiplexer it drives.
++   ///
++   /// The order the two pushes above produce knows one bit about a source, register or not, and otherwise
++   /// follows the order of the srcs map, which has nothing to do with how busy a source is. A source that
++   /// drives this port in many states can land on the first input of a level 0 multiplexer, where it needs
++   /// the widest decode and still has to cross the whole tree. Sorting by the transfer count puts the
++   /// busiest source of each pair on the second input, where it is the default and needs no decode, and
++   /// leaves the narrowest decodes on the selectors at the deepest levels. The register before
++   /// non-register partition is kept as the primary key, so the data path shape the two pushes intended is
++   /// unchanged and only the order inside each group moves. The tree still holds one multiplexer per
++   /// source less one, so this costs no area.
++   const auto transfer_count = [&obj2var](const generic_objRef& o) -> size_t {
++      const auto it = obj2var.find(o);
++      return it == obj2var.end() ? 0 : it->second.size();
++   };
++   to_allocate.sort([&transfer_count](const generic_objRef& a, const generic_objRef& b) -> bool {
++      const bool a_is_register = a->get_type() == generic_obj::REGISTER;
++      const bool b_is_register = b->get_type() == generic_obj::REGISTER;
++      if(a_is_register != b_is_register)
++      {
++         return a_is_register;
++      }
++      return transfer_count(a) < transfer_count(b);
++   });
++
+    std::string tgt_string = tgt->get_string() + "_" + STR(op);
+    if(to_allocate.size() > 1)
+    {
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..1a1d97e88 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,26 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// Upper bound on the instances of a callee that one instance of a caller is charged with.
++///
++/// num_instances below estimates how many copies of each function module the hierarchy will hold, and that
++/// estimate is the only thing that decides how high a called function is allocated: both the single dominator
++/// climb and the common dominator walk stop at the first scope whose estimate is 1, because a scope that
++/// exists more than once cannot host the one instance every proxy points at.
++///
++/// The stock estimate charges one calling instance with one callee instance per direct call point. Call
++/// points are not instances: a call is an operation bound to a functional unit, and one calling function
++/// holds one unit per callee however many times it calls it, the call points deciding only how often that
++/// unit is started. The error is therefore a factor of the call multiplicity, and it is one sided, so it only
++/// ever pushes a function higher up the dominator tree than the hierarchy needs. There it costs a wrapper in
++/// a function that never calls it, a proxy in the function that does, the control fan-out of both in the
++/// hosting controller, and the proxy conflict the list scheduler keeps for every proxied function.
++///
++/// Charging one calling instance with at most one callee instance leaves a function with several callers
++/// exactly where it is, because the estimate still accumulates one instance per caller, and lets a function
++/// whose callers all sit inside one singly instantiated scope be allocated in that scope.
++static const unsigned int MAX_CALLEE_INSTANCES_PER_CALLER = 1;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -406,8 +426,11 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+             {
+                const auto tgt = subgraph.target(eo);
+                const auto tgt_fu_name = functions::GetFUName(CGM.get_function(tgt), HLSMgr);
++               /// the call points of one caller share a single functional unit, so one calling instance is
++               /// charged with at most MAX_CALLEE_INSTANCES_PER_CALLER instances of the callee
++               const auto call_points = static_cast<unsigned int>(subgraph.CGetEdgeInfo(eo).direct_call_points.size());
+                const auto n_call_points =
+-                   static_cast<unsigned int>(subgraph.CGetEdgeInfo(eo).direct_call_points.size());
++                   call_points > MAX_CALLEE_INSTANCES_PER_CALLER ? MAX_CALLEE_INSTANCES_PER_CALLER : call_points;
+                if(num_instances.find(tgt_fu_name) == num_instances.end())
+                {
+                   num_instances[tgt_fu_name] = cur_instances * n_call_points;
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..427e10f78 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -66,6 +66,14 @@
+ #include <limits>
+ #include <tuple>
+ 
++/// Weight of the control fan-out term of the controller delay: the most the number of allocated functional
++/// unit types may add to the delay the state count alone accounts for, as a fraction of it. At 1.0 the
++/// widest function is charged twice the state-count delay and no more.
++#define CST_allocation_control_fanout_weight 1.0
++/// Number of allocated functional unit types at which the control fan-out term reaches 1 - 1/e of its
++/// weight. Below it the term grows almost linearly with the unit count, above it it saturates.
++#define CST_allocation_control_fanout_norm 32.0
++
+ const std::tuple<const std::vector<unsigned int>&, const std::vector<unsigned int>&>
+ AllocationInformation::InitializeDSPDB(const AllocationInformation* allocation_information)
+ {
+@@ -2296,8 +2304,25 @@ double AllocationInformation::EstimateControllerDelay() const
+    {
+       delay = 1.5 * get_setup_hold_time();
+    }
++   /// Control fan-out. The state count above says how deep the present_state decode is, and nothing at all
++   /// about how wide it is. The decode has to produce one enable and one operand select group for every
++   /// functional unit the datapath allocates, so the load on the path out of present_state grows with the
++   /// number of unit types as well as with the number of states, and two functions with the same number of
++   /// states but five and two hundred units are charged the same delay by the expression above. Module
++   /// binding reads this number as the yardstick its slack test is measured against, so undercharging it
++   /// lets binding merge operations whose share lengthens precisely the present_state to register path.
++   /// Scale the delay by a factor that rises with the number of unit types and saturates, so a large
++   /// function cannot be charged more than twice the state-count delay however many units it holds. The
++   /// factor is applied after the setup and hold floor above, not before it, because a floor that swallows
++   /// the new term would leave the whole mechanism inert.
++   const auto n_fu_types = static_cast<double>(list_of_FU.size());
++   const double fanout_factor =
++       1.0 + CST_allocation_control_fanout_weight * (1.0 - exp(-n_fu_types / CST_allocation_control_fanout_norm));
++   delay = delay * fanout_factor;
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+-                  "---Controller delay is " + STR(delay) + " while n_states is " + STR(n_states));
++                  "---Controller delay is " + STR(delay) + " while n_states is " + STR(n_states) +
++                      " and the control fan-out factor over " + STR(n_fu_types) +
++                      " unit types is " + STR(fanout_factor));
+    return delay;
+ }
+ 
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..33a409889 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -1027,9 +1027,88 @@ bool parametric_list_based::exec(
+       {
+          CustomUnorderedMapUnstable<OpGraph::vertex_descriptor, int> priority_value;
+          CustomMap<std::string, int> string_priority_value = HLS->HLS_C->get_scheduling_priority();
++         /// The user supplies a priority only through the constraints file, and only for the operations it
++         /// names. Without one the fixed priority is zero everywhere and the ready list degenerates to the
++         /// lexicographic order of the vertex names. Fall back instead to the height of the operation: the
++         /// longest path, in execution time, from the operation to a sink of the region. An operation that
++         /// starts a long dependence chain then leaves the ready list first, and because the height is
++         /// measured in time rather than in control steps it also orders operations that share a control
++         /// step. A priority read from the constraints file always wins over the computed one.
++         CustomUnorderedMap<OpGraph::vertex_descriptor, double> op_height;
++         {
++            /// Time charged to one operation: its execution time, or the control steps it occupies when it
++            /// spans more than one.
++            const auto op_time = [&](const OpGraph::vertex_descriptor v) -> double {
++               const auto fu_type = HLS->allocation_information->GetFuType(v);
++               const auto time_latency = HLS->allocation_information->GetTimeLatency(v, fu_type);
++               const auto cycles = HLS->allocation_information->GetCycleLatency(v);
++               auto charged = time_latency.first;
++               if(cycles > 1)
++               {
++                  charged = std::max(charged, static_cast<double>(cycles) * clock_cycle);
++               }
++               return charged;
++            };
++            /// flow_graph is the region's dependence graph without the feedback edges, so it is acyclic and
++            /// a post-order walk of it visits every successor of an operation before the operation itself.
++            /// The walk keeps its own stack: a function can hold thousands of operations in one chain.
++            CustomUnorderedSet<OpGraph::vertex_descriptor> visited;
++            std::vector<std::pair<OpGraph::vertex_descriptor, bool>> to_visit;
++            for(const auto seed : Operations)
++            {
++               if(visited.find(seed) != visited.end())
++               {
++                  continue;
++               }
++               to_visit.emplace_back(seed, false);
++               while(!to_visit.empty())
++               {
++                  const auto current = to_visit.back();
++                  to_visit.pop_back();
++                  if(current.second)
++                  {
++                     double successor_height = 0.0;
++                     for(const auto& oe : flow_graph.out_edges(current.first))
++                     {
++                        const auto target = flow_graph.target(oe);
++                        const auto height_it = op_height.find(target);
++                        if(height_it != op_height.end())
++                        {
++                           successor_height = std::max(successor_height, height_it->second);
++                        }
++                     }
++                     op_height[current.first] = successor_height + op_time(current.first);
++                     continue;
++                  }
++                  if(visited.find(current.first) != visited.end())
++                  {
++                     continue;
++                  }
++                  visited.insert(current.first);
++                  to_visit.emplace_back(current.first, true);
++                  for(const auto& oe : flow_graph.out_edges(current.first))
++                  {
++                     const auto target = flow_graph.target(oe);
++                     if(operations.find(target) != operations.end() && visited.find(target) == visited.end())
++                     {
++                        to_visit.emplace_back(target, false);
++                     }
++                  }
++               }
++            }
++         }
+          for(auto op : Operations)
+          {
+-            priority_value[op] = string_priority_value[flow_graph.CGetNodeInfo(op).vertex_name];
++            const auto user_priority = string_priority_value.find(flow_graph.CGetNodeInfo(op).vertex_name);
++            if(user_priority != string_priority_value.end())
++            {
++               priority_value[op] = user_priority->second;
++            }
++            else
++            {
++               /// A thousandth of a control step is the resolution of the computed priority.
++               priority_value[op] = static_cast<int>(op_height[op] * 1000.0 / clock_cycle);
++            }
+          }
+          Priority = refcount<priority_data<int>>(new priority_fixed(priority_value));
+          break;

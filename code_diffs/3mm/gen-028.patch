@@ -1,0 +1,141 @@
+# 3mm, generation 28
+# commit e3dacd7e18db754fd53383d2047aeca1035002b9
+
+experiment: polybench-lane-a__nangate45__3mm
+
+itr-count: 28
+
+summary: price sharing by the multiplexers it really builds, one on every data input port of the shared unit
+
+hypothesis: compute_normalized_area is the whole economics of sharing, a unit area over the area of the multiplexer that would share it, and it divides by one 2-to-1 multiplexer whatever shape the unit has. Sharing a unit between two operations builds one multiplexer on every data input port, because each port must now choose between the two operands, so a binary operator is priced at half its real multiplexer bill and a three-input address node at a third of it. The parent has already priced that error in the netlist: with the gen-20 harness correction in force the six 32-bit address and index units collapse onto shared ones, estimated_mux_area rises 35017 to 38703, 53 more MUX2_X1 cells appear, area goes 14422.521 to 14956.117 and the real period 3.635 to 3.767 ns, for no cycle back. gen-20 corrected what the two areas contain and left the count at one; the count is the half the netlist complained about. Add the port count at the source of the ratio in module_allocation, so the area veto in binding and the clusterability test price the same bill, and leave a memory unit, a proxy or a channelled unit on the single-multiplexer bill, since their sharing is decided by the structure and their ports are addresses and selectors rather than the operands of one operation. For the 32-bit adder the ratio should fall from 2020/1844 = 1.096 to 0.548, the harness correction should fall back to it because the halved area no longer clears the harness, the area veto should refuse those collapses again, and area and period should return toward 14422.521 and 3.635 ns with cycles unmoved at 17900.
+
+suite fingerprint: 97baef6aa35c5ace43ad547b8a12e709783f9f374dbbad8ccb2386d94659c873
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 60c7520e2f82deeff98ab698a4fe5c2f85f2a351
+
+parent commit: 3020c1a560186ead7de97151761c32164aa0df23
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"delay","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.391956210556; best 0.3780796489
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The mechanism never fired. The attribution trial scores 0.391956210556 against the incumbent 0.3780796489, 3.7 percent worse, so the generation rejects, and that number is the one of the parent to the last digit: the rtl fingerprint f107dc5dc40c9ebb is the one of the parent, area 14956.117, period 3.7669279872688506, cycles 17900, 242 modules, estimated_mux_area 38703, ui_gep_node_FU 12 and ui_add_node_FU 23 all identical, and the rtl diff against the incumbent is the one of the parent. The patch is inert, and where it fails is worth recording. The new helper counts the data input ports of the allocated unit through the structural manager of that unit, and a library datapath unit does not reach module allocation with one: it arrives as a specialization of a technology template, carrying a template name and a null structural manager, which is the very case the generated-module check in this component already handles in its template branch. So the helper returned its fallback of one port for exactly the units the ratio governs, the sharing bill stayed at a single multiplexer and the ratio came out as characterized. The port count is still the right number and still unmeasured; it has to come from the operands of the operation, the operand count that the binding call site of this ratio once passed and still carries commented out, or from the template, not from a structural description that does not exist yet. The flag search carried the generation. Proposal 1, constmultdiv_score=delay, trial flags/t003, won at 0.369008442973, 5.9 percent below the attribution trial and 2.4 percent below the bar, reproducing the winner of gen-24 exactly on an identical compiler: area 14355.754, period 3.469027607805712, modules 191, ui_mul_node_FU 2 against 1, ui_shl_node_FU 81 against 99 and ui_shr_node_FU 73 against 93. Proposal 2, constmultdiv_score=atp, flags/t004, scores the same 0.369008442973 and is byte-identical to it, which settles atp and delay as the same lowering on 3mm and leaves weighted alone in preferring the shift-and-add chain. Proposal 3, registered_inputs=yes, flags/t005, is the one new finding of this generation on its own account and a clear loss at 0.614903562800, 57 percent above the attribution trial: registering the operands of every unit does not buy the period the way shared input registers did on gen-20. Proposals 4, 5 and 6, distram_threshold 2048, no_async_memories and inline_max_cost 20, all score exactly 0.391956210556 and are inert, so the arrays are too large for distributed RAM at any threshold in the domain, nothing in 3mm asks for an asynchronous memory, and no call site sits between 20 and 60 of inlining cost. The reference trial, the incumbent high-level values with stock low-level ones, scores 0.711250092681.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..614b5465d 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -56,6 +56,7 @@
+ #include "schedule.hpp"
+ #include "string_manipulation.hpp"
+ #include "structural_manager.hpp"
++#include "structural_objects.hpp"
+ #include "technology_manager.hpp"
+ #include "technology_node.hpp"
+ #include "time_info.hpp"
+@@ -2793,6 +2794,46 @@ double AllocationInformation::estimate_call_delay() const
+    return call_delay;
+ }
+ 
++unsigned int AllocationInformation::shared_input_number(unsigned int fu_name) const
++{
++   const auto current_fu = GetPointer<functional_unit>(get_fu(fu_name));
++   if(!current_fu || !current_fu->CM)
++   {
++      return 1U;
++   }
++   const auto fu_module = GetPointer<module_o>(current_fu->CM->get_circ());
++   if(!fu_module)
++   {
++      return 1U;
++   }
++   unsigned int n_inputs = 0U;
++   const auto n_ports = static_cast<unsigned int>(fu_module->get_in_port_size());
++   for(auto port_index = 0U; port_index < n_ports; ++port_index)
++   {
++      const auto& port_obj = fu_module->get_in_port(port_index);
++      const auto& port_name = port_obj->get_id();
++      if(port_name == CLOCK_PORT_NAME || port_name == RESET_PORT_NAME || port_name == START_PORT_NAME)
++      {
++         continue;
++      }
++      ++n_inputs;
++   }
++   return n_inputs > 0U ? n_inputs : 1U;
++}
++
++double AllocationInformation::estimate_sharing_mux_area(unsigned int fu_s1) const
++{
++   const auto mux_area = estimate_mux_area(fu_s1);
++   /// A unit whose sharing the datapath does not decide - a memory port, a proxy, a channelled unit - is shared
++   /// because the structure says so and not because this ratio says it is worth a multiplexer, and its input ports
++   /// are addresses, data and selectors rather than the operands of one operation. Leave its bill as characterized.
++   if(is_memory_unit(fu_s1) || is_proxy_unit(fu_s1) || get_number_channels(fu_s1) > 0)
++   {
++      return mux_area;
++   }
++   return mux_area * static_cast<double>(shared_input_number(fu_s1));
++}
++
+ double AllocationInformation::compute_normalized_area(unsigned int fu_s1) const
+ {
+    double mux_area = estimate_mux_area(fu_s1);
+@@ -2808,7 +2849,15 @@ double AllocationInformation::compute_normalized_area(unsigned int fu_s1) const
+    {
+       resource_area = 0.0;
+    }
+-   return (resource_area / mux_area);
++   /// Sharing one unit between two operations does not build one multiplexer: it builds one on every data input
++   /// port the unit has, because each port must now choose between the two operations' operands. The ratio below is
++   /// the whole economics of that decision - the unit's area against the multiplexing it costs - and it charged a
++   /// single 2-to-1 multiplexer whatever the unit's shape, so a binary operator was priced at half its real
++   /// multiplexer bill and a three-input address node at a third of it. The netlist has already priced the error:
++   /// collapsing six 32-bit address and index units onto shared ones added 53 MUX2_X1 cells and gave nothing back.
++   /// Divide by the multiplexers the sharing really builds.
++   const auto sharing_mux_area = estimate_sharing_mux_area(fu_s1);
++   return (resource_area / (sharing_mux_area > 0.0 ? sharing_mux_area : mux_area));
+ }
+ 
+ unsigned int AllocationInformation::get_n_complex_operations() const
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..e8827befb 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -899,6 +899,24 @@ class AllocationInformation
+     */
+    double estimate_mux_area(unsigned int fu_name) const;
+ 
++   /**
++    * Number of data input ports of a functional unit, which is the number of multiplexers that sharing it between
++    * two operations builds: one on every port, since each port must choose between the two operations' operands.
++    * The clock, the reset and the start port carry no operand and are not counted.
++    * @param fu_name is the functional unit id
++    * @return the number of data input ports, at least one
++    */
++   unsigned int shared_input_number(unsigned int fu_name) const;
++
++   /**
++    * Estimate the area of all the multiplexers that sharing a given functional unit builds, one per data input
++    * port. A unit whose sharing the datapath does not decide - a memory unit, a proxy, a channelled unit - keeps
++    * the area of a single multiplexer.
++    * @param fu_s1 is the functional unit id
++    * @return the area of the multiplexing the sharing costs
++    */
++   double estimate_sharing_mux_area(unsigned int fu_s1) const;
++
+    unsigned int get_worst_number_of_cycles(const unsigned int fu_name) const;
+ 
+    /**

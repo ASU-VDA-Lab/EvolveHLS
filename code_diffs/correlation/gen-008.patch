@@ -1,0 +1,107 @@
+# correlation, generation 8
+# commit 08af449a55f5ec57c5ed3628a44ad6e5185bdb83
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 08
+
+summary: cap a called function at one instance when its body is too large to duplicate, instead of leaving that decision to an explicit function constraint on the command line
+
+hypothesis: with no explicit function constraint the pass leaves a called function's instance count unbounded, so module allocation may give every call site its own copy of the callee's module. Measured on this pair, duplicating the soft-float operator modules costs 40 percent area for 1 percent cycles, gen-01 trial t007 at inline_max_cost 400, area 46333 against 33048 and cycles 41738 against 42193, while the scheduler reports zero performance conflicts under one instance each, so the duplication is never repaid: the call sites of a callee that sits on a dependence chain cannot overlap. Capping a callee whose body exceeds 64 operations at a single instance, inside the pass rather than on the command line, should hold area, the metric weighted 0.4, at the shared-instance level wherever the blanket constraint is absent, and should leave cycles alone. A small callee, a forwarding wrapper or a comparison, stays unbounded, because duplicating it is nearly free and drops its input muxes. This is the opposite end of the lever gen-01 tried from the origin: gen-01 raised the budget above one and found it inert, so the remaining question is what holds the budget down when nothing on the command line does.
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+parent commit: 66632f2c16a51a02e4edd0d783930cc2804f8c4f
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.612182770811; best 0.604991743106
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the patched compiler under the incumbent flags, scores 0.612183 against the bar of 0.604992, so this rejects, and the tuned score is the same 0.612183 because no proposal beat it. The patch is inert under those flags: the t001 log carries no Capping line, because the BAMBU-BALANCED-MP setup pairs disabled function proxies with an implied wildcard function constraint, which already pins all seven callees to one instance, and t001 reproduces the parent compiler's RTL exactly, cycles 29648, area 32521.162, path 4.56, the same numbers as the gen-06 inline_max_cost 10 trial. All four proposals carried function_proxy true, the only knob open in this stage that no earlier trial had moved, and all four landed on one RTL fingerprint, eecb179e7eae3a3a, scoring 0.617830, so registered_inputs no, inline_max_cost 10 and fsm_encoding binary are all inert on top of it. That trial is where the patch binds: enabling function proxies suppresses the blanket constraint, the cap then fired on the five large operator modules, div at 296 operations, sub 206, add 205, mul 173 and sqrt 78, and left the 4-operation internal sqrt wrapper unbounded, and area came out at 32409.705, 0.3 percent below the attribution trial instead of the 40 percent above it that unbounded duplication costs. So the cap holds, but the proxy path it protects costs 1157 cycles, 30805 against 29648, which a 2 percent shorter path does not repay. The finding for the tree is that function_allocation is structurally inert on correlation under the incumbent flags: every callee has exactly one using scope, so the where_used size test short-circuits the whole dominator and proxy path, and performance_conflicts is 0, so the instance counts are not costing cycles either. What remains is 29596 one-cycle calls to combinational operator modules, a floor only inlining breaks, and inlining is measured here at 40 percent area for 1 percent cycles. Together with the gen-01 result this closes both ends of this component's one live lever on this design.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..73eb7e939 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,11 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// Operation count above which a callee's module is treated as too large to duplicate, so that the
++/// allocator caps it at one instance by itself. A soft-float operator body lands well above this,
++/// while a forwarding wrapper or a comparison lands well below it.
++static const size_t LARGE_CALLEE_OPERATIONS = 64;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -204,6 +209,55 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+          }
+       }
+    }
++
++   /// Single-instance cap for a callee that is expensive to duplicate.
++   /// Without an explicit constraint a called function is left with an unbounded instance count, so
++   /// module allocation is free to give every call site its own copy of the callee's module. That is
++   /// the right trade only while the module is small: a callee carrying a couple of hundred
++   /// operations is a whole datapath, and duplicating it buys the scheduler nothing unless the call
++   /// sites can actually overlap, which they cannot when the callee sits on a dependence chain.
++   /// Cap such a callee at one instance here instead of relying on the caller to pass
++   /// --constraints, so that the choice is the allocator's and survives when the explicit
++   /// constraint is absent. A small callee -- a forwarding wrapper, a comparison -- stays
++   /// unbounded, because duplicating it costs almost nothing and removes its input muxes.
++   for(const auto funid : reached_from_all)
++   {
++      if(functions_constrained.count(funid) || root_functions.count(funid))
++      {
++         continue;
++      }
++      const auto TM = HLSMgr->get_ir_manager();
++      const auto decl_node = GetPointer<function_val_node>(TM->GetIRNode(funid));
++      if(!decl_node || TM->is_top_function(decl_node))
++      {
++         continue;
++      }
++      const auto fu_name = functions::GetFUName(funid, HLSMgr);
++      if(fu_name.find(STR_CST_interface_parameter_keyword) != std::string::npos)
++      {
++         continue;
++      }
++      const auto function_behavior = HLSMgr->CGetFunctionBehavior(funid);
++      if(!function_behavior->CGetBehavioralHelper()->has_implementation())
++      {
++         continue;
++      }
++      if(function_behavior->get_levels().size() < LARGE_CALLEE_OPERATIONS)
++      {
++         continue;
++      }
++      if(HLSMgr->global_resource_constraints.count(std::make_pair(fu_name, WORK_LIBRARY)) ||
++         HLSMgr->global_resource_constraints.count(std::make_pair(fu_name, INTERFACE_LIBRARY)))
++      {
++         continue;
++      }
++      functions_constrained.insert(funid);
++      HLSMgr->global_resource_constraints[std::make_pair(fu_name, WORK_LIBRARY)] = std::make_pair(1U, 1U);
++      INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                     "Capping function " + fu_name + " at a single instance: " +
++                         STR(function_behavior->get_levels().size()) + " operations are too many to duplicate");
++   }
++
+    if(!parameters->isOption(OPT_top_functions_names))
+    {
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,

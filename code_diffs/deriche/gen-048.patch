@@ -1,0 +1,135 @@
+# deriche, generation 48
+# commit e42f34cfa177ae3f24c4c245355a9ea5d29d3340
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 48
+
+summary: the fixed list priority charges each operation for the change it makes to the number of live scalar values, so the operations that free registers leave the ready queue first
+
+hypothesis: on this branch the scheduler is list1, the STATIC_FIXED metric, and with no constraints file every operation is left at priority zero, so the ready queue of each functional unit type is drained in operation name order, an order no cost of the design is behind. The parent branch says the register file is what this design pays for: gen-07 measured registers rise 35 to 45 against a lower bound of 34, and that lower bound is the largest number of scalar values live at one time, which the schedule fixes before chordal coloring ever runs. Add one mechanism in the list scheduler that aims at it. An operation releases one value for every scalar predecessor whose only consumer it is, because that value has nowhere left to go once this operation has read it, and it creates one value when anything reads its own result; its pressure delta is what it creates less what it releases. The priority becomes the opposite of that delta, at weight one, so a store, which releases its data and its address and creates nothing, leaves the queue first, and an operation that opens a value and frees none leaves it last. Only DFG_SCA edges are counted, since only they carry a value a register must hold, and the consumers are counted over the whole graph so that a value another region still reads is never taken for a value that dies here. Values should then die sooner, the maximum live count should fall, and the registers and the mux fan-in they carry, the 0.4 area term, should fall with it, at a schedule length the measurements on this pair have shown is nearly insensitive to the ready list order.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f9298638d44c932576125046d040840707d11391
+
+parent commit: e8702497c33f4beed9c2fd6c0a4c4e72d46f666a
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.52,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.597711421106; best 0.539392698421
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.597711 against a bar of 0.539393, so the compiler change is 10.8 percent worse than the incumbent and rejects. The tuned score is the same 0.597711: the winner is the attribution trial itself, flags/t001, and none of the eight proposals beat it, so the flag search added nothing on top. The mechanism reached the netlist, rtl.diff is non-empty in flags/t001, and the hypothesis is refuted on its own terms. The quantity it was aimed at did not move at all: registers_lower_bound is 34 in both runs, exactly where it was, and storage values only fall 222 to 220, so the pressure order did not shorten the maximum live count. Everything the schedule hands to the allocator got worse instead. Registers rise 35 to 45, muxes 195 to 224, estimated mux area 119795 to 180614, flip flops 1027 to 1347, DFF_X1 2088 to 2531, instances 38390 to 44889 and total area 58330.609 to 67335.242, up 15.4 percent, while MUX2_X1 falls slightly, 4448 to 4324, so the extra area is registers and their fan-in, not the mux trees. Latency went the same way: control steps are identical at 78, states identical at 92 and both loops keep ii 3 with iteration latency 6, yet cycles rise 60880 to 64398, up 5.8 percent, so the same states are traversed more often, and the effective period rises 3.628038 to 3.683482. The cause is the creates term. Charging an operation for opening a value pushes every producer to the back of its queue, so a producer and its consumer land further apart and lifetimes stretch rather than shrink; the releases term alone acts on the consumer side and really does end a lifetime, but it was cancelled by a penalty that defers the work those consumers wait for. The next step in this component is to keep the releases credit and drop the creates penalty, or to apply the pressure delta only as a tie break among operations that already tie on a path length term, so that deferring a producer can never cost a step. None of the eight proposals helped, and three knobs were measured for the first time on this pair, all losses under this compiler: cprf 0.9 is 0.616388 in flags/t006 and cprf 0.8 is 0.734826 in t007, so shrinking the step budget on top of this order only adds steps; no_chain_memories true is 0.663980 in t008; mux_margins 0.1 is 0.917145 in t009, by far the worst trial, so charging every operation the controller delay is not affordable here. The clock ladder falls away from the incumbent 1.52 without reaching it, 1.48 is 0.625508 in t003, 1.44 is 0.611172 in t004 and 1.40 is 0.606828 in t005, so 1.52 stays the best clock under this patch, and inline_max_cost 120 at 1.48 is 0.621271 in t010, worse than 1.48 alone. The reference trial is 0.884892.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..95656f70d 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -520,6 +520,25 @@ void parametric_list_based::CheckSchedulabilityConditions(
+ 
+ const double parametric_list_based::EPSILON = 0.000000001;
+ 
++/// Weight of the register pressure term carried by the computed fixed priority.
++///
++/// The fixed priority metric reads its values from the constraints file. When a file gives no value for an
++/// operation, the stock priority of that operation is zero, so every operation of one functional unit type
++/// carries the same priority and the ready queue of that type is drained in operation name order, which is
++/// an order no cost of the design is behind.
++///
++/// The term put in its place is the change the operation makes to the number of scalar values that are live
++/// at one time. An operation releases one value for every scalar predecessor whose only consumer it is: the
++/// value that predecessor defined has nowhere left to go once this operation has read it. An operation
++/// creates one value when it has a scalar consumer of its own. Its pressure delta is what it creates less
++/// what it releases, and the priority is the opposite of that delta, so the operations that free registers
++/// leave the queue first and the operations that open new ones leave it last.
++///
++/// The largest number of values live at one time is a lower bound on the registers the design needs, and
++/// the schedule fixes it before register allocation runs: no coloring can go below it. The weight is the
++/// priority charged per value of the delta.
++static const int PRESSURE_WEIGHT = 1;
++
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
+ enum ResourceAttribute
+@@ -1027,9 +1046,67 @@ bool parametric_list_based::exec(
+       {
+          CustomUnorderedMapUnstable<OpGraph::vertex_descriptor, int> priority_value;
+          CustomMap<std::string, int> string_priority_value = HLS->HLS_C->get_scheduling_priority();
++         /// An operation the constraints file gives no priority for is charged for the register pressure it
++         /// carries instead of being left at zero, see PRESSURE_WEIGHT. A priority read from the constraints
++         /// file always wins over the computed one.
++         ///
++         /// The number of operations that read the scalar result of one operation. Only DFG_SCA edges carry a
++         /// scalar value, so only they need a register: a DFG_AGG edge is a dependence through memory and an
++         /// ADG, ODG or CDG edge carries no value at all. The count is taken over the whole graph, not over
++         /// the operations of this region alone, so that a value another region still reads is never taken
++         /// for a value that dies here. Two edges may join the same pair of operations, so the consumers are
++         /// counted as distinct operations. flow_graph has no feedback edges, and a value carried by one
++         /// lives across the whole loop, so leaving those edges out keeps such a value out of the releases.
++         CustomUnorderedMap<OpGraph::vertex_descriptor, size_t> scalar_consumers;
++         const auto consumers_of = [&](const OpGraph::vertex_descriptor v) -> size_t {
++            const auto known = scalar_consumers.find(v);
++            if(known != scalar_consumers.end())
++            {
++               return known->second;
++            }
++            CustomUnorderedSet<OpGraph::vertex_descriptor> targets;
++            for(const auto& oe : flow_graph.out_edges(v))
++            {
++               if((flow_graph.GetSelector(oe) & (DFG_SCA_SELECTOR)) == 0)
++               {
++                  continue;
++               }
++               targets.insert(flow_graph.target(oe));
++            }
++            const auto count = targets.size();
++            scalar_consumers[v] = count;
++            return count;
++         };
+          for(auto op : Operations)
+          {
+-            priority_value[op] = string_priority_value[flow_graph.CGetNodeInfo(op).vertex_name];
++            const auto& op_name = flow_graph.CGetNodeInfo(op).vertex_name;
++            const auto given = string_priority_value.find(op_name);
++            if(given != string_priority_value.end())
++            {
++               priority_value[op] = given->second;
++               continue;
++            }
++            /// The operation creates one value when anything reads its result.
++            const int creates = consumers_of(op) > 0 ? 1 : 0;
++            /// The operation releases one value for every scalar predecessor it is the only consumer of.
++            CustomUnorderedSet<OpGraph::vertex_descriptor> sources;
++            for(const auto& ie : flow_graph.in_edges(op))
++            {
++               if((flow_graph.GetSelector(ie) & (DFG_SCA_SELECTOR)) == 0)
++               {
++                  continue;
++               }
++               sources.insert(flow_graph.source(ie));
++            }
++            int releases = 0;
++            for(const auto source : sources)
++            {
++               if(consumers_of(source) == 1)
++               {
++                  ++releases;
++               }
++            }
++            priority_value[op] = PRESSURE_WEIGHT * (releases - creates);
+          }
+          Priority = refcount<priority_data<int>>(new priority_fixed(priority_value));
+          break;

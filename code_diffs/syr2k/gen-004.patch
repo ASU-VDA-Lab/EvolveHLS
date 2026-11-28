@@ -1,0 +1,116 @@
+# syr2k, generation 4
+# commit 9d588f43f1895fbe2ebe9ec6d630c65605325475
+
+experiment: polybench-lane-e__nangate45__syr2k
+
+itr-count: 04
+
+summary: binding breaks the chordal register allocator lexicographic ties by compatibility affinity to the storage value numbered just before, instead of by storage value index
+
+hypothesis: register_allocation is CHORDAL_COLORING, so chordal_coloring_register is the live allocator, and binding runs after scheduling and cannot move cycles, which leaves area and the achieved critical path. The pre-run says that is where binding pays on this pair, UNIQUE_BINDING 1.053 against CHORDAL_COLORING 0.908, a 15 percent swing from nothing but how registers are bound. Inside the allocator the lexicographic label leaves most choices tied, since at the first step every label is empty and in a sparse conflict graph many unnumbered values keep an equal label, and lex_compare_gt sends every tie to the lowest storage value index, an artefact of the order storage values were created in. That tie is not free, because boost sequential_vertex_coloring walks vertex_order and gives each value the smallest color none of its already colored neighbours holds, so two non conflicting values numbered one after the other tend to land in the same register, and the tie-break therefore decides which values share a register while the graph decides how many there are. The codebase already measures how cheap a merge is, in StorageValueInformation get_compatibility_weight, 5 when one functional unit instance writes both values so that merging them needs no multiplexer input at all, 4, 3 and 2 for the same unit type, 1 otherwise, and weighted_clique_register treats weight above 1 as valuable sharing. This patch resolves an equal label towards the candidate with the highest compatibility weight to the value numbered just before it, skipping candidates that conflict with it since those can never share a register. LexBFS yields a perfect elimination order under any tie-break, so the register count was expected to hold while the pairing changed, and the metric to move was area, weight 0.4, through a smaller register input multiplexer network, with cycles untouched.
+
+suite fingerprint: a53491eb0e96632d251d63f41ce99dd5978b53659b3a46724ea13aac2f21e66f
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9ccff91323fba137d66b77d6cdb0e5ed415bba1f
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.617863661702; best 0.58513661772
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert on this design, and the gap to the bar is the parent it was cut from. The attribution trial RTL fingerprint is 7e11447e8aceb0ff, the same fingerprint the gen-03 trial t005 produced, and gen-03 recorded its own patch as bit-identical to stock, so this compiler emits byte-identical RTL to the stock compiler under this configuration; every structural number agrees too, 71724 cycles, 22 control steps, 20 states, 35 storage values, 21 registers against a lower bound of 20, 589 flip-flops, 14303.086 area, 3.5511 ns effective period. The attribution score 0.617863661702 is therefore not the patch doing anything, it is the cprf 0.9 that the gen-03 search found and the driver adopted into the incumbent configuration, which is why it sits below the 0.632812761161 the stock compiler scored at cprf 1.0. Against the bar of 0.58513661772 the gap is 0.0327 and it is structural, because candidate i1 was cut from the origin and so lacks the add_library change gen-02 accepted, which removes one control step, 64822 cycles against 71724 here, and 0.6 times that 10.6 percent of latency is the whole gap. Why the mechanism never fired, with shared_input_registers off get_compatibility_weight discriminates only between values written by the same functional unit type, 5 for one instance or a phi pair, 4, 3 and 2 for the same type, 1 otherwise, and the 35 storage values of this kernel are produced by many different unit types, ui_shl, ui_shr, ui_add, gep, the float adder and the loads, so nearly every pair scores 1. A tie-break that ranks candidates by a constant is the stock lowest-index tie-break, which is exactly what the identical fingerprint shows, and the one register above the lower bound confirms there was headroom the key could not use. The flag search added 0.33 percent on top, tuned 0.615823779430, and the winner was proposal 1, shared_input_registers True, which is the one knob that switches on the 6, 7 and 8 branch of get_compatibility_weight and so the only setting where this tie-break has a non-constant signal; that gain cannot be credited to the patch from this generation data, because the same knob also makes cdfc_module_binding run its preliminary register binding at all and changes the stock weights. The other seven proposals were bit-identical to the attribution trial at 0.617863661702, namely fsm_encoding binary, constmul_kcm_enable False, inline_max_cost 150 and constmultdiv_score delay, the inlining one confirming nothing is inlined at this budget; reference 0.908257. The lesson for this direction is that an affinity key in the register allocator needs a signal that exists when shared_input_registers is off, so get_compatibility_weight alone is a dead end here, and the next step in binding should either carry this tie-break onto the incumbent together with shared_input_registers True, where the 22 step schedule penalty disappears, or build its own affinity from the per operand port connection relation that cdfc_module_binding already computes, rather than from the per unit weight.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..def6e82f4 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -115,6 +115,31 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    std::vector<std::vector<unsigned int>> label(cg_num_vertices);
+    std::vector<unsigned int> seq(cg_num_vertices, NO_ORDER);
+ 
++   /// The lexicographic label leaves most of the choices tied: at the first step every label is
++   /// empty, and in a sparse conflict graph many unnumbered storage values keep an equal label.
++   /// Each tie used to go to the lowest storage value index, which is an artefact of the order in
++   /// which storage values were created. It is not a free choice: the coloring below walks
++   /// vertex_order and gives every value the smallest color none of its already colored neighbours
++   /// holds, so two non conflicting values numbered one after the other tend to land in the same
++   /// register. A tie is therefore resolved towards the candidate that is cheapest to put in the
++   /// same register as the value numbered just before it, measured by the compatibility weight the
++   /// storage value information already exposes: 5 when a single functional unit instance writes
++   /// both values, so that merging them needs no multiplexer input at all, down to 1 when the two
++   /// values have no writer in common.
++   unsigned int previous_index = NO_ORDER;
++   const auto tie_affinity = [&](unsigned int vindex) -> int {
++      if(previous_index == NO_ORDER)
++      {
++         return 0;
++      }
++      /// two conflicting values can never share a register, so numbering them together buys nothing
++      if(boost::edge(boost::vertex(vindex, cg), boost::vertex(previous_index, cg), cg).second)
++      {
++         return 0;
++      }
++      return HLS->storage_value_information->get_compatibility_weight(vindex, previous_index);
++   };
++
+    for(unsigned int irev = 0; irev < cg_num_vertices; ++irev)
+    {
+       unsigned int i = cg_num_vertices - irev - 1;
+@@ -122,6 +147,8 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+       unsigned int vx_index = 0;
+       bool found;
+       found = false;
++      int vx_affinity = 0;
++      bool vx_affinity_valid = false;
+       for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
+       {
+          if(seq[vindex] == NO_ORDER)
+@@ -130,10 +157,27 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+             {
+                vx_index = vindex;
+                found = true;
++               vx_affinity_valid = false;
+             }
+             else if(lex_compare_gt(label[vindex], label[vx_index]))
+             {
+                vx_index = vindex;
++               vx_affinity_valid = false;
++            }
++            else if(!lex_compare_gt(label[vx_index], label[vindex]))
++            {
++               /// the two labels are equal: keep the better companion of the previous choice
++               if(!vx_affinity_valid)
++               {
++                  vx_affinity = tie_affinity(vx_index);
++                  vx_affinity_valid = true;
++               }
++               const int candidate_affinity = tie_affinity(vindex);
++               if(candidate_affinity > vx_affinity)
++               {
++                  vx_index = vindex;
++                  vx_affinity = candidate_affinity;
++               }
+             }
+          }
+       }
+@@ -163,6 +207,7 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+             }
+          }
+       }
++      previous_index = vx_index;
+    }
+ 
+    /// sequential vertex coloring based on left edge sorting

@@ -1,0 +1,71 @@
+# gemver, generation 32
+# commit 066364eb2fc114d67efe6bae6c869edf58df6711
+
+experiment: polybench-lane-a__nangate45__gemver
+
+itr-count: 32
+
+summary: let the modulo scheduler spend four times the stock budget before it declares an initiation interval infeasible, instead of abandoning the attempt after one iteration latency plus one II of refusals
+
+hypothesis: on this design the chaining budget is not what sets the schedule length. The incumbent reports a minimum slack of 0.347 ns out of a 7.75 ns budget, and every clock_scale from 1.35 to 1.55 produces the same 34 control steps and the same 15838 cycles. What sets the cycle count is loop pipelining. The incumbent hls log reports four candidate loops: BB15 and BB16 find II=2, while BB2, minII 5 and maxII 7, and BB9, minII 3 and maxII 4, are reported as loop pipelining not possible and run at their full iteration latency, BB2 at seven control steps an iteration being the largest single block of the 15838 cycles. parametric_list_based abandons an II attempt in update_Infeasible: once one operation has been refused max_iteration_latency plus LP_II control steps it clears the tabu table and reports the II infeasible. That budget is smallest exactly where it binds, because when II equals resMII the resource constrained unit is busy in every step of the kernel and an operation waiting for its own modulo slot is refused in nearly every step in which it is ready. BB2 gets twelve refusals and BB9 seven before the attempt is dropped, while the kernel being built spans most of the iteration latency. The budget is a search depth, not a legality bound: the loop carried feedback checks run after the walk still reject a kernel that breaks the pipelining constraints, and the walk still terminates because every pass moves to the next control step. Multiplying the budget by four should let BB2 pipeline at II 5 or 6 and BB9 at II 3. The metric this should move is the cycle count, through the II of the two loops that today run at their iteration latency, and with it the states and the area the extra kernel stages cost.
+
+suite fingerprint: b89906b735fa86d57ed221f869ccabf2e43efb127dfc9d4b85d512de9facfe6c
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 53b43b143bf085582c0756562e383ad0e004ca11
+
+parent commit: bd188b78e8fa5e11ef711fff5bacb828cad149c1
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.55,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.602611507001; best 0.568248441153
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, flags/t001, the patch under the incumbent flags, scores 0.602611507001 against the incumbent 0.568248441153, a loss of 0.0344, or 6.1 percent, and the tuned score is the same number because no proposal beat it, so nothing is credited to the flags. The patch is inert and the proof is exact: rtl.sha is 48d61fafebf899dd, byte identical to the gen-31 attribution trial, which is this same gen-25 branch at this same clock_scale 1.55, and every count is that branch own, cycles 17244, area 17472.742, control steps 36, states 52, registers 17 against a lower bound of 16, storage values 73, muxes 74, MUX2_X1 1046, flip flops 389, instances 11693, nets 13333, effective period 3.5519384272513577 with 4.198 ns of slack against the 7.75 ns constraint, BB15 and BB16 at II 2 with iteration latency 6. The 0.0344 is the gap this branch already carried against the gen-30 incumbent, not this patch. The finding is why the patch is inert, and it closes the direction. The abandonment budget is not what refuses BB2 and BB9: at four times the budget both loops still exhaust every II in their window, BB2 at 5, 6 and 7 against a maxII of 8 and BB9 at 3 and 4 against a maxII of 5, so the refusal comes from the loop carried feedback checks, which clear the tabu table and return regardless of the budget, and not from the search depth. The second finding is where minII comes from. At clock_scale 1.8, flags/t006, the windows are unchanged, BB2 still minII 5 and maxII 8 and BB9 still minII 3 and maxII 5, and the whole schedule is unchanged at 36 control steps, 52 states and 17244 cycles. minII here is therefore resMII, the plain ratio of operations to allocated instances, and it is invariant to the clock: the recMII term of compute_minmaxII, the recurrence delay divided by clock_cycle, is not what binds. Lowering the II of BB2 and BB9 needs more instances of the constrained unit, which is module_allocation, and no scheduling side parameter reaches it; a later generation in this component should not spend another move on the pipelining search. The flag search adds two closures on this pair. fsm_encoding had never been moved in any generation of the trace: binary, flags/t008, scores 0.602611507001, the attribution trial exactly, so auto already resolves to binary here, and one-hot, flags/t007, costs 0.632247475472, 4.9 percent more, so the knob has one usable value and it is the current one. clock_scale above the incumbent is monotonically worse on this branch, 1.65 at 0.613282232536 and 1.8 at 0.675875741277 with the cycles unchanged at 17244, so the extra cost there is pure area and period, while 1.45 and 1.5 both score 0.604103, which puts the branch optimum exactly at the incumbent 1.55. The reference trial, flags/t002, stock low-level values, scores 0.857878441462.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index aded71d08..fff62c2c7 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -551,6 +551,21 @@ const double parametric_list_based::EPSILON = 0.000000001;
+ 
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
++/// How much of the stock budget the modulo scheduler spends before it declares
++/// an initiation interval infeasible. An attempt at a given II is abandoned as
++/// soon as one operation has been refused a control step this many times, and
++/// the stock budget is one iteration latency plus one II. That budget is at its
++/// smallest exactly where it binds: when II equals resMII the resource
++/// constrained unit is busy in every step of the kernel, so an operation
++/// waiting for its own modulo slot is refused in nearly every step in which it
++/// is ready, and the budget is spent long before the kernel is complete. The
++/// II is then reported infeasible and the loop falls back to its full iteration
++/// latency even when a legal kernel exists. The budget is a search depth, not a
++/// legality bound: the loop carried checks run after the walk still reject a
++/// kernel that breaks the pipelining constraints, and the walk still terminates
++/// because every pass moves to the next control step.
++#define LPBB_INFEASIBILITY_BUDGET_FACTOR 4u
++
+ enum ResourceAttribute
+ {
+    NONE = 0,
+@@ -1294,7 +1309,7 @@ bool parametric_list_based::exec(
+                      ++infeasable_counter.at(current_vertex);
+                      infeasable_value = infeasable_counter.at(current_vertex);
+                   }
+-                  if(infeasable_value >= max_iteration_latency + LP_II)
++                  if(infeasable_value >= LPBB_INFEASIBILITY_BUDGET_FACTOR * (max_iteration_latency + LP_II))
+                   {
+                      tabu_table.clear();
+                      return true;

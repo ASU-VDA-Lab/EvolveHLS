@@ -1,0 +1,174 @@
+# deriche, generation 26
+# commit bb7a25a2f27c6433a5290925d89e49b1cee0737d
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 26
+
+summary: the affinity register choice caps how many distinct producers one register input mux may collect, at four, and admits a value whose producer is already there for free
+
+hypothesis: the parent path carries gen-04, which picks for each storage value the free register it has the most affinity with, using get_compatibility_weight. It bought 11.5 percent of MUX2 cells and lost on the critical path, up 5.2 percent, and its own reason names the cause: affinity concentrates the high weight values into a few registers, and the period follows the worst register, not the average one. The total number of mux cells and the depth of the deepest register input mux are two different quantities and gen-04 optimised only the first. The new mechanism charges the second. Each register carries the number of distinct producers its input mux already selects; two values written by the same functional unit instance arrive through one source, which get_compatibility_weight reports as weight 5. A value whose producer is already on a register is always admitted, because it adds no mux input and no delay; a value that would add a new producer is only offered a register still below MAX_REGISTER_SOURCES, four, which bounds every register input mux at two MUX2 levels. When the cap admits no free register the affinity choice over every free register applies unchanged, and a register is still opened only when none is free. Bounding the worst register mux should shorten the achieved critical path, which is the whole of the latency term at weight 0.6 once the cycle count holds, while the affinity rule keeps the mux cell count gen-04 won at weight 0.4.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: bd1890c34db05e9673d42de4e4ff4da8b16e5856
+
+parent commit: 91ef8a6d50e5e4b8e7c947984ad7cb37b681bd54
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.33,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":120,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.57745677336; best 0.539762466244
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.577457 against a bar of 0.539762, so it is 7.0 percent worse than the incumbent and rejects. Most of that gap is inherited and not the patch: this branch is cut from gen-06, at 0.576507, while the bar belongs to gen-17, whose loop-private function allocation sits in another component and another branch, so the candidate carries none of the 17.4 percent of cycles gen-17 bought. Against the incumbent run at the identical flags, cycles are 60885 to its 50325, control steps 76 to 68, FSM states 90 to 82, and the critical path 3.8166 ns to 3.7616 ns, while area is 63907.562 to its 70626.727, the two extra soft-float copies it paid for; latency up 22.8 percent against area down 9.5 percent is the whole of the 7.0 percent. The cap itself fired and reached the netlist. Every row of the flag trace on this lineage reports 35 registers at every clock scale from 1.2 to 1.62; this run reports 37 against a lower bound of 34, at both 1.52 and 1.33, which is the sequential colouring opening two more registers because the cap spreads the high affinity values instead of stacking them. What it did not buy is the critical path the hypothesis was aimed at: the attribution path is 3.77 ns and still runs from Controller_i.present_state to a register input, reg_14 inside p_ieee754_expf and reg_3 at the top level, the same shape gen-04 lost on, and MUX2_X1 is 4440 with 222 mux objects and 1091 flip-flops. Bounding the mux width did not move the endpoint, so on this design the register input mux is not what sets the period; the controller decode in front of it is, and that is the next thing to attack in this component. The tuned score is 0.561627, from proposal 8, inline_max_cost 120 with clock_scale 1.33, at flags/t010: 2.75 percent below the attribution trial, 60903 cycles over 76 control steps at a 3.6565 ns effective period and 63340.723 area, so the gain is period and area, not cycles. The clock ladder under the patch has its minimum at 1.33 and is flat around it, 1.25 giving 0.580688, 1.33 0.577025, 1.38 0.582501, 1.45 0.596120, 1.52 the attribution 0.577457, which confirms the incumbent 1.52 is tuned for gen-17 units and not for this lineage, and that inlining and not the clock is what proposal 8 won on. The clearest negative result is shared_input_registers: true at 1.52, 1.33 and 1.45 returns 0.577457, 0.577025 and 0.596120, equal to the three plain clock trials to twelve digits, so the 6, 7 and 8 weights never fire on this design under the cap and that knob is inert here. The reference trial is 0.847643.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index de66a36ef..94e6092b2 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -41,8 +41,29 @@
+ 
+ #include <boost/graph/sequential_vertex_coloring.hpp>
+ 
++#include <cstddef>
+ #include <vector>
+ 
++/// How many distinct producers one register's input mux may collect.
++///
++/// Every distinct functional unit instance writing a value bound to a register is one more source on that
++/// register's data input, and mux_connection_binding turns those sources into a mux tree. The depth of that
++/// tree, plus the decode of its select, sits in front of the register and is part of the path the clock is
++/// closed on. The period follows the worst register, not the average one, so the total number of mux cells
++/// and the depth of the deepest register mux are two different quantities: picking the register a value has
++/// the most affinity with lowers the first and raises the second, because affinity concentrates the high
++/// weight values into a few registers.
++///
++/// Four sources is two levels of MUX2, which is the bound this keeps every register input mux inside.
++static const size_t MAX_REGISTER_SOURCES = 4;
++
++/// The compatibility weight that says two storage values are written by the same functional unit instance.
++///
++/// get_compatibility_weight returns 5 for two values produced by the same instance, and for a value read by
++/// a phi that produces the other. In both cases the two values arrive on the register through one source, so
++/// putting them in one register adds no mux input and no delay.
++static const int SAME_PRODUCER_WEIGHT = 5;
++
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+                                                      unsigned int _funId, const DesignFlowManager& _design_flow_manager)
+     : conflict_based_register(_Param, _HLSMgr, _funId, _design_flow_manager,
+@@ -182,6 +203,17 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    /// of registers keeps the bound first fit reaches, and ties go to the
+    /// smallest index, so a value with no affinity anywhere lands exactly where
+    /// first fit put it.
++   ///
++   /// Affinity alone concentrates the high weight values into a few registers,
++   /// which lowers the total number of mux cells but deepens the input mux of
++   /// the registers it fills, and the clock period follows the worst register.
++   /// So each register also carries the number of distinct producers its input
++   /// mux already selects, and a value that would add one more producer is only
++   /// offered a register still below MAX_REGISTER_SOURCES. A value whose
++   /// producer is already on the register is never refused: it shares that
++   /// source and adds no mux input. When the cap leaves no free register, the
++   /// affinity choice over every free register applies unchanged, so the cap
++   /// orders the choice and never opens a register of its own.
+    const auto UNCOLORED = static_cast<cg_vertices_size_type>(cg_num_vertices);
+    for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
+    {
+@@ -190,7 +222,11 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    cg_vertices_size_type num_colors = 0;
+    /// the storage values already bound to each register, to weigh a candidate against
+    std::vector<std::vector<unsigned int>> color_members;
++   /// how many distinct producers the input mux of each register already selects
++   std::vector<size_t> color_sources;
+    std::vector<bool> taken_by_neighbour;
++   /// whether this value's producer is already on each free register
++   std::vector<bool> shares_producer;
+    for(unsigned int i = 0; i < cg_num_vertices; ++i)
+    {
+       const auto vx = vertex_order[i];
+@@ -204,9 +240,15 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+             taken_by_neighbour[adj_color] = true;
+          }
+       }
+-      /// the free register this value shares the most with; -1 means none is free
++      shares_producer.assign(num_colors, false);
++      /// the register this value shares the most with among those the source cap
++      /// still admits; -1 means the cap admits none
+       long long best_affinity = -1;
+       cg_vertices_size_type chosen = num_colors;
++      /// the same over every free register, the fallback when the cap admits none;
++      /// -1 means no register is free at all
++      long long best_free_affinity = -1;
++      cg_vertices_size_type chosen_free = num_colors;
+       for(cg_vertices_size_type c = 0; c < num_colors; ++c)
+       {
+          if(taken_by_neighbour[c])
+@@ -214,26 +256,54 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+             continue;
+          }
+          long long affinity = 0;
++         bool shares = false;
+          for(const auto member : color_members[c])
+          {
++            const auto weight = HLS->storage_value_information->get_compatibility_weight(vx_index, member);
+             /// only what the weight says above the indifferent 1, so a register
+             /// holding many unrelated values does not win on size alone
+-            affinity += HLS->storage_value_information->get_compatibility_weight(vx_index, member) - 1;
++            affinity += weight - 1;
++            if(weight == SAME_PRODUCER_WEIGHT)
++            {
++               /// one source already carries this value onto that register
++               shares = true;
++            }
++         }
++         shares_producer[c] = shares;
++         if(affinity > best_free_affinity)
++         {
++            best_free_affinity = affinity;
++            chosen_free = c;
+          }
+-         if(affinity > best_affinity)
++         /// a value that brings no new source is always admitted; one that brings
++         /// a new source only while the register's mux is still inside the cap
++         if((shares || color_sources[c] < MAX_REGISTER_SOURCES) && affinity > best_affinity)
+          {
+             best_affinity = affinity;
+             chosen = c;
+          }
+       }
+       if(best_affinity < 0)
++      {
++         /// every free register is already at the source cap: keep the affinity
++         /// choice rather than spend a register on the mux depth
++         best_affinity = best_free_affinity;
++         chosen = chosen_free;
++      }
++      if(best_affinity < 0)
+       {
+          chosen = num_colors;
+          ++num_colors;
+          color_members.emplace_back();
++         color_sources.push_back(0);
+       }
+       color[vx] = chosen;
+       color_members[chosen].push_back(vx_index);
++      if(chosen >= shares_producer.size() || !shares_producer[chosen])
++      {
++         /// a register just opened, or one this value brings a new producer to
++         ++color_sources[chosen];
++      }
+    }
+ 
+    /// finalize

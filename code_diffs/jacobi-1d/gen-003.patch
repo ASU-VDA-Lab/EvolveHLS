@@ -1,0 +1,66 @@
+# jacobi-1d, generation 3
+# commit d7e65845f31e66f2bbbca70292ff43aa70558e86
+
+experiment: polybench-lane-b__nangate45__jacobi-1d
+
+itr-count: 03
+
+summary: let a non-PHI consumer of a loop carried value be pinned later and the initiation interval retried, instead of abandoning that II at the first violation
+
+hypothesis: cycles on this pair are 1120 times II plus 242, because both inner loops pipeline with II=2 while compute_minmaxII reports minII=1 and maxII=5, so reaching II=1 is worth about 44 percent of the latency and nothing else in this component is worth as much. The II=1 attempt is thrown away by one of the loop pipelining checks in the pipelined branch of exec. One of them, the feedback pair check that cs_first plus LP_II must reach cs_last plus last_vertex_n_cycles, already has a legal remedy when the consumer is a PHI: delay the consumer through the tabu table and retry the same II. When the consumer is not a PHI the same violation clears the tabu table and gives up on the II. This patch gives the non-PHI consumer that remedy, pinned at the earliest control step satisfying the constraint and at most once per operation, so a single operation the greedy placed too early no longer costs the whole II. The retried attempt still runs every legality check, so only the placement is relaxed; the metric it should move is latency, through cycles, with area following the loss of sharing across modulo slots at a smaller II.
+
+suite fingerprint: d35d6f0a0d73c586fb19dafb22ae792460e9c82759986a7cdfbe412dec6fbea3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: aff64fc2fc65b044016665c06ef898910dfa9541
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.7,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":400,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.495886048288; best 0.495886048288
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution score is 0.495886048288 against a bar of 0.495886048288, equal and not strictly below, so the compiler change earned nothing: it changed nothing. The attribution trial rtl_fingerprint 43fa86523b1f5b37 is the incumbent one and every digest value matches to the last digit, cycles 2482, area 25104.814, path 3.4916 ns, 18 control steps, 32 states, both loops still II=2 with iteration latency 5 and minII=1. So the new retry never fired: whatever discards the II=1 attempt on this design, it is not a non-PHI consumer of a loop carried value placed too early. The remaining candidates for that are the check that the multi_read_cond exit condition be scheduled inside the first LP_II control steps, and the PHI branch of the same feedback check, whose approximate legalization gives up by its own route. The lesson for this component is that the loop control recurrence, not the datapath, is what pins II at 2 here, and the next step on this path has to move the exit condition, not the data consumers. The flag search, by contrast, found a real win on the knob this generation opened: cprf 0.7 scored 0.47416592468071 against the attribution 0.495886048288, trial flags/t005, and the trend is monotone below 0.9 -- cprf 0.9 gave 0.499078160379, 0.8 gave 0.485085689084, 0.7 gave 0.474165924681. It works exactly as the clock budget argument predicts and as the clock_scale knob cannot: cprf shrinks only the scheduler per-step budget and leaves the synthesis constraint at 10 ns, so the measured path falls 18 percent to 2.8576 ns while the iteration latency grows from 5 to 7 for only 80 more cycles, 2562, and 4.1 percent more area, 26141.947. Since latency is scored as cycles times the measured path and cycles are II dominated, that trade is strongly positive and cprf 0.6 is still untried. Every other proposal lost: inline_max_cost 200 gave 0.764806832339 and 150 with cprf 0.9 gave 0.688504608474, both breaking the soft-float inlining the incumbent depends on, mux_margins 0.1 gave 0.538350098370, no_chain_memories gave 0.724910034400, and constmultdiv_score atp gave 0.495886048288, inert like its weighted and area siblings. The reference trial, the incumbent high-level values with stock low-level ones, scored 1.02215898937.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..d13b3b094 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2121,6 +2121,26 @@ bool parametric_list_based::exec(
+                {
+                   if((first_info.node_type & (TYPE_PHI | TYPE_VPHI)) == 0)
+                   {
++                     /// The consumer of the loop carried value starts before the value produced by the
++                     /// previous iteration is available. Delaying the consumer is a legal remedy, and it is
++                     /// the one already applied to PHI consumers below through the tabu table: give the same
++                     /// remedy to the other consumers, so that one operation placed too early by the greedy
++                     /// does not cost the whole initiation interval. The pin is the earliest control step
++                     /// that satisfies the constraint; the retried attempt still checks every condition, so
++                     /// nothing but the placement is relaxed. One pin per operation: a consumer already
++                     /// pinned has had its retry, and this II is then given up as before.
++                     const auto needed_cs = cs_last_vertex + last_vertex_n_cycles;
++                     const auto required_cs =
++                         needed_cs > LP_II ? std::max(initialCycle, needed_cs - LP_II) : initialCycle;
++                     if(required_cs > cs_first_vertex && !tabu_table.count(first_vertex))
++                     {
++                        INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                       "operation pair " + first_info.vertex_name + " <- " + last_info.vertex_name +
++                                           " not satisfying the loop pipelining constraints-1: retrying this II with " +
++                                           first_info.vertex_name + " pinned at " + STR(required_cs));
++                        tabu_table[first_vertex] = required_cs;
++                        return false;
++                     }
+                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                     "operation pair " + first_info.vertex_name + " <- " + last_info.vertex_name +
+                                         " not satisfying the loop pipelining constraints-1");

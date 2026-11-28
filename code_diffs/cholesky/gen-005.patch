@@ -1,0 +1,138 @@
+# cholesky, generation 5
+# commit 27bb7ca320825ac2c19fb193aa8aec1d3fa40fa7
+
+experiment: polybench-lane-c__nangate45__cholesky
+
+itr-count: 05
+
+summary: an addition is credited no more than the library unit that strictly contains it -- the ternary adder of its own width and family
+
+hypothesis: gen-02 bounded a select by the MUX2_GATE primitive that implements it. The same contradiction sits in the arithmetic class, and it is bigger. A ternary adder computes op0 + op1 + op2, so tying one input to zero is a two-input adder; a ternary_as unit computes op0 + op1 - op2, so tying op1 to zero is a subtractor. The two-input operation therefore cannot be slower than the three-input one of the same width and family, yet on nangate45 the library says otherwise at exactly the width this kernel uses: ui_add_node_FU_32_32_32 is characterized at 1.7154 ns against 1.3625 ns for ui_ternary_add_node_FU_32_32_32_32, and ui_sub_node_FU_32_32_32 at 1.6236 ns against 1.4256 ns for ui_ternary_as_node_FU_32_32_32_32 -- strictly more hardware, same characterization run. At 8 and 16 bits the order is the right way round (0.5612 against 0.6917, 0.8631 against 0.9509), so the inversion at 32 bits is an outlier of the characterization, not a property of any netlist. The list scheduler charges the credited number against the clock budget, so every addition on a dependence chain pays 0.353 ns the adder does not have -- 8 percent of the 4.4366 ns budget per addition, on the loop indices and the address arithmetic every state here walks. The incumbent run is exactly that shape: 24 ui_add_node_FU and 5 ui_sub_node_FU allocated, scheduler minimum slack 5e-10 against its budget while the synthesized critical path is only 2.12 ns of the 5.0 ns nominal. The bound is read from the same library as the number it replaces, so it invents no constant; the width is rounded up, which only weakens the bound, because a wider adder is never the faster one. It should cut control steps and with them cycles, and leave the critical path where it is, because 1.3625 ns is still a real 32-bit adder.
+
+suite fingerprint: 260acf2d92ac68bf3667aff87dc9c14d6d01b9cfc753a51ffbd2dc0a6ed9e964
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f120694eae3db0cdb6417efdfb20b81d32540161
+
+parent commit: f120694eae3db0cdb6417efdfb20b81d32540161
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":32,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.647159677115; best 0.65838126938
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: the bound reached the scheduler and did what it was meant to. Control steps fell 32 to 27 and the FSM 33 to 28 states, so cycles fell 60914 to 51812, down 14.9 percent, while the synthesized critical path held at 2.1101 ns against the incumbent 2.12 and slack stayed at 2.890 ns of the 5.0 ns nominal: the netlist never spent the 0.353 ns the model had been charging each 32-bit addition. Two of the 24 ui_add_node_FU instances also folded away, 24 to 22, registers fell 36 to 35 and muxes 96 to 89. Area moved 27359.961 to 28608.832, up 4.6 percent, the price of packing the same work into five fewer states. Attribution 0.647160 against the incumbent 0.658381 is a 1.7 percent improvement, so this accepts. The flag search added nothing: the tuned score is the attribution score, 0.647160, and no proposal beat it. The reference trial, stock low-level values, scored 0.951354. The clock_scale sweep, the whole point of the proposals, lost monotonically outward: 0.95 scored 0.652384, 1.15 scored 0.668054, 1.3 scored 0.728847, 1.45 scored 0.715372, 1.6 scored 0.761331. That is the lesson for this pair: latency is scored at the achieved period, 2.11 ns here, not at the 5.0 ns nominal, so buying chaining with a longer HLS budget lengthens the real path as fast as it shortens the cycle count and never pays, and the 2.9 ns of unspent nominal margin is not a resource the clock knob can reach. fsm_encoding=binary reproduced the attribution run exactly, so auto already picks binary; one-hot bought 0.0004 at clock_scale 1.3; rom_duplication left the RTL identical to clock_scale 1.15 alone. The direction that does pay is still the one gen-02 opened: audit a unit cost against the library unit that contains it. ui_eq_node_FU_32_32_32 at 0.4735 ns with 78 instances and ui_ne_node_FU_32_32_32 at 0.4061 ns with 35 are the next largest combinational classes here, and the 345 shift units are already correctly free at 0.1431 ns when the shift amount is constant, so the comparators, not the shifters, are where to look next.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index ff66b8b7d..8ddbbd14c 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -336,6 +336,83 @@ double AllocationInformation::get_execution_time(const unsigned int fu_name, uns
+       return exec_time;
+    };
+ 
++   /// The same reasoning, carried to the arithmetic class: a unit cannot cost
++   /// more than a unit that strictly contains it. A ternary adder computes
++   /// op0 + op1 + op2, so tying one of its inputs to zero *is* a two-input
++   /// adder; a ternary_as unit computes op0 + op1 - op2, so tying op1 to zero
++   /// *is* a subtractor. The two-input operation therefore cannot be slower
++   /// than the three-input one of the same width and family.
++   ///
++   /// The library says otherwise at the width this matters most. On nangate45
++   /// ui_add_node_FU_32_32_32 is characterized at 1.7154 ns while
++   /// ui_ternary_add_node_FU_32_32_32_32 -- strictly more hardware, same
++   /// characterization run -- comes out at 1.3625 ns; ui_sub_node_FU_32_32_32
++   /// at 1.6236 ns against 1.4256 ns for ui_ternary_as_node_FU_32_32_32_32. At
++   /// 8 and 16 bits the order is the right way round (0.5612 against 0.6917,
++   /// 0.8631 against 0.9509), so the inversion at 32 bits is an outlier of the
++   /// characterization run, not a property of any netlist: no synthesis of
++   /// a + b can be slower than the same synthesis of a + b + c.
++   ///
++   /// The gap is not harmless. The list scheduler charges the credited number
++   /// against the clock budget, so every addition on a dependence chain -- the
++   /// loop indices and the address arithmetic every state here walks -- pays
++   /// 0.35 ns the adder does not have, 8% of the budget per addition.
++   ///
++   /// So bound an addition by the superset unit of its own family and width.
++   /// The bound is read from the same library as the number it replaces, so it
++   /// carries the device's own timing and invents no constant. The width is
++   /// rounded up, which only makes the bound weaker, because a wider adder is
++   /// never the faster one; where the library holds no such superset unit there
++   /// is nothing to compare against and the characterization stands.
++   const auto superset_unit_bound = [&]() -> double {
++      std::string superset_fu_suffix;
++      std::string superset_op_name;
++      if(operation_name == "add_node")
++      {
++         superset_fu_suffix = "ternary_add_node_FU";
++         superset_op_name = "ternary_add_node";
++      }
++      else if(operation_name == "sub_node")
++      {
++         superset_fu_suffix = "ternary_as_node_FU";
++         superset_op_name = "ternary_as_node";
++      }
++      else
++      {
++         return 0.0;
++      }
++      /// The family prefix ("ui_", "" for the signed units, ...) is whatever
++      /// precedes this operation's own template name, so the superset unit is
++      /// looked up in the same family as the number it bounds.
++      const auto& template_name = GetPointerS<functional_unit>(list_of_FU[fu_name])->fu_template_name;
++      const auto own_suffix = operation_name + "_FU";
++      if(template_name.size() < own_suffix.size() ||
++         template_name.compare(template_name.size() - own_suffix.size(), own_suffix.size(), own_suffix) != 0)
++      {
++         return 0.0;
++      }
++      const auto family = template_name.substr(0, template_name.size() - own_suffix.size());
++      const auto w = STR(resize_1_8_pow2(get_prec(fu_name)));
++      const auto superset_unit = HLS_D->get_technology_manager()->get_fu(
++          family + superset_fu_suffix + "_" + w + "_" + w + "_" + w + "_" + w, LIBRARY_STD_FU);
++      if(!superset_unit)
++      {
++         return 0.0;
++      }
++      const auto superset_op = GetPointerS<functional_unit>(superset_unit)->get_operation(superset_op_name);
++      return superset_op ? time_m_execution_time(GetPointerS<operation>(superset_op)) : 0.0;
++   }();
++   const auto bound_by_superset_unit = [&](double exec_time) -> double {
++      if(superset_unit_bound > 0.0 && superset_unit_bound < exec_time)
++      {
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---" + operation_name + " credited the superset unit delay " + STR(superset_unit_bound) +
++                            " instead of " + STR(exec_time));
++         return superset_unit_bound;
++      }
++      return exec_time;
++   };
++
+    /// DSP based components are underestimated when the RTL synthesis backend converts in LUTs, so we slightly increase
+    /// the execution time
+    if(GetPointerS<functional_unit>(list_of_FU[fu_name])->component_timing_alias != "")
+@@ -350,10 +427,11 @@ double AllocationInformation::get_execution_time(const unsigned int fu_name, uns
+       /// fu_name is used to identify if the operation is mapped on the DSP, so for non DSP operations works
+       auto op_alias_node = fu_alias->get_operation(operation_name);
+       op_alias_node = op_alias_node ? op_alias_node : fu_alias->get_operations().front();
+-      return bound_by_mux_primitive(get_execution_time_dsp_modified(fu_name, op_alias_node));
++      return bound_by_mux_primitive(
++          bound_by_superset_unit(get_execution_time_dsp_modified(fu_name, op_alias_node)));
+    }
+ 
+-   return bound_by_mux_primitive(get_execution_time_dsp_modified(fu_name, node_op));
++   return bound_by_mux_primitive(bound_by_superset_unit(get_execution_time_dsp_modified(fu_name, node_op)));
+ }
+ 
+ double AllocationInformation::get_attribute_of_fu_per_op(OpGraph::vertex_descriptor v, const OpGraph& g,

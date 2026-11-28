@@ -1,0 +1,124 @@
+# nussinov, generation 29
+# commit bac0dda5b47a00716985722dd91cf654a211fec1
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 29
+
+summary: let the chordal coloring register allocator pick, among the free colors, the register whose values are most affine to the one being bound, instead of the lowest numbered free color
+
+hypothesis: the path says the rewarded direction is not to allow more sharing but to decide the arbitrary choices on purpose, and the live lever is register binding. gen-03 proved a scheduling tie-break is dead here, because allocation.cpp gives nussinov one vertex-bounded unit per operation and no basic block ever serializes a shared unit. gen-10 widened what the module binder may share and the clique cover never used the freed edges: the only netlist difference it produced was the solver tie-break. Meanwhile the pre-runs one-knob rows say register_allocation is the single binding knob that ever moved cost on this pair, WEIGHTED_TS 1.000 against CHORDAL_COLORING 0.917, and register binding cannot touch the schedule, so that whole 0.083 is area. chordal_coloring_register reaches its register count through boost sequential_vertex_coloring, which gives every value the lowest numbered free color, a pure index tie-break that ignores where the value comes from. StorageValueInformation get_compatibility_weight already scores exactly the multiplexer affinity that tie-break should use, 5 for two values out of the same functional unit instance or a phi that reads the other, 4 for producers with a common input, 3 and 2 through the same unit type, 1 for no relation, and weighted_clique_register already consumes it while chordal coloring never has. Score each free color by the affinity of the values it already holds, subtracting the weight of an unrelated pair so a merely larger color class is not preferred for its size, and take the best one; open a new color only when every color in use is blocked, which is the stock rules own condition, so the perfect elimination order still bounds the colors by the clique number and the register count cannot grow. Same registers, same schedule, fewer distinct sources at each register input: this should cut multiplexer inputs and so area at exactly unchanged cycles.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 48f093e3e0e2a43733af7b9ec2edd3f8c684a45c
+
+parent commit: 2b54343bc79c6f46e2d5e1a258a643232f4a8aa5
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.75,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.803700414358; best 0.758468896477
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial scores 0.803700414358 against best 0.758468896477, and the tuned score is the attribution trial itself, flags/t001, so the flag search added nothing and the number is the patchs own. This is the first change on this branch whose RTL really moves: rtl.diff shows values changing register, reg_1s input multiplexer losing a level as selector_MUX_74_reg_1_0_1_2 disappears, and reg_4 gaining selector_MUX_91_reg_4_0_0_1, which is the affinity rule packing same source values together exactly as intended. It did what it was built to do and the result still costs more. Against the same-flags baseline, gen-28 flags/t001 at 0.788916784081, MUX2_X1 falls 1011 to 969, muxes 36 to 35 and DFF_X1 is unchanged at 703, with registers still 24 over a lower bound of 22 and storage_values still 39, so the register count did not grow as argued. But area is 13941.326 against 13926.696, a wash, because the 42 multiplexer cells came back as AOI21_X1 881 to 906 and NAND and NOR glue, and the critical path lengthens 1.36 to 1.40 ns, with effective_period_ns 1.4405 and every one of the ten worst paths now starting at reg_2.reg_out1 and ending in the float adder. Cycles are identical at 138765 in 35 control steps, so the whole 0.0148 regression against that baseline is the period: concentrating affine values in one register trades multiplexer inputs on the write side for fan-out on the read side, and on this design the fan-out costs more than the multiplexer saves. The proposals: none beat the attribution trial. shared_input_registers=true, flags/t003, reproduced the attribution score to twelve digits even though this patch is the first allocator that reads the weight that knob enables, so the mul and ternary arm of get_compatibility_weight governs no pair of storage values here; inline_max_cost=100, flags/t006, was inert the same way; inline_max_cost=150 cost 0.827614496023 alone, flags/t004, and the same with shared_input_registers, flags/t005; clock_scale=0.73 cost 0.803700417874, flags/t007, a tie to nine digits; clock_scale=1.0 cost 0.813864895094, flags/t008, and with inline_max_cost=150 0.813218317022, flags/t009. The reference trial was 0.909973129656. Carry forward for this pair: the chordal coloring tie-break is live on nussinov, unlike every earlier binding lever measured here, but it is a timing lever and not an area one, so the next step on this branch should spend the freedom the other way, keeping values with distant readers apart so the read side fan-out stays flat, or weigh the affinity against the number of consumers a register already drives.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..de456eac0 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -165,12 +165,77 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+       }
+    }
+ 
+-   /// sequential vertex coloring based on left edge sorting
+-   auto num_colors = boost::sequential_vertex_coloring(
+-       cg,
+-       boost::make_iterator_property_map(vertex_order.begin(), boost::identity_property_map(),
+-                                         boost::graph_traits<conflict_graph>::null_vertex()),
+-       color);
++   /// Sequential vertex coloring along the perfect elimination order just computed. The order decides the
++   /// register count; which free color each value takes decides nothing about that count and everything about
++   /// what the register's input multiplexer looks like. The stock rule, boost::sequential_vertex_coloring, takes
++   /// the lowest numbered free color, an arbitrary index tie-break: two values written by the same functional
++   /// unit instance land in different registers as readily as in the same one, and every split costs the
++   /// register one more multiplexer input and one more set of wires. Choose instead the free color whose
++   /// register already holds the values most affine to this one, measured by the compatibility weight the
++   /// storage value information already computes for the weighted clique allocator: 5 when the two values come
++   /// out of the same functional unit instance or out of a phi that reads the other, 4 when their producers
++   /// share an input, 3 and 2 for a weaker relation through the same unit type, and 1 for no relation at all.
++   /// The weight of an unrelated pair is subtracted away, so a color scores only the affinity it really adds and
++   /// a merely larger color class is not preferred for its size. The register count cannot grow: a new color is
++   /// opened only when every color in use is blocked by a conflict, exactly the condition under which the stock
++   /// rule opens one, and the elimination order makes a vertex's earlier neighbours a clique, so that condition
++   /// still bounds the colors by the clique number. With every free color equally affine the choice falls back
++   /// to the lowest index, so this reproduces the stock coloring wherever affinity says nothing.
++   std::vector<std::vector<unsigned int>> color_members;
++   std::vector<bool> color_blocked;
++   std::vector<long> color_affinity;
++   std::vector<bool> is_colored(cg_num_vertices, false);
++   cg_vertices_size_type num_colors = 0;
++   for(unsigned int order_index = 0; order_index < cg_num_vertices; ++order_index)
++   {
++      const auto vx = vertex_order[order_index];
++      const auto vx_index = static_cast<unsigned int>(get(boost::vertex_index, cg, vx));
++      color_blocked.assign(static_cast<size_t>(num_colors), false);
++      color_affinity.assign(static_cast<size_t>(num_colors), 0);
++      /// a color already taken by a conflicting value cannot be reused
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         const auto adj_index = static_cast<unsigned int>(get(boost::vertex_index, cg, adj));
++         if(is_colored[adj_index])
++         {
++            color_blocked[static_cast<size_t>(color[adj])] = true;
++         }
++      }
++      /// score every free color by the affinity of the values it already holds
++      for(size_t candidate = 0; candidate < static_cast<size_t>(num_colors); ++candidate)
++      {
++         if(color_blocked[candidate])
++         {
++            continue;
++         }
++         for(const auto member : color_members[candidate])
++         {
++            color_affinity[candidate] +=
++                HLS->storage_value_information->get_compatibility_weight(vx_index, member) - 1;
++         }
++      }
++      auto chosen = static_cast<size_t>(num_colors);
++      for(size_t candidate = 0; candidate < static_cast<size_t>(num_colors); ++candidate)
++      {
++         if(color_blocked[candidate])
++         {
++            continue;
++         }
++         if(chosen == static_cast<size_t>(num_colors) || color_affinity[candidate] > color_affinity[chosen])
++         {
++            chosen = candidate;
++         }
++      }
++      if(chosen == static_cast<size_t>(num_colors))
++      {
++         /// every color in use conflicts with this value, so it needs one of its own
++         color_members.emplace_back();
++         ++num_colors;
++      }
++      color[vx] = static_cast<cg_vertices_size_type>(chosen);
++      color_members[chosen].push_back(vx_index);
++      is_colored[vx_index] = true;
++   }
+ 
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));

@@ -1,0 +1,164 @@
+# correlation, generation 4
+# commit 049d557bdbc2bfaa534a4bc68d7284891878238c
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 04
+
+summary: give the chordal register allocator an affinity-guided colour choice: keep its elimination order and its register count, but place each storage value in the register whose current occupants it is most related to, instead of the lowest one that happens to be free
+
+hypothesis: The maximum-cardinality-search order fixes how many registers this allocator needs, and first-fit then hands each storage value the lowest register still free, so which values share a register is arbitrary. On this pair the register count is not where the area goes: it is pinned at 19 against a liveness lower bound of 18, while the incumbent measures 2070 synthesised MUX2 cells against 874 flip-flops, so the register and functional-unit input muxes carry the area, and that grouping alone decides them. Two values written by the same functional unit instance, or feeding the same operation, can share one register input mux port and one output fanout; two unrelated values forced together widen both. get_compatibility_weight already ranks exactly those relations (5 for the same unit instance, 4 for common inputs, 3 for a direct producer-consumer pair, 2 for the same unit type, 1 for nothing), and only the weighted clique allocator ever reads it. So walk the same elimination order and, among the registers free for this value, take the one of highest summed excess weight over the no-relation baseline of 1, which leaves an unrelated register scoring 0 however many values it holds and makes a tie fall back to the lowest register, exactly what first-fit would pick. The register count can never rise: the walk is capped at the count first-fit proved sufficient, and if it cannot finish inside that cap the first-fit binding is kept. It should cut mux area at constant flip-flop count and constant cycles, since binding runs after scheduling and cannot move the schedule.
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 66632f2c16a51a02e4edd0d783930cc2804f8c4f
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.739656885164; best 0.612182770811
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The affinity pass fires and reshapes the datapath (rtl.diff against the incumbent), and it does cut the mux network: bambu builds 89 mux objects against the 97 the stock compiler builds under these same flags, and synthesis maps 1349 MUX2 cells against 2070, down 35 percent. It still costs area. The register count holds at 19 against a lower bound of 18, as the cap guarantees, but the synthesised flip-flops rise 874 to 926: with the count pinned, grouping by affinity rather than by lowest free index packs values of different width together, and reg_binding compute_bitsize sizes each register by its widest occupant, so the 19 registers got wider. Total area goes 33048.1 to 33616.5, up 1.7 percent, while cycles hold at 42193 and control steps at 45, as expected of a pass that runs after scheduling. With latency frozen the whole bet rode on area and lost: attribution score 0.739657 against the 0.723346 the same flags give on the stock compiler, and far from the incumbent 0.612183. The tuned score is also 0.739657, because no proposal beat the attribution trial. shared_input_registers=true (t003) scored 0.752676: it switches on the weight 6, 7 and 8 branch that rewards two values driving the same port of a multiplier or ternary adder, so it feeds the new choice a strictly richer signal, and the richer grouping was worse still. registered_inputs=yes (t004) 0.797662 and both together (t005) 0.788464 were worse again, and constmultdiv_score=atp (t006) was inert at exactly 0.739657. Reference trial 0.912751. Two findings for the next step in this component. First, the affinity score is blind to width, so it buys mux sharing with flip-flops without pricing the trade; a width penalty, or refusing a merge that widens a register, is the obvious repair. Second, the 52 extra flip-flops cannot account for 568 extra square micrometres on their own against 721 fewer MUX2 cells, so the selection logic the explicit muxes no longer carry has most likely reappeared as generic gates, and on nangate45 the mux object count is not a proxy for cell area.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..b70d3c10c 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -41,6 +41,8 @@
+ 
+ #include <boost/graph/sequential_vertex_coloring.hpp>
+ 
++#include <algorithm>
++#include <limits>
+ #include <vector>
+ 
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+@@ -172,6 +174,115 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                                          boost::graph_traits<conflict_graph>::null_vertex()),
+        color);
+ 
++   /// Affinity-guided recoloring.
++   /// The elimination order above fixes how many registers are needed, but first-fit then hands
++   /// each storage value the lowest register that happens to be free, so which values end up
++   /// sharing a register is arbitrary. The register count is pinned near the peak liveness and is
++   /// not where the area goes: the muxes feeding the registers and the functional unit ports are,
++   /// and they are decided purely by this grouping. Two values that are written by the same
++   /// functional unit instance, or that feed the same operation, can share one register input mux
++   /// port and one output fanout, while two unrelated values forced together widen both.
++   /// get_compatibility_weight already ranks exactly those relations, and only the weighted clique
++   /// allocator ever reads it. So keep this allocator's ordering and its register count, and spend
++   /// the freedom first-fit throws away: walk the same order, and among the registers that are
++   /// free for this value take the one whose current occupants it is most related to.
++   /// Weights start at 1 for "no relation at all", so score a register by the excess over that;
++   /// an unrelated register then scores 0 however many values it already holds, and a tie falls
++   /// back to the lowest register, which is what first-fit would have picked.
++   const auto reg_count = static_cast<cg_vertices_size_type>(num_colors);
++   const auto NO_COLOR = std::numeric_limits<cg_vertices_size_type>::max();
++   std::vector<cg_vertices_size_type> first_fit_color(color_vec);
++   std::vector<cg_vertices_size_type> affine_color(cg_num_vertices, NO_COLOR);
++   std::vector<bool> reg_in_use(reg_count, false);
++   std::vector<bool> reg_blocked(reg_count, false);
++   std::vector<long long> reg_affinity(reg_count, 0);
++   const auto& svi = HLS->storage_value_information;
++   auto affinity_complete = true;
++
++   for(unsigned int i = 0; i < cg_num_vertices; ++i)
++   {
++      const auto vx = vertex_order[i];
++      const auto vx_index = static_cast<unsigned int>(get(boost::vertex_index, cg, vx));
++      std::fill(reg_blocked.begin(), reg_blocked.end(), false);
++      std::fill(reg_affinity.begin(), reg_affinity.end(), 0);
++      /// a register holding a value this one conflicts with is out of the question
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         const auto adj_color = affine_color[get(boost::vertex_index, cg, adj)];
++         if(adj_color != NO_COLOR)
++         {
++            reg_blocked[adj_color] = true;
++         }
++      }
++      /// any already placed value whose register is still free here is a non-conflicting one, so
++      /// its weight is worth collecting
++      for(unsigned int placed = 0; placed < cg_num_vertices; ++placed)
++      {
++         const auto placed_color = affine_color[placed];
++         if(placed_color != NO_COLOR && !reg_blocked[placed_color])
++         {
++            reg_affinity[placed_color] += svi->get_compatibility_weight(vx_index, placed) - 1;
++         }
++      }
++      auto chosen = NO_COLOR;
++      auto chosen_affinity = -1LL;
++      for(cg_vertices_size_type r = 0; r < reg_count; ++r)
++      {
++         if(!reg_blocked[r] && reg_in_use[r] && reg_affinity[r] > chosen_affinity)
++         {
++            chosen_affinity = reg_affinity[r];
++            chosen = r;
++         }
++      }
++      if(chosen == NO_COLOR)
++      {
++         /// nothing already in use can hold it: open the lowest register that can
++         for(cg_vertices_size_type r = 0; r < reg_count; ++r)
++         {
++            if(!reg_blocked[r])
++            {
++               chosen = r;
++               break;
++            }
++         }
++      }
++      if(chosen == NO_COLOR)
++      {
++         /// this walk cannot finish inside the register count first-fit proved sufficient; never
++         /// pay extra registers for affinity, just keep the first-fit binding
++         affinity_complete = false;
++         break;
++      }
++      affine_color[vx_index] = chosen;
++      reg_in_use[chosen] = true;
++   }
++
++   if(affinity_complete)
++   {
++      /// renumber onto a contiguous range: reg_binding walks 0..used_regs-1 and wants a storage
++      /// value in every one of them
++      std::vector<cg_vertices_size_type> remap(reg_count, NO_COLOR);
++      cg_vertices_size_type next_reg = 0;
++      for(unsigned int i = 0; i < cg_num_vertices; ++i)
++      {
++         THROW_ASSERT(affine_color[i] != NO_COLOR, "every storage value needs a register");
++         if(remap[affine_color[i]] == NO_COLOR)
++         {
++            remap[affine_color[i]] = next_reg;
++            ++next_reg;
++         }
++      }
++      for(unsigned int i = 0; i < cg_num_vertices; ++i)
++      {
++         color_vec[i] = remap[affine_color[i]];
++      }
++      num_colors = next_reg;
++   }
++   else
++   {
++      std::copy(first_fit_color.begin(), first_fit_color.end(), color_vec.begin());
++   }
++
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));
+    const auto states = HLS->fsm_info->vertices();

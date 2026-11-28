@@ -1,0 +1,79 @@
+# gemm, generation 6
+# commit b8643b26d815b207c2a92132c64e912ce8a43222
+
+experiment: polybench-lane-b__nangate45__gemm
+
+itr-count: 06
+
+summary: scheduling: budget the SDC chaining thresholds separately from the clock period, at 1.11 times it
+
+hypothesis: The SDC scheduler decides how many control steps a dependence chain needs from one threshold, w = ceil of localDelay over clock_period minus 1, and the clock_period there is the synthesis clock itself, the clock period times the resource fraction. On this pair the EC delay model and the clock are on different scales: the incumbent's schedule reports a minimum slack of 0.0288 ns against its 8.25 ns budget, so the model charges its longest chain 8.2212 ns, while the netlist that schedule produces closes its critical path at 3.3213 ns, under half of it. The one existing correction for that mis-scaling is clock_scale, and it cannot be aimed at the scheduler alone, because it multiplies the clock the OpenROAD target is built from as well: clock_scale 1.75 buys the 18-control-step schedule, 63962 cycles against 64562, and pays an 8.75 ns synthesis target where the measured period rose to 3.45 ns, and clock_scale 1.83 buys a cheaper 18-step schedule still, 12434.7 of area against 13323.9, at a 9.15 ns target where the period rose to 3.78 ns. Making the budget the two chaining thresholds compare against a parameter of its own, at 1.11 times the clock period, 9.1575 ns here, the 1.83 budget calibrated from that row, separates the two halves: the synthesis target, the stage period caps, the resource fraction and every allocation decision stay at the clock period, and only the number of control steps a chain is charged moves. The cycle count should fall to the 18-step 63962 while OpenROAD still closes against 8.25 ns, which is the half of clock_scale 1.83 that was never measured on its own. 0.93 percent of cycles is small, so the gain has to come from the cheaper schedule's registers, and the risk is the real path, 3.78 ns under the loose target, against the 5 ns nominal clock.
+
+suite fingerprint: 2a76a06cad7df436a6fa3213486fc9b0052c4a42c8a2411cafbcad58547e4a7a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 8626cabd57122e3048984a30c18b3e14a24819e2
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.65,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":150,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.693804484398; best 0.659818929098
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The tune is inert, and that is the finding. The attribution trial reproduces the parent's netlist exactly, 64562 cycles, 19 control steps, 17 states, 31 registers against a lower bound of 29, a 3.5459476 ns period, 13290.424 of area, score 0.693804484398 against the bar of 0.659819, every digit gen-04's, and the scheduler's own minimum slack says why: 0.0287544736 ns of the 8.25 ns clock, the same number the incumbent and the parent print, so the longest chain the model charges is 8.2212 ns and it already fits. No timing constraint in this design is tight, and handing the two thresholds 11 percent more budget moves no operation. The 19 control steps are set by the non-chainable dependence edges and the two memory channels, and those are decided in module_allocation, where CanBeChained and GetCycleLatency read the clock period: that is why clock_scale 1.75 reaches 18 steps and this patch cannot. The four clock_scale proposals are the other half of the proof. 1.49, 1.52, 1.55 and 1.58 leave the chaining budget at 8.27, 8.44, 8.60 and 8.77 ns, all above the 8.2212 ns chain the threshold has to clear, and every one still split the innermost loop: 1.49 landed 21 control steps, 80062 cycles, a 3.8613 ns period and 13522.11 of area for 0.829442, 1.52 scored 0.827064, 1.55 0.855878, 1.58 0.836067. Had the threshold been the binding constraint the 1.11 factor would have rescued them, so the cliff is in allocation and the scheduling-side budget axis on this pair is inert upward and over a cliff downward. inline_max_cost 100 scored 0.693804484398, the attribution exactly, so nothing between 100 and 150 reaches the netlist. The search's win came from the proposal that attacks the clock from the other side: cprf 0.9, tuned 0.665363 in flags/t007, gives bambu 7.425 ns to allocate and schedule against while OpenROAD keeps its 8.25 ns target, holds 64562 cycles and 19 control steps, and cuts the measured path from 3.5459 to 3.2481 ns, 8.4 percent and below even the incumbent's 3.3213, for 33 registers instead of 31, 563 flip-flops instead of 512, 56 performance conflicts instead of 33 and 13402.941 of area, 0.85 percent more. That is 0.84 percent short of the bar, and the shortfall is exactly the area the parent's writer-affinity colouring costs: the same period and registers on the incumbent's 12858.972 would score about 0.652. reference 0.916474. The next step is not in this component, since the lever that sets the control step count is CanBeChained in module_allocation, and cprf 0.9 is worth re-proposing from a parent that does not carry gen-04's area.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..874cfcdc1 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -135,6 +135,21 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                                   const ParameterConstRef parameters, int debug_level)
+ {
+    auto clock_period = HLS->HLS_C->get_clock_period() * HLS->HLS_C->get_clock_period_resource_fraction();
++   /// The budget the two chaining thresholds below compare a modelled path
++   /// delay against, as a multiple of the clock period. It is a separate
++   /// parameter from the clock period itself because the delay model and the
++   /// clock are on different scales: the model charges a chain what the
++   /// characterization says, the clock is what the backend has to close, and on
++   /// an ASIC library the first runs well ahead of the second -- a schedule
++   /// that reports a minimum slack of a few hundredths of a nanosecond against
++   /// its budget produces a netlist whose critical path is under half of it.
++   /// Correcting that by moving the clock period moves the synthesis target
++   /// with it, which is a different trade; correcting it here leaves the
++   /// target, the stage period caps, the resource fraction and every
++   /// allocation decision at the clock period and changes only how many
++   /// control steps a chain is charged.
++   const double chaining_budget_factor = 1.11;
++   auto chaining_budget = clock_period * chaining_budget_factor;
+    auto FB = HLSMgr->CGetFunctionBehavior(function_id);
+    auto behavioral_helper = FB->CGetBehavioralHelper();
+    const auto filtered_dfg_graph =
+@@ -317,7 +332,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+          if(del > 0.0)
+          {
+             auto localDelay = del + op_timing.at(val_index) + setupDelay;
+-            int w = static_cast<int>(std::ceil((localDelay) / clock_period)) - 1;
++            int w = static_cast<int>(std::ceil((localDelay) / chaining_budget)) - 1;
+             max_delay = std::max(max_delay, localDelay);
+             solver.add_constraint(op_varindex, val_index, -w);
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+@@ -337,7 +352,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+             int w = 0;
+             if(max_delay != 0.0)
+             {
+-               w = static_cast<int>(std::ceil((max_delay) / clock_period)) - 1;
++               w = static_cast<int>(std::ceil((max_delay) / chaining_budget)) - 1;
+             }
+             if(operation_to_varindex.count(laststmt) == 0)
+             {

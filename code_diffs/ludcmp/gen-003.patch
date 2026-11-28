@@ -1,0 +1,83 @@
+# ludcmp, generation 3
+# commit 70b515fda4df2e564f280c9670011247832e992e
+
+experiment: polybench-lane-a__nangate45__ludcmp
+
+itr-count: 03
+
+summary: list scheduling visits the functional-unit type whose most urgent ready operation has the highest priority, with the static unit order only as the tie-break
+
+hypothesis: in parametric_list_based::exec the priority metric ranks operations only inside the queue of a single unit type; the unit types themselves are visited in the static order of resource_ordering_functor, that is indirect-memory units first, then fastest worst-case execution time, then smallest area, then name. A short filler operation on a fast unit therefore claims the chaining budget of a control step, and sets its LOAD_STORE_OP, UNBOUNDED, SEEMULTICYCLE and cstep_vuses attributes, before the slow units carrying the floating-point multiply, add and subtract of ludcmp are considered, so the least-mobile operations are offered the step last and slip to the next one. Selecting the unit type by the priority of its queue head should pull those critical operations forward and cut control steps and cycles, with a smaller FSM and fewer registers as a second-order area gain.
+
+suite fingerprint: 32ed6bc127d8bc0235a81306b0ec940456e2865e26797def4a5b2cb09941a31d
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 093779123210c61901d1b0adb396a32b0de182c6
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.738121008387; best 0.596666825935
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the patch under the incumbent flags, costs 0.738121 against the bar 0.596667, so the compiler change is a clear loss. The mechanism did work on cycles but paid for it on the clock: control steps fell 49 to 45, FSM states 61 to 57, loop iteration latency 6 to 5 on BB15, BB16, BB18 and BB19, cycles 73075 to 71707 and area 23274.7 to 22759.2 against the incumbent run. Anchoring each control step on the least-mobile operation, however, let a deeper combinational chain form behind it: the post-synthesis critical path grew 2.72 ns to 3.68 ns and the effective period 2.761 ns to 3.722 ns, so latency, cycles times effective period, rose 201.7 us to 266.9 us, about 32 percent, while cycles fell only 1.9 percent. At latency weight 0.6 that swamps the 2.2 percent area gain. The design still closes its nominal clock at 4.38 ns slack, so this is a scored reject, not a timing failure. The flag search tuned to 0.609190 on the winning proposal, clock_scale 2.0 and nothing else, which reaches 39 control steps, 47 states, loop II 2, 53466 cycles and area 21558.5 with zero performance conflicts; none of the other seven proposals beat it, and neither it nor the attribution trial beat the incumbent. The reference trial, the incumbent high-level values with stock low-level values, costs 0.902838. The lesson for this component is that ludcmp is period-bound here, not step-bound: a scheduling change must shorten the chain inside a control step, or buy steps without lengthening it, rather than pack more work behind a long operation.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..d303c79f6 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -1200,8 +1200,41 @@ bool parametric_list_based::exec(
+          do_again = false;
+          while(ready_resources.size())
+          {
+-            const auto fu_type = *ready_resources.begin();
+-            ready_resources.erase(ready_resources.begin());
++            /// Priority ranks the operations inside the queue of a single functional unit type, but the types
++            /// themselves used to be visited in the static order of resource_ordering_functor, that is fastest and
++            /// smallest unit first. A short filler operation on a fast unit then claims the chaining budget of the
++            /// control step, and sets its attributes, before the slow units are even considered, so the operations
++            /// with the least mobility are the last ones offered the step they are critical for. Visit instead the
++            /// unit type whose most urgent ready operation has the highest priority, and keep the static order as
++            /// the tie-break: ready_resources is iterated in that order and only a strictly higher priority moves
++            /// the selection.
++            auto selected_resource = ready_resources.begin();
++            {
++               bool selected_has_head = false;
++               int selected_priority = 0;
++               for(auto resource_it = ready_resources.begin(); resource_it != ready_resources.end(); ++resource_it)
++               {
++                  auto& candidate_queue = priority_queues[*resource_it];
++                  if(candidate_queue.size() == 0)
++                  {
++                     continue;
++                  }
++#if HAVE_UNORDERED
++                  const auto candidate_head = candidate_queue.top();
++#else
++                  const auto candidate_head = *(candidate_queue.begin());
++#endif
++                  const auto candidate_priority = (*Priority)(candidate_head);
++                  if(!selected_has_head || candidate_priority > selected_priority)
++                  {
++                     selected_has_head = true;
++                     selected_priority = candidate_priority;
++                     selected_resource = resource_it;
++                  }
++               }
++            }
++            const auto fu_type = *selected_resource;
++            ready_resources.erase(selected_resource);
+             THROW_ASSERT(fu_type != static_cast<unsigned>(-1), "");
+ 
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,

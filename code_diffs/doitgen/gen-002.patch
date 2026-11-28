@@ -1,0 +1,109 @@
+# doitgen, generation 2
+# commit e31de4c25bca26c6b73a83ca2364686d334c7b3b
+
+experiment: polybench-lane-f__nangate45__doitgen
+
+itr-count: 02
+
+summary: module_allocation credits a call with the callee schedule slack and the multiplexer levels its real call points build, instead of a flat whole clock period
+
+hypothesis: estimate_call_delay charges a call the entire clock budget whenever function proxies are enabled, and add_library turns that into the callee module execution time of one whole budget per state but the last plus that call delay, so a call fills its control steps completely and nothing chains with it. The flat charge covers the input multiplexers of a callee shared by many callers. This pair calls two soft-float modules whose own schedules report unused budget, 0.52 ns for __float_mule8m23b_127nih and 0.33 ns for __float_adde8m23b_127nih at a 6.8 ns budget, so the mechanism counts the call points reached in the call graph, credits the clock budget less the module minimum slack plus one mux_time_unit per multiplexer level, and caps the result at the stock whole budget. It should move latency: the freed budget lets the list scheduler chain the address and loop operations into the call control steps and drop control steps, with no effect on area.
+
+suite fingerprint: 1885dba8ecddb1abf15ae28ad9bbfc5cf9e1bc0879ae88b3d015d2f8d66532ea
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.3599779619152388,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"UNIQUE","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.768486063072; best 0.768486063072
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial scores 0.768486063072, exactly the incumbent bar, and is not strictly below it. The patch is inert: the attribution run RTL fingerprint a1734feb00b07728, 17282 cycles, 13641.278 um2, 29 states, 19 control steps and a 0.3269710237446759 ns scheduler slack all match the incumbent run to the last digit, so no scheduling decision moved. The reading is that the multiplexer-level term covered the callee slack on these two callees, the cap then restored the stock whole-budget credit, and the credit never changed; a node extending this direction has to weight or drop the fan-in term rather than cap against the stock value. The tuned score is also 0.768486063072 with flags/t001, the attribution trial, as the winning configuration: no proposal beat it. clock_scale 1.45 and 1.6, timing_model SIMPLE, distram_threshold 512 and 1024, rom_duplication, and constmul_kcm_enable false all cost more than the incumbent configuration, which confirms the pre-run left clock_scale 1.36 at a local optimum and that the 2.71 ns measured path against the 5.0 ns nominal clock is not reachable through this stage low-level knobs. The reference trial, the incumbent high-level values with stock low-level values, scores 0.965867602003, so the pre-run tuning is worth 0.197 of cost on this pair.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..7ca5a2508 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -36,6 +36,8 @@
+ #include "area_info.hpp"
+ #include "basic_block.hpp"
+ #include "behavioral_helper.hpp"
++#include "call_graph.hpp"
++#include "call_graph_manager.hpp"
+ #include "custom_map.hpp"
+ #include "custom_set.hpp"
+ #include "dbgPrintHelper.hpp"
+@@ -2748,21 +2750,49 @@ double AllocationInformation::estimate_call_delay() const
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Estimating call delay");
+    double clock_budget = HLS_C->get_clock_period_resource_fraction() * HLS_C->get_clock_period();
+    double scheduling_mux_margins = parameters->getOption<double>(OPT_scheduling_mux_margins) * mux_time_unit(32);
+-   auto dfp_P =
+-       parameters->isOption(OPT_disable_function_proxy) && parameters->getOption<bool>(OPT_disable_function_proxy);
+-   double call_delay;
+-   if(!dfp_P)
++   /// Count the call points this module is really reached from. The input
++   /// multiplexers a call has to drive are built from these, not from the fact
++   /// that the module is reachable through a proxy: a module with a single call
++   /// point drives no multiplexer at all.
++   const auto n_call_points = [&]() -> size_t {
++      const auto& CGM = hls_manager->CGetCallGraphManager();
++      const auto& reached_functions = CGM.GetReachedBodyFunctions();
++      if(!reached_functions.count(function_index))
++      {
++         return 0;
++      }
++      const auto& call_graph = CGM.GetCallGraph();
++      size_t call_points = 0;
++      for(const auto& ie : call_graph.in_edges(CGM.GetVertex(function_index)))
++      {
++         if(!reached_functions.count(CGM.get_function(call_graph.source(ie))))
++         {
++            continue;
++         }
++         const auto& edge_info = call_graph.CGetEdgeInfo(ie);
++         call_points += edge_info.direct_call_points.size() + edge_info.indirect_call_points.size();
++      }
++      return call_points;
++   }();
++   unsigned int n_mux_levels = 0;
++   for(; n_call_points > (1ull << n_mux_levels); ++n_mux_levels)
+    {
+-      call_delay = clock_budget;
++      ;
+    }
+-   else
++   /// The slack of this module's own schedule is the part of the clock period
++   /// its last control step does not consume, so it is the part of the period a
++   /// caller may still spend on the operations chained with the call.
++   const auto usable_slack =
++       minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0.0;
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                  "---Call points " + STR(n_call_points) + " - multiplexer levels " + STR(n_mux_levels) +
++                      " - Minimum slack " + STR(usable_slack));
++   double call_delay = clock_budget - usable_slack + (static_cast<double>(n_mux_levels) * mux_time_unit(32));
++   /// Never credit a call with more than the whole budget: that is the estimate
++   /// a module shared by many callers keeps.
++   if(call_delay > clock_budget)
+    {
+       call_delay = clock_budget;
+-      INDENT_DBG_MEX(
+-          DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+-          "---Minimum slack " +
+-              STR(minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0));
+-      call_delay -= minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0;
+    }
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Call delay without slack " + STR(call_delay));
+    if(call_delay < 0.0)

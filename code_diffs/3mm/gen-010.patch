@@ -1,0 +1,68 @@
+# 3mm, generation 10
+# commit f7624f7682422e554a060623fd5d999ac0eb64fb
+
+experiment: polybench-lane-a__nangate45__3mm
+
+itr-count: 10
+
+summary: let a storage value share a register with one of the same exact width but the other real or non-real class, keeping the signed-unsigned guard
+
+hypothesis: are_storage_value_compatible is the second source of edges in the register conflict graph, and the only one that is a policy rather than a liveness fact: conflict_based_register adds an edge between every pair it rejects. It rejects a pair unless the two values carry a common width AND a common C type. The width half is real, because reg_binding computes a register bitsize from the widest value bound to it. The real versus non-real half is not: a register is a bit vector, and two values that are the same number of flip-flops wide fit the same register whatever the front end called them. On 3mm that distinction should be live, because the kernel is float and its arithmetic is lowered into integer code, so real-typed array values and the unsigned intermediates they are lowered into are both 32 bits and are currently kept apart. A register this frees is worth more than its flip-flops: nangate45 has no flip-flop with an enable, so each of the 327 bound bits also pays a feedback MUX2_X1, 301 of the 365 in the netlist, against the single multiplexer input the sharing adds. Keep the signed and unsigned half of the guard, which is about extension and not width, and require for the pairs this opens the exact size equality the real to real case already requires, never the pow2 bucket, so the register can never widen and the sharing can never cost a flip-flop. Area is the metric this should move, at 0.4 of the cost, with cycles untouched because binding runs after scheduling.
+
+suite fingerprint: 97baef6aa35c5ace43ad547b8a12e709783f9f374dbbad8ccb2386d94659c873
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 60c7520e2f82deeff98ab698a4fe5c2f85f2a351
+
+parent commit: 3173fc0d4b0ef64435b101f30b427b70d531c6f9
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.3780796489; best 0.3780796489
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial scores 0.3780796489001757 against 0.3780796489001757 for the incumbent, equal to every digit, and the tuned score is the same number because the attribution trial won the search. rtl_fingerprint a471247f6eb7603a is the one the incumbent carries: the patch is inert on this design, and every digest column confirms it, 53 storage values, 17 register_SE, 327 flip-flops, 301 DFF_X1, 365 MUX2_X1, 51 muxes, 248 modules, 14422.521 um2, 3.635 ns. The flip search identified why, and it is a stronger result than the patch. register_allocation=CHORDAL_COLORING in flags/t003 reports registers 17 with registers_lower_bound 17, an optimal colouring sitting exactly on the floor that the maximum number of simultaneously live values sets, and COLORING instantiates 17 register_SE too. Both allocators are already at the lower bound, so removing conflict edges cannot remove a register, and this patch could only ever have moved which values share one, not how many there are. The hypothesis also over-counted the pairs it opens: every functional unit in fu_counts is an unsigned integer one, so the soft-float lowering leaves no real-typed value in kernel_3mm at binding time and the real versus non-real clause this relaxed is dead code on 3mm twice over. The flip is a measured loss and is not adopted: all five proposal trials scored 0.3896558904276819, 3.06 percent above the attribution trial and identical to sixteen digits across inline_max_cost 60, 40 and 20, constmultdiv_score weighted and area, and fsm_encoding binary and auto, so CHORDAL_COLORING was the only live knob among them and those five low-level moves are inert at this incumbent. CHORDAL_COLORING is worth recording in detail because it splits the cost function: it packs the same 17 registers better, 13881.477 um2 against 14422.521, 3.75 percent of area, but it lands 457 MUX2_X1 and 331 DFF_X1 against 365 and 301 and stretches the critical path to 4.022 ns against 3.635, 10.6 percent, and latency carries 0.6 against the 0.4 of area, so it loses. The pre-run one-knob row that put CHORDAL_COLORING at 0.885 against 0.925 for COLORING does not survive into this regime. The reference trial scores 0.7023170979104767. The lesson for this component is that binding is bounded on 3mm from both ends: the II of 1 modulo schedule keeps 262 operations live every cycle so module binding instantiates 248 modules for them and cannot share, and the register conflict graph clique lower bound of 17 is already met, so neither the compatibility rule nor the colouring has a register left to win. What is left in binding is the shape of the sharing, not its amount: the missing enabled flip-flop in this device makes every bound bit cost a feedback multiplexer, and the critical path runs register to register through chained arithmetic, so only a rule that knows which register inputs sit on that path can trade the 1366 um2 of flip-flops against the 680 um2 of multiplexers without paying for it in period.
+
+targeted files: src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+index 9b5e76b16..8c69d62fd 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+@@ -373,9 +373,26 @@ bool StorageValueInformation::are_storage_value_compatible(unsigned int storage_
+    const auto isReal2 = varInfo2.isReal;
+    const auto size1 = varInfo1.size;
+    const auto size2 = varInfo2.size;
++
++   /// What two storage values need in order to share one register is a common width: a register is a
++   /// bit vector, and reg_binding::compute_bitsize sizes it from the widest value bound to it. The
++   /// stock test asks for a common width *and* a common C type, and the real/non-real half of that
++   /// type guard buys nothing the width test does not already buy. It costs: on a kernel whose
++   /// floating point arithmetic is lowered into integer code the real values and the integer values
++   /// it is lowered into are the same number of flip-flops wide and never meet in the compatibility
++   /// relation, so the conflict graph carries an edge between every such pair and the colouring
++   /// spends one register where one would do. A register this frees is worth more than its
++   /// flip-flops: the device has no flip-flop with an enable, so every bound bit also pays a
++   /// feedback multiplexer, against the one multiplexer input the sharing adds.
++   ///
++   /// Keep the signed/unsigned half of the guard, which is not about width: it decides whether a
++   /// narrower value is sign extended or zero extended into a wider register. Require, for the pairs
++   /// this opens, the same exact size the real-to-real case already requires, never the pow2 bucket,
++   /// so the register never widens and the sharing cannot cost a flip-flop.
++   const auto same_signedness = isInt1 == isInt2;
++   const auto exact_size_required = isInt1 || isReal1 || isReal2;
+    const auto are_value_bitsize_compatible =
+-       isInt1 == isInt2 && isReal1 == isReal2 &&
+-       (((isInt1 && isInt2) || (isReal1 && isReal2)) ? size1 == size2 : ceil_pow2(size1) == ceil_pow2(size2));
++       same_signedness && (exact_size_required ? size1 == size2 : ceil_pow2(size1) == ceil_pow2(size2));
+ 
+    if(!are_value_bitsize_compatible)
+    {

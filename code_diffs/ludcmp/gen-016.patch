@@ -1,0 +1,227 @@
+# ludcmp, generation 16
+# commit 5f768110eea3002e111294ebb69f2c0d48f1d858
+
+experiment: polybench-lane-a__nangate45__ludcmp
+
+itr-count: 16
+
+summary: cap how many operations with logic may be chained in series inside one control step, so the depth of a chain is bounded by a count instead of by the clock budget
+
+hypothesis: this design stopped being step bound some generations ago. From clock_scale 1.3 to 2.0 the schedule is frozen at 55 control steps and the loops sit at II 2, so the budget no longer decides how many steps there are; what it still decides is how deep a chain may grow inside one of them, and that is where the two moves that pay on this design act. no_chain_memories true bans one class of chaining and bought a 16 percent shorter period for 9 percent of the cycles, and clock_scale 1.3 against 1.5 keeps the same 55 steps and buys 2.784 ns against 2.844 for 703 cycles, cost 0.537 against 0.546, while the next uniform tightening, 1.15, breaks 63 steps and loses outright at 3.59 ns and cost 0.667. The budget is a blunt instrument because it shrinks every step alike and is wrong about what it is shrinking: the netlist closes 2.78 ns in a step the model prices at 6.5 ns, since each unit is characterized alone and the crossing between two of them is charged the device connection offset, zero on this target. What the scheduler does know exactly is how many units a chain runs through. So the mechanism counts them: every scheduled operation records how many operations carrying real logic, that is whose execution exceeds the setup and hold time, are chained in series ahead of it inside its control step, an operation without logic passing the count on unchanged, and an operation with logic is postponed to a later control step once three of them are already in series ahead of it. A shallow chain is untouched, which is what clock_scale 1.15 could not express. This should cut the effective period at the cost of a few control steps.
+
+suite fingerprint: 32ed6bc127d8bc0235a81306b0ec940456e2865e26797def4a5b2cb09941a31d
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 7e09824bfe5273edc3848d2f033ae1e701a6ba12
+
+parent commit: 062729986ed63d5a2d309838b05298fd512f7e6e
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":false,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 1.11588009492; best 0.537114673423
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patched compiler under the incumbent flags, costs 1.115880 against the incumbent bar of 0.537114673423, so this is the largest loss this pair has measured. The tuned score, 0.894290 from proposal 7, is still 66 percent above the bar, so no flag point rescues it. The run names one mechanism for the whole loss, and it is not the one the hypothesis argued about. Control steps rise from 55 to 75 and states from 87 to 99, but cycles rise from 59754 to 150255, 2.51 times, which no step count explains on its own. The loops do: BB15, BB16, BB18 and BB19 go from II 2 at iteration latency 6 to II 6 at iteration latency 11, and their min_ii rises from 2 to 5. min_ii is a bound the scheduler computes before it places anything, and the control step count of the body is an input to it, so a cap that lengthens a loop body does not cost that body a few steps, it raises the floor of its initiation interval and multiplies every iteration of the loop by it. gen-09 saw the same number move, min_ii 3 under a different cap, and read it as a mobility mistake; it is not, it is structural, and it is the reason a depth cap cannot be spent in a pipelined region of this design. The period did not pay for those cycles either: the effective period rises from 2.784313 to 3.057673 ns, 9.8 percent worse, with the critical path running from Controller present_state 22 to a register inside p_float_mule8m23b, the controller decode path again, and area rises from 21241.963 to 24990.701, 17.6 percent, with 2134 MUX2_X1 cells against 1522, 119 muxes against 98 and 205 storage values against 125. Breaking a chain does not remove logic from the path, it moves the value through a register whose input multiplexer and whose state decode cost more than the level that was saved, which is the same arithmetic that made clock_scale 1.15 cost 0.667. The flag search is consistent and rules out the budget as a repair: 1.4 cost 1.105069, 1.5 and 1.7 both cost 1.130289, so giving the budget back does nothing once a count, not a time, sets the depth. What does move is the ban the cap was meant to replace: no_chain_memories false alone costs 0.979224, with 1.7 costs 0.974385, with 2.0 costs 0.957793 and with 2.0 and binary encoding costs 0.894290, the winner, which reaches 57 control steps, 67 states, 132208 cycles, a 2.585994 ns period and 24453.646 area, still at II 5 and min_ii 5. So the cap and the memory ban together cost about 18 points of cost, and the cap alone still costs 36 more than the incumbent. fsm_encoding binary at 1.7 with the ban kept costs 0.989443. The reference trial at stock low-level values costs 0.915265. All 10 trials passed, none failed and none were dropped, and the attribution design still closes its nominal clock with 3.44 ns of slack, so this is a scored reject and not a timing failure. The lesson for this component is sharper than gen-09 left it: on ludcmp the scheduler cannot buy anything with a control step, because inside a loop a step is paid at the initiation interval through min_ii and outside it in the one-hot state decode that is already on the critical path. A scheduling heuristic here must keep every loop body at the length it has and change only what is bound inside those steps, or it must remove a step rather than add one.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp src/HLS/scheduling/parametric_list_based.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..071f6186c 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -364,6 +364,49 @@ static bool has_element_in_common(const std::set<std::string>& set1, const std::
+    return false;
+ }
+ 
++/// How many operations carrying real logic may be chained in series inside one control step. The operation that would
++/// make the chain longer than this is postponed to a later control step. Three is the first value that is a cap and
++/// not a ban on chaining: a producer, a consumer and one more unit between them still fit in one step, and only the
++/// chains that are deeper than any step of this design needs are broken.
++#define MAX_CHAINED_COMPLEX_OPS 3
++
++unsigned int parametric_list_based::ComputeChainLevel(
++    const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor v,
++    unsigned int current_cycle, const Schedule& schedule)
++{
++   unsigned int level = 0;
++   for(const auto& e : flow_graph.in_edges(v))
++   {
++      const auto from_vertex = flow_graph.source(e);
++      if(operations.find(from_vertex) == operations.end())
++      {
++         continue;
++      }
++      const auto& from_info = flow_graph.CGetNodeInfo(from_vertex);
++      /// a phi is resolved in the multiplexer of a register, not by a unit on the combinational path
++      if(from_info.node_type & (TYPE_PHI | TYPE_VPHI))
++      {
++         continue;
++      }
++      if(!schedule.is_scheduled(from_vertex))
++      {
++         continue;
++      }
++      /// only a predecessor sitting in the control step being filled is on the same combinational chain: a value
++      /// produced in an earlier control step crosses a register and starts a new chain
++      if(schedule.get_cstep(from_vertex).second != current_cycle)
++      {
++         continue;
++      }
++      const auto from_level = chain_levels.find(from_vertex);
++      if(from_level != chain_levels.end() && from_level->second > level)
++      {
++         level = from_level->second;
++      }
++   }
++   return level;
++}
++
+ void parametric_list_based::CheckSchedulabilityConditions(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor& current_vertex,
+     unsigned int current_cycle, double& current_starting_time, double& current_ending_time,
+@@ -372,8 +415,8 @@ void parametric_list_based::CheckSchedulabilityConditions(
+     bool unbounded_chaining, bool RWFunctions, bool LoadStoreOp, const std::set<std::string>& proxy_functions_used,
+     bool cstep_has_RET_conflict, unsigned int fu_type, const vertex2obj<unsigned int>& current_ASAP,
+     const fu_bindingRef res_binding, Schedule& schedule, bool& predecessorsCond, bool& pipeliningCond,
+-    bool& cannotBeChained0, bool& chainingRetCond, bool& cannotBeChained1, bool& asyncCond, bool& cannotBeChained2,
+-    bool& cannotBeChained3, bool& MultiCond0, bool& MultiCond1, bool& LoadStoreFunctionConflict,
++    bool& cannotBeChained0, bool& chainingRetCond, bool& cannotBeChained1, bool& asyncCond, bool& deepChainCond,
++    bool& cannotBeChained2, bool& cannotBeChained3, bool& MultiCond0, bool& MultiCond1, bool& LoadStoreFunctionConflict,
+     bool& FunctionLoadStoreConflict, bool& proxyFunCond, bool unbounded_RW, bool seeMulticycle,
+     bool is_current_vertex_bounded)
+ {
+@@ -432,6 +475,22 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    {
+       return;
+    }
++   /// A control step is given a budget in time, and every chaining condition above decides with that budget. The
++   /// budget cannot say how long the chain really is: unit characterization measures each unit alone, the crossing
++   /// from one unit to the next is charged the device connection offset, which is zero on these targets, and the
++   /// resulting estimate for a full step is far from the period the netlist closes. What the scheduler does know
++   /// exactly is how many units the chain runs through, and the period of the design is set by the deepest of those
++   /// chains while every cycle of the schedule pays for it. So the depth itself is capped: an operation that carries
++   /// logic is kept out of a control step once MAX_CHAINED_COMPLEX_OPS operations with logic are already chained in
++   /// series ahead of it, and it starts a later control step instead, where its chain begins again behind a register.
++   /// A shallow chain is untouched, which is what a smaller clock period resource fraction, or a smaller clock scale,
++   /// cannot express: those shrink the budget of every control step alike and are paid for in every one of them.
++   deepChainCond = complex_op && (current_starting_time > ccst) &&
++                   ComputeChainLevel(operations, current_vertex, current_cycle, schedule) >= MAX_CHAINED_COMPLEX_OPS;
++   if(deepChainCond)
++   {
++      return;
++   }
+    cannotBeChained2 = (current_starting_time > ccst) && !parameters->getOption<bool>(OPT_chaining);
+    if(cannotBeChained2)
+    {
+@@ -911,6 +970,9 @@ bool parametric_list_based::exec(
+    /// The scheduling
+    auto& schedule = *HLS->Rsch;
+ 
++   /// The chain depths belong to the region being scheduled and to the attempt being made at it, so they start empty
++   chain_levels.clear();
++
+    /// Current ASAP
+    vertex2obj<unsigned int> current_ASAP;
+ 
+@@ -1508,8 +1570,8 @@ bool parametric_list_based::exec(
+                double phi_extra_time;
+ 
+                bool predecessorsCond = false, pipeliningCond = false, cannotBeChained0 = false, chainingRetCond = false,
+-                    cannotBeChained1 = false, asyncCond = false, cannotBeChained2 = false, cannotBeChained3 = false,
+-                    MultiCond0 = false, MultiCond1 = false, LoadStoreFunctionConflict = false,
++                    cannotBeChained1 = false, asyncCond = false, deepChainCond = false, cannotBeChained2 = false,
++                    cannotBeChained3 = false, MultiCond0 = false, MultiCond1 = false, LoadStoreFunctionConflict = false,
+                     FunctionLoadStoreConflict = false, proxyFunCond = false;
+ 
+                const auto attrib = used_resources.getRefAttribute();
+@@ -1535,7 +1597,8 @@ bool parametric_list_based::exec(
+                    phi_extra_time, scheduling_mux_margins, local_unbounded, unbounded_chaining, RWFunctions,
+                    LoadStoreOp, proxy_functions_used, cstep_has_RET_conflict, fu_type, current_ASAP, res_binding,
+                    schedule, predecessorsCond, pipeliningCond, cannotBeChained0, chainingRetCond, cannotBeChained1,
+-                   asyncCond, cannotBeChained2, cannotBeChained3, MultiCond0, MultiCond1, LoadStoreFunctionConflict,
++                   asyncCond, deepChainCond, cannotBeChained2, cannotBeChained3, MultiCond0, MultiCond1,
++                   LoadStoreFunctionConflict,
+                    FunctionLoadStoreConflict, proxyFunCond, local_unbounded_RW, seeMulticycle,
+                    is_current_vertex_bounded);
+ 
+@@ -1629,6 +1692,19 @@ bool parametric_list_based::exec(
+                   black_list.at(fu_type).insert(current_vertex);
+                   continue;
+                }
++               else if(deepChainCond)
++               {
++                  PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                "                  " + STR(MAX_CHAINED_COMPLEX_OPS) +
++                                    " operations with logic are already chained in series in this control step -> "
++                                    "postponed to the next control step");
++                  if(black_list.find(fu_type) == black_list.end())
++                  {
++                     black_list.emplace(fu_type, OpVertexSet(&FB->GetOpGraphsCollection()));
++                  }
++                  black_list.at(fu_type).insert(current_vertex);
++                  continue;
++               }
+                /*else if((current_starting_time > (current_cycle_starting_time)) && (GET_TYPE(flow_graph, current_v) &
+                TYPE_STORE) && HLS->allocation_information->is_indirect_access_memory_unit(fu_type))
+                {
+@@ -1856,6 +1932,12 @@ bool parametric_list_based::exec(
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                               "---" + current_info.vertex_name + " scheduled at " + STR(current_cycle_starting_time));
+                schedule.set_execution(current_vertex, current_cycle);
++               /// Record how deep in the chain of this control step the operation sits, so that the operations placed
++               /// after it read the depth off this map instead of walking the chain back. An operation whose execution
++               /// is no longer than the setup and hold time carries no logic of its own and adds no level.
++               chain_levels[current_vertex] =
++                   ComputeChainLevel(operations, current_vertex, current_cycle, schedule) +
++                   (((current_ending_time - current_starting_time) > setup_hold_time) ? 1u : 0u);
+                starting_time[current_vertex] = current_starting_time;
+                if(!is_current_vertex_bounded &&
+                   (current_ending_time + setup_hold_time + phi_extra_time + scheduling_mux_margins >
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..4e9cafda4 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -147,6 +147,25 @@ class parametric_list_based : public SchedulingStep
+    /// memoization table used for connection estimation
+    CustomUnorderedMapUnstable<std::pair<OpGraph::vertex_descriptor, unsigned int>, bool> is_complex;
+ 
++   /// How many operations carrying real combinational logic are chained in series inside the control step where an
++   /// already scheduled operation sits, that operation included. An operation with no logic, whose execution is not
++   /// longer than the setup and hold time, passes the count of its predecessors on unchanged, since it adds no level
++   /// to the path. The map is read only through predecessors that sit in the control step being filled, so the
++   /// entries left behind by earlier control steps are never consulted.
++   vertex2obj<unsigned int> chain_levels;
++
++   /**
++    * Count the operations with real logic already chained in series ahead of an operation inside the control step
++    * being filled, that is the largest chain_levels of its predecessors scheduled in that same control step.
++    * @param operations is the set of operations being scheduled in this region
++    * @param v is the operation being placed
++    * @param current_cycle is the control step being filled
++    * @param schedule is the scheduling state built so far
++    * @return the number of operations with logic between the start of the control step and this operation
++    */
++   unsigned int ComputeChainLevel(const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations,
++                                  OpGraph::vertex_descriptor v, unsigned int current_cycle, const Schedule& schedule);
++
+    /// reachable proxy from a given function
+    std::map<std::string, std::set<std::string>> reachable_proxy_functions;
+ 
+@@ -225,7 +244,8 @@ class parametric_list_based : public SchedulingStep
+        const std::set<std::string>& proxy_functions_used, bool cstep_has_RET_conflict, unsigned int fu_type,
+        const vertex2obj<unsigned int>& current_ASAP, const fu_bindingRef res_binding, Schedule& schedule,
+        bool& predecessorsCond, bool& pipeliningCond, bool& cannotBeChained0, bool& chainingRetCond,
+-       bool& cannotBeChained1, bool& asyncCond, bool& cannotBeChained2, bool& cannotBeChained3, bool& MultiCond0,
++       bool& cannotBeChained1, bool& asyncCond, bool& deepChainCond, bool& cannotBeChained2, bool& cannotBeChained3,
++       bool& MultiCond0,
+        bool& MultiCond1, bool& LoadStoreFunctionConflict, bool& FunctionLoadStoreConflict, bool& proxyFunCond,
+        bool unbounded_RW, bool seeMulticycle, bool is_current_vertex_bounded);
+ 

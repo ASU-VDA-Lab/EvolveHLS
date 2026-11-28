@@ -1,0 +1,126 @@
+# covariance, generation 1
+# commit 976535c6bba0217d6075cc9dcd6426ef3a1d1bd9
+
+experiment: polybench-lane-c__nangate45__covariance
+
+itr-count: 01
+
+summary: function_allocation grants a second module to the single-instance callee with the highest reuse pressure per unit of area
+
+hypothesis: the stock constraint pass pins every called function to exactly one module, so a callee reached from several call points is read through sharing multiplexers and caps the initiation interval of every loop that uses it. Rank the single-instance callees by (direct call points minus 1) over operations -- sharing relief per unit of area -- and spend a budget of one duplication on the top-ranked one, capped at one module per call point, so a large callee such as the SRT4 soft divider (296 operations, 487 flip-flops) stays shared. On covariance the origin names __float_add as the resource setting the minimum II of both pipelined loops, and the incumbent is path-limited (3.777 ns effective period against a 5.0 ns nominal), so a second adder should cut either the resource-bound II or the mux depth feeding the adder, moving latency at the cost of one adder of area.
+
+suite fingerprint: 4788c5c85abead32be066eefdf253cacc9a3029ab62c95face76788733db8808
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.9982309061330943,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.681606260404; best 0.681606260404
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: inert. The heuristic fired as designed -- the log shows Duplicating function __float_adde8m23b_127nih to 2 resources (reuse pressure 0.0097560975609756097) from 3 call points over 205 operations, and the budget propagated as Upgraded function constraints for kernel_covariance with 2 resources of __float_adde8m23b_127nih -- but the netlist did not move: the attribution trial scores 0.681606260404 against an incumbent bar of 0.681606260404, with rtl_fingerprint a129f569d9aecc6b, 41033 cycles, 19812.744 area and 6.2138 ns slack all identical to the incumbent run. An instance budget is permissive only. Both pipelined loops stay at II equal 2, the min_ii, which is the adder own 2-cycle latency and also the accumulation recurrence through it, so the schedule never holds two __float_add calls in flight and the clique covering in cdfc_module_binding, bounded by max_resources of 2 rather than driven by it, still covers all three call points with one module -- one p_float_adde8m23b_127nih_70_i0 instance in the netlist. The constraint this heuristic relaxes was never active, so no ranking metric or budget inside function_allocation can move this design by duplication: the direction is closed here, and m2 tuning of DUPLICATION_BUDGET or MAX_MODULES_PER_FUNCTION would be wasted. The flag search added nothing on top: the tuned score equals the attribution score 0.681606260404 because the attribution trial won outright, with the reference trial (stock low-level values, clock_scale 1.0) far behind at 0.981587777845. Of the eight proposals none beat it. fsm_encoding binary (0.681606260404) and registered_inputs no (0.681606260404) reproduce it exactly, so auto already picks them, while one-hot 0.708512657247, enable_fsmx 0.713178897546, inline_max_cost 150 0.702182108375 and 400 0.793857940517, registered_inputs yes 0.845094075009 and the one-hot plus registered_inputs pair 0.839294431383 are all worse. The useful signal for the next node is where the time actually goes: all ten worst paths run from the controller present_state register bit 3 into the single adder registers at 3.62 to 3.74 ns, which is the whole 3.777 ns effective period, so the limiter is the FSM-state-to-adder path and the adder 2-cycle latency, not module count.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..bd6cfb103 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -57,6 +57,8 @@
+ #include "utility.hpp"
+ #include <boost/range/adaptor/reversed.hpp>
+ 
++#include <algorithm>
++
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+                                                    const HLSFlowStep_Type _hls_flow_step_type)
+@@ -112,6 +114,12 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// How many single-module called functions the reuse-pressure heuristic may grant a second module.
++static const size_t DUPLICATION_BUDGET = 1;
++
++/// The largest number of modules the reuse-pressure heuristic may grant one called function.
++static const unsigned int MAX_MODULES_PER_FUNCTION = 2;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -204,6 +212,63 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+          }
+       }
+    }
++
++   /// Reuse-pressure duplication. The constraint pass above pins every called function to a single
++   /// module, so a callee reached from several call points is read through sharing multiplexers and
++   /// serializes every loop that uses it. Spend a small, fixed duplication budget on the callees
++   /// where a second module relieves the most sharing per unit of area, ranked by
++   /// (call points - 1) / operations: a small, heavily reused callee gets one module per call point,
++   /// while a large one -- a soft divider, say -- stays shared, so the area bill stays bounded.
++   {
++      struct duplication_candidate
++      {
++         double pressure;
++         std::string fu_name;
++         unsigned int modules;
++      };
++      const auto& call_graph = CGM.GetCallGraph();
++      std::vector<duplication_candidate> candidates;
++      for(const auto funid : functions_constrained)
++      {
++         const auto fu_name = functions::GetFUName(funid, HLSMgr);
++         const auto constraint_it = HLSMgr->global_resource_constraints.find(std::make_pair(fu_name, WORK_LIBRARY));
++         if(constraint_it == HLSMgr->global_resource_constraints.end() || constraint_it->second.first != 1)
++         {
++            /// left unconstrained, or already given a count of its own
++            continue;
++         }
++         unsigned int call_points = 0;
++         for(const auto& ie : call_graph.in_edges(CGM.GetVertex(funid)))
++         {
++            call_points += static_cast<unsigned int>(call_graph.CGetEdgeInfo(ie).direct_call_points.size());
++         }
++         const auto operations = HLSMgr->CGetFunctionBehavior(funid)->get_levels().size();
++         if(call_points < 2 || operations == 0)
++         {
++            /// one call point can never hold two concurrent calls, and an empty body has no area
++            continue;
++         }
++         candidates.push_back({static_cast<double>(call_points - 1) / static_cast<double>(operations), fu_name,
++                               std::min(call_points, MAX_MODULES_PER_FUNCTION)});
++      }
++      std::sort(candidates.begin(), candidates.end(),
++                [](const duplication_candidate& a, const duplication_candidate& b) {
++                   return a.pressure != b.pressure ? a.pressure > b.pressure : a.fu_name < b.fu_name;
++                });
++      if(candidates.size() > DUPLICATION_BUDGET)
++      {
++         candidates.resize(DUPLICATION_BUDGET);
++      }
++      for(const auto& candidate : candidates)
++      {
++         HLSMgr->global_resource_constraints[std::make_pair(candidate.fu_name, WORK_LIBRARY)] =
++             std::make_pair(candidate.modules, 1U);
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                        "Duplicating function " + candidate.fu_name + " to " + STR(candidate.modules) +
++                            " resources (reuse pressure " + STR(candidate.pressure) + ")");
++      }
++   }
++
+    if(!parameters->isOption(OPT_top_functions_names))
+    {
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,

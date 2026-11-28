@@ -1,0 +1,124 @@
+# mvt, generation 7
+# commit b65864917515e827e0413533ba06db00cc1d390b
+
+experiment: polybench-lane-e__nangate45__mvt
+
+itr-count: 07
+
+summary: a register sharing pair is ranked by the width it really uses, not by dataflow affinity alone
+
+hypothesis: a register is charged the width it really needs -- reg_binding::compute_bitsize makes it as wide as the widest storage value bound to it, and number_ff sums those widths -- but weighted_clique_register ranks a merge only by dataflow affinity, the 1..8 of get_compatibility_weight, which says nothing about width. Two compatible values need not be the same width: are_storage_value_compatible demands equal size only for signed and real values and admits any two others whose widths round up to the same power of two, so a 24 bit mantissa may share with a 32 bit word and pay eight flip-flops it never uses for its whole lifetime. This is the reference node s rule carried from module allocation into binding: there a carry-chain unit was charged the width its operands really use rather than the precision it was allocated at, here a merge is charged the width it really uses rather than the width of the register it joins, by scaling the affinity by the narrower width over the wider one, capped at one. The lever is live only under the incumbent flags: WEIGHTED_COLORING covers one weight level per round, highest first, and contracts what it merged before the next round, so the magnitude decides the merge order, while BIPARTITE_MATCHING ignores weights and TS_WEIGHTED_CLIQUE_COVERING tests only that a weight is above zero. The discount never promotes a pair and never falls below two, the lowest weight that still yields an edge, so no sharing is lost and only the order changes: equal-width pairs merge first and a width-wasting pair waits for a round by which time the register it joins may already be as wide as it is. It should move area through flip-flops and the muxes that feed them, and leave cycles alone, because register binding runs after scheduling.
+
+suite fingerprint: bbf7feed0ac431bb5b2ec3ecb833a4dee872c72c0874bba82e715a16205d14a3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: ee65608d0ba7fdf3dd56bdabad56f55ecc57dc95
+
+parent commit: ee65608d0ba7fdf3dd56bdabad56f55ecc57dc95
+
+operator: e2 8950c1f94169364414965ee1d94d8f1dfa69051f
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"WEIGHTED_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.577350829269; best 0.577350829269
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert on this design. The candidate RTL hashes to bdc55732aba5ba8b, exactly the incumbent run, so the attribution score is 0.577350829269 against an incumbent bar of the same 0.577350829269 and every digest number is unchanged: 2999 cycles, 16289.04 of area, 21 registers against a lower bound of 16, 641 flip-flops, 773 MUX2_X1, 38 storage values, a 3.79 ns path and 6.18 ns of slack. The width discount found nothing to discount, and the register binding report says where the headroom is not. Binding runs per function: of the three functions one callee binds 0 registers and the other 6, both reported optimal, so they sit at their lower bound and no reordering of their merges can take a register out of them; kernel_mvt is the only function where the heuristic is sub-optimal, 21 against 16, and it is the function whose values are uniform in width -- mvt is built with DATA_TYPE_IS_FLOAT, its storage values are 32 bit floats and 32 bit indices and pointers, and the ten critical paths all end on 32 bit register bits -- so every compatible pair in it has ratio one and the discount is the identity there. The mixed widths the reference node pointed at, 24 bit mantissas and 9 bit exponents, live inside the soft-float bodies, which are the functions already at their bound. The count of discounted pairs the patch logs would settle this directly, but it prints only at pedantic output level, which the measurement does not use, so the evidence here is the identical RTL hash and the per-function register counts. The flag search added nothing on top: the winner was the attribution trial itself and the tuned score is the same 0.577350829269. No proposal beat it. shared_input_registers true, the one open knob that enters the same weight function and whose extra affinity the discount would have scaled, left the score bit-identical, and so did inline_max_cost 150, which places the inlining threshold above 150; inline_max_cost 200 inlined both soft-float bodies for 0.594321 and with shared_input_registers for 0.602127, both worse than the bar, confirming on this compiler what gen-02 and gen-03 measured on theirs. The reference trial, stock low-level values, scored 0.844343. Simulation passed and slack is 6.18 ns against the nominal clock.
+
+targeted files: src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+index 573ff2f64..77a50a3fa 100644
+--- a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
++++ b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+@@ -38,8 +38,16 @@
+ #include "liveVariables.hpp"
+ #include "reg_binding.hpp"
+ #include "storage_value_information.hpp"
++#include "structural_objects.hpp"
+ 
++#include <algorithm>
+ #include <filesystem>
++#include <vector>
++
++/// Lowest compatibility weight that still puts an edge in the compatibility graph: the
++/// solver is only given the pairs whose weight is above one, so a discount is never
++/// allowed to fall below this and drop a sharing opportunity altogether.
++static constexpr int MIN_SHARING_WEIGHT = 2;
+ 
+ template <typename vertex_type>
+ struct register_filter_clique : public filter_clique<vertex_type>
+@@ -157,6 +165,46 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+       }
+       else
+       {
++         /// The real width of every storage value. The register that ends up holding it is
++         /// as wide as the widest value bound to it (reg_binding::compute_bitsize), so this
++         /// is the flip-flop charge the value brings with it.
++         std::vector<unsigned long long> sv_width(number_of_storage_values, 0ULL);
++         {
++            const auto BH = FB->CGetBehavioralHelper();
++            for(auto vi = 0U; vi < number_of_storage_values; ++vi)
++            {
++               structural_type_descriptor sv_type(HLS->storage_value_information->get_variable(vi).first, BH);
++               sv_width[vi] = STD_GET_SIZE(&sv_type);
++            }
++         }
++         /// The compatibility weight measures dataflow affinity only: it says nothing about
++         /// the width of the register the pair would share. Two compatible values need not
++         /// have the same width -- are_storage_value_compatible admits two unsigned values
++         /// whose widths round up to the same power of two, so a 24 bit mantissa and a 32 bit
++         /// word, or a 9 bit exponent and a 16 bit one, are compatible -- and merging those
++         /// makes the narrower value pay the wider register's flip-flops for its whole
++         /// lifetime. So charge the merge the width it really uses: scale the affinity by the
++         /// narrower width over the wider one. The ratio is never above one, so no pair is
++         /// ever promoted, and the discount never falls below MIN_SHARING_WEIGHT, so no pair
++         /// loses its edge. WEIGHTED_COLORING covers one weight level per round, the highest
++         /// first, and contracts what it merged before the next round, so the discount only
++         /// reorders the merges: the equal-width pairs go first, and a width-wasting pair is
++         /// left to a later round, by which time the register it joins may already be as wide
++         /// as it is.
++         const auto width_discounted_weight = [&](int affinity, unsigned int sv1, unsigned int sv2) -> int {
++            const auto w1 = sv_width[sv1];
++            const auto w2 = sv_width[sv2];
++            if(w1 == 0 || w2 == 0 || w1 == w2 || affinity <= MIN_SHARING_WEIGHT)
++            {
++               return affinity;
++            }
++            const auto used = std::min(w1, w2);
++            const auto allocated = std::max(w1, w2);
++            const auto discounted = static_cast<int>((static_cast<unsigned long long>(affinity) * used) / allocated);
++            return std::max(MIN_SHARING_WEIGHT, discounted);
++         };
++         unsigned int discounted_pairs = 0;
++
+          interferenceGraphClass interferenceGraph;
+          const auto states = HLS->fsm_info->vertices();
+          /// create the interference graph
+@@ -189,7 +237,10 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+ 
+                if(!interferenceGraph(v1, v2) && HLS->storage_value_information->are_storage_value_compatible(v1, v2))
+                {
+-                  const auto edge_weight = HLS->storage_value_information->get_compatibility_weight(v1, v2);
++                  const auto affinity = HLS->storage_value_information->get_compatibility_weight(v1, v2);
++                  /// charge the merge the width it really uses, not the width of the register it joins
++                  const auto edge_weight = width_discounted_weight(affinity, v1, v2);
++                  discounted_pairs += edge_weight < affinity ? 1 : 0;
+                   /// we consider only valuable sharing between registers
+                   if(edge_weight > 1)
+                   {
+@@ -197,6 +248,8 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+                   }
+                }
+          }
++         INDENT_OUT_MEX(OUTPUT_LEVEL_PEDANTIC, output_level,
++                        "---Sharing pairs whose weight the width discount lowered: " + STR(discounted_pairs));
+       }
+       if(parameters->getOption<bool>(OPT_print_dot))
+       {

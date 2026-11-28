@@ -1,0 +1,114 @@
+# jacobi-2d, generation 14
+# commit e4b5925b3652d9c9588ccb314f3b7e8ab30fe90b
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 14
+
+summary: tune the per-block demand damping from round(sqrt(n)) to one copy per two concurrent calls plus a base copy
+
+hypothesis: the parent damps the peak per-block call count n to k = round(sqrt(n)), the smallest k whose k squared plus k reaches n, and the tree says both ends of that law are mistuned on this design. At the low end it reads any n of two or less as one instance, so the multiplier, peak 1, drops to a single copy; gen-08 measured that and area went up, 22053.5 to 22251.4, with the path 3.275 to 3.386, because the shared copy drags a multiplexer tree on every input and keeps the values feeding it live across both calling blocks. The copy it withheld was paying for itself. At the high end sqrt is far too slow: it needs n of nine before a third copy, so the adder, peak 4, stops at two, and the gen-08 log shows both loops stuck at II=4 against a min_ii of 2. So tune the damping parameters alone and keep the mechanism: copies = REPLICA_BASE plus ceil(n divided by CALLS_PER_REPLICA), with REPLICA_BASE 1 and CALLS_PER_REPLICA 2. On jacobi-2d that asks for 3 adders and 2 multipliers, the one intermediate point this component has never measured. gen-11 jumped 2 to 4 adders and reached II=2 for 5933 of area, but most of that was control growth, states 40 to 184 and registers 23 to 34, so II=3 should buy about 4800 cycles for much less control than II=2 cost, moving the 0.6 latency term further than the 0.4 area term.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 0fc32913b823678c93112f42b66a65d2a2fdbfd4
+
+parent commit: f0d60008d9710348547f78affe1bbcf5d0ddf227
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.25,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.552548102083; best 0.471418935208
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the patch under the incumbent flags, costs 0.552548 against a bar of 0.471419, so the compiler change loses, and it also loses to the parent 0.500120; the flag search took the generation to a tuned 0.516063 with flags/t003, clock_scale=1.25 alone, still far above the bar, and the reference trial sits at 0.716333. The mechanism fired exactly as designed and the cycle prediction was exact: the log grants 3 resources of __float_adde8m23b_127nih and 2 of __float_mule8m23b_127nih, both pipelined loops reach II=3 against a min_ii of 2, and cycles land on 20182 against the incumbent 24982, the 4800 predicted. The area price was the whole surprise and it kills the point. Area is 28710.2 against the incumbent 22053.5, 30 percent up for one extra adder, with estimated mux area 44232, muxes 95, registers 23 to 27 and states 40 to 130. That is more area than gen-11 paid for four adders at II=2, 28184.8, while keeping 4800 more cycles, so 3 adders with 2 multipliers is dominated by a point already measured and rejected. The lesson is that the copy is not what costs: a soft-float adder is worth about 2000 here and the other 4600 is the control and steering an II=3 modulo schedule needs. The state count is the tell, 40 at II=4, 130 at II=3 and 184 at II=2, so the explosion is already complete at II=3 while only half the cycles have been bought. The effective period also rises 3.275 to 3.425 and the critical path still ends inside a multiplier, p_float_mule8m23b_127nih_71_i0, as it did at gen-08, so the second multiplier did not move that path. Among the probes clock_scale=1.25 won at 0.516063 and 1.4 lost to it at 0.534959; fsm_encoding=binary hurt at 1.25, 0.519745, and helped at 1.4, 0.525374, so it only pays once the clock is relaxed past where this schedule wants it. Two knobs no earlier trial in this pair had moved are now measured: constmultdiv_score=area and constmul_kcm_enable=false give the identical netlist and the identical 0.564704 at the incumbent clock, both worse than leaving them alone, while constmultdiv_score=area at clock_scale=1.25 scores exactly the same 0.516063 as the clock alone, so that knob only bites when the schedule is tight. inline_max_cost=200 was the worst probe at 0.584801: inlining harder does not remove the soft-float calls, it only grows the body. With 1 and 1, 2 and 1, 2 and 2, 3 and 2, and 4 and 1 all measured, the instance count in this component is exhausted on jacobi-2d and every point away from the incumbent 2 and 2 is worse. What is left here is which call sites may share a copy and where a copy is placed, not how many copies exist.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index 12f2c6a08..a29390b44 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -120,6 +120,12 @@ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__bui
+ /// give back.
+ static const unsigned int MAX_REPLICAS = 8;
+ 
++/// How many concurrent calls one copy is expected to absorb, and how many
++/// copies a called function is granted before that rate is applied at all.
++/// Together they set how hard the per-block demand is damped.
++static const unsigned int CALLS_PER_REPLICA = 2;
++static const unsigned int REPLICA_BASE = 1;
++
+ /**
+  * How many instances the catch-all function constraint should grant.
+  *
+@@ -131,14 +137,32 @@ static const unsigned int MAX_REPLICAS = 8;
+  * one basic block issues -- not how many call sites the whole program holds,
+  * since call sites in blocks that never run together never queue on each other.
+  *
+- * The copies are not that demand itself. With k copies the block's queue is n/k
+- * deep, so the k-th copy shortens it by n/(k(k-1)) while every copy costs the
+- * same area: the first copy carries nearly all of the gain and the rest fall off
+- * as 1/k^2. Granting copies while the marginal cycles still pay for one copy's
+- * area gives k(k+1) <= n, that is k = round(sqrt(n)). A function called once per
+- * block keeps the single instance the stock heuristic gives it, a function called
+- * four times in one block gets two copies, and a block has to ask nine times
+- * before a third copy is opened.
++ * The copies are not that demand itself, and the rate at which they are granted
++ * is what these two constants set: copies = REPLICA_BASE + ceil(n /
++ * CALLS_PER_REPLICA), one copy per CALLS_PER_REPLICA concurrent calls on top of
++ * a base every called function gets.
++ *
++ * The rate used to be the much steeper k(k+1) <= n, k = round(sqrt(n)), on the
++ * argument that the k-th copy only shortens the block's queue by n/(k(k-1)) and
++ * so the gains fall off as 1/k^2. Measurement says that argument charges the
++ * marginal copy too much at both ends.
++ *
++ * At the low end it reads n <= 2 as "one instance is enough", which is the stock
++ * heuristic's answer. But the copy it withholds there is not free to withhold: a
++ * single instance serving two blocks needs a multiplexer tree on every input and
++ * keeps the values feeding it live across both, and that layer was measured to
++ * cost *more* area than the second copy it saves, and a longer critical path
++ * with it. The first copy past stock pays for itself even at n = 1, so the base
++ * is one copy above stock, not zero.
++ *
++ * At the high end sqrt is far too slow: it wants n = 9 before opening a third
++ * copy, so a block issuing four calls stays at two and the function stays that
++ * block's bottleneck, at an initiation interval well above the one the memory
++ * ports alone would allow. A copy per CALLS_PER_REPLICA calls keeps halving that
++ * queue while the block is still the binding constraint.
++ *
++ * So: a function called once or twice in a block gets two copies, four times
++ * gets three, eight times gets five, and MAX_REPLICAS still caps the lot.
+  */
+ static unsigned int ReplicationFactor(const HLS_managerRef& HLSMgr, const CallGraphManager& CGM, unsigned int fun_id)
+ {
+@@ -181,13 +205,14 @@ static unsigned int ReplicationFactor(const HLS_managerRef& HLSMgr, const CallGr
+          }
+       }
+    }
+-   /// copies = round(sqrt(peak)): the smallest k with peak <= k*k + k
+-   unsigned int copies = 1;
+-   while(copies < MAX_REPLICAS && peak > copies * copies + copies)
++   /// A function no block was seen to call keeps the stock single instance.
++   if(peak == 0)
+    {
+-      ++copies;
++      return 1;
+    }
+-   return copies;
++   /// copies = REPLICA_BASE + ceil(peak / CALLS_PER_REPLICA)
++   const unsigned int copies = REPLICA_BASE + (peak + CALLS_PER_REPLICA - 1) / CALLS_PER_REPLICA;
++   return std::min(copies, MAX_REPLICAS);
+ }
+ 
+ bool fun_dominator_allocation::HasToBeExecuted() const

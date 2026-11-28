@@ -1,0 +1,187 @@
+# heat-3d, generation 26
+# commit 47010daef081e613a0bd6e7628264b07eed1d0d7
+
+experiment: polybench-lane-c__nangate45__heat-3d
+
+itr-count: 26
+
+summary: the chordal register allocator asks the storage value compatibility weight which register to share, instead of always taking the lowest free colour
+
+hypothesis: the chordal allocator already reaches its register lower bound on this design, so the register count has no room left; what is still free is which of the storage values share each register, and that choice sizes the register input muxes and the functional-unit input muxes. bambu already scores that preference in StorageValueInformation get_compatibility_weight, the analysis the shared-input-registers option feeds, 6/7/8 when two values drive the same input port of the same complex operation class, 5 when phi-related, 4 when their producers share inputs, but only the weighted-clique allocators ask for it, so under CHORDAL_COLORING the preference and the option are both dead. The new mechanism takes, among the colours that are conflict-free for a storage value, the one whose register already holds its most compatible value, keeps the lowest-index tie-break so the pass is exactly the stock rule wherever the weight carries no information, and falls back to the stock colouring if the result costs an extra register. It should move area, through the mux network, at an unchanged cycle count.
+
+suite fingerprint: a620ab047ce83d55db7247ee97fffb166b92d1d40e969bca044d44b0fe286139
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 1388b92899e191e6e03445f31ef949b0e32ddbdf
+
+parent commit: efca1ca46ecb6cf52d030eeb37756f9eab52c0d2
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.14,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"G","inline_max_cost":1000,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.656045564433; best 0.521102888571
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism is live, rtl.diff is non-empty and the colouring moved, but the attribution trial costs 0.656046 against the incumbent 0.521103, so it rejects; the flag search added 3.9 per cent on top, to a tuned 0.630338, won by proposal 6 (inline_max_cost=1000, the only inlining value left after 10, 30 and 300 were all inert), and the reference trial sits at 0.839849. The run says why the compiler change failed, from one clean same-compiler pair: proposal 5 is shared_input_registers=false, which disables exactly the 6/7/8 same-input-port weights the new mechanism consults and leaves it the phi and producer relations only, and it costs 0.643818 against the attribution trial 0.656046. Both trials hold 67642 cycles and 29 registers at the lower bound of 29, so the whole 1.9 per cent is the realized period, 3.070 ns without the port weights against 3.152 ns with them, plus 0.6 per cent of area, 26130 against 26292. Collapsing a complex operation input port onto one register does shrink that port mux, but it concentrates the writers and puts the register own input mux on the path into the float adder, and the latency metric scores the realized period, so the saved cells do not pay for the slower stage. The four clock_scale probes above the incumbent all lose monotonically, 1.25 at 0.677430, 1.32 at 0.681197, 1.40 at 0.700629 and 1.60 at 0.715783, and none of them moves the 50 control steps, so the schedule here is memory-bound and a looser HLS clock constraint only buys area and path. The port weights should be left to the weighted allocators that balance them against a clique cost; a next step in this component should keep the compatibility weight but drop the 6/7/8 class, which is the operating point proposal 5 already measured as the better one.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp, src/HLS/binding/register/algorithms/chordal_coloring_register.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..69bcbf615 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -30,6 +30,7 @@
+ #include "Parameter.hpp"
+ #include "behavioral_helper.hpp"
+ #include "cpu_time.hpp"
++#include "custom_map.hpp"
+ #include "dbgPrintHelper.hpp"
+ #include "function_behavior.hpp"
+ #include "hls.hpp"
+@@ -41,6 +42,9 @@
+ 
+ #include <boost/graph/sequential_vertex_coloring.hpp>
+ 
++#include <algorithm>
++#include <limits>
++#include <utility>
+ #include <vector>
+ 
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+@@ -98,6 +102,75 @@ bool chordal_coloring_register::lex_compare_gt(const std::vector<unsigned int>&
+    }
+ }
+ 
++unsigned int chordal_coloring_register::affinity_coloring(const conflict_graph& cg, unsigned int cg_num_vertices,
++                                                          const std::vector<cg_vertex_descriptor>& vertex_order)
++{
++   const auto NO_COLOUR = std::numeric_limits<cg_vertices_size_type>::max();
++   /// the storage values already placed in each colour
++   std::vector<std::vector<unsigned int>> colour_class;
++   /// a compatibility weight costs a walk of the operation graph, so every queried pair is cached
++   CustomUnorderedMap<std::pair<unsigned int, unsigned int>, int> weight_cache;
++
++   for(unsigned int i = 0; i < cg_num_vertices; ++i)
++   {
++      color[vertex_order[i]] = NO_COLOUR;
++   }
++
++   for(unsigned int i = 0; i < cg_num_vertices; ++i)
++   {
++      const auto vx = vertex_order[i];
++      const auto sv = static_cast<unsigned int>(get(boost::vertex_index, cg, vx));
++      /// a colour a neighbour already took is not available
++      std::vector<bool> taken(colour_class.size(), false);
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         const auto adj_colour = color[adj];
++         if(adj_colour != NO_COLOUR && adj_colour < taken.size())
++         {
++            taken[adj_colour] = true;
++         }
++      }
++      /// among the conflict-free colours take the register holding the most compatible value;
++      /// the scan is by rising colour index, so equal weights keep the lowest colour
++      auto chosen = NO_COLOUR;
++      int chosen_weight = 0;
++      for(cg_vertices_size_type c = 0; c < colour_class.size(); ++c)
++      {
++         if(taken[c])
++         {
++            continue;
++         }
++         int weight = 1;
++         for(const auto other : colour_class[c])
++         {
++            const auto key = sv < other ? std::make_pair(sv, other) : std::make_pair(other, sv);
++            auto cached = weight_cache.find(key);
++            if(cached == weight_cache.end())
++            {
++               cached = weight_cache
++                            .emplace(key, HLS->storage_value_information->get_compatibility_weight(key.first,
++                                                                                                   key.second))
++                            .first;
++            }
++            weight = std::max(weight, cached->second);
++         }
++         if(chosen == NO_COLOUR || weight > chosen_weight)
++         {
++            chosen = c;
++            chosen_weight = weight;
++         }
++      }
++      if(chosen == NO_COLOUR)
++      {
++         chosen = colour_class.size();
++         colour_class.push_back(std::vector<unsigned int>());
++      }
++      color[vx] = chosen;
++      colour_class[chosen].push_back(sv);
++   }
++   return static_cast<unsigned int>(colour_class.size());
++}
++
+ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+ {
+    long step_time = 0;
+@@ -166,11 +239,26 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    }
+ 
+    /// sequential vertex coloring based on left edge sorting
+-   auto num_colors = boost::sequential_vertex_coloring(
++   auto num_colors = static_cast<unsigned int>(boost::sequential_vertex_coloring(
+        cg,
+        boost::make_iterator_property_map(vertex_order.begin(), boost::identity_property_map(),
+                                          boost::graph_traits<conflict_graph>::null_vertex()),
+-       color);
++       color));
++
++   /// the lowest free colour discards the input register sharing bambu already computed for the
++   /// weighted allocators: walk the same numbering again, asking the storage value compatibility
++   /// weight which register to share, and keep the result only when it costs no extra register
++   const auto lex_num_colors = num_colors;
++   std::vector<cg_vertices_size_type> lex_color_vec(color_vec);
++   const auto affinity_num_colors = affinity_coloring(cg, cg_num_vertices, vertex_order);
++   if(affinity_num_colors <= lex_num_colors)
++   {
++      num_colors = affinity_num_colors;
++   }
++   else
++   {
++      std::copy(lex_color_vec.begin(), lex_color_vec.end(), color_vec.begin());
++   }
+ 
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.hpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.hpp
+index 4da4a03a8..af8eb7aa3 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.hpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.hpp
+@@ -42,6 +42,20 @@ class chordal_coloring_register : public conflict_based_register
+    /// compare lexically two vectors
+    bool lex_compare_gt(const std::vector<unsigned int>& v1, const std::vector<unsigned int>& v2) const;
+ 
++   /**
++    * Colour the conflict graph in the given order asking the storage value compatibility weight which
++    * register to share. A storage value takes the conflict-free colour whose register already holds its
++    * most compatible value; ties keep the lowest colour index, so with a weight that carries no
++    * information the pass degenerates to the plain lowest-free-colour rule. A new colour is opened only
++    * when no colour is conflict-free.
++    * @param cg is the conflict graph
++    * @param cg_num_vertices is the number of storage values
++    * @param vertex_order is the chordal numbering the colouring walks
++    * @return the number of colours used
++    */
++   unsigned int affinity_coloring(const conflict_graph& cg, unsigned int cg_num_vertices,
++                                  const std::vector<cg_vertex_descriptor>& vertex_order);
++
+    /**
+     * Chordal coloring algorithm algorithm.
+     * Stores the output registers in result_regs and the input storage values in regs.

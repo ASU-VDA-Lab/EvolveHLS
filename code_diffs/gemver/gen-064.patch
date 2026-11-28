@@ -1,0 +1,77 @@
+# gemver, generation 64
+# commit bdb67c015ef603745ed0218f01aea5c40be901ff
+
+experiment: polybench-lane-a__nangate45__gemver
+
+itr-count: 64
+
+summary: let a multi-cycle call issue in the control step that produced its operands, charging that step the operand path up to the call input ports instead of a whole cycle of the callee
+
+hypothesis: two gates refuse a multi-cycle call a control step that already holds one of its own predecessors, and both charge the caller step a whole cycle of the callee. MultiCond0 third clause and the refined cannotBeChained3 both test current_ending_time minus n_cycles minus one times clock_cycle, and for a non-pipelined call GetTimeLatency returns the callee whole budget times its cycle count with stage_period zero, so that expression is current_starting_time plus one clock cycle and the test fails for every start strictly inside the step. The rule is therefore absolute and not a timing test at all: a call may never issue in the step that made its operands, whatever time is left there. The callee first state begins at the state boundary and the call cycle count already pays for it, so what the caller step has to hold is the operand path up to the call input ports and nothing of the callee body. The new mechanism charges exactly that, current_starting_time plus the setup and hold time, the phi mux time and the controller delay, at both gates. On gemver the caller BB2, the inner loop of the A update and about two thirds of the 17244 cycles, is flat scheduled over 7 control steps because each of its two 2-cycle __float_add calls must start a step after the step holding its producers; chaining the multiplier call result into the adder call issue step should remove one or two of those steps. The metric this should move is cycles, through the flat length of BB2 and BB9, against a rise in the achieved path, since the step then carries the multiplier output path and the call input muxes together, and against no change in the leaf helpers, which hold no calls.
+
+suite fingerprint: b89906b735fa86d57ed221f869ccabf2e43efb127dfc9d4b85d512de9facfe6c
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: b39b145f34f79b4f18ae9ce97bc4bf520fc368c8
+
+parent commit: bb97d2563988633c348daf283d325c34639f813c
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: FAIL
+
+verification: FAIL gemver, nangate45: critical path 6.918245949712002 ns exceeds the 5.0 ns clock the design is measured at, so the run finished with no scoreable result
+
+decision: reject
+
+reason: the attribution trial, flags/t001, the patch under the incumbent flags, produced no score. The netlist simulates and closes the 10.0 ns period it was scheduled for with 3.0817540502879974 ns of backend slack, but its critical path is 6.918245949712002 ns, above the 5.0 ns clock gemver is measured at, so eval.py refuses the result and the generation is a FAIL reject. The mechanism fired and both of its effects went the wrong way. Cycles rose to 19871, against 17244 on the parent at clock_scale 1.4 and 15875 on the nearest measured run of this branch, gen-47 flags/t001 at clock_scale 1.7, because a call chained into the step that made its operands also ends later: op_execution_time for a non-pipelined call is its cycle count times the step budget, so a call starting part way through step cs ends in step cs plus n and occupies n plus one control steps instead of n. The scheduling log shows exactly that and it is the finding worth keeping. The flat length of BB2 rose 7 to 8, and BB15 and BB16, which solved at II 2 on every earlier run of this branch, now solve at II 3; BB9 fell 5 to 4 and BB2 and BB9 still fail to pipeline, so one loop of four improved and two got worse. Control steps 35, states 41, caller minimum slack 1.72 ns of its 9.0 ns resource budget, area 20212.543. The leaf helpers are untouched as designed, the multiplier at 1 state and the adder at 2, so Minimum II stays 2 everywhere. The path moved with the cycles and by much more than the 11 percent the incumbent paid for its fold: 6.9182 ns against 3.6687 on gen-47 and 3.4608 on the parent, 89 percent, which is the combinational cost of putting the multiplier call output path and the adder call input muxes in one step. The flag search confirms the period is the binding failure and not a one-off. Eight of ten trials failed the same way, every one at clock_scale 2.0 or 1.7: flags/t003 cprf 1.0, t004 cprf 0.8, t005 clock_scale 1.7, t007 1.7 with cprf 1.0, t008 1.5 with cprf 1.0, t009 fsm_encoding one-hot and t010 enable_fsmx false. Only two runs closed 5.0 ns and both are far above the incumbent bar 0.535872069257: flags/t006, clock_scale 1.5 with cprf 0.9, scores 0.9501768215152773 with 22609 cycles, 4.592489685195142 ns and area 24804.768, its BB15 and BB16 pushed all the way to II 4; the reference trial, flags/t002, stock low-level values, scores 0.8945951023341127. The reading for the tree is that the step boundary before a multi-cycle call is not a conservative margin but what keeps the call aligned to a state. The caller cannot buy a control step by starting a call late, because the call still needs its whole cycle count after it starts and pays the misalignment back as an extra step, and the operand path it drags across the boundary lands on the critical path. Later work on calls in this component has to shorten what a call spans, not move when it starts.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..98dae80d6 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -437,9 +437,24 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    {
+       return;
+    }
++   /// A multi-cycle call does not run its callee inside the caller's control
++   /// step. The callee is started at the state boundary and its own cycle
++   /// count already pays for its first state, so what this step has to hold is
++   /// the operand path up to the call's input ports and nothing of the callee's
++   /// body. Charging the step `current_ending_time - (n_cycles - 1) *
++   /// clock_cycle` charges it one whole cycle of the callee instead, and for a
++   /// non-pipelined call that is `current_starting_time` plus a clock cycle,
++   /// which overruns the step for every start strictly inside it: the test then
++   /// is not a timing test at all but an absolute ban on issuing a call in the
++   /// step that produced its operands. A multi-cycle call is charged the
++   /// operand path it really owns, so it may issue in that step when the path
++   /// fits and still waits for the next one when it does not.
++   const auto is_multicycle_call = (curr_vertex_type & TYPE_EXTERNAL) && !is_pipelined && n_cycles > 1;
++   const auto first_cycle_end =
++       is_multicycle_call ? current_starting_time : (current_ending_time - (n_cycles - 1) * clock_cycle);
+    MultiCond0 = (n_cycles > 1 && (unbounded_RW || unbounded)) || (seeMulticycle && !is_current_vertex_bounded) ||
+                 ((!is_pipelined && n_cycles > 0 && current_starting_time > ccst) &&
+-                 current_ending_time - (n_cycles - 1) * clock_cycle + setup_hold_time + phi_extra_time +
++                 first_cycle_end + setup_hold_time + phi_extra_time +
+                          (complex_op ? scheduling_mux_margins : 0) >
+                      current_cycle_ending_time);
+    if(MultiCond0)
+@@ -507,7 +522,9 @@ void parametric_list_based::CheckSchedulabilityConditions(
+       cannotBeChained3 = false;
+       if(is_chained)
+       {
+-         cannotBeChained3 = current_ending_time - (n_cycles - 1) * clock_cycle + setup_hold_time + phi_extra_time +
++         /// Same rule as MultiCond0 above: the step holds the operand path up
++         /// to the call's input ports, not a cycle of the callee's body.
++         cannotBeChained3 = current_starting_time + setup_hold_time + phi_extra_time +
+                                 HLS->allocation_information->EstimateControllerDelay() >
+                             current_cycle_ending_time;
+       }

@@ -1,0 +1,87 @@
+# deriche, generation 16
+# commit 6b7b8bf4da34935bae6d36e4a4e233e1bdbb0732
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 16
+
+summary: the computed list priority is quantized to whole control steps, so two operations less than a step apart in criticality keep the stock name order
+
+hypothesis: on deriche the ready list order does not move the cycle count. gen-03 measured it flat, 60887 against 60889 for the stock order, and gen-09 flat again, 60881 against 60886. What both timing-driven orders did move is area, up about 1.9 percent each time through muxes and interconnect, and the achieved critical path, down 1.36 percent at gen-09, which is the whole of the margin that accepted it. The computed priority is quantized at a thousandth of a control step, so almost every operation holds a value of its own and the name tiebreak in PrioritySorter is never reached: the stock order, which is the vertex name order and so the order of the program, is overridden down to timing differences far smaller than a control step. Those differences cannot change how long the schedule is, but they do change which functional unit each operation lands on. Coarsen the quantum to one level per control step. An operation keeps its place ahead of another only when it is at least a whole control step more critical, so the coarse order that chose the steps, and with them the critical path gen-09 bought, is kept, while everything closer than a step compares equal and falls back to the stock name order that groups the operations already sharing operands and units. The area term should come back and the latency term should hold.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 417bc6c4d1e372baa625520169e65a3641dc70a0
+
+parent commit: 417bc6c4d1e372baa625520169e65a3641dc70a0
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.42,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.555157783825; best 0.555157783825
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The patch is inert. The attribution trial, flags/t001, scores 0.5551577838250201 against a bar of 0.5551577838250201, the same number to every digit, and its rtl_fingerprint b8262a7fea38dd58 is the incumbent own fingerprint: quantizing the computed priority to whole control steps produced the identical netlist, area 58229.793, cycles 60881, 79 control steps, 93 states, 201 muxes, 3963 MUX2_X1, critical path 3.816978. Not strictly below the bar, so reject. The hypothesis is refuted, and informatively. The sub-control-step part of the computed priority never changes a scheduling decision on this design: an operation that spans several cycles is charged cycles times the clock period, so the heights span many control steps and flooring to one level per step leaves nearly every pair of operations in the order the thousandth-of-a-step priority already gave them. The 1.9 percent of area that gen-03 and gen-09 both paid is therefore decided at whole-control-step granularity, by which operations are ready in the same step at all, not by the fine ranking inside one step; a node that wants that area back must change which operations compete for a step, not how finely they are ranked. The tuned score is 0.553061, from proposal 2, clock_scale 1.42, 0.38 percent below the attribution trial, but with an inert patch that is a flag finding on the incumbent compiler alone and the generation still rejects. The clock ladder is confirmed non-monotone: 1.38 scores 0.571566, to six digits what gen-09 measured for it, so the spike gen-09 asked to re-measure is real and reproducible, while 1.42 is the better neighbour of the incumbent 1.45. The four knobs measured for the first time on this pair all lose. cprf 0.85 scores 0.642778 and cprf 0.7 scores 0.698749, monotone worse as the resource budget tightens. mux_margins 0.1 is the worst trial of the generation at 0.905330. fsm_encoding one-hot scores 0.577807 against auto 0.555158, so auto still picks the cheaper encoding. inline_max_cost 120 scores 0.573331, against the rel 0.967 it earned at gen-10 and gen-12, so that gain does not survive here. No proposal beat the attribution trial on the compiler change itself, and none failed: nine trials measured, zero failed, zero dropped. The reference trial is 0.768466.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index b79044e2d..c54abf929 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -63,6 +63,7 @@
+ #include "utility.hpp"
+ #include "xml_document.hpp"
+ 
++#include <cmath>
+ #include <utility>
+ 
+ #if !HAVE_UNORDERED
+@@ -537,6 +538,22 @@ const double parametric_list_based::EPSILON = 0.000000001;
+ /// longest path it sits.
+ static const double SLACK_PENALTY = 1.0;
+ 
++/// Resolution of the computed fixed priority, in priority levels per control step.
++///
++/// Two operations whose computed priorities differ compare by priority; two whose priorities are equal fall
++/// back to the lexicographic order of their vertex names, which is the order the stock fixed priority, zero
++/// everywhere, gives the whole ready list. The resolution decides which of the two orders an operation pair
++/// gets: at a thousandth of a control step almost every operation holds a value of its own, so the name
++/// order is never reached and the computed order governs down to timing differences far smaller than a
++/// control step. Those differences cannot change how long the schedule is, but they do change which
++/// functional unit each operation lands on, and the interconnect pays for it.
++///
++/// At one level per control step an operation keeps its place ahead of another only when it is at least a
++/// whole control step more critical. Everything closer than that compares equal and keeps the stock name
++/// order, which follows the order of the program and so groups the operations that already share operands
++/// and units.
++static const double PRIORITY_LEVELS_PER_CONTROL_STEP = 1.0;
++
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
+ enum ResourceAttribute
+@@ -1169,9 +1186,12 @@ bool parametric_list_based::exec(
+             }
+             else
+             {
+-               /// A thousandth of a control step is the resolution of the computed priority.
+-               priority_value[op] =
+-                   static_cast<int>((op_height[op] - SLACK_PENALTY * op_slack[op]) * 1000.0 / clock_cycle);
++               /// PRIORITY_LEVELS_PER_CONTROL_STEP is the resolution of the computed priority. The penalised
++               /// height is negative for an operation whose slack exceeds it, so the quantization is a
++               /// floor rather than a truncation towards zero, which would round the two sides of zero
++               /// towards each other and put a pair of them in the same level out of order.
++               priority_value[op] = static_cast<int>(std::floor((op_height[op] - SLACK_PENALTY * op_slack[op]) *
++                                                                PRIORITY_LEVELS_PER_CONTROL_STEP / clock_cycle));
+             }
+          }
+          Priority = refcount<priority_data<int>>(new priority_fixed(priority_value));

@@ -1,0 +1,70 @@
+# 3mm, generation 34
+# commit ac95be2bddcd342c33e7e1011f835cf441612a09
+
+experiment: polybench-lane-a__nangate45__3mm
+
+itr-count: 34
+
+summary: take the first pipelined variant of a multiplier instead of the combinational one whenever both fit the clock
+
+hypothesis: get_compliant_pipelined_unit walks a template variants by increasing pipeline depth and takes the first whose characterized delay fits the clock, and skip_pipe_parameter, the parameter saying how many compliant variants to pass over first, is zero, so the combinational variant is taken whenever it fits at all. Here bambu schedules against 10 ns, 5.0 nominal times clock_scale 2.0, and ui_mul_node_FU_0_32_32_0 is characterized at 8.095 ns, so it fits and is taken. The incumbent ten longest real paths all leave Datapath reg_2 bit 4 for reg_0 and reg_2 bits 14 to 28 at 3.53 to 3.58 ns through an array of 550 FA_X1 and 708 HA_X1, and latency is cycles times the period achieved, 3.6235 ns against a 10 ns constraint with 6.3765 ns of slack nothing is paid for, so that array is priced into latency at weight 0.6. The next variant, ui_mul_node_FU_0_32_32_1, is cycles 2, stage period 6.25 ns, still compliant, and initiation time 1, so a pipelined loop should keep its initiation interval and pay one more cycle of iteration latency per entry. Raise the skip for a multiplier from zero to one: the array should be cut by a register stage and the achieved period should fall toward the next path family.
+
+suite fingerprint: 97baef6aa35c5ace43ad547b8a12e709783f9f374dbbad8ccb2386d94659c873
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: c2a2b4535237ba4524b50f0430109ea42f6ba6cb
+
+parent commit: c2a2b4535237ba4524b50f0430109ea42f6ba6cb
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.25,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"binary","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.56404610024; best 0.361794164189
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.56404610024 against 0.361794164189 for the incumbent, 55.9 percent above the bar and the largest regression on this path; the tuned score is 0.4857010203 at flags/t005, clock_scale 1.25, which recovers 13.9 percent and still leaves the generation 34 percent above the bar, so no flag rescues the patch. Both halves of the hypothesis are refuted. The variant taken registers the unit output instead of splitting its array, FA_X1 550 to 536 and HA_X1 708 to 732, so the cone is still one cone and the achieved period rises 3.623548 to 3.993671 ns instead of falling. The 2-cycle unit sits inside the loop-carried dependence, min_ii 1 to 2 on all three loops with ii following, so cycles rise 17900 to 31760, where the characterized initiation time of 1 predicted no change. The stage registers are not free either, DFF_X1 331 to 492, MUX2_X1 469 to 627, HLS registers 17 to 19, storage values 53 to 68, muxes 36 to 48 and area 13607.762 to 15597.441, so every term moves the wrong way. The sharpest reading is that bambu saw no change at all: scheduler_fmax_mhz 100.53591028047833 and scheduler_slack_ns 0.053305359148112075 are identical to the incumbent to every digit, so the modelled path never ran through this multiplier. The design is built with DATA_TYPE_IS_FLOAT, so ui_mul_node_FU is the mantissa multiply inside the soft-float multiplier, and the tuned trial critical path ends inside p_float_adde8m23b_127nih_116, the soft-float adder, at 2.56 ns: the float operators own the path and this variant does not reach it. The four clock_scale trials read 1.75 0.514238611059, 1.5 0.504415009684, 1.25 0.4857010203 and 1.0 0.503228378126, a clean interior optimum at 1.25 that reverses the incumbent reading because with the recurrence already at ii 2 the long schedule buys nothing while the tighter constraint is worth 1.4 ns of achieved period. constmultdiv_score=delay loses again at 0.58245334153, enable_fsmx=false reads 0.557718052607 and fsm_encoding=one-hot 0.548919563557. The reference trial, the incumbent high-level values with stock low-level ones, scores 0.554998779878.
+
+targeted files: src/HLS/module_allocation/allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation.cpp b/src/HLS/module_allocation/allocation.cpp
+index d4464fd7d..2a37fe284 100644
+--- a/src/HLS/module_allocation/allocation.cpp
++++ b/src/HLS/module_allocation/allocation.cpp
+@@ -102,6 +102,15 @@ static bool is_a_skip_operation(const std::string& op_name)
+    }
+ }
+ 
++/// How many clock-compliant variants of a multiplier the allocator passes over before it takes one. The variants of a
++/// template are listed by increasing pipeline depth and the allocator takes the first one whose characterized delay
++/// fits the clock, so at zero it takes the combinational variant whenever that variant fits at all. Fitting the clock
++/// is not the same as being worth its delay: the combinational multiplier is the longest single unit in the library
++/// and it is credited to the schedule whole, while every pipelined variant of it is characterized with an initiation
++/// time of one and so costs a pipelined loop no initiation interval, only one more cycle of iteration latency per
++/// entry to the loop. One is the smallest value that stops the combinational variant being taken for free.
++static const unsigned int multiplier_compliant_variants_skipped = 1;
++
+ static inline std::string encode_op_type(const std::string& op_name, const std::string& fu_supported_types)
+ {
+    return op_name + ":" + fu_supported_types;
+@@ -2429,7 +2438,12 @@ std::string allocation::get_compliant_pipelined_unit(double clock, const std::st
+    unsigned int skip_pipe_parameter = 0;
+    if(is_a_skip_operation(curr_op))
+    {
+-      skip_pipe_parameter = parameters->getOption<unsigned int>(OPT_skip_pipe_parameter);
++      /// The requested skip still wins where it asks for more; what changes is the value a multiplier takes when
++      /// nothing asks for one, which was zero and is now multiplier_compliant_variants_skipped.
++      const auto requested_skip = parameters->getOption<unsigned int>(OPT_skip_pipe_parameter);
++      skip_pipe_parameter = requested_skip > multiplier_compliant_variants_skipped ?
++                                requested_skip :
++                                multiplier_compliant_variants_skipped;
+    }
+    for(auto st = st_next = pipe_parameters.begin(); st != st_end; ++st)
+    {

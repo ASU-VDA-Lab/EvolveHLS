@@ -1,0 +1,162 @@
+# gemm, generation 16
+# commit f1b588750f4b62f2517ab1946c09405b6ade01ed
+
+experiment: polybench-lane-b__nangate45__gemm
+
+itr-count: 16
+
+summary: scheduling: let the timing constraints, not a structural refusal, decide a chain the contended load port rejects
+
+hypothesis: Every node on the path attacked the register input multiplexers from the binding side and every one of them lost on the achieved period. gen-10 measured why: all ten worst paths run Controller_i.present_state bit 4 through a register input multiplexer select to that register D pin, 3.30 to 3.32 ns of an 8.44 ns nominal period, and bit 4 exists only because the schedule needs 19 control steps. So the step in that direction inside this component is to cut control steps, which narrows the state register the worst path starts in and cuts cycles at the same time. The SDC scheduler forces a hard register boundary on every pair AllocationInformation::CanBeChained refuses, and that function answers one question with two kinds of reason. A store successor and an unbounded operation successor have to start later and no delay budget buys that back. The contended load refusal is a timing statement instead: more references than channels means the port carries an address multiplexer the controller selects, so the producer result, the select and the read are held not to fit one period. This scheduler already prices exactly that multiplexer, fsm_correction charges EstimateControllerDelay() on every edge leaving such a unit, so the patch charges the same price on the edge entering one and lets the existing w = ceil(localDelay / clock_period) - 1 rule answer instead of the refusal. The boundary returns on its own wherever the chain does not fit. Because the six refusals are the whole list, a pair refused while the first operation is a bounded non-store and neither the bus-no-chain nor the load-store-no-chain parameter is set was refused for that rule and nothing else. It should move cycles down by one control step per relaxed address-to-load pair and leave the period alone, unlike clock_scale 1.75 and above which loosens the multiplier chains too and pays 3.86 ns of path for the same 600 cycles.
+
+suite fingerprint: 2a76a06cad7df436a6fa3213486fc9b0052c4a42c8a2411cafbcad58547e4a7a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: e098023ce9690506249907b60ab1dc48706d73cd
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.65,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":150,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.670455810177; best 0.641412450879
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The patch is inert. The attribution trial scores 0.670456 against a bar of 0.641412, and its digest is gen-10 digest to every digit: area 13127.101, 64562 cycles, 19 control steps, 17 states, 34 registers of a 32 lower bound, 45 storage values, 20 multiplexers, 716 MUX2_X1, 3.3607 ns effective period, the same ten present_state bit 4 to reg_0 paths at 3.30 to 3.32 ns. Byte-identical RTL to the parent, so the tuned winner is the parent tuned winner too, 0.655869 at flags/t007 with clock_scale 1.65; reference 0.939590. No proposal beat the attribution trial by enough to reach the bar. The cause is identified and it is worth more than the score. The new rule never fired: the report prints when either counter is non-zero and it is absent from hls.log, while the binary does carry the new strings, so CanBeChained refused nothing the SDC pass saw. The reason is the flow. virtual_hls.cpp line 63 asks for LIST_BASED_SCHEDULING, not SDC_SCHEDULING, when scheduling_algorithm is SDC_SCHEDULING, and parametric_list_based.cpp line 3088 then takes SDC_SCHEDULING as a dependence. So under scheduler=sdc the file the stage block names, sdc_scheduling2.cpp, is a pre-pass feeding SDC_CODE_MOTION, and parametric_list_based.cpp is what assigns the control steps: the Loop pipelining not possible and Number of control steps: 19 lines in hls.log are both printed from parametric_list_based::InternalExec. The next generation in this component should patch parametric_list_based.cpp and priority.cpp, which are reached, not sdc_scheduling2.cpp, which is not. The flags say the direction was right in sign even so. no_chain_memories true, measured here for the first time, costs 0.981835, 46 percent worse than the attribution trial, so memory chaining is worth a great deal on this design and the patch was pulling the correct way with no handle to pull. mux_margins, also measured here for the first time, is ruled out: 0.953610 at 0.25, 0.5 and 1.0 alike, 42 percent worse and identical to the digit at all three values, so despite feeding mux_time_unit(32) in allocation_information it behaves as an on-off switch on this flow and the off position is right. clock_scale is sharper than it looked: 1.65 scores 0.655869 and 1.6 scores 0.834932, so the useful window is 1.65 to 1.7 and nothing below it. cprf 0.8 at 0.661069 beats the attribution trial but not the bar.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..968e9d49e 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -140,6 +140,48 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+    const auto filtered_dfg_graph =
+        FB->GetOpGraph(FunctionBehavior::DFG,
+                       CustomUnorderedSet<OpGraph::vertex_descriptor>(loop_operations.begin(), loop_operations.end()));
++   const auto output_level = parameters->getOption<int>(OPT_output_level);
++
++   /// AllocationInformation::CanBeChained answers one question with two kinds of reason, and this
++   /// scheduler spends a control step on both of them. Its six refusals are: the first operation is
++   /// a store; the first operation is unbounded; the second operation is a load from a memory whose
++   /// reference count exceeds its channel count and the first operation has a non-zero delay; the
++   /// first operation is a store feeding a primary-input-registered operation (unreachable, the
++   /// first refusal already fired); and the two "bus-no-chain" and "load-store-no-chain"
++   /// parameters. A store's successor and an unbounded operation's successor have to start in a
++   /// later step, and no delay budget buys that back. The contended-load refusal is not of that
++   /// kind: it is a timing statement. More references than channels means the port carries an
++   /// address multiplexer, and the controller drives its select, so the producer's result, the
++   /// select and the read cannot all fit one period. The scheduler already prices exactly that
++   /// multiplexer -- fsm_correction below charges EstimateControllerDelay() on every edge leaving
++   /// such a unit -- so the price belongs on the edge entering one too, and then the timing
++   /// constraints can answer the question instead of a structural refusal. The boundary comes back
++   /// on its own wherever the chain does not fit: w is ceil(localDelay / clock_period) - 1.
++   /// Because the refusals above are the whole list, a pair refused while the first operation is a
++   /// bounded non-store and neither parameter is set was refused for the contended-load rule and
++   /// for nothing else.
++   auto refused_only_for_load_port_timing = [&](OpGraph::vertex_descriptor first,
++                                                OpGraph::vertex_descriptor second) -> bool {
++      const auto first_id = filtered_op_graph.CGetNodeInfo(first).GetNodeId();
++      const auto second_id = filtered_op_graph.CGetNodeInfo(second).GetNodeId();
++      if(first_id == ENTRY_ID || first_id == EXIT_ID || second_id == ENTRY_ID || second_id == EXIT_ID)
++      {
++         return false;
++      }
++      if(parameters->IsParameter("bus-no-chain") || parameters->IsParameter("load-store-no-chain"))
++      {
++         return false;
++      }
++      if(behavioral_helper->IsStore(first_id) || !allocation_information->is_operation_bounded(first_id))
++      {
++         return false;
++      }
++      /// Implied by the list above; kept so the rule states which refusal it is relaxing.
++      return behavioral_helper->IsLoad(second_id);
++   };
++   auto relaxed_load_chains = 0u;
++   auto kept_chain_boundaries = 0u;
++
+    /// Create the solver for the scheduling problem.
+    /// In particular, we use the reverse constraint graph to obtain the ALAP version of the SDC scheduling problem.
+    sdc_solver solver;
+@@ -183,9 +225,19 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+          else
+          {
+             auto chainingP = allocation_information->CanBeChained(operation, tgt);
++            if(!chainingP && refused_only_for_load_port_timing(operation, tgt))
++            {
++               /// Refused for the contended load port only: let the timing constraints decide.
++               chainingP = true;
++               ++relaxed_load_chains;
++               INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                              "---Relaxed the load-port no-chaining refusal " + op_info.vertex_name + "-" +
++                                  tgt_info.vertex_name + ", the timing constraints now decide");
++            }
+             /// check first chaining
+             if(!chainingP)
+             {
++               ++kept_chain_boundaries;
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                               "---Added no-chaining constraint -1 " + op_info.vertex_name + "-" + tgt_info.vertex_name);
+                solver.add_constraint(operation_to_varindex.at(operation), operation_to_varindex.at(tgt), -1);
+@@ -271,6 +323,13 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+          auto tgt = filtered_dfg_graph.target(oe);
+          const auto& tgt_info = filtered_dfg_graph.CGetNodeInfo(tgt);
+          auto chainingP = allocation_information->CanBeChained(operation, tgt);
++         /// Same verdict as the dependence constraints above, so that a chain the scheduler now
++         /// allows is also a chain the delay graph carries and the timing constraints bound.
++         auto relaxed_load_port = !chainingP && refused_only_for_load_port_timing(operation, tgt);
++         if(relaxed_load_port)
++         {
++            chainingP = true;
++         }
+          auto edge_type = filtered_dfg_graph.GetSelector(oe);
+          if((!(edge_type & FB_DFG_SELECTOR)) && chainingP)
+          {
+@@ -279,6 +338,11 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                const auto tgt_bb = tgt_info.bb_index;
+                auto connection_contrib =
+                    operation_bb == tgt_bb ? allocation_information->GetConnectionTime(operation, tgt, false) : 0.0;
++               /// The price of the refusal this edge was relaxed from: the controller drives the
++               /// select of the address multiplexer in front of the contended load port, the same
++               /// cost fsm_correction charges on an edge leaving such a unit.
++               auto load_port_select_correction =
++                   relaxed_load_port ? allocation_information->EstimateControllerDelay() : 0.0;
+                auto fsm_correction =
+                    (allocation_information->is_one_cycle_direct_access_memory_unit(opFuType) &&
+                     (!allocation_information->is_readonly_memory_unit(opFuType) ||
+@@ -290,7 +354,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                         allocation_information->get_number_channels(opFuType)) ?
+                        allocation_information->EstimateControllerDelay() :
+                        0.0;
+-               return fsm_correction + connection_contrib +
++               return fsm_correction + load_port_select_correction + connection_contrib +
+                       (isPipelined ? (cycles - 1) * clock_period + timeLatency.second : timeLatency.first);
+             }();
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+@@ -640,6 +704,17 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+       }
+ 
+    } while(restart_sdc_solver);
++   if(relaxed_load_chains || kept_chain_boundaries)
++   {
++      auto last_step = 0;
++      for(const auto& val : vals)
++      {
++         last_step = std::max(last_step, val.second);
++      }
++      INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                     "---Load-port no-chaining refusals relaxed: " + STR(relaxed_load_chains) + ", kept: " +
++                         STR(kept_chain_boundaries) + ", over " + STR(last_step + 1) + " relative control steps");
++   }
+    for(const auto operation : loop_operations)
+    {
+       auto op_varindex = operation_to_varindex.at(operation);

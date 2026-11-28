@@ -1,0 +1,163 @@
+# trisolv, generation 2
+# commit 4cf01047df244703a44aa380d3bcce2933a85973
+
+experiment: polybench-lane-c__nangate45__trisolv
+
+itr-count: 02
+
+summary: module allocation credits carry-chain operations with prefix-adder depth instead of the characterized ripple delay
+
+hypothesis: the standard library characterizes add_node, sub_node and the ternary add/sub nodes as a ripple-carry structure whose delay grows linearly with operand width, while the same-width comparator carries the same chain and is characterized at prefix-tree depth. On a target whose adders are re-synthesized from behavioural RTL under the design clock constraint, the backend builds the prefix structure, so the characterized ripple delay is an overestimate. carry_chain_overestimation returns that gap, the ripple delay minus the same-width comparator delay plus one sum cell, for unpipelined non-memory units at 16 bits and wider on Generic or yosysOpenROAD devices, and zero everywhere else. get_correction_time adds it to the correction taken off the modeled delay, so the SDC scheduler sees cheaper adders and can chain more operations into one cycle. It should cut latency cycles at equal area, with the real path left to absorb the denser packing.
+
+suite fingerprint: ce0513ef687833d8b17e3d6c015517e3d14dda96980bd9e1f0f031d4c8a657bc
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.3758870049320957,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":600,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"WEIGHTED_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: FAIL
+
+verification: FAIL trisolv, nangate45: the evaluator refused a stale compiler on every trial. allocation_information.cpp was newer than panda_install/bin/bambu, so eval_design.sh exited 1 before any HLS run and asked for bin/bambu-build.sh. All 10 trials failed with no result.json, the attribution trial t001 among them, and the search left no index.json under the generation.
+
+decision: reject
+
+reason: no number was produced on any PDK. The flag search ran to its verdict with 10 of 10 trials failed and attribution score null, so the FAIL route applies and the tuned config above is the incumbent configuration, not a measured winner. The cause is the build guard, not the patch. The generation edited the source and ran the search without rebuilding, so the patched delay model was never compiled and never scheduled against. This reject therefore carries no evidence about the carry-chain correction itself. It records only that the generation spent its measurement without measuring. The incumbent stays the origin at score 1.0.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..6bfcdd7d2 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2323,6 +2323,80 @@ std::string AllocationInformation::get_latency_string(const std::string& lat) co
+ }
+ 
+ #define ARRAY_CORRECTION 0
++/// The operations whose characterized delay is dominated by a carry chain running the full operand width.
++/// Comparators are deliberately absent: this library already characterizes them at prefix-tree depth.
++static const std::set<std::string> carry_chain_ops = {"add_node", "sub_node", "ternary_add_node", "ternary_as_node",
++                                                      "ternary_sa_node", "ternary_ss_node"};
++
++double AllocationInformation::carry_chain_overestimation(unsigned int fu, const std::string& operation_name) const
++{
++   if(!carry_chain_ops.count(operation_name))
++   {
++      return 0.0;
++   }
++   /// Where the adder is instantiated from the library as characterized -- a dedicated FPGA carry chain -- the
++   /// characterization is the structure that is built, and there is nothing to correct. Only a target whose
++   /// behavioural RTL is re-synthesized under the design's own clock constraint picks its own carry structure.
++   const auto vendor = hls_manager->GetParameterFromParameterOrDeviceOrDefault<std::string>("vendor", HLS_D, "");
++   const auto family = hls_manager->GetParameterFromParameterOrDeviceOrDefault<std::string>("family", HLS_D, "");
++   if(vendor != "Generic" && family.find("yosysOpenROAD") == std::string::npos)
++   {
++      return 0.0;
++   }
++   /// Below two bytes the chain is short enough that ripple and prefix depth are the same thing.
++   const auto precision = precision_map.find(fu);
++   if(precision == precision_map.end() || precision->second < 16)
++   {
++      return 0.0;
++   }
++   const auto fu_prec = precision->second;
++   technology_nodeRef current_fu = get_fu(fu);
++   auto* fu_unit = GetPointer<functional_unit>(current_fu);
++   if(!fu_unit || fu_unit->memory_type.size() || fu_unit->memory_ctrl_type.size())
++   {
++      return 0.0;
++   }
++   const auto op_node = fu_unit->get_operation(operation_name);
++   if(!op_node)
++   {
++      return 0.0;
++   }
++   auto* op = GetPointerS<operation>(op_node);
++   /// A pipelined unit is corrected on its stage period too, which has no room for this: leave it alone.
++   if(op->time_m->get_initiation_time() != 0u)
++   {
++      return 0.0;
++   }
++   const auto setup_hold_time = get_setup_hold_time();
++   const auto ripple_delay = time_m_execution_time(op) - setup_hold_time;
++   if(ripple_delay <= 0.0)
++   {
++      return 0.0;
++   }
++   /// The same-width comparator: the same chain, characterized at the depth this device can reach.
++   const auto cmp_prec = resize_1_8_pow2(fu_prec);
++   const auto cmp_name = std::string("lt_node_FU_") + STR(cmp_prec) + "_" + STR(cmp_prec) + "_" + STR(cmp_prec);
++   const auto cmp_unit = HLS_D->get_technology_manager()->get_fu(cmp_name, LIBRARY_STD_FU);
++   if(!cmp_unit)
++   {
++      return 0.0;
++   }
++   const auto cmp_op_node = GetPointerS<functional_unit>(cmp_unit)->get_operation("lt_node");
++   if(!cmp_op_node)
++   {
++      return 0.0;
++   }
++   const auto prefix_delay = time_m_execution_time(GetPointerS<operation>(cmp_op_node)) - setup_hold_time;
++   if(prefix_delay <= 0.0)
++   {
++      return 0.0;
++   }
++   /// A prefix adder is that chain plus the sum cell the comparator does not have. One cell is what the ripple
++   /// characterization itself says a bit of this operation costs, so the model stays inside its own library.
++   const auto prefix_adder_delay = prefix_delay + ripple_delay / static_cast<double>(fu_prec);
++   return ripple_delay > prefix_adder_delay ? ripple_delay - prefix_adder_delay : 0.0;
++}
++
+ double AllocationInformation::get_correction_time(unsigned int fu, const std::string& operation_name,
+                                                   unsigned int n_ins) const
+ {
+@@ -2739,6 +2813,13 @@ double AllocationInformation::get_correction_time(unsigned int fu, const std::st
+          res_value = res_value + correction;
+       }
+    }
++   const auto carry_chain_correction = carry_chain_overestimation(fu, operation_name);
++   if(carry_chain_correction > 0.0)
++   {
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Applying carry chain correction " + STR(carry_chain_correction));
++      res_value = res_value + carry_chain_correction;
++   }
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Correction is " + STR(res_value));
+    return res_value;
+ }
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..8a0e6ed03 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -665,6 +665,24 @@ class AllocationInformation
+     */
+    double get_correction_time(unsigned int fu, const std::string& operation_name, unsigned int n_ins) const;
+ 
++   /**
++    * Return by how much the standalone characterization of a carry-chain operation overestimates the delay the
++    * backend actually builds for it.
++    *
++    * The characterization of add_node and friends is a ripple-carry structure: in this library its delay grows
++    * linearly with the operand width, at a constant cost per bit at every width. The comparator of the same width
++    * carries the very same chain, yet is characterized at prefix-tree depth, so the chain is realizable at that
++    * depth on this device. On a target whose adders are re-synthesized from behavioural RTL under the design's own
++    * clock constraint, that prefix structure -- and not the characterized ripple -- is what the backend builds.
++    * The returned value brings the modeled delay down to the chain at prefix depth plus the one sum cell a prefix
++    * adder has and a comparator does not, and is zero on every other target and every other operation.
++    *
++    * @param fu is the functional unit
++    * @param operation_name is the operation name
++    * @return a time to be corrected away, on top of get_correction_time's other terms
++    */
++   double carry_chain_overestimation(unsigned int fu, const std::string& operation_name) const;
++
+    /**
+     * estimate the delay of a mux that can be uses to mux the input of the given functional unit
+     * @param fu_name is the functional unit id

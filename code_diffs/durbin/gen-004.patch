@@ -1,0 +1,238 @@
+# durbin, generation 4
+# commit 6a90ad64f73452d481061492f4a2fec7378c61fb
+
+experiment: polybench-lane-c__nangate45__durbin
+
+itr-count: 04
+
+summary: the coloring register allocator spends the DSATUR register count on the sharings the interconnect prefers, picking the free color with the highest compatibility-weight affinity
+
+hypothesis: DSATUR minimizes the number of registers and nothing else; among the many colorings of the conflict graph that use the same number of colors it keeps whichever its greedy order reaches first, always the lowest free color index, so which values share a register is decided without looking at where those values come from or go. StorageValueInformation::get_compatibility_weight already grades every shareable pair, 1 when sharing buys nothing and 2..8 when the two values are written by the same functional unit, read common inputs or drive the same port of the same complex operation. Recoloring in the same saturation-degree order but choosing, among the colors no conflicting neighbour holds, the one whose members have the highest total affinity with the value being colored, and capping the palette at the count DSATUR reached, leaves the register count and the schedule untouched and moves only the interconnect around the registers. It should cut mux count and area and leave cycles unchanged.
+
+suite fingerprint: e6db299bd98b6775f8756a094385c2d1f6df0c64fd64ee84b2863713a08d8962
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.4,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.8,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.820987860301; best 0.801064535409
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the first node in this pair whose patch is not inert: the attribution trial flags/t001, the candidate under the incumbent flags, changed the RTL and scored 0.820988 against the incumbent bar of 0.801065. The mechanism did exactly what it was built to do on the interconnect and lost on timing. Against the incumbent run gen-03/flags/t008 at the same flags, the schedule is untouched as designed, 5443 cycles, 31 control steps, 48 states and 67 storage values in both, while the register cap held and the interconnect shrank: 73 muxes to 63, MUX2_X1 4901 to 4600, DFF_X1 2208 to 2182, area 35523.234 to 34494.082, down 2.9 percent. But the achieved period rose 7.0 percent, 3.4416 ns to 3.6826 ns, and latency is cycles times period, so the 0.6 latency weight gave back 0.032 of cost while the 0.4 area weight only won 0.011, a net 0.020 and exactly the gap. All ten worst paths name the cause: they run from Controller present_state bit 5 to Datapath reg_11.reg_out1 at 3.64 ns, the register input path. Preferring the emptiest color on a tie spread the zero-affinity values over more registers, which narrowed every input mux but left more registers enabled from distinct control conditions, so the FSM enable decode became critical. The affinity signal was also weaker than assumed: proposal 1, shared_input_registers true, scored 0.8209878603013723, bit-identical to the attribution trial, and proposal 2 equals proposal 3 at 0.8209809748298766, so that option changes no RTL here and the 6/7/8 port weights never fire, durbin being float and never matching the mul_node and ternary_add_node labels the option gates. The flag search beat the patch: the winner was proposal 4, clock_scale 1.4 at flags/t006, tuned 0.795284 with 5591 cycles and 35740.027 area, and clock_scale 1.65 reached 0.799725, both below the bar, while 1.55 held at 0.820981, 1.25 lost at 0.882314 and fsm_encoding one-hot at 0.832449. The reference trial on stock low-level values scored 0.963501. That 0.7 percent belongs to the flags, not to the compiler. Acceptance needs the attribution score strictly below the incumbent bar, so this rejects; the next step in this direction should keep the affinity choice but drop the emptiest-color tie-break that spread the enables.
+
+targeted files: src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp b/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
+index aa191acdb..3e4e032df 100644
+--- a/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
+@@ -40,8 +40,141 @@
+ #include "storage_value_information.hpp"
+ #include "utility.hpp"
+ 
++#include <algorithm>
++#include <limits>
+ #include <vector>
+ 
++/// no color yet, and the empty slot of the compaction map
++static const unsigned int NO_COLOR = std::numeric_limits<unsigned int>::max();
++
++/**
++ * @brief Recolor the conflict graph by register affinity, under the DSATUR register count.
++ *
++ * DSATUR minimizes the number of registers and nothing else: among the many colorings that use
++ * the same number of colors it keeps whichever one its greedy order reaches first, always the
++ * lowest free color index. That decides which values share a register without looking at where
++ * those values come from or where they go, and the interconnect pays for it.
++ *
++ * StorageValueInformation::get_compatibility_weight already grades every shareable pair: 1 means
++ * sharing buys nothing, while 2..8 mean the two values are written by the same functional unit,
++ * read common inputs, or drive the same port of the same complex operation, so holding them in
++ * one register needs no extra multiplexing and may remove some.
++ *
++ * This pass keeps the DSATUR vertex order (most saturated value first) but chooses, among the
++ * colors that no conflicting neighbour holds, the one whose current members have the highest
++ * total affinity with the value being colored. On a tie it takes the emptiest color, so a value
++ * that gains nothing from sharing lands alone and needs no input multiplexer at all. max_colors
++ * caps the palette at the register count DSATUR reached, so the number of registers can never
++ * grow: the only thing that moves is which values share one.
++ *
++ * Any free color is a legal color: create_conflict_graph puts an edge between every incompatible
++ * pair, so a color free of conflicts holds only values this one may share a register with.
++ *
++ * @return the number of registers used, already compacted to 0..n-1, or 0 when the affinity order
++ *         does not fit under max_colors and the caller must keep the DSATUR coloring.
++ */
++static unsigned int recolor_by_affinity(const std::vector<std::vector<unsigned int>>& conflicts,
++                                        const StorageValueInformation& svi, const unsigned int num_vertices,
++                                        const unsigned int max_colors, std::vector<unsigned int>& assignment)
++{
++   assignment.assign(num_vertices, NO_COLOR);
++   std::vector<unsigned int> members(max_colors, 0);
++   std::vector<bool> seen(max_colors, false);
++
++   for(auto step = 0U; step < num_vertices; ++step)
++   {
++      /// DSATUR vertex order: the most constrained value first, the highest conflict degree to break a tie
++      auto next = NO_COLOR;
++      auto best_saturation = 0U;
++      auto best_degree = 0UL;
++      for(auto v = 0U; v < num_vertices; ++v)
++      {
++         if(assignment[v] != NO_COLOR)
++         {
++            continue;
++         }
++         std::fill(seen.begin(), seen.end(), false);
++         auto saturation = 0U;
++         for(const auto u : conflicts[v])
++         {
++            const auto cu = assignment[u];
++            if(cu != NO_COLOR && !seen[cu])
++            {
++               seen[cu] = true;
++               ++saturation;
++            }
++         }
++         const auto degree = static_cast<unsigned long>(conflicts[v].size());
++         if(next == NO_COLOR || saturation > best_saturation || (saturation == best_saturation && degree > best_degree))
++         {
++            next = v;
++            best_saturation = saturation;
++            best_degree = degree;
++         }
++      }
++      THROW_ASSERT(next != NO_COLOR, "an uncolored storage value was expected");
++
++      /// the colors no conflicting neighbour of the value holds
++      std::vector<bool> taken(max_colors, false);
++      for(const auto u : conflicts[next])
++      {
++         const auto cu = assignment[u];
++         if(cu != NO_COLOR)
++         {
++            taken[cu] = true;
++         }
++      }
++
++      /// how much this value gains from joining the values already in each open color
++      std::vector<long long> affinity(max_colors, 0);
++      for(auto u = 0U; u < num_vertices; ++u)
++      {
++         const auto cu = assignment[u];
++         if(cu == NO_COLOR || taken[cu])
++         {
++            continue;
++         }
++         affinity[cu] += svi.get_compatibility_weight(next, u) - 1;
++      }
++
++      auto chosen = NO_COLOR;
++      for(auto c = 0U; c < max_colors; ++c)
++      {
++         if(taken[c])
++         {
++            continue;
++         }
++         if(chosen == NO_COLOR || affinity[c] > affinity[chosen] ||
++            (affinity[c] == affinity[chosen] && members[c] < members[chosen]))
++         {
++            chosen = c;
++         }
++      }
++      if(chosen == NO_COLOR)
++      {
++         /// this order needs more registers than DSATUR reached: keep the DSATUR coloring
++         return 0;
++      }
++      assignment[next] = chosen;
++      ++members[chosen];
++   }
++
++   /// reg_binding::add_registers walks the colors from 0 to used_regs - 1, so the palette has to
++   /// stay contiguous even when the affinity order leaves one of them empty
++   std::vector<unsigned int> remap(max_colors, NO_COLOR);
++   auto used = 0U;
++   for(auto v = 0U; v < num_vertices; ++v)
++   {
++      auto& slot = remap[assignment[v]];
++      if(slot == NO_COLOR)
++      {
++         slot = used++;
++      }
++      assignment[v] = slot;
++   }
++   return used;
++}
++
+ vertex_coloring_register::vertex_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+                                                    unsigned int _funId, const DesignFlowManager& _design_flow_manager)
+     : conflict_based_register(_Param, _HLSMgr, _funId, _design_flow_manager,
+@@ -64,14 +197,41 @@ DesignFlowStep_Status vertex_coloring_register::RegisterBinding()
+    /// coloring based on DSATUR 2 heuristic
+    const auto num_colors = dsatur2_coloring(cg, color);
+ 
++   /// the conflict adjacency of every storage value, deduplicated: create_conflict_graph adds one
++   /// edge per state a pair is live in, so the same neighbour shows up many times
++   std::vector<std::vector<unsigned int>> conflicts(cg_num_vertices);
++   for(auto v = 0U; v < cg_num_vertices; ++v)
++   {
++      const auto neighbours = boost::adjacent_vertices(boost::vertex(v, cg), cg);
++      for(auto it = neighbours.first; it != neighbours.second; ++it)
++      {
++         const auto u = static_cast<unsigned int>(*it);
++         if(u != v)
++         {
++            conflicts[v].push_back(u);
++         }
++      }
++      std::sort(conflicts[v].begin(), conflicts[v].end());
++      conflicts[v].erase(std::unique(conflicts[v].begin(), conflicts[v].end()), conflicts[v].end());
++   }
++
++   /// keep the DSATUR register count, but spend it on the sharings the interconnect likes
++   std::vector<unsigned int> assignment;
++   const auto affinity_colors =
++       (cg_num_vertices > 0 && num_colors > 1) ?
++           recolor_by_affinity(conflicts, *HLS->storage_value_information, cg_num_vertices,
++                               static_cast<unsigned int>(num_colors), assignment) :
++           0U;
++   const auto used_regs = affinity_colors ? affinity_colors : static_cast<unsigned int>(num_colors);
++
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));
+    auto number_of_storage_values = HLS->storage_value_information->get_number_of_storage_values();
+    for(auto vi = 0U; vi < number_of_storage_values; ++vi)
+    {
+-      HLS->Rreg->bind(vi, static_cast<unsigned int>(color[vi]));
++      HLS->Rreg->bind(vi, affinity_colors ? assignment[vi] : static_cast<unsigned int>(color[vi]));
+    }
+-   HLS->Rreg->set_used_regs(static_cast<unsigned int>(num_colors));
++   HLS->Rreg->set_used_regs(used_regs);
+    if(output_level >= OUTPUT_LEVEL_MINIMUM and output_level <= OUTPUT_LEVEL_PEDANTIC)
+    {
+       STOP_TIME(step_time);
+@@ -85,9 +245,9 @@ DesignFlowStep_Status vertex_coloring_register::RegisterBinding()
+                       HLSMgr->CGetFunctionBehavior(funId)->CGetBehavioralHelper()->GetFunctionName() + ":");
+    INDENT_OUT_MEX(OUTPUT_LEVEL_PEDANTIC, output_level,
+                   std::string("---Register allocation algorithm obtains ") +
+-                      (num_colors == register_lower_bound ? "an optimal" : "a sub-optimal") +
+-                      " result: " + std::to_string(num_colors) + " registers" +
+-                      (num_colors == register_lower_bound ? "" : ("(LB:" + STR(register_lower_bound) + ")")));
++                      (used_regs == register_lower_bound ? "an optimal" : "a sub-optimal") +
++                      " result: " + std::to_string(used_regs) + " registers" +
++                      (used_regs == register_lower_bound ? "" : ("(LB:" + STR(register_lower_bound) + ")")));
+    if(output_level >= OUTPUT_LEVEL_VERY_PEDANTIC)
+    {
+       HLS->Rreg->print();

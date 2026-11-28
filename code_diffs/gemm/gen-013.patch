@@ -1,0 +1,280 @@
+# gemm, generation 13
+# commit 690dff6e9fbecc1090b104f81943b08651edd8fc
+
+experiment: polybench-lane-b__nangate45__gemm
+
+itr-count: 13
+
+summary: binding: place each storage value on the register whose input multiplexer tree stays shallowest instead of on the lowest free colour index
+
+hypothesis: The parent cut reg_0 from eight multiplexer leaves to six and reg_0 still held the period, and its ten worst paths all ran from Controller_i.present_state bit 4 through a register input multiplexer select to a D pin. The finding there was that writer_in_step ranks the wrong edge: what sets the period is the depth of the tree in front of the register, not the arrival of its writer. Both the stock greedy and the parent fallback place a value on the lowest free colour index, and the index says nothing about the tree the choice builds, which is how one register collects eight distinct sources while others hold one. The new mechanism places by the tree instead. Each storage value is given the identity of the physical source that writes it, the functional unit and instance pair read from HLS->Rfu, which is the same pair get_compatibility_weight tests to return 5; values sharing one instance arrive on one wire and spend one leaf, values from different instances spend a leaf each, so a register leaf count is its number of distinct sources and its tree depth is the logarithm of that count. Where the affinity rule and the critical-write reservation do not decide, the value now goes to the free register whose leaf count after the move is smallest, free when that register already carries this value source, ties to the lower index. The register count cannot change and a free register is still always offered, so the pass was expected never to run out of colours. Cycles are fixed by the schedule, so this is a period and area play: the eight-leaf tree should level down toward the two-leaf average over the twenty multiplexers and take a level out of the path that sets the period.
+
+suite fingerprint: 2a76a06cad7df436a6fa3213486fc9b0052c4a42c8a2411cafbcad58547e4a7a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: e098023ce9690506249907b60ab1dc48706d73cd
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.7,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":150,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.641412450879; best 0.641412450879
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The patch is inert and the new counter says exactly why. The attribution trial scores 0.641412450879 against a bar of 0.641412450879, the same number to fifteen digits; the tuned winner is the attribution trial itself, so no proposal rescued it; reference 0.915472. The netlist is the incumbents: 13113.8 area, 3.0863 ns effective period, 64562 cycles over 19 control steps, 34 registers against a lower bound of 32 over 45 storage values, 786 MUX2_X1, 571 flip flops, and reg_0 still ends all ten worst paths at 3.02 to 3.05 ns from Controller_i.present_state bit 4 with 5.41 ns of slack. hls.log reports 0 of 45 values placed by writer affinity, 0 of 45 on a near-critical write, and a widest register input multiplexer of 0 distinct sources at depth 0, while the criticality bar prints a real 7.5594 of a 7.5594 ns peak. Those are the reset values of all three counters, and the only path that zeroes all three is aware_ok false, so the re-colouring was discarded whole and the stock colouring was kept: the same failure as gen-07, reached from the opposite direction. My argument that the fallback can never run out of colours assumed a chordal conflict graph, where a vertexs earlier neighbours in the elimination order form a clique of at most num_regs minus one colours. This graph is not chordal, which the step itself prints as a sub-optimal result of 34 registers against a lower bound of 32, so the maximum-cardinality order is no perfect elimination order and a re-colouring pinned to 34 colours can paint itself into a corner that the lowest-free-index greedy avoids. Levelling makes that strictly more likely, not less: spreading values across empty registers early spends distinct colours on vertices that do not conflict, so a later high-degree vertex finds all 34 blocked and the whole assignment is thrown away. The finding is that the all-or-nothing reset, not the metric, is what blocks this component, and it has now killed two different mechanisms. The next step in this component is to make the fallback per-vertex rather than per-pass: when a value finds every colour blocked, give that one value its stock colour and carry on, so a corner costs one value instead of the entire re-colouring, and only then re-apply the leaf-count levelling. On the flags, every one of the six proposals lost to the attribution trial, and because the compiler is inert these are clean measurements of the stock netlist. fsm_encoding one-hot, measured alone for the first time, is ruled out at 0.659800, 2.9 percent worse, 0.671099 with clock_scale 1.65 and 0.669092 with shared_input_registers, so the one-hot controller lengthens rather than shortens the present_state to D path on this design. shared_input_registers true, the winner of the gen-10 search, is 0.9 percent worse here at 0.647291 alone and 0.646918 with clock_scale 1.65. clock_scale 1.65 alone scores 0.645813, which reproduces gen-07 attribution trial to twelve digits and confirms both generations fell back to the same stock netlist. The incumbent configuration of clock_scale 1.7 with fsm_encoding auto and shared_input_registers false is a local optimum that no binding-stage knob has beaten in three generations.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index b8fde01c9..89d074a24 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -33,6 +33,7 @@
+ #include "cpu_time.hpp"
+ #include "custom_map.hpp"
+ #include "dbgPrintHelper.hpp"
++#include "fu_binding.hpp"
+ #include "function_behavior.hpp"
+ #include "hls.hpp"
+ #include "hls_constraints.hpp"
+@@ -199,6 +200,27 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                                          boost::graph_traits<conflict_graph>::null_vertex()),
+        color);
+ 
++   /// The operation writing each scalar value, and the vertex carrying it, over the same graph the
++   /// compatibility weight is computed on. Both the timing gate and the multiplexer leaf count
++   /// below read it.
++   CustomUnorderedMap<unsigned int, std::pair<unsigned int, OpGraph::vertex_descriptor>> var2writer;
++   {
++      const auto dfg = HLSMgr->CGetFunctionBehavior(funId)->GetOpGraph(FunctionBehavior::DFG);
++      for(const auto op : dfg.vertices())
++      {
++         const auto& op_info = dfg.CGetNodeInfo(op);
++         if(op_info.node_type & (TYPE_ENTRY | TYPE_EXIT))
++         {
++            continue;
++         }
++         const auto op_index = op_info.GetNodeId();
++         for(const auto def : getVariablesScalarDef(dfg, op))
++         {
++            var2writer[def] = std::make_pair(op_index, op);
++         }
++      }
++   }
++
+    /// How far into its own control step the write of each storage value lands, and the largest
+    /// such figure over the whole function. A write that lands late in its step is the end of a
+    /// combinational path that already consumes most of that step: a multiplexer in front of its
+@@ -215,23 +237,6 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+           HLS->HLS_C->get_clock_period() * HLS->HLS_C->get_clock_period_resource_fraction();
+       if(clock_period > 0.0)
+       {
+-         /// the operation writing each scalar value, over the same graph the compatibility weight
+-         /// is computed on
+-         const auto dfg = HLSMgr->CGetFunctionBehavior(funId)->GetOpGraph(FunctionBehavior::DFG);
+-         CustomUnorderedMap<unsigned int, unsigned int> var2writer;
+-         for(const auto op : dfg.vertices())
+-         {
+-            const auto& op_info = dfg.CGetNodeInfo(op);
+-            if(op_info.node_type & (TYPE_ENTRY | TYPE_EXIT))
+-            {
+-               continue;
+-            }
+-            const auto op_index = op_info.GetNodeId();
+-            for(const auto def : getVariablesScalarDef(dfg, op))
+-            {
+-               var2writer[def] = op_index;
+-            }
+-         }
+          for(unsigned int sv = 0; sv < cg_num_vertices; ++sv)
+          {
+             const auto writer = var2writer.find(HLS->storage_value_information->get_variable(sv).first);
+@@ -239,7 +244,7 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+             {
+                continue;
+             }
+-            const auto op_index = writer->second;
++            const auto op_index = writer->second.first;
+             if(op_index == ENTRY_ID || op_index == EXIT_ID || !HLS->Rsch->is_scheduled(op_index) ||
+                !HLS->allocation_information->is_operation_bounded(op_index))
+             {
+@@ -257,6 +262,46 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    const auto slack_gate = in_step_peak > 0.0;
+    const auto criticality_bar = criticality_share * in_step_peak;
+ 
++   /// The distinct physical source that feeds each storage value into its register. Two storage
++   /// values written by one functional unit instance arrive on one wire, so a register holding both
++   /// spends one multiplexer leaf and not two; values written by different instances each spend a
++   /// leaf of their own. The leaf count of a register is therefore the number of distinct sources
++   /// bound into it, and the depth of the multiplexer tree in front of it is the logarithm of that
++   /// count. This is the same pair -- functional unit and instance index -- that
++   /// get_compatibility_weight reads to return 5. A value whose writer is unknown, unbound, or
++   /// bound to no numbered instance counts as a source of its own, which is the conservative
++   /// reading: nothing then claims it shares a wire with anything else.
++   std::vector<unsigned int> value_source(cg_num_vertices, 0);
++   {
++      std::map<std::pair<unsigned int, unsigned int>, unsigned int> source_ids;
++      unsigned int next_source = 0;
++      for(unsigned int sv = 0; sv < cg_num_vertices; ++sv)
++      {
++         /// an identity no functional unit can collide with, unique to this storage value
++         auto key = std::make_pair(INFINITE_UINT, sv);
++         const auto writer = var2writer.find(HLS->storage_value_information->get_variable(sv).first);
++         if(writer != var2writer.end() && HLS->Rfu && HLS->Rfu->is_assigned(writer->second.first))
++         {
++            const auto fu_unit = HLS->Rfu->get_assign(writer->second.first);
++            const auto fu_unit_index = HLS->Rfu->get_index(writer->second.second);
++            if(fu_unit_index != INFINITE_UINT)
++            {
++               key = std::make_pair(fu_unit, fu_unit_index);
++            }
++         }
++         const auto found = source_ids.find(key);
++         if(found == source_ids.end())
++         {
++            value_source[sv] = next_source;
++            source_ids[key] = next_source++;
++         }
++         else
++         {
++            value_source[sv] = found->second;
++         }
++      }
++   }
++
+    /// The greedy colouring above is optimal for the register count and blind to
+    /// the interconnect: the colour index says nothing about which functional
+    /// unit writes the storage value, so two values written by two different
+@@ -280,13 +325,27 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    /// so the gate keeps them out of the trade in both directions: such a value
+    /// takes a register of its own while an empty one is free, and no other
+    /// value may be merged into a register that already holds one.
++   /// What the affinity rule cannot reach, the fallback decides, and both the
++   /// stock greedy and the fallback above took the *lowest free colour index*.
++   /// The index says nothing about the multiplexer tree the choice builds, which
++   /// is why one register collected eight distinct sources while others held one,
++   /// and why the path that sets the period runs from the controller state through
++   /// that register's select tree to its D pin: three levels for eight leaves.
++   /// So the fallback now places by the tree instead of by the index. Among the
++   /// free registers it takes the one whose leaf count after the move is
++   /// smallest, counting the move as free when the register already holds this
++   /// value's source, and settles ties on the lower index. The register count
++   /// cannot change and a free register is still always found, so the pass can
++   /// never run out of colours and be discarded whole.
+    const auto num_regs = static_cast<unsigned int>(num_colors);
+    unsigned int affinity_bound = 0;
+    unsigned int critical_values = 0;
+    unsigned int critical_alone = 0;
++   unsigned int widest_leaves = 0;
+    if(num_regs > 1 && cg_num_vertices > 0)
+    {
+       std::vector<std::vector<unsigned int>> members(num_regs);
++      std::vector<std::vector<unsigned int>> reg_sources(num_regs);
+       std::vector<bool> holds_critical(num_regs, false);
+       std::vector<unsigned int> aware(cg_num_vertices, NO_ORDER);
+       std::vector<bool> blocked(num_regs, false);
+@@ -309,11 +368,13 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+          {
+             ++critical_values;
+          }
+-         /// the most compatible occupied register, the lowest free register holding no critical
+-         /// value, the lowest empty one, and the stock fallback
++         /// the most compatible occupied register, the free register whose multiplexer tree stays
++         /// shallowest (and the shallowest holding no critical value), and the lowest empty one
+          unsigned int chosen = NO_ORDER;
+-         unsigned int lowest_free = NO_ORDER;
+-         unsigned int lowest_free_clean = NO_ORDER;
++         unsigned int flat_free = NO_ORDER;
++         size_t flat_free_leaves = 0;
++         unsigned int flat_free_clean = NO_ORDER;
++         size_t flat_free_clean_leaves = 0;
+          unsigned int lowest_empty = NO_ORDER;
+          int best_weight = affinity_weight_bar;
+          for(unsigned int c = 0; c < num_regs; ++c)
+@@ -322,13 +383,21 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+             {
+                continue;
+             }
+-            if(lowest_free == NO_ORDER)
++            /// the leaf count this register would carry if the value landed here: free when one of
++            /// its sources already drives the register, one more leaf otherwise
++            const auto holds_source =
++                std::find(reg_sources[c].begin(), reg_sources[c].end(), value_source[vx_index]) !=
++                reg_sources[c].end();
++            const auto leaves_after = reg_sources[c].size() + (holds_source ? 0u : 1u);
++            if(flat_free == NO_ORDER || leaves_after < flat_free_leaves)
+             {
+-               lowest_free = c;
++               flat_free = c;
++               flat_free_leaves = leaves_after;
+             }
+-            if(!holds_critical[c] && lowest_free_clean == NO_ORDER)
++            if(!holds_critical[c] && (flat_free_clean == NO_ORDER || leaves_after < flat_free_clean_leaves))
+             {
+-               lowest_free_clean = c;
++               flat_free_clean = c;
++               flat_free_clean_leaves = leaves_after;
+             }
+             if(members[c].empty())
+             {
+@@ -364,13 +433,13 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+             chosen = lowest_empty;
+             ++critical_alone;
+          }
+-         else if(lowest_free_clean != NO_ORDER)
++         else if(flat_free_clean != NO_ORDER)
+          {
+-            chosen = lowest_free_clean;
++            chosen = flat_free_clean;
+          }
+          else
+          {
+-            chosen = lowest_free;
++            chosen = flat_free;
+          }
+          if(chosen == NO_ORDER)
+          {
+@@ -380,6 +449,11 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+          }
+          aware[vx_index] = chosen;
+          members[chosen].push_back(vx_index);
++         if(std::find(reg_sources[chosen].begin(), reg_sources[chosen].end(), value_source[vx_index]) ==
++            reg_sources[chosen].end())
++         {
++            reg_sources[chosen].push_back(value_source[vx_index]);
++         }
+          holds_critical[chosen] = holds_critical[chosen] || vx_is_critical;
+       }
+       if(aware_ok)
+@@ -401,6 +475,12 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+             color[boost::vertex(vindex, cg)] = compacted[aware[vindex]];
+          }
+          num_colors = used;
++         /// the register carrying the widest input multiplexer sets the depth the levelling has to
++         /// beat, so report it
++         for(unsigned int c = 0; c < num_regs; ++c)
++         {
++            widest_leaves = std::max(widest_leaves, static_cast<unsigned int>(reg_sources[c].size()));
++         }
+       }
+       else
+       {
+@@ -449,6 +529,10 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                   "---Storage values on a near-critical write: " + STR(critical_values) + " of " +
+                       STR(cg_num_vertices) + ", " + STR(critical_alone) + " given a register of their own, bar " +
+                       STR(criticality_bar) + " of " + STR(in_step_peak) + " ns");
++   INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                  "---Widest register input multiplexer: " + STR(widest_leaves) +
++                      " distinct sources, tree depth " +
++                      STR(widest_leaves > 1 ? static_cast<unsigned int>(std::ceil(std::log2(widest_leaves))) : 0u));
+    if(output_level >= OUTPUT_LEVEL_VERY_PEDANTIC)
+    {
+       HLS->Rreg->print();

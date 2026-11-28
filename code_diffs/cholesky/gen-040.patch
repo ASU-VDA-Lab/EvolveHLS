@@ -1,0 +1,172 @@
+# cholesky, generation 40
+# commit c6befbf9dab99c4060aae659868be85af3442f89
+
+experiment: polybench-lane-c__nangate45__cholesky
+
+itr-count: 40
+
+summary: an operation is admitted no more instances than its largest count in a single basic block
+
+hypothesis: this component publishes one map, from a name to the number of copies of it the design may build, and it writes one entry per reachable non-top function with a ceiling of exactly one. Everything else it does is dead under the incumbent flags, because --disable-function-proxy short-circuits the allocate loop, which gen-08 measured twice. The operations those functions execute get no entry at all, so allocation leaves every functional unit at INFINITE_UINT. A list schedule that is not loop pipelined runs the operations of one basic block at a time, so the largest number of instances of an operation that can be live at once is the largest number of times it occurs in a single block; chaining does not change that, since two chained occurrences in one control step are two occurrences of the block. That count therefore looked like a ceiling the schedule can always meet, free of a control step by construction, and being finite is what makes the rest of the flow read it: allocation.cpp:1917 adopts an operation-name constraint as the unit tech_constraint_value, allocation_information.cpp:3114 then charges a connection the input multiplexer that sharing one unit among max_number_of_operations over ceiling operations implies instead of charging nothing, and parametric_list_based.cpp:692 bounds the resource-constrained initiation interval by a real count instead of skipping the test. The metric to move was area, 0.4 of the cost against latency 0.6, by forcing the merges gen-10 was accepted for merely admitting.
+
+suite fingerprint: 260acf2d92ac68bf3667aff87dc9c14d6d01b9cfc753a51ffbd2dc0a6ed9e964
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: a1ebe08ede8e1c8d7ff654421be66d5ed3bae4e8
+
+parent commit: f120694eae3db0cdb6417efdfb20b81d32540161
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.05,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":2048,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: FAIL
+
+verification: FAIL cholesky, nangate45: the candidate under the incumbent flags misses the nominal 5.0 ns clock, slack -2.735 ns at period 7.985 ns, so no result.json and no index.json were written
+
+decision: reject
+
+reason: the patch is a large regression and it does not close the clock, so this is a FAIL reject with nothing to score. The attribution trial, the candidate under the incumbent flags, came out at area 41555.051 against the incumbent 23138.012, period 7.985 ns against the 5.0 ns nominal, slack -2.735 ns, and 109178 cycles against 51776, with 46 states in kernel_cholesky against 27 control steps. Simulation passed, so the netlist is correct and only its cost is wrong. The premise fails in one specific place: a ceiling keyed by an operation name is not a ceiling on a functional unit. allocation.cpp:1913 walks the operations of one unit and takes the first of them that carries a constraint, so a unit serving several operation names inherits one name count and must then serve all of them. The per-block count of one name is below the per-block demand on the shared unit, the list scheduler obeys it by serializing, and that doubled the cycles; the forced sharing then built the multiplexer trees that tripled the critical path, 7.985 ns against 2.54 ns, and area grew 80 percent instead of shrinking, so the trade did not pay even in the direction it was aimed. Seven of the ten trials failed the same way, the attribution trial among them. The three that closed are all far above the incumbent 0.642319: the reference trial 1.889632, proposal 4 at inline_max_cost=100 1.580719, and proposal 5 at inline_max_cost=50 with function_proxy=true 1.357936, that one with the same 109178 cycles and area 30714.223. Less inlining recovers about a third of the loss by shrinking the blocks the ceilings are read from, which confirms the diagnosis and is worth nothing on its own. No proposal beat the attribution trial, which has no score, so the incumbent configuration stands unchanged. The lesson for this component: the ceiling it publishes is keyed by a name and consumed per unit, so only a name that is exactly one unit can carry one here, which is the called function the file already constrains. Operation names cannot, and the gen-08 finding stands that this component has no other live path to this netlist.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..75cbfe894 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -204,6 +204,131 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+          }
+       }
+    }
++   /// Bound the number of instances of an operation by what one basic block asks for.
++   ///
++   /// What this step publishes is a map from a name to the number of copies of it the
++   /// design may build: the loop above writes one entry per reachable non-top function,
++   /// a ceiling of exactly one, and the dominator walk below pushes the same number into
++   /// each caller's constraints. Every operation those functions execute is left
++   /// unbounded, so allocation gives each functional unit INFINITE_UINT
++   /// (allocation.cpp:1896) and nothing downstream knows how many copies of an adder or a
++   /// comparator the program can actually keep busy.
++   ///
++   /// That number is readable here. A list schedule that is not loop pipelined runs the
++   /// operations of one basic block at a time: two operations in different blocks never
++   /// execute together, so the largest number of instances of an operation that can ever
++   /// be live at once is the largest number of times it occurs in a single block.
++   /// Chaining does not change this -- two chained occurrences in one control step are two
++   /// occurrences of the block. So that count is a ceiling the schedule can always meet,
++   /// and publishing it cannot cost a control step, while being finite is what makes the
++   /// rest of the flow read it: allocation.cpp:1917 adopts the operation-name constraint as
++   /// the unit's tech_constraint_value, allocation_information.cpp:3114 then charges a
++   /// connection the input multiplexer that sharing one unit between
++   /// max_number_of_operations/ceiling operations implies instead of charging nothing, and
++   /// parametric_list_based.cpp:692 bounds the resource-constrained minimum initiation
++   /// interval by a real count rather than skipping the test.
++   ///
++   /// The ceiling is per function, computed over that function's own blocks, because that
++   /// is the datapath it bounds; the design-wide maximum, which is never smaller, goes into
++   /// the global map for a function whose constraints are built later. Three kinds of name
++   /// are left alone: a called function, whose multiplicity the loop above already decided;
++   /// a memory access, whose multiplicity is the number of channels, and which module
++   /// binding requires to agree with the channel count (cdfc_module_binding.cpp:1906); and
++   /// an operation that reaches no functional unit. A ceiling of one is left alone too --
++   /// it charges a one-to-one multiplexer, which is no charge at all, and says nothing the
++   /// allocator did not already know.
++   {
++      const auto not_a_datapath_op = TYPE_OPAQUE | TYPE_EXTERNAL | TYPE_NOP | TYPE_PHI | TYPE_VPHI | TYPE_RET |
++                                     TYPE_TO_BE_REMOVED | TYPE_LABEL | TYPE_GOTO | TYPE_INIT | TYPE_LOAD |
++                                     TYPE_STORE | TYPE_MEMCPY | TYPE_MULTIIF | TYPE_ATOMIC | TYPE_RW;
++      /// names whose number of copies is not this ceiling's to decide
++      CustomOrderedSet<std::string> not_ours;
++      for(const auto funID : reached_from_all)
++      {
++         not_ours.insert(functions::GetFUName(funID, HLSMgr));
++      }
++      CustomMap<unsigned int, CustomMap<std::string, unsigned int>> fun_ceiling;
++      CustomMap<std::string, unsigned int> design_ceiling;
++      for(const auto funID : reached_from_all)
++      {
++         const auto function_behavior = HLSMgr->CGetFunctionBehavior(funID);
++         if(!function_behavior->CGetBehavioralHelper()->has_implementation())
++         {
++            continue;
++         }
++         const auto g = function_behavior->GetOpGraph(FunctionBehavior::CFG);
++         CustomMap<unsigned int, CustomMap<std::string, unsigned int>> per_bb;
++         for(const auto v : g.vertices())
++         {
++            const auto& op_info = g.CGetNodeInfo(v);
++            const auto node_id = op_info.GetNodeId();
++            if(node_id == ENTRY_ID || node_id == EXIT_ID)
++            {
++               continue;
++            }
++            const auto op_name = ir_helper::NormalizeTypename(op_info.GetOperation());
++            if(op_name.empty())
++            {
++               continue;
++            }
++            if(op_info.node_type & not_a_datapath_op)
++            {
++               not_ours.insert(op_name);
++            }
++            ++per_bb[op_info.bb_index][op_name];
++         }
++         auto& this_fun = fun_ceiling[funID];
++         for(const auto& bb_counts : per_bb)
++         {
++            for(const auto& [op_name, occurrences] : bb_counts.second)
++            {
++               if(this_fun[op_name] < occurrences)
++               {
++                  this_fun[op_name] = occurrences;
++               }
++               if(design_ceiling[op_name] < occurrences)
++               {
++                  design_ceiling[op_name] = occurrences;
++               }
++            }
++         }
++      }
++      for(const auto& [funID, ceilings] : fun_ceiling)
++      {
++         const auto fun_hls = HLSMgr->get_HLS(funID);
++         if(!fun_hls)
++         {
++            continue;
++         }
++         for(const auto& [op_name, ceiling] : ceilings)
++         {
++            if(ceiling < 2 || not_ours.count(op_name))
++            {
++               continue;
++            }
++            if(fun_hls->HLS_C->get_number_fu(op_name, WORK_LIBRARY) == INFINITE_UINT)
++            {
++               fun_hls->HLS_C->set_number_fu(op_name, WORK_LIBRARY, ceiling);
++               INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                              "---" + op_name + " bounded to " + STR(ceiling) + " instances in " +
++                                  HLSMgr->CGetFunctionBehavior(funID)->CGetBehavioralHelper()->GetFunctionName());
++            }
++         }
++      }
++      for(const auto& [op_name, ceiling] : design_ceiling)
++      {
++         if(ceiling < 2 || not_ours.count(op_name))
++         {
++            continue;
++         }
++         const auto key = std::make_pair(op_name, WORK_LIBRARY);
++         if(!HLSMgr->global_resource_constraints.count(key))
++         {
++            HLSMgr->global_resource_constraints[key] = std::make_pair(ceiling, 1);
++         }
++      }
++   }
++
+    if(!parameters->isOption(OPT_top_functions_names))
+    {
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,

@@ -1,0 +1,106 @@
+# 3mm, generation 92
+# commit d2363c76b23d7bdf4f5b77de1a3d0c6d9bde729e
+
+experiment: polybench-lane-a__nangate45__3mm
+
+itr-count: 92
+
+summary: admit a chain into a shared memory unit when the address multiplexer it crosses still fits its share of the clock budget, instead of refusing every such chain
+
+hypothesis: CanBeChained vetoes, with no delay test at all, every chain whose second operation is a load from a direct access memory whose references outnumber its channels. The veto is structural, not timing: the SDC scheduler that reads CanBeChained turns every chained edge into a ceil(delay / clock_period) constraint, so a chain it admits can only form while the modelled delay fits the clock budget. The one delay the model leaves out in this band is the address multiplexer itself, which GetConnectionTime prices only once the references pass twice the channel count. Charge that multiplexer in the chaining test, admit the chain when the arriving delay plus the multiplexer plus the memory setup and hold time fit half the scheduler clock budget, and keep the veto otherwise. For 3mm the arrays E and F carry four references against two channels, so the address arithmetic feeding their loads should join the load control step, cutting control steps and so cycles; area should move little, the address multiplexer being built either way, and the half budget cap leaves the rest of the period for the chain the scheduler accumulates ahead of the load.
+
+suite fingerprint: 97baef6aa35c5ace43ad547b8a12e709783f9f374dbbad8ccb2386d94659c873
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: c2a2b4535237ba4524b50f0430109ea42f6ba6cb
+
+parent commit: 60c7520e2f82deeff98ab698a4fe5c2f85f2a351
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.380964052386; best 0.361794164189
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.380964052386 against the bar of 0.361794164189, 5.3 percent above it, so the compiler change does not carry the generation. It changes nothing in this design. The attribution netlist reproduces the gen-01 lineage exactly: 17900 cycles, 30 control steps, 40 states, all three loops at ii 1 with iteration latency 3, 17 registers against a lower bound of 17, 39 HLS multiplexers, 434 MUX2_X1 cells, 14253.078 um2 and a 3.70 ns critical path on 6.26 ns of slack, which are the numbers gen-80 trial t003 already measured. 3mm reaches its seven arrays through one BMEMORY_CTRLN controller, so the clause the relaxed veto hangs from, a one cycle direct access memory unit whose references outnumber its channels, is never true here: the new delay test is never consulted and the lever has no path to this netlist whatever budget it is given. The flag search added 3.5 percent on top of the attribution trial: the winner was trial t007, enable_fsmx false, at 0.367557944012, which drops the FSMX extension logic at the same 17900 cycles, 14007.294 um2 against 14253.078 and a 3.50 ns path against 3.70. The rom_duplication, timing_model EC, registered_inputs no, one-hot with registered_inputs no, and inline_max_cost 200 probes all lost to it, and rom_duplication in particular says that the read only arrays are not reached as direct access memories either. The reference trial, the incumbent high-level values with stock low-level ones, scores 0.690947625476.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..c5e63b045 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -104,6 +104,21 @@ AllocationInformation::InitializeDSPDB(const AllocationInformation* allocation_i
+ 
+ static const double epsilon = 0.000000001;
+ 
++/**
++ * Share of the scheduler's clock budget a chain into a shared memory unit may take.
++ *
++ * A load whose memory is referenced more often than it has channels reaches that memory through an
++ * address multiplexer, and CanBeChained used to refuse every such chain outright, whatever the delay
++ * involved. The refusal is structural, not timing: the SDC scheduler that reads CanBeChained turns
++ * every chained edge into a ceil(delay / clock_period) constraint, so a chain it is allowed to form
++ * still has to fit the clock budget. The one delay the model leaves out in this band is the address
++ * multiplexer itself, which GetConnectionTime prices only once the references pass twice the channel
++ * count. The chain is therefore admitted on a delay test that charges that multiplexer, capped at this
++ * share of the budget so that the rest of the period stays free for the chain the scheduler
++ * accumulates ahead of the load.
++ */
++static const double CHAIN_INTO_SHARED_MEMORY_BUDGET_SHARE = 0.5;
++
+ namespace
+ {
+    unsigned int computeMuxTreeLevels(unsigned int mux_ins)
+@@ -3340,6 +3355,33 @@ bool AllocationInformation::CanBeChained(const unsigned int first_statement_inde
+       return false;
+    }
+    auto second_load = behavioral_helper->IsLoad(second_statement_index);
++   /// A load whose memory is referenced more often than it has channels takes its address through a
++   /// multiplexer. Price that multiplexer, the delay already arriving at it and the memory's setup time,
++   /// and let the chain stand while they fit their share of the scheduler's clock budget.
++   const auto fits_shared_memory_chain = [&]() -> bool {
++      const auto second_fu_type = GetFuType(second_statement_index);
++      const auto first_delay =
++          GetTimeLatency(
++              first_statement_index,
++              CanImplementSetNotEmpty(first_statement_index) ? GetFuType(first_statement_index) : fu_binding::UNKNOWN,
++              0)
++              .first;
++      const auto n_channels = get_number_channels(second_fu_type);
++      const auto n_references = static_cast<unsigned int>(
++          hls_manager->Rmem->get_maximum_references(is_memory_unit(second_fu_type) ? get_memory_var(second_fu_type) :
++                                                                                     get_proxy_memory_var(
++                                                                                         second_fu_type)));
++      /// one multiplexer input per group of references the channels cannot serve at once
++      const auto address_mux_ins = n_channels ? ((n_references + n_channels - 1) / n_channels) : n_references;
++      const auto chain_delay = first_delay + estimate_muxNto1_delay(get_prec(second_fu_type), address_mux_ins) +
++                               get_setup_hold_time();
++      const auto chain_budget = CHAIN_INTO_SHARED_MEMORY_BUDGET_SHARE * HLS_C->get_clock_period() *
++                                HLS_C->get_clock_period_resource_fraction();
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Chain into shared memory: delay " + STR(chain_delay) + " against budget " +
++                         STR(chain_budget) + " (" + STR(address_mux_ins) + " address multiplexer inputs)");
++      return chain_delay <= chain_budget;
++   };
+    /// Load/Store from distributed memory cannot be chained with non-zero delay operations
+    if(second_load &&
+       GetTimeLatency(
+@@ -3352,7 +3394,8 @@ bool AllocationInformation::CanBeChained(const unsigned int first_statement_inde
+       ((hls_manager->Rmem->get_maximum_references(is_memory_unit(GetFuType(second_statement_index)) ?
+                                                       get_memory_var(GetFuType(second_statement_index)) :
+                                                       get_proxy_memory_var(GetFuType(second_statement_index)))) >
+-       get_number_channels(GetFuType(second_statement_index))))
++       get_number_channels(GetFuType(second_statement_index))) &&
++      !fits_shared_memory_chain())
+    {
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--No because second is a load from distributed memory");
+       return false;

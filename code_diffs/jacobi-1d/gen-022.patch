@@ -1,0 +1,90 @@
+# jacobi-1d, generation 22
+# commit 81b883706418f07d57053c3a8208a0ff79d1554d
+
+experiment: polybench-lane-b__nangate45__jacobi-1d
+
+itr-count: 22
+
+summary: let a memory access chain after a load already ending in the control step when the two go through different one cycle direct access memory units, instead of refusing every such pair
+
+hypothesis: the step count on this pair is not budget bound. gen-16 measured that raising the chaining budget from 4.9 to 7.0 ns leaves the schedule at 22 control steps and 2562 cycles digit for digit while the real critical path is 2.7 ns against a 5.0 ns nominal period, so the list scheduler holds modelled slack it cannot spend and something structural, not time, closes each step. check_non_direct_operation_chaining is one such veto: for a load or store it walks the predecessors ending in this step and refuses the step as soon as one of them is a load, whenever both accesses go through a one cycle direct access memory unit with more references than channels. It never asks whether the two go through the same unit. What makes two such accesses unable to share a cycle is the unit: a unit with more references than channels reaches its array behind an address mux, and one mux cannot carry two addresses at once. That is a property of the unit, so the refusal belongs only to two accesses through the same unit. The inner loop of this kernel writes one element of B with the scaled sum of three neighbouring elements of A, with A and B restrict qualified, 30 floats each, under the 256 byte distram threshold: if they are separate asynchronous memories the store of B is refused the step holding the loads of A on nothing but that test, and that refusal is the second control step of every inner iteration, 1120 of them in 2562 cycles. So compare the memory variables too and keep the refusal where the hazard is, two accesses to one array in one cycle; the two indirect access cases, where one shared controller really does serialise, stay as they are, and cannotBeChained0 and MultiCond0 still price the chain against the clock, so a step can only grow where the model says it has room. The inner loops should fall to one control step per iteration: cycles well below 2562, FSM states below 54, fewer values crossing a step boundary and so fewer registers, against a longer real path that must still close 5.0 ns.
+
+suite fingerprint: d35d6f0a0d73c586fb19dafb22ae792460e9c82759986a7cdfbe412dec6fbea3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: d5f14d3267d684706996f034983e7ca109e103fd
+
+parent commit: d5f14d3267d684706996f034983e7ca109e103fd
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.7,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.7,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":400,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.454639072539; best 0.454639072539
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism cannot fire on this design, and the measurement says so exactly. The attribution trial flags/t001, the candidate under the incumbent flags, costs 0.454639072539 against the incumbent bar 0.454639072539: not merely close but equal to twelve digits, and the whole digest is the incumbent run field for field, 2602 cycles, 24 control steps, 60 states, 69 registers at a lower bound of 68, 120 muxes, 210 storage values, 1166 flip flops, 26060.553 um2, effective period 2.5250 ns at 5.975 ns of slack, both loops at II 2 with iteration latency 8. The tuned score is the same number, because the search winner is the attribution trial and no proposal beat it. flags/t004, clock_scale=2.0, costs 0.462432340212, again equal to twelve digits to the gen-20 node measured at those flags on the unpatched compiler, so the patched compiler reproduces the old one at two different clocks, not one. The reason is in the attribution digest fu_counts: the only memory resource is BMEMORY_CTRLN, one instance. A and B are kernel pointer parameters, so with POLYBENCH_STACK_ARRAYS the arrays live in the testbench and bambu cannot privatise them: both go through one shared bus memory controller, there is no per array memory unit, and distram_threshold never applies. is_one_cycle_direct_access_memory_unit is therefore false for every access here, the disjunct this patch narrowed is never the one that fires, and the refusal that does fire is is_indirect_access_memory_unit on the predecessor, which the patch deliberately left alone because one controller really does serialise every access through it. The hypothesis was wrong about the memory, not about the scheduler: the evidence that the step count is structurally and not budget bound still stands, and the proposals confirm it from the other side, clock_scale 1.9 at 0.482875, 2.0 at 0.462432, 1.6 at 0.569415, cprf 1.0 at 0.594419 and 0.85 at 0.545998, 2.0 with cprf 1.0 at 0.504641 and 1.9 with cprf 0.85 at 0.500254, every one of them worse than leaving the clock at 1.7, so more modelled room buys nothing. fsm_encoding=one-hot at 0.476200 is the cheapest proposal and still above the bar, which fits a 60 state FSM. All 10 trials were measured and none failed; the reference trial at 1.016063 shows the pair still rests on its tuned configuration. What this node leaves for the next step in scheduling is the II: both loops sit at II 2 with min_ii 1 and max_ii 8, so no recurrence forces 2, and with every access funnelled through one BMEMORY_CTRLN the thing to attack is how many of an iteration four memory accesses the scheduler will admit into one control step through that single controller, not the chaining of distributed rams this design does not have.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..0add647e2 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2958,6 +2958,17 @@ bool parametric_list_based::check_non_direct_operation_chaining(
+                                                 HLS->allocation_information->get_proxy_memory_var(v_fu_type)) >
+            HLS->allocation_information->get_number_channels(v_fu_type);
+ 
++   /// The memory variable a one cycle direct access unit serves. The ternary is the one used just
++   /// above and is sound for exactly these units: is_one_cycle_direct_access_memory_unit holds only
++   /// for an asynchronous memory unit or for a DPROXY/DPROXYN proxy memory unit, so one of the two
++   /// maps always has the entry.
++   const auto one_cycle_direct_access_var = [&](unsigned int fu) -> unsigned int {
++      return HLS->allocation_information->is_memory_unit(fu) ?
++                 HLS->allocation_information->get_memory_var(fu) :
++                 HLS->allocation_information->get_proxy_memory_var(fu);
++   };
++   const auto v_memory_var = v_is_one_cycle_direct_access ? one_cycle_direct_access_var(v_fu_type) : 0u;
++
+    /// Set of already analyzed operations
+    CustomUnorderedSet<OpGraph::vertex_descriptor> already_analyzed_operations;
+ 
+@@ -2979,10 +2990,29 @@ bool parametric_list_based::check_non_direct_operation_chaining(
+       if(cs == schedule.get_cstep_end(current_op).second)
+       {
+          unsigned int from_fu_type = res_binding->get_assign(current_op);
++         /// A load already ending in this control step and this memory access are both served by a
++         /// one cycle direct access memory, i.e. an asynchronous RAM read straight into the datapath.
++         /// What makes two such accesses unable to share a cycle is the unit they go through: a unit
++         /// with more references than channels reaches its array behind an address mux, and two
++         /// accesses in one cycle would need that one mux to carry two addresses at once. That is a
++         /// property of the unit, so it only bites when both accesses go through the *same* unit.
++         /// The test below used to ask only that each of the two be such a unit, and so it also
++         /// refused two accesses to two different arrays -- separate address decoders, separate
++         /// ports, no contention whatsoever. On a stencil kernel that is the whole cost: a step may
++         /// hold the loads of one array and the arithmetic chained after them, but the store of the
++         /// result into the other array is pushed into a control step of its own, doubling the
++         /// control steps and the cycles of the loop. So compare the memory variables as well, and
++         /// keep the refusal exactly where the hazard is, two accesses to one array in one cycle.
++         /// Nothing here grants a chain: the step still has to hold it, since cannotBeChained0 and
++         /// MultiCond0 price the chained delay against the clock afterwards, and the two indirect
++         /// access cases, where one shared memory controller really does serialize every access,
++         /// are left as they were.
++         const auto same_one_cycle_memory =
++             v_is_one_cycle_direct_access &&
++             HLS->allocation_information->is_one_cycle_direct_access_memory_unit(from_fu_type) &&
++             one_cycle_direct_access_var(from_fu_type) == v_memory_var;
+          if((flow_graph.CGetNodeInfo(current_op).node_type & TYPE_LOAD) &&
+-            (v_is_indirect or
+-             (v_is_one_cycle_direct_access &&
+-              HLS->allocation_information->is_one_cycle_direct_access_memory_unit(from_fu_type)) or
++            (v_is_indirect or same_one_cycle_memory or
+              HLS->allocation_information->is_indirect_access_memory_unit(from_fu_type)))
+          {
+             return true;

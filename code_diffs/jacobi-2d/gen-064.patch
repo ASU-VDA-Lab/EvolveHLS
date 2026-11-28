@@ -1,0 +1,190 @@
+# jacobi-2d, generation 64
+# commit 0c5a13bd28b6cbbb77f50c7487e268ab7218f8fd
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 64
+
+summary: reserve every control step a multi-cycle unit holds in the modulo table of a pipelined loop, and hold an operation back from closing a slot while an emptier one is within the interval
+
+hypothesis: a bounded unit whose initiation time is n holds its instance for n control steps, so in a modulo schedule of length II an operation started in slot s reserves s, s+1, up to s+n-1 (mod II). The list scheduler checks one instance in slot s alone and meets the rest of the window one step at a time, when the operation comes back as a live vertex. A slot that is already full there is not a conflict it can place around, BB_update_resources_use fails and exec abandons the whole interval. On this pair that is what sets the initiation interval. The origin log and the parent log agree on the arithmetic: the body of BB2 and BB10 holds four calls of __float_adde8m23b_127nih, the parent catch-all grants two instances, and the adder takes a new call every three or four cycles depending on the clock budget, so four calls at an initiation time of n need 4n slot-uses against a capacity of two times II, and no interval below 2n can hold them. The greedy starts the four adds one adder latency apart, which lands them on slots that are not a tiling of the ring, and the interval that is exactly 2n dies on the first live vertex that walks into a full slot. So reserve the window when the operation is placed, let a start whose window does not fit be postponed like any other unschedulable operation, and, where the unit fills every instance of every slot and has no spare at all, hold back an operation that would close its own starting slot while an emptier slot lies within the interval, once around the interval at most. The first clause can only fire where the stock scheduler would have abandoned the interval, since a slot full at placement time only grows, and the second fires only under exact saturation. This should move cycles, weighted 0.6, by one interval step per iteration, and should cost at most the few control steps the held-back operations add to the iteration latency. Area should move only through the different schedule.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9d8ec81f8238b10495861ea3aa3eca9d387586aa
+
+parent commit: 0fc32913b823678c93112f42b66a65d2a2fdbfd4
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.12,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.627768184304; best 0.368113867191
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the patch under the incumbent flags, costs 0.627768 against a bar of 0.368114, so the generation rejects. This node is the first step off gen-01, which scores 0.609833, and the incumbent sits five accepted generations deep in another subtree. The mechanism is visible in every trial of the run as the interval the scheduler settles on. In the attribution trial hls.log the adder reports an initiation time of 4 and the body holds four calls on two instances, 16 slot-uses against a capacity of two times II, and the loops settle at II=8 in both BB2 and BB10, which is 16 over 2 exactly, the tiling with no slack at all. The same holds at every other clock budget measured here, where the adder initiation time is different: flags/t003 reports 3 and settles at II=6, flags/t004 reports 2 and settles at II=4, each the exact 2n bound. The parent run of record, measured under the flags of its day, reports the same adder initiation time of 3 as flags/t003 and settles at II=7 where this compiler settles at 6. Those two runs differ in more than this patch, so that is a pointer and not a measurement, and no run of the parent under the current flags exists to make it one. The attribution numbers: 48342 cycles over 68 control steps and 198 states, iteration latency 29, area 24932.2, effective period 2.5621 ns at 2.4379 ns of slack, 27 registers at a lower bound of 27, 100 muxes, 2609 MUX2_X1 and 771 flip-flops, and the worst paths all end inside the multiplier. The reference trial reproduces the attribution trial to sixteen digits, as it must here, because the incumbent configuration is stock in every low-level knob. The flag search then took 24 percent off, and the winner is flags/t004, proposal 2, registered_inputs=no with clock_scale=1.12, tuned 0.475108. Dropping the input register layer shortens the adder initiation time to 2, the loops reach II=4 at an iteration latency of 14, cycles fall 48342 to 24342 and area 24932.2 to 21401.0, paid for with an effective period of 3.2375 against 2.5621. The curve around it is flat and single-peaked: 1.25 with the same knob is 0.478312, 1.0 is 0.523914, 0.9 is 0.517091, and the clock alone without the knob is 0.533016. cprf, the other way to narrow a control step, moves nothing structural: 0.8 holds II=8 and 46422 cycles for 0.525268, and 0.85 beside registered_inputs=no is 0.531530, both worse than registered_inputs=no alone. inline_max_cost=120 is the only trial above the attribution trial, 0.695731. The interval this design pays per iteration is 2n in the adder initiation time n, and this patch now reaches that bound. The next step down has to come from n itself or from a third adder instance, neither of which lives in scheduling.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..4acebf2eb 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -1064,6 +1064,69 @@ bool parametric_list_based::exec(
+    unsigned int already_sch = schedule.num_scheduled();
+    auto initialCycle = current_cycle;
+    CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> infeasable_counter;
++
++   /// Modulo reservation of a multi-cycle unit over the whole window it occupies.
++   ///
++   /// A bounded unit whose initiation time is n holds its instance for n control steps, so in a
++   /// modulo schedule of length II an operation started in slot s reserves the slots
++   /// s, s+1, ... s+n-1 (mod II) and not just s. The list scheduler checks one instance in slot s
++   /// only, and discovers the rest of the window one step at a time, when the operation comes
++   /// back as a live vertex: a slot that is already full there is not a conflict it can place
++   /// around, it abandons the whole initiation interval. So reserve the window at the moment the
++   /// operation is placed, and let a start whose window does not fit be postponed to the next
++   /// control step like any other unschedulable operation.
++   ///
++   /// This is the number of slots one operation of this unit takes, mirroring what the live
++   /// vertex loop charges: the initiation time while the operation is still running, the cycle
++   /// latency for a unit that takes no new operation until it is done.
++   const auto modulo_occupancy = [&](OpGraph::vertex_descriptor op, unsigned int fu) -> unsigned {
++      if(!HLS->allocation_information->is_operation_bounded(flow_graph, op, fu) ||
++         HLS->allocation_information->get_number_fu(fu) == INFINITE_UINT)
++      {
++         return 0u;
++      }
++      const auto unit_II = HLS->allocation_information->get_initiation_time(fu, op);
++      const auto latency = HLS->allocation_information->get_cycles(fu, op, flow_graph);
++      const unsigned busy = latency > 1 ? latency : 1u;
++      return unit_II > 0u ? (unit_II < busy ? unit_II : busy) : busy;
++   };
++   /// instances of each unit reserved in each slot of the modulo schedule
++   std::vector<CustomMap<unsigned int, unsigned int>> modulo_use;
++   /// units whose operations fill every instance of every slot: these admit no spare slot at all
++   CustomUnorderedSet<unsigned int> saturated_fu;
++   /// how many times an operation was held back to keep a slot of a saturated unit open
++   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> balance_defer;
++   if(LPBB_predicate && LP_II > 0)
++   {
++      modulo_use.resize(LP_II);
++      CustomUnorderedMap<unsigned int, unsigned> modulo_demand;
++      for(auto operation : Operations)
++      {
++         unsigned int fu_id;
++         if(HLS->allocation_information->is_vertex_bounded_with(operation, fu_id))
++         {
++            modulo_demand[fu_id] += modulo_occupancy(operation, fu_id);
++         }
++         else
++         {
++            for(const auto fu_candidate : HLS->allocation_information->can_implement_set(operation))
++            {
++               modulo_demand[fu_candidate] += modulo_occupancy(operation, fu_candidate);
++            }
++         }
++      }
++      for(const auto& [fu_id, slots] : modulo_demand)
++      {
++         if(HLS->allocation_information->get_number_fu(fu_id) != INFINITE_UINT &&
++            slots == HLS->allocation_information->get_number_fu(fu_id) * LP_II)
++         {
++            saturated_fu.insert(fu_id);
++            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                           "---Unit " + HLS->allocation_information->get_fu_name(fu_id).first +
++                               " fills every slot of II=" + STR(LP_II));
++         }
++      }
++   }
+    while((schedule.num_scheduled() - already_sch) != operations_number)
+    {
+       used_resources.init(current_cycle - initialCycle, LP_II);
+@@ -1279,6 +1342,61 @@ bool parametric_list_based::exec(
+                                  "---too early for " + current_info.vertex_name + " " + STR(current_cycle));
+                }
+ 
++               /// The whole modulo window has to be free, not only the slot the operation starts in.
++               ///
++               /// An operation that holds its instance for more than one control step crosses the
++               /// slots behind it, and a start that walks into a slot where the unit is already
++               /// full is a start the schedule cannot recover from. Checking it here turns that
++               /// dead end into one more postponed operation.
++               ///
++               /// When the unit's operations fill every instance of every slot, the free slots
++               /// have to be left where the operations still to come can use them: an operation
++               /// that closes its starting slot while an emptier slot is within the same interval
++               /// is held back to that slot instead, once around the interval at most, so the
++               /// windows stay aligned with each other rather than with the earliest ready step.
++               if(LPBB_predicate && schedulable && LP_II > 0)
++               {
++                  const auto occupancy = modulo_occupancy(current_vertex, fu_type);
++                  if(occupancy > 1u && occupancy <= LP_II)
++                  {
++                     const auto n_fu = HLS->allocation_information->get_number_fu(fu_type);
++                     const auto slot_use = [&](unsigned int step) -> unsigned {
++                        const auto& slot = modulo_use.at(step % LP_II);
++                        const auto reserved = slot.find(fu_type);
++                        return reserved == slot.end() ? 0u : reserved->second;
++                     };
++                     const auto first_slot = current_cycle - initialCycle;
++                     auto window_free = true;
++                     for(unsigned int offset = 0; offset < occupancy; ++offset)
++                     {
++                        window_free = window_free && slot_use(first_slot + offset) < n_fu;
++                     }
++                     if(!window_free)
++                     {
++                        schedulable = false;
++                        INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                       "---" + current_info.vertex_name + " would cross a full slot of " +
++                                           HLS->allocation_information->get_fu_name(fu_type).first);
++                     }
++                     else if(saturated_fu.count(fu_type) && (slot_use(first_slot) + 1u) == n_fu &&
++                             balance_defer[current_vertex] < LP_II)
++                     {
++                        for(unsigned int offset = 1; offset < LP_II; ++offset)
++                        {
++                           if(slot_use(first_slot + offset) < slot_use(first_slot))
++                           {
++                              ++balance_defer[current_vertex];
++                              schedulable = false;
++                              INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                             "---" + current_info.vertex_name + " held back to keep slot " +
++                                                 STR(first_slot % LP_II) + " open");
++                              break;
++                           }
++                        }
++                     }
++                  }
++               }
++
+                if(LPBB_predicate)
+                {
+                   if(!schedulable)
+@@ -1758,6 +1876,17 @@ bool parametric_list_based::exec(
+                /// update resource usage
+                used_resources.getRefResource(fu_type)++;
+ 
++               /// reserve every slot of the modulo window, so the operations placed after this one
++               /// see the whole of what it holds and not only the slot it starts in
++               if(LPBB_predicate && LP_II > 0)
++               {
++                  const auto occupancy = modulo_occupancy(current_vertex, fu_type);
++                  for(unsigned int offset = 0; offset < occupancy && offset < LP_II; ++offset)
++                  {
++                     ++modulo_use.at((current_cycle - initialCycle + offset) % LP_II)[fu_type];
++                  }
++               }
++
+                /// check if we have functions accessing the memory
+                auto is_a_RWFunctions = (curr_vertex_type & TYPE_EXTERNAL) && (curr_vertex_type & TYPE_RW) &&
+                                        RW_stmts.find(current_vertex) == RW_stmts.end();

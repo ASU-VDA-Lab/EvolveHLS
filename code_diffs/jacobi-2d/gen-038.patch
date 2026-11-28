@@ -1,0 +1,116 @@
+# jacobi-2d, generation 38
+# commit 3abcb62ba0b16d11b403123962d2a321dcaca1a1
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 38
+
+summary: price the address multiplexer a load on an asynchronous read memory sits behind, and refuse the chaining only when the control step cannot absorb it, instead of refusing it categorically past a reference count
+
+hypothesis: asyncCond in CheckSchedulabilityConditions is an all-or-nothing bar of exactly the shape the reference node took apart in another component: it answers two questions of different price with one test. Whether a wide address multiplexer stands in front of this channel at all is a question about the memory, and counting references against channels answers it. Whether the control step in hand can absorb that multiplexer is a question about this one load in this one step, and the rule never asks it -- past the count it refuses categorically, however much of the step is still free. A categorical refusal is right only when the unmodelled delay is unknown, and it is not unknown: the multiplexer is ceil(references / channels) wide and carries an address, and bambu already prices this exact quantity this exact way in allocation::is_ram_not_timing_compliant. So ask the two questions apart. Keep the parent threshold as the cheap gate, and where it fires charge the load estimate_muxNto1_delay(32, ceil(references / channels)) on top of the setup, hold, phi and multiplexer-margin terms the chaining test already subtracts from the step, refusing the chaining only when that sum overruns the step. The price then scales with the references per channel, which is the lesson the parent closed with. On jacobi-2d an address multiplexer is a few MUX2 levels, a few tenths of a nanosecond against a 5.9 ns scheduling period, so loads should chain behind their address arithmetic, cut control steps and so cycles, at the price of longer paths inside each step.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: e1b4a798781ac6e3e1a23db10a9deb6aa1298e1f
+
+parent commit: 1ef22b7cb87f360c71d6b78bc77eedd25b2ca533
+
+operator: e2 cabaa04038548e8a2d13795362bbc55619617e2b
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.6,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.449937253931; best 0.407035256123
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired and cost 10.5 percent. The attribution trial, the candidate under the incumbent flags, costs 0.449937253931 against the incumbent bar of 0.407035256123, so the patch is rejected; the tuned score is 0.416360098555 and does not reach the bar either, so no flag configuration rescues it. Unlike the parent this node is not inert -- an rtl.diff was written beside the attribution run and the netlist moved -- which answers the parent half of the question: pricing the multiplexer reaches decisions that a ratio to the channel count never reached, because maximum_references clears every such threshold alike on this kernel. What it bought is the other half, and it is negative. Against the parent branch under these same flags (gen-36 flags/t001: 14742 cycles, 38 control steps, 86 muxes, 22271.4 area, 0.420178) the candidate holds cycles at 14742 and control steps at 38 exactly, and pays 94 muxes, 1914 MUX2_X1 against 1484, estimated multiplexer area 44232 and area 23860.7, a 7.1 percent loss made entirely of interconnect. Not one control step was saved, and the reason is the one gen-33 established: both loops sit at II 2 with iteration latency 14 against min_ii 2, a resource bound from 4 adder calls on 2 granted copies, so the schedule is resource bound and not chaining bound. Freeing a load to chain therefore cannot remove a step; it only moves the load into a different step, which spreads each channel address over more sources and widens the very multiplexers the patch was pricing. The scheduler slack confirms the packing: 5e-10 ns, a schedule filled exactly to the modelled limit, with 44 performance conflicts where the winning trial has 0. Physical timing never was the risk -- slack 2.275 ns against the 5 ns nominal clock, verification PASS. The flag search is one-sided and informative: every clock_scale above the incumbent 1.18 beats it, 1.3 at 0.420178, 1.45 at 0.420504 and 1.6 at 0.416360 the winner, while 1.12 is 0.424009 and 1.05 is 0.483102, and the winner at 1.6 holds the same 14742 cycles and 38 control steps but falls to 86 muxes, 1637 MUX2_X1 and 21828.5 area with 0 performance conflicts. So the whole flag movement here is interconnect, not latency, and a wider period undoes the mux inflation this patch causes rather than exploiting the chaining it permits. registered_inputs auto at 1.12 is 0.420557, no better than the plain period moves. inline_max_cost 120 at 1.25 is the worst trial at 0.501007, which is the mechanism measured from the other side: more inlining means more references per channel, a wider priced multiplexer and more of the loss. The reference trial at 0.495916 confirms the incumbent low-level values are still the right ones. The lesson for the next node in this component is that chaining is not the lever on jacobi-2d at all -- the control step count is pinned by the adder resource bound, so any scheduling change that trades interconnect for chaining freedom pays and receives nothing, and the component should be aimed at the mux trees in front of the shared adder copies instead.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index 20bdf3ea3..fde8634b4 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -388,8 +388,37 @@ static bool has_element_in_common(const std::set<std::string>& set1, const std::
+ /// that control step is paid again by every value the deeper schedule keeps
+ /// live. Above it the address really is multiplexed wide enough that the
+ /// unmodelled part is worth a control step of its own.
++///
++/// That last sentence still answers two questions with one test, and they have
++/// different prices. Whether a wide address multiplexer stands in front of this
++/// channel at all is a question about the memory, and counting references
++/// against channels answers it. Whether the control step in hand can absorb
++/// that multiplexer is a question about this one load in this one step, and the
++/// rule below never asks it: past the count it refuses categorically, however
++/// much of the step is still free. A categorical refusal is only right when the
++/// unmodelled delay is unknown, and here it is not unknown. The multiplexer is
++/// ceil(references / channels) wide and carries an address, so its delay is the
++/// depth of its own tree, and bambu already prices exactly this quantity this
++/// exact way: allocation::is_ram_not_timing_compliant charges a memory
++/// estimate_muxNto1_delay(32, references / channels) and compares the sum
++/// against the clock period before it lengthens the memory's latency.
++///
++/// So ask the two questions apart. Keep the count above as the cheap gate, and
++/// where it fires charge the load the address multiplexer's real delay on top
++/// of the setup, hold, phi and multiplexer-margin terms the chaining test
++/// already subtracts from the step. A load that still fits may chain behind the
++/// arithmetic that computes its address; a load that does not is pushed into a
++/// step of its own, exactly as before. The price then scales with the
++/// references per channel, the quantity the rule was reaching for, instead of
++/// with a ratio to the channel count, which on a kernel that references an
++/// array far more often than it has channels is cleared by every threshold
++/// alike and so decides nothing.
+ static const unsigned int ASYNC_ADDRESS_MUX_INPUTS = 2;
+ 
++/// The width of the address the multiplexer above selects. Bambu's own pricing
++/// of this multiplexer, in allocation::is_ram_not_timing_compliant, uses 32.
++static const unsigned long long ASYNC_ADDRESS_BITSIZE = 32;
++
+ void parametric_list_based::CheckSchedulabilityConditions(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor& current_vertex,
+     unsigned int current_cycle, double& current_starting_time, double& current_ending_time,
+@@ -449,11 +478,32 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    asyncCond = (current_starting_time > ccst) && (curr_vertex_type & TYPE_LOAD) &&
+                HLS->allocation_information->is_one_cycle_direct_access_memory_unit(fu_type) &&
+                (!HLS->allocation_information->is_readonly_memory_unit(fu_type) ||
+-                (!HLS->Param->isOption(OPT_rom_duplication) || !parameters->getOption<bool>(OPT_rom_duplication))) &&
+-               ((HLSMgr->Rmem->get_maximum_references(HLS->allocation_information->is_memory_unit(fu_type) ?
+-                                                          HLS->allocation_information->get_memory_var(fu_type) :
+-                                                          HLS->allocation_information->get_proxy_memory_var(fu_type))) >
+-                ASYNC_ADDRESS_MUX_INPUTS * HLS->allocation_information->get_number_channels(fu_type));
++                (!HLS->Param->isOption(OPT_rom_duplication) || !parameters->getOption<bool>(OPT_rom_duplication)));
++   if(asyncCond)
++   {
++      /// The gate: is there a wide address multiplexer in front of this channel
++      /// at all? Only reached once fu_type is known to be a one cycle direct
++      /// access memory unit, so the memory variable below is always valid.
++      const auto async_var = HLS->allocation_information->is_memory_unit(fu_type) ?
++                                 HLS->allocation_information->get_memory_var(fu_type) :
++                                 HLS->allocation_information->get_proxy_memory_var(fu_type);
++      const auto async_references = static_cast<unsigned int>(HLSMgr->Rmem->get_maximum_references(async_var));
++      const auto async_channels = HLS->allocation_information->get_number_channels(fu_type);
++      asyncCond = async_references > ASYNC_ADDRESS_MUX_INPUTS * async_channels;
++      if(asyncCond)
++      {
++         /// The price: one channel selects between ceil(references / channels)
++         /// addresses, so charge the load that multiplexer's delay on top of
++         /// the terms the chaining test already subtracts from the step, and
++         /// refuse the chaining only when the step cannot absorb it.
++         const auto async_mux_inputs =
++             async_channels ? ((async_references + async_channels - 1) / async_channels) : async_references;
++         const auto async_address_mux_delay =
++             HLS->allocation_information->estimate_muxNto1_delay(ASYNC_ADDRESS_BITSIZE, async_mux_inputs);
++         asyncCond = (current_ending_time + async_address_mux_delay + setup_hold_time + phi_extra_time +
++                      (complex_op ? scheduling_mux_margins : 0)) > current_cycle_ending_time;
++      }
++   }
+    if(asyncCond)
+    {
+       return;

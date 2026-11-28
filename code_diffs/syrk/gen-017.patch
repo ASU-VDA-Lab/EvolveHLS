@@ -1,0 +1,230 @@
+# syrk, generation 17
+# commit d6458f5147b5254a552c47daf1542abb4cca2670
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 17
+
+summary: fun_dominator_allocation apportions the clock period among the called leaf functions, each in proportion to the length of its own chain of dependent operations, so the cheap call is not priced like the dear one
+
+hypothesis: every function HLS_constraints carries the one global clock period, so each function is scheduled as if it owned a register-to-register path of its own. A called leaf does not: bambu collapses its body into one combinational module with no flip-flops, and its cone sits inside whichever state of the caller holds the call. estimate_call_delay caps what the caller is charged at the callee budget, and for a soft-float leaf the uncapped estimate always exceeds that cap, so one budget fixes one charge. The uniform share of the reference nodes therefore prices every leaf the same: on syrk a multiplier whose credited cone is 2.714 ns and an adder whose cone is 4.7061 ns are both charged 5 ns of a 10 ns state, which is the whole state for the two of them, and the mul-add chain of the inner loop can never pack into one state however much room the state really holds. This is the wall gen-14 measured and named: two chained calls cost 9.4122 ns of 10 and the interconnect between them does not fit in what is left. So apportion instead of share: give the deepest leaf half the period, its cone and the caller logic around the call sharing one period, and give each shallower leaf that share scaled by how much of the deepest leaf chain its own body carries, floored at 0.6 of it because a count of dependent operations is a coarse stand-in for delay. Each leaf then keeps a budget its cone still fits, so no leaf is cut into more states, while the charges of the two leaves on one chain sum to about 8 ns of the 10 ns state and list scheduling may merge the mule step and the adde step. Cycles are the metric aimed at: BB8 at 3 control steps and 23410 cycles should fall to 2 and about 16500, worth 0.07 of score if the merged state still closes the 5 ns nominal clock, and the risk is the same path: the merged cone is the 1.47 ns real multiplier cone plus the adder cone plus the muxes between them, so the merge pays only while that stays under about 4.4 ns.
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 173c1594def084164bdd878477242d49779432d4
+
+parent commit: bf3e3538164b35af1e5696091f9b1c4a8647aac1
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.574620490868; best 0.558222467338
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism never armed, and the measurement says so in one line of the log that is missing. Attribution 0.574620490868 against the bar 0.558222467338 rejects, and the run is the run of the parent to the last digit: area 13263.823, cycles 23410, path 3.401906186373811, slack 6.598093813626189, 15 control steps, 13 states, 26 storage values, 18 muxes, 452 flip-flops, 8402 instances, 9669 nets, MUX2_X1 516, DFF_X1 456, and scheduler minimum slack 0.58773049095484, which is the value of gen-09 and not the 2.6058 a trimmed budget gives. hls.log carries no Apportioned line at all: __float_mule keeps minimum slack 7.2858124835040705 and __float_adde 5.29386524547742, which are the whole 10 ns period less their 2.714 and 4.7061 ns cones, both still 3 control steps and 1 state, 173 and 205 modules, 88191 and 105057 of estimated area. The cause is the proxy and not the apportionment: OpChainDepth counts TYPE_ASSIGN as a wire, and operations_cfg_computation marks every ordinary gimple_assign TYPE_ASSIGN, which is every arithmetic and logic operation of a soft-float body, so both leaves measured depth 0, deepest_leaf_chain stayed 0 and the apportioning loop broke before it trimmed anything. The filter around it is not in doubt, being the one the reference node fired with. The eight trials prove the inertness rather than infer it. With the apportionment live, clock_scale 1.75 would leave the deepest leaf 4.375 ns against its 4.7061 ns cone and cut the adder in two, as 4.63125 ns did for gen-14 at t010 for 0.744; instead t006 scores 0.5746205012910925, the attribution trial to nine digits, and t004 at 1.95 scores 0.5746204929523975 and t005 at 1.9 0.5746204950370712, the same netlist with only the reported period moving. registered_inputs=no at t003 is bit-identical at 0.5746204908677239 and t007, 1.9 with it, repeats t005 exactly, so the small leaf slack this mechanism was expected to leave never armed the buildFSM input-register rule either -- there was no small slack. fsm_encoding one-hot at t008 costs 0.585740954788, which closes one-hot on this schedule for the third time. Tuned 0.574620490868 is the attribution trial itself at flags/t001; no proposal beat it. Reference 0.740957730178. The reading for the tree: the per-leaf proportional budget is untested, not refuted, and the repair is one token -- drop TYPE_ASSIGN from the no-delay mask, keeping entry, exit, nop, phi, label, goto, return and init -- after which the two leaf depths are the first real numbers this component will have had to apportion by.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..38734cf6e 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -48,6 +48,7 @@
+ #include "ir_manager.hpp"
+ #include "ir_node.hpp"
+ #include "library_manager.hpp"
++#include "loops.hpp"
+ #include "op_graph.hpp"
+ #include "string_manipulation.hpp"
+ #include "technology_flow_step.hpp"
+@@ -112,6 +113,76 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// Share of the clock period the deepest called leaf function may claim for its own cone (see
++/// fun_dominator_allocation::Exec). Every function's HLS_constraints is built from the one global clock period, so a
++/// called function is scheduled as if it owned a register-to-register path of its own. A leaf function does not: it
++/// has no call to open a state for, so bambu collapses its body into a combinational module with no registers inside
++/// it, and its cone stands between the registers of whichever state of the caller holds the call, beside the operands
++/// the caller fetches, the interconnect that reaches the call and the result the caller captures. One period covers
++/// both halves, so the deepest leaf may claim half of it and no more.
++static const double deepest_leaf_period_share = 0.5;
++
++/// Smallest fraction of the deepest leaf's budget any shallower leaf may be cut to. The chain depth below is a count
++/// of dependent operations, which is a coarse stand-in for delay: one wide operation can carry more of it than several
++/// narrow ones. So the proxy is trusted for the order of the leaves and only within this factor of the deepest one,
++/// which keeps a leaf whose cone the count under-reads from being cut into more states than its logic needs.
++static const double min_leaf_depth_ratio = 0.6;
++
++/**
++ * Length of the longest chain of dependent delay-carrying operations through a data-flow graph vertex.
++ * @param dfg is the data flow graph of the function
++ * @param v is the vertex
++ * @param depth_of memoizes the result for every vertex already visited
++ * @param on_stack holds the vertices of the chain being measured, so that a cycle is never followed
++ * @return the number of delay-carrying operations on the longest chain ending in v, v included
++ */
++static unsigned int OpChainDepth(const OpGraph& dfg, const OpGraph::vertex_descriptor v,
++                                 CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int>& depth_of,
++                                 CustomUnorderedSet<OpGraph::vertex_descriptor>& on_stack)
++{
++   const auto memo = depth_of.find(v);
++   if(memo != depth_of.end())
++   {
++      return memo->second;
++   }
++   if(on_stack.count(v))
++   {
++      return 0;
++   }
++   on_stack.insert(v);
++   unsigned int incoming = 0;
++   for(const auto& ie : dfg.in_edges(v))
++   {
++      incoming = std::max(incoming, OpChainDepth(dfg, dfg.source(ie), depth_of, on_stack));
++   }
++   on_stack.erase(v);
++   /// an entry, an exit, a no-operation, a phi, a label, a goto, a return, an initialization and a plain assignment
++   /// are wires in the datapath: they lengthen no cone
++   const auto no_delay = TYPE_ENTRY | TYPE_EXIT | TYPE_NOP | TYPE_PHI | TYPE_VPHI | TYPE_LABEL | TYPE_GOTO | TYPE_RET |
++                         TYPE_INIT | TYPE_ASSIGN | TYPE_TO_BE_REMOVED;
++   const auto depth = incoming + ((dfg.CGetNodeInfo(v).node_type & no_delay) ? 0u : 1u);
++   depth_of[v] = depth;
++   return depth;
++}
++
++/**
++ * Measure the combinational depth of a function body.
++ * @param FB is the behavior of the function
++ * @return the number of dependent delay-carrying operations on the longest data-flow chain of the body
++ */
++static unsigned int DataFlowChainDepth(const FunctionBehaviorConstRef FB)
++{
++   const auto dfg = FB->GetOpGraph(FunctionBehavior::DFG);
++   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> depth_of;
++   CustomUnorderedSet<OpGraph::vertex_descriptor> on_stack;
++   unsigned int depth = 0;
++   for(const auto v : dfg.vertices())
++   {
++      depth = std::max(depth, OpChainDepth(dfg, v, depth_of, on_stack));
++   }
++   return depth;
++}
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -252,6 +323,9 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level, "");
+    }
+ 
++   /// a leaf reachable from more than one top function must not have its budget apportioned twice
++   CustomOrderedSet<unsigned int> apportioned_functions;
++
+    for(const auto& top_fid : root_functions)
+    {
+       INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
+@@ -563,6 +637,94 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+             }
+          }
+       }
++      /// Apportion the clock period among the called leaf functions, each in proportion to its own cone.
++      ///
++      /// Every function's HLS_constraints carries the one global clock period, so each function is scheduled as if it
++      /// owned a register-to-register path of its own. A leaf -- a reached function that calls nothing -- does not.
++      /// It has no call to open a state for, so bambu schedules its body into a single combinational module with no
++      /// flip-flops in it (add_library marks it COMBINATIONAL), and its cone is then one gate cone inside whichever
++      /// state of the caller holds the call. What the caller is charged for the call is
++      /// AllocationInformation::estimate_call_delay, the callee's internal path with the flat datapath credit taken
++      /// back out, capped at the callee's own budget; for a soft-float leaf the uncapped estimate always exceeds that
++      /// cap, so the budget is also the price of the call. One budget for every leaf therefore prices every call the
++      /// same, and the cheap call is charged like the dear one: on a 10 ns state a multiplier whose cone is 2.7 ns and
++      /// an adder whose cone is 4.7 ns are both charged 5 ns, which is exactly the whole state for the two of them, so
++      /// a chain of two calls can never share a state however much room the state really has.
++      ///
++      /// So apportion. Give the deepest leaf half the period -- its cone and the caller's own logic around the call
++      /// share one period, so neither half may claim all of it -- and give every shallower leaf that same share
++      /// scaled by how much of the deepest leaf's chain its own body carries. Each leaf then keeps a budget its cone
++      /// still fits in, so no leaf is cut into more states, while the sum of the charges of the leaves on one chain
++      /// drops below the period and the caller may pack them into one state. The depth is a count of dependent
++      /// delay-carrying operations, not a delay, so it is trusted only for the order of the leaves and only within
++      /// min_leaf_depth_ratio of the deepest.
++      ///
++      /// Only a leaf is apportioned. A function that calls is charged whole clock periods for the states its own
++      /// calls own, which are real state boundaries and not one flattened cone, and trimming its budget would cut
++      /// those states shorter for nothing. A function with a loop is left alone for the same reason: its body spans
++      /// states by construction. A pipelined or interfaced function stands between stage or interface registers of
++      /// its own.
++      CustomOrderedMap<unsigned int, unsigned int> leaf_chain_depth;
++      for(const auto& funID : reached_from_top)
++      {
++         if(funID == top_fid || root_functions.count(funID) || apportioned_functions.count(funID))
++         {
++            continue;
++         }
++         if(subgraph.out_degree(CGM.GetVertex(funID)) != 0)
++         {
++            continue;
++         }
++         const auto leaf_function_behavior = HLSMgr->CGetFunctionBehavior(funID);
++         const auto leaf_BH = leaf_function_behavior->CGetBehavioralHelper();
++         if(!leaf_BH->has_implementation() || leaf_function_behavior->is_function_pipelined())
++         {
++            continue;
++         }
++         const auto leaf_loops = leaf_function_behavior->getConstLoops();
++         /// the zero loop stands for the function body itself, so more than one loop means a real loop
++         if(!leaf_loops || leaf_loops->numLoops() > 1)
++         {
++            continue;
++         }
++         const auto leaf_fu_name = functions::GetFUName(funID, HLSMgr);
++         if(leaf_fu_name.find(STR_CST_interface_parameter_keyword) != std::string::npos ||
++            HLSMgr->hasToBeInterfaced(funID) || HLSMgr->isOmpLambdaFunction(funID))
++         {
++            continue;
++         }
++         const auto leaf_hls = HLSMgr->get_HLS(funID);
++         if(!leaf_hls || !leaf_hls->HLS_C || leaf_hls->HLS_C->get_clock_period() <= 0.0)
++         {
++            continue;
++         }
++         leaf_chain_depth[funID] = DataFlowChainDepth(leaf_function_behavior);
++      }
++      unsigned int deepest_leaf_chain = 0;
++      for(const auto& [funID, chain_depth] : leaf_chain_depth)
++      {
++         deepest_leaf_chain = std::max(deepest_leaf_chain, chain_depth);
++      }
++      for(const auto& [funID, chain_depth] : leaf_chain_depth)
++      {
++         if(deepest_leaf_chain == 0)
++         {
++            /// no leaf body carries a measurable chain: there is nothing to apportion by
++            break;
++         }
++         const auto depth_ratio =
++             std::max(static_cast<double>(chain_depth) / static_cast<double>(deepest_leaf_chain), min_leaf_depth_ratio);
++         const auto share = deepest_leaf_period_share * depth_ratio;
++         const auto leaf_hls = HLSMgr->get_HLS(funID);
++         const auto leaf_period = leaf_hls->HLS_C->get_clock_period();
++         leaf_hls->HLS_C->set_clock_period(leaf_period * share);
++         apportioned_functions.insert(funID);
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                        "---Apportioned clock period of called leaf function " + functions::GetFUName(funID, HLSMgr) +
++                            ": " + STR(leaf_period) + " ns becomes " + STR(leaf_period * share) + " ns, " +
++                            STR(chain_depth) + " of the " + STR(deepest_leaf_chain) +
++                            " dependent operations of the deepest leaf");
++      }
+       INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level, "<--");
+    }
+ 

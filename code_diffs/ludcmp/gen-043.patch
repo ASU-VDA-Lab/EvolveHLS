@@ -1,0 +1,66 @@
+# ludcmp, generation 43
+# commit 556b825bb5491810f9b8284301db7fe953bae3a6
+
+experiment: polybench-lane-a__nangate45__ludcmp
+
+itr-count: 43
+
+summary: the implicit instance budget of the wildcard function constraint is two, not one, so a callee may be instantiated twice where a loop body calls it once per iteration
+
+hypothesis: on this pair every heuristic after the constraint block of fun_dominator_allocation is dead, as gen-14 measured: BambuParameter sets the function constraints option to the bare wildcard by default, so every reached non-top callee lands in functions_constrained, is excluded from fun_dom_map, and both the io_proxies_only and the functions_constrained skip drop it before map_shared_function. The one parameter left with a live path to the netlist is the count a constraint that names no number stands for, 1 at fun_dominator_allocation.cpp line 181. It is written into global_resource_constraints and pushed into each caller HLS_C by set_number_fu, so it is the resource bound the list scheduler and the module binder work under. ludcmp calls three soft-float units from kernel_ludcmp, and the four inner loops run at II 2 with one float multiply and one float subtract per iteration against two memory channels, so a single non-pipelined float instance is a plausible II bound. One instance each has been measured twice, by the baseline and by the shared-proxy trial of gen-14, both at 59051 cycles; two has never been measured. Tuning the implicit count to 2 should let a loop issue a second iteration while the first float instance is still busy, moving cycles first, and should cost area only where the binder actually takes the second instance, since the count is a bound and not a demand.
+
+suite fingerprint: 32ed6bc127d8bc0235a81306b0ec940456e2865e26797def4a5b2cb09941a31d
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 7e09824bfe5273edc3848d2f033ae1e701a6ba12
+
+parent commit: eb34f699d4aff37ccbd433f66f308e6caaba2ce8
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.15,"constdiv_lowering_mode":"llvm_magic","constmul_enable":false,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":true,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.571623315824; best 0.527661771239
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The budget was raised and the netlist did not move, so the generation rejects on the cost it inherits from the parent. The attribution trial, the patched compiler under the incumbent flags, costs 0.571623315824 against the incumbent bar of 0.527661771239, the parent gen-36 number to twelve digits, and every digest column reproduces the parent exactly: 59051 cycles over 55 control steps and 87 states, all four inner loops at II 2 and iteration latency 6, 20 registers against a lower bound of 20, 125 storage values, 162 modules, 100 muxes, 547 flip-flops, 1415 MUX2_X1 cells, 20577.760 um2, effective period 3.202729 ns with 3.55 ns of slack, and the same critical path from Datapath reg_2 into p_float_sube8m23b_127nih_109 Datapath reg_5 at 3.17 ns. The patch is not inert in the compiler, only in the result: the trial log holds three Constraining function lines giving 2 resources to float_divSRT4e8m23b_127nih, float_mule8m23b_127nih and float_sube8m23b_127nih, and three Upgraded function constraints lines giving kernel_ludcmp 2 resources of each where it had INF, so the budget reached HLS_C and the binder declined to spend it. The refutation is exact and names the bound the hypothesis mistook: the log gives Minimum II=2 for BB15, BB16, BB18 and BB19 due to multi-cycles operations, naming float_sube8m23b_127nih_109. The II floor is the latency of one multi-cycle subtract, not the number of instances of it, so no instance budget can lower it, and with the schedule unchanged no control step ever holds two float operations of a kind, so the second instance is never materialized and the area is unchanged as well. The flag search recovered the usual parent loss and nothing more: the tuned score is 0.535387 from proposal 4, clock_scale 1.15 alone, at 59051 cycles, 55 control steps, 2.871221 ns, 20549.564 um2 and 12 performance conflicts, the parent number to twelve digits again and still 0.0077 above the bar. Two results are new. The clock_scale 1.8 cliff that gen-42 reported, 41513 cycles for cost 0.525, does not reproduce here: 1.75, 1.8 and 1.9 all cost 0.631575 on this compiler, within 1e-8 of each other, so that cliff belongs to the gen-42 multiplexer ordering patch and not to the scale, and 1.25 costs 0.573907, worse than both 1.35 and 1.15, which keeps the ladder non-monotone between them. inline_max_cost is inert on this design in both directions: 200 and 20 each return the attribution design to twelve digits, and 200 with clock_scale 1.8 returns the 1.8 design to twelve digits, so the call graph this component sees does not change with the inline threshold and the three soft-float callees are the whole of it. All 10 trials passed, none failed and none were dropped, and the reference trial at stock low-level values scored 0.683269. The lesson for this component is that the instance budget is the only live parameter in it on this pair and it is not the binding constraint: it can pay off only together with a scheduler that spreads a multi-cycle operation over the copies the budget allows, which is what gen-38 proposed in scheduling with one instance to spread over, so the pair of the two is the move, not either alone.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..0d1313ec4 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -175,10 +175,24 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                                       fu_name.find(splitted.at(0).substr(1)) == 0)))
+             {
+                functions_constrained.insert(funid);
++               /// How many instances a constraint that names no count stands
++               /// for. The default setup asks for the bare wildcard "*", so
++               /// this one number is the instance budget every reached callee
++               /// gets, pushed into each caller's HLS_C below and from there
++               /// into the resource bound the scheduler and the module binder
++               /// work under. The stock value is 1, which shares one instance
++               /// of a callee across all of its call points and makes that
++               /// instance's own latency a floor on the initiation interval of
++               /// any loop that calls it once per iteration. It is tuned to 2:
++               /// a loop whose body holds one call of a callee may then issue a
++               /// second iteration while the first instance is still busy, and
++               /// a callee that the binder does not need twice still gets one
++               /// instance, because the count is a bound and not a demand.
++               const unsigned IMPLICIT_RESOURCE_COUNT = 2;
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = 1;
++                  num_resources = IMPLICIT_RESOURCE_COUNT;
+                }
+                else if(splitted.size() == 2)
+                {

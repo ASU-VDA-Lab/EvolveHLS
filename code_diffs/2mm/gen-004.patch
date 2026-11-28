@@ -1,0 +1,133 @@
+# 2mm, generation 4
+# commit f3130b895c69311c264edf96707c9aba2e14b2ee
+
+experiment: polybench-lane-a__nangate45__2mm
+
+itr-count: 04
+
+summary: charge a register merge the flip-flops it adds and let the old affinity score only break the remaining ties
+
+hypothesis: under register_allocation BIPARTITE_MATCHING, weighted_clique_register never calls are_storage_value_compatible: it only declares one partition per FSM state and lets the bipartite solver match live values onto columns. The solver picks the column by register_filter_clique::sharing_cost, which sums 1 + max_weight - get_compatibility_weight over the clique, so it scores data affinity and clique size and is blind to width. reg_binding::compute_bitsize then sizes each register to its widest storage value and counts that many flip-flops, so a wide value landing in an otherwise narrow register widens it for nothing. sharing_cost is reached from the bipartite solver and from nowhere else in the tree, so a change there is attributable to exactly the register path the incumbent uses. The patch precomputes the width of every storage value the way reg_binding measures it, with structural_type_descriptor, and adds max(0, own width - widest value already in the clique) flip-flops to sharing_cost, scaled by the product of 1 + max_weight and number_of_storage_values so that one added flip-flop outweighs any affinity sum: flip-flops first, affinity second. An empty clique is charged nothing, so the rule never biases opening a register against joining one and only decides which occupied register a value joins. The bipartite column count is fixed by the largest live set and a cost change cannot make the assignment infeasible, so the register count cannot rise. It should cut total register bits and so area, and narrower register input muxes should also shorten the critical path, which the latency metric sees through the effective period.
+
+suite fingerprint: 9c7291e79716ac1bec89bba38caedeefd11943ae901710fbceae71626e75737e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.8,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.595251829362; best 0.595251829362
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The patch is inert on this pair. The attribution trial scores 0.5952518293615252 against a bar of 0.5952518293615252 and reproduces the incumbent run field for field: 17305.428 area, 3.5273498454 ns effective period, 31250 cycles, 25 control steps, 33 states, 20 registers, 547 flip-flops, 44 muxes, 48 storage values, 15 performance conflicts and the same cell counts. No rtl.diff was recorded for it, so its RTL fingerprint equals the incumbent one. The shape of the bipartite assignment says why. num_cols is the size of the largest live set, 20 here, and the partitions are solved largest first, so the busiest state seeds all 20 columns while every clique is still empty, where this cost charges nothing by construction. The other 28 storage values then choose among occupied columns, and the width growth term is max(0, own width - widest value already in that column), which is zero whenever every free column is already at least as wide. 2mm is built with -DDATA_TYPE_IS_FLOAT, so its data is 32-bit float and its indices and addresses are 32-bit as well: 32 bits is both the widest and the commonest width, the 20 seeded columns are already 32 bits, and no later value can widen one. The lexicographic ordering never had a decision to make, so affinity decided everything exactly as before. The trials are consistent with that reading: shared_input_registers=true (t003) and shared_input_registers=true with constmul_kcm_enable=false (t004) both reproduce the attribution trial field for field, which is what a demoted affinity term predicts, but it is not proof on its own, because that knob has never been measured on the stock compiler on this pair; the next generation in this component should carry a trial that isolates the ordering. The tuned score is 0.5952518293615252 from t001, the attribution trial itself, so no proposal beat it and no proposal is evidence for or against the patch. constmul_enable=false (t009) costs 0.6172437796: it grows the area from 17305.428 to 18884.67 and the register file from 20 registers and 547 flip-flops to 22 and 606, for a shorter 3.4501 ns period that does not pay for it. constmultdiv_score=atp (t010) costs 0.6101911054 at 17519.293 area, 46 muxes and 3.6646 ns. constmul_kcm_enable=false (t008) and inline_max_cost=20 (t007) both reproduce the attribution trial exactly, so the KCM sub-knob and a smaller inline budget are inert here while the master constmul knob is not. inline_max_cost=250 failed outright in both trials that carried it, t005 and t006, matching the gen-02 failure at 200: this design does not survive a large inline budget, and a future generation should treat anything well above 60 as a failing region rather than spend trials on it. The reference trial is 0.9734184764. 10 trials measured, 2 failed, none dropped. The finding this component should carry forward: a register binding rule that only reorders which occupied register a value joins cannot move 2mm, because the live set is uniform in width and already fills every column; to move this register file the mechanism has to change how many columns there are, or which values become storage values at all in storage_value_insertion.
+
+targeted files: src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+index 573ff2f64..93124a2a8 100644
+--- a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
++++ b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+@@ -38,8 +38,12 @@
+ #include "liveVariables.hpp"
+ #include "reg_binding.hpp"
+ #include "storage_value_information.hpp"
++#include "structural_objects.hpp"
+ 
++#include <algorithm>
+ #include <filesystem>
++#include <utility>
++#include <vector>
+ 
+ template <typename vertex_type>
+ struct register_filter_clique : public filter_clique<vertex_type>
+@@ -61,12 +65,29 @@ struct register_filter_clique : public filter_clique<vertex_type>
+       size_t acc_cost = 0;
+       auto max_weight = HLS->storage_value_information->get_max_weight();
+       auto vv1 = static_cast<unsigned>(v1);
++      unsigned long long clique_bitsize = 0;
+       for(auto v2 : candidate_clique)
+       {
+          auto vv2 = static_cast<unsigned>(v2);
+          auto deltaCost = 1 + max_weight - HLS->storage_value_information->get_compatibility_weight(vv1, vv2);
+          THROW_ASSERT(deltaCost > 0, "unexpected value");
+          acc_cost += static_cast<size_t>(deltaCost);
++         clique_bitsize = std::max(clique_bitsize, get_sv_bitsize(vv2));
++      }
++      /// A register is as wide as the widest storage value bound to it, so a merge costs flip-flops
++      /// only when the joining value is wider than everything already in the clique. Charge exactly
++      /// those added flip-flops, scaled so that one of them outweighs any affinity difference: the
++      /// assignment then picks the register that adds the fewest flip-flops, and uses the affinity
++      /// score, which is what this cost used to be on its own, only to break the remaining ties.
++      /// An empty clique is charged nothing, so this never biases opening a register against
++      /// joining one; it only decides which of the occupied registers a value joins.
++      if(!candidate_clique.empty())
++      {
++         const auto own_bitsize = get_sv_bitsize(vv1);
++         if(own_bitsize > clique_bitsize)
++         {
++            acc_cost += bit_cost * static_cast<size_t>(own_bitsize - clique_bitsize);
++         }
+       }
+       return acc_cost;
+    }
+@@ -74,13 +95,25 @@ struct register_filter_clique : public filter_clique<vertex_type>
+    {
+       return false;
+    }
+-   register_filter_clique(const hlsRef _HLS) : HLS(_HLS)
++   register_filter_clique(const hlsRef _HLS, std::vector<unsigned long long> _sv_bitsize, size_t _bit_cost)
++       : HLS(_HLS), sv_bitsize(std::move(_sv_bitsize)), bit_cost(_bit_cost)
+    {
+    }
+ 
+  private:
+    /// HLS data structure of the function to be analyzed
+    const hlsRef HLS;
++
++   /// width in bits of every storage value, indexed by storage value, as reg_binding measures it
++   const std::vector<unsigned long long> sv_bitsize;
++
++   /// cost charged for one flip-flop added to a register by a merge
++   const size_t bit_cost;
++
++   unsigned long long get_sv_bitsize(unsigned int sv) const
++   {
++      return sv < sv_bitsize.size() ? sv_bitsize[sv] : 0ULL;
++   }
+ };
+ 
+ WeightedCliqueRegisterBindingSpecialization::WeightedCliqueRegisterBindingSpecialization(
+@@ -202,8 +235,22 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+       {
+          register_clique->writeDot(FB->GetDotPath() / "HLS_RegisterBinding.dot");
+       }
++      /// width of each storage value, measured the way reg_binding sizes the register that holds it
++      const auto BH = FB->CGetBehavioralHelper();
++      std::vector<unsigned long long> sv_bitsize(number_of_storage_values, 0ULL);
++      for(auto vi = 0U; vi < number_of_storage_values; ++vi)
++      {
++         structural_type_descriptor sv_type(HLS->storage_value_information->get_variable(vi).first, BH);
++         sv_bitsize[vi] = STD_GET_SIZE(&sv_type);
++      }
++      /// One added flip-flop must outweigh every affinity difference. The affinity part of
++      /// sharing_cost spends at most (1 + max_weight) per clique member and a clique never holds
++      /// more than number_of_storage_values members, so this is the smallest cost per bit that
++      /// orders the two terms lexicographically: flip-flops first, affinity second.
++      const size_t bit_cost = static_cast<size_t>(1 + HLS->storage_value_information->get_max_weight()) *
++                              static_cast<size_t>(number_of_storage_values);
+       /// performing clique covering
+-      register_filter_clique<unsigned> fc(HLS);
++      register_filter_clique<unsigned> fc(HLS, std::move(sv_bitsize), bit_cost);
+       register_clique->exec(fc);
+       /// vertex to clique map
+       CustomUnorderedMap<unsigned, unsigned int> v2c;

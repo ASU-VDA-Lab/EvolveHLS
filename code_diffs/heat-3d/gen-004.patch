@@ -1,0 +1,196 @@
+# heat-3d, generation 4
+# commit ec05ea84ce3d3aa2e2d3b3682f29b5eb94d1e82d
+
+experiment: polybench-lane-c__nangate45__heat-3d
+
+itr-count: 04
+
+summary: chordal register allocation picks which values share a register by datapath affinity, inside the register count the stock coloring already reached
+
+hypothesis: the chordal allocator opens a new register only when every open register conflicts with the storage value being coloured, so which of the free open registers it takes is free, and the stock code spends that freedom on the lowest colour index, which says nothing about the datapath. Walking the same maximum-cardinality-search order again and letting every value join the open register whose values it shares the most affinity with, read from StorageValueInformation::get_compatibility_weight, where 5 means the same functional-unit instance writes both and 4 means they share input sources, should put values with the same producers in the same register, so each register input port sees fewer distinct sources. Expected to cut mux count and mux area and to shorten the mux delay in the critical path at an unchanged register count: the stock colouring is kept as a budget and its result is restored whenever affinity guidance would need one more register, so the register count cannot regress.
+
+suite fingerprint: a620ab047ce83d55db7247ee97fffb166b92d1d40e969bca044d44b0fe286139
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: efca1ca46ecb6cf52d030eeb37756f9eab52c0d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.1201482875357027,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.699164934549; best 0.63026890214
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the candidate under the incumbent flags, costs 0.699165 against the bar of 0.630269, so the node rejects. The mechanism does work in the intended direction and it does reach the netlist: against the incumbent run the mux count falls 135 to 125 and MUX2_X1 falls 2570 to 2392, and the 31 registers used equal this compilation own lower bound of 31, so affinity guidance cost no register and the budget restore never fired. It did not pay for itself. Area rises 23352.1 to 26067.5 square micrometres, plus 11.6 percent, and the effective period rises 3.0298 to 3.3499 ns at an unchanged 70642 cycles, so the longer path and not the cycle count carries the loss; slack stays positive at 2.2508 ns and simulation passes. Part of that distance is not this patch: as an i1 draft this candidate is cut from the origin, so it carries neither the accepted gen-01 function allocation change nor the accepted gen-03 ASLAP change, and its 319 storage values against the incumbent 306 measure the different live ranges those bring, so the area and period gap cannot be charged to register colouring alone. The flag search added a real gain on top of the patch: proposal 1, shared_input_registers=true, won at tuned 0.662431, 5.3 percent under the attribution trial, and the three other trials carrying that knob took the next three places, 0.662431, 0.667345 and 0.705562. That knob had never moved a metric on this pair, because stock chordal colouring never reads a compatibility weight at all; under this patch it is what supplies the strongest weights, 6 to 8 for two values that drive the same port of a multiplier or a ternary add. The other proposals, constmultdiv_score=area, constmul_enable=false, enable_fsmx=false and clock_scale 1.16, all scored above the attribution trial. The direction worth taking next is this sharing rule on a parent that already holds the accepted scheduling change, where the mux reduction would not have to pay for a longer path as well.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp, src/HLS/binding/register/algorithms/chordal_coloring_register.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..2f5a1b9b4 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -41,6 +41,8 @@
+ 
+ #include <boost/graph/sequential_vertex_coloring.hpp>
+ 
++#include <algorithm>
++#include <limits>
+ #include <vector>
+ 
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+@@ -98,6 +100,106 @@ bool chordal_coloring_register::lex_compare_gt(const std::vector<unsigned int>&
+    }
+ }
+ 
++void chordal_coloring_register::recolor_by_affinity(const conflict_graph& cg,
++                                                    const std::vector<cg_vertex_descriptor>& vertex_order,
++                                                    cg_vertices_size_type& num_colors)
++{
++   const auto budget = num_colors;
++   if(budget < 2)
++   {
++      return;
++   }
++   const auto cg_num_vertices = static_cast<unsigned int>(vertex_order.size());
++   const auto UNCOLORED = std::numeric_limits<cg_vertices_size_type>::max();
++   const auto max_weight = HLS->storage_value_information->get_max_weight();
++   /// the reference coloring, restored if the affinity guided one needs more registers
++   const std::vector<cg_vertices_size_type> reference_color_vec = color_vec;
++
++   std::vector<std::vector<unsigned int>> members(budget);
++   std::vector<bool> forbidden(budget, false);
++   std::fill(color_vec.begin(), color_vec.end(), UNCOLORED);
++
++   for(unsigned int i = 0; i < cg_num_vertices; ++i)
++   {
++      const auto vx = vertex_order[i];
++      const auto vx_index = static_cast<unsigned int>(boost::get(boost::vertex_index, cg, vx));
++      std::fill(forbidden.begin(), forbidden.end(), false);
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         const auto adj_color = color_vec[boost::get(boost::vertex_index, cg, adj)];
++         if(adj_color != UNCOLORED)
++         {
++            forbidden[adj_color] = true;
++         }
++      }
++      /// the open register whose values share the most affinity with this one
++      auto chosen = budget;
++      int best_affinity = 1;
++      for(cg_vertices_size_type c = 0; c < budget; ++c)
++      {
++         if(forbidden[c] || members[c].empty())
++         {
++            continue;
++         }
++         int affinity = 1;
++         for(const auto member : members[c])
++         {
++            affinity = std::max(affinity, HLS->storage_value_information->get_compatibility_weight(vx_index, member));
++            if(affinity >= max_weight)
++            {
++               break;
++            }
++         }
++         if(affinity > best_affinity)
++         {
++            best_affinity = affinity;
++            chosen = c;
++         }
++      }
++      if(chosen == budget)
++      {
++         /// no open register shares a producer with this value: the stock choice, the
++         /// lowest free register, which keeps the registers packed into low indices
++         for(cg_vertices_size_type c = 0; c < budget; ++c)
++         {
++            if(!forbidden[c])
++            {
++               chosen = c;
++               break;
++            }
++         }
++      }
++      if(chosen == budget)
++      {
++         /// over the budget: this coloring would cost a register, so keep the stock one.
++         /// copy, never assign: the color property map holds a pointer into color_vec
++         std::copy(reference_color_vec.begin(), reference_color_vec.end(), color_vec.begin());
++         return;
++      }
++      color_vec[vx_index] = chosen;
++      members[chosen].push_back(vx_index);
++   }
++
++   /// affinity guidance may leave a color unused; registers are built for every index
++   /// below the register count, so compact the used colors into 0..k-1
++   std::vector<cg_vertices_size_type> remap(budget, UNCOLORED);
++   cg_vertices_size_type used = 0;
++   for(cg_vertices_size_type c = 0; c < budget; ++c)
++   {
++      if(!members[c].empty())
++      {
++         remap[c] = used++;
++      }
++   }
++   THROW_ASSERT(used > 0 && used <= budget, "unexpected register count");
++   for(unsigned int v = 0; v < cg_num_vertices; ++v)
++   {
++      THROW_ASSERT(color_vec[v] != UNCOLORED, "a storage value was left unbound");
++      color_vec[v] = remap[color_vec[v]];
++   }
++   num_colors = used;
++}
++
+ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+ {
+    long step_time = 0;
+@@ -172,6 +274,17 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                                          boost::graph_traits<conflict_graph>::null_vertex()),
+        color);
+ 
++   /// Affinity guided recoloring.
++   /// The coloring above opens a new color only when every open color conflicts with the
++   /// storage value being coloured; which of the free open colors it takes is free, and it
++   /// spends that freedom on the lowest color index, which says nothing about the datapath.
++   /// Walk the same order again and let every storage value join the open register whose
++   /// values it shares the most datapath affinity with, so a register tends to hold values
++   /// written by the same functional unit instance and its input port sees fewer distinct
++   /// sources. The coloring above is the register budget: if affinity guidance ever needs one
++   /// more register than it did, its result is dropped, so the register count never regresses.
++   recolor_by_affinity(cg, vertex_order, num_colors);
++
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));
+    const auto states = HLS->fsm_info->vertices();
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.hpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.hpp
+index 4da4a03a8..37d52aa74 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.hpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.hpp
+@@ -42,6 +42,18 @@ class chordal_coloring_register : public conflict_based_register
+    /// compare lexically two vectors
+    bool lex_compare_gt(const std::vector<unsigned int>& v1, const std::vector<unsigned int>& v2) const;
+ 
++   /**
++    * Recolor the conflict graph within the register count already reached, letting every
++    * storage value join the register whose values it shares the most datapath affinity with.
++    * The register count never grows: if the affinity guided coloring would need one more
++    * register, the coloring passed in is kept instead.
++    * @param cg is the conflict graph
++    * @param vertex_order is the coloring order, lowest index first
++    * @param num_colors is the register count, in as the budget and out as the count used
++    */
++   void recolor_by_affinity(const conflict_graph& cg, const std::vector<cg_vertex_descriptor>& vertex_order,
++                            cg_vertices_size_type& num_colors);
++
+    /**
+     * Chordal coloring algorithm algorithm.
+     * Stores the output registers in result_regs and the input storage values in regs.

@@ -1,0 +1,86 @@
+# mvt, generation 3
+# commit c6b98d16a5298ed46a40e00c86b09cc1cb991d40
+
+experiment: polybench-lane-e__nangate45__mvt
+
+itr-count: 03
+
+summary: a chained load on a shared asynchronous memory is refused only when the address mux it needs does not fit the control step
+
+hypothesis: asyncCond in parametric_list_based refuses every load on a shared one-cycle direct access memory that would start after the beginning of its control step, however much of the step is still free. Such a memory is asynchronous, so its read is combinational and a load chained after its own address computation is functionally sound; the only delay the characterized unit omits is the address mux a shared array carries. Charging that mux with the in-tree idiom estimate_muxNto1_delay(32, n_ref / n_channels) and reducing the veto to the same cycle budget cannotBeChained0 applies to any other chained operation should let the address arithmetic and the read of the distributed-RAM vectors share one step, cutting control steps and so cycles with area roughly unchanged.
+
+suite fingerprint: bbf7feed0ac431bb5b2ec3ecb833a4dee872c72c0874bba82e715a16205d14a3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: ee65608d0ba7fdf3dd56bdabad56f55ecc57dc95
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"WEIGHTED_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.655903930439; best 0.577350829269
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The mechanism moved the netlist in the wrong direction. Under the incumbent flags the patched compiler scores 0.655904 against the bar 0.577351, 13.6 percent worse: control steps stay at 12 while cycles nearly double, 2999 to 5663, and only area falls, 16289 to 13554, with registers 21 to 19 and muxes 18 to 17. That run reproduces the unpatched compiler at clock_scale 1.85 exactly (gen-02 flags/t005), so charging the address mux did not open chaining, it closed it, and the loop in BB6 ends at II 4 with iteration latency 6 against a min II of 2. The reading that fits is the correction at parametric_list_based.cpp line 2358, which bills EstimateControllerDelay to every same-step consumer of a shared asynchronous load: each load the relaxed test does chain pushes its own consumers out of the step and costs more than the step it saved. The flag search did not recover the bar either. The winner is proposal 1, inline_max_cost 200, tuned 0.594321, and it reproduces gen-02 flags/t006 exactly (cycles 2925, area 19867, path 2.56, 10 control steps), so under heavy inlining the shared asynchronous load case disappears and the patch is inert; inline_max_cost 120 gave RTL identical to the attribution trial. The reference trial is 1.009893. Three rows are worth keeping for the tree: derating the scheduling cycle helps this patch, cprf 0.85 at 0.640880 and cprf 0.7 at 0.632934, both below the attribution trial; mux_margins 0.25 is ruinous at 1.044853; and no_chain_memories true at 0.705491 says memory chaining is still worth something here. A mux delay is the wrong price to put on this veto, because the cost lands on the consumer side through the controller correction.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..d595b1b29 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -420,14 +420,38 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    {
+       return;
+    }
+-   asyncCond = (current_starting_time > ccst) && (curr_vertex_type & TYPE_LOAD) &&
+-               HLS->allocation_information->is_one_cycle_direct_access_memory_unit(fu_type) &&
+-               (!HLS->allocation_information->is_readonly_memory_unit(fu_type) ||
+-                (!HLS->Param->isOption(OPT_rom_duplication) || !parameters->getOption<bool>(OPT_rom_duplication))) &&
+-               ((HLSMgr->Rmem->get_maximum_references(HLS->allocation_information->is_memory_unit(fu_type) ?
+-                                                          HLS->allocation_information->get_memory_var(fu_type) :
+-                                                          HLS->allocation_information->get_proxy_memory_var(fu_type))) >
+-                HLS->allocation_information->get_number_channels(fu_type));
++   /// A one-cycle direct access memory is asynchronous: its read is combinational, so a load
++   /// chained after the computation of its own address is functionally sound. What the
++   /// characterized delay of such a unit does not carry is the address mux a shared array
++   /// needs, and that missing delay is the whole reason a chained load used to be refused
++   /// outright. Charge the mux explicitly and leave the decision to the control step's time
++   /// budget: the same budget cannotBeChained0 applies to any other chained operation.
++   const auto async_shared_load =
++       (current_starting_time > ccst) && (curr_vertex_type & TYPE_LOAD) &&
++       HLS->allocation_information->is_one_cycle_direct_access_memory_unit(fu_type) &&
++       (!HLS->allocation_information->is_readonly_memory_unit(fu_type) ||
++        (!HLS->Param->isOption(OPT_rom_duplication) || !parameters->getOption<bool>(OPT_rom_duplication))) &&
++       ((HLSMgr->Rmem->get_maximum_references(HLS->allocation_information->is_memory_unit(fu_type) ?
++                                                  HLS->allocation_information->get_memory_var(fu_type) :
++                                                  HLS->allocation_information->get_proxy_memory_var(fu_type))) >
++        HLS->allocation_information->get_number_channels(fu_type));
++   asyncCond = false;
++   if(async_shared_load)
++   {
++      const auto n_ref = static_cast<unsigned int>(HLSMgr->Rmem->get_maximum_references(
++          HLS->allocation_information->is_memory_unit(fu_type) ?
++              HLS->allocation_information->get_memory_var(fu_type) :
++              HLS->allocation_information->get_proxy_memory_var(fu_type)));
++      const auto n_channels = HLS->allocation_information->get_number_channels(fu_type) ?
++                                  HLS->allocation_information->get_number_channels(fu_type) :
++                                  1U;
++      const auto address_mux_delay = HLS->allocation_information->estimate_muxNto1_delay(32, n_ref / n_channels);
++      asyncCond = (current_ending_time + address_mux_delay + setup_hold_time + phi_extra_time +
++                   (complex_op ? scheduling_mux_margins : 0)) > current_cycle_ending_time;
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Chained asynchronous load " + curr_node.vertex_name + ": address mux delay " +
++                         STR(address_mux_delay) + (asyncCond ? " does not fit" : " fits") + " the control step");
++   }
+    if(asyncCond)
+    {
+       return;

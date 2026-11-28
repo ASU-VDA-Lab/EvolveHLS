@@ -1,0 +1,220 @@
+# correlation, generation 29
+# commit 8d5ba8af33181da4958a568918a7e18be752ecea
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 29
+
+summary: pool pressure decides how far the register width-class subsumption reaches: a pair of storage values gets the width spread its less crowded pool earns, equal classes where a pool holds less than half of the average pool's values, one power of two at the average, and two where both pools hold at least twice as many
+
+hypothesis: the parent admitted a cross-class register merge everywhere, and it saved no register: 18 registers against a lower bound of 17 over the same 66 storage values, so the count was liveness-bound and the extra edges only moved narrow values into wide registers whose pool had room to spare, which added register input multiplexer inputs and took the effective period 4.3873 to 4.6860 ns. The reference node found on the scheduling side that the quantity worth ordering claimants by is demand per supply, operations per instance, and that library merit should only break ties under equal pressure. The same reading applies to the register pools here: the registers of a pool are the instances and its storage values are what must take turns in them, so a cross-class merge can only drop a register where both pools are crowded enough that their liveness peaks compete, while a pool holding a handful of values can give up nothing however wide it is and the merge is pure multiplexer. So count the storage values per pool -- one kind, signed, floating point or plain bits, at one ceil_pow2 class -- read each pool's demand against the mean demand per pool, and let the pair's spread be the one its less crowded pool earns: a merge is as cheap as its cheaper side is cheap but can only save as much as its emptier side holds. Sparse pools fall back to equal classes, which withdraws exactly the merges that bought nothing, and two crowded pools get two powers of two, which opens merges the unconditional rule never reached. Register binding cannot move the schedule, so cycles hold at 29648 and the metric this should move is the effective period, through the register input multiplexers, with area second.
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+parent commit: 67c3104a11bc9b625b5a8087e68a19a45f165fa8
+
+operator: e2 e8c2a92a804cb4d1b30716c9a089a2817e0ff197
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.622721106226; best 0.59560305933
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the patched compiler under the incumbent flags, scores 0.622721 against the bar of 0.595603, so the generation rejects, and the finding is sharper than the score: its rtl_fingerprint is bdb41b0cd2d5339f, which is the parent's own attribution fingerprint, and the digest repeats the parent field for field, area 32704.699, 1902 MUX2_X1, 777 DFF_X1, 78 muxes, 18 registers against a lower bound of 17, 29648 cycles, 36 control steps, 53 states, path 4.65 ns. The gate never bit: every pool the width rule could merge holds at least half of the average pool, so no pair fell to the sparse tier and the parent's one power of two stayed in force, and no pool reached twice the average while having a partner within two classes that also reached it, so the crowded tier opened nothing. 66 storage values sit in too few and too even pools for a per-pool population to discriminate, and the inlined soft-float sub-functions, 6, 22, 1 and 0 registers, each counting its own pools, are no different. The flag search therefore repeats the parent exactly, as identical RTL requires: proposal 1, shared_input_registers=False, wins with tuned 0.592915 at area 32088.11, 1824 MUX2_X1, path 4.31 ns and slack 5.65 ns, the only trial under the bar, and it cannot carry the verdict because the decision rests on the attribution trial. Two knobs are now closed on this pair. clock_scale has nothing left below 2.0: 1.95 with shared_input_registers=False gives byte-identical RTL at 36 control steps and 0.592915, while 1.9 costs one control step and 754 cycles at 0.620350, so the step boundary lies between them. And inline_max_cost=60 is 0.608464 alone but 0.624133 with shared_input_registers=False, so the two anti-correlate and neither reaches the bar. The reference trial scores 0.925413. The lesson for this component is that pool demand is not a discriminating quantity on this design: the next node here should read a per-pair quantity the netlist is actually charged for, the register input multiplexer a merge adds, instead of a per-pool population.
+
+targeted files: src/HLS/binding/storage_value_insertion/storage_value_information.cpp, src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+index e0f93ea4d..20a20fe9e 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+@@ -40,10 +40,21 @@
+ 
+ #include "config_HAVE_ASSERTS.hpp"
+ 
++#include <algorithm>
++
+ /// How far apart the register width classes of two storage values may be and still let them
+-/// share a register. 1 is the stock rule, equal classes only; 2 admits one power of two of
+-/// slack, so a merge never wastes more than half of the wider occupant's bits.
+-static constexpr unsigned long long REGISTER_WIDTH_CLASS_SPREAD = 2;
++/// share a register, one spread per pressure tier of the pools the two values queue in.
++/// 1 is the stock rule, equal classes only; 2 admits one power of two of slack, so a merge
++/// wastes at most half of the wider occupant's bits; 4 admits two, at most three quarters.
++static constexpr unsigned long long REGISTER_WIDTH_CLASS_SPREAD_SPARSE = 1;
++static constexpr unsigned long long REGISTER_WIDTH_CLASS_SPREAD_AVERAGE = 2;
++static constexpr unsigned long long REGISTER_WIDTH_CLASS_SPREAD_CROWDED = 4;
++
++/// The bars a pool's demand is read against, as multiples of the mean demand per pool: a pool
++/// holding less than half of the average pool's storage values is sparse, one holding at least
++/// twice as many is crowded, everything between is average.
++static constexpr double POOL_PRESSURE_SPARSE_BAR = 0.5;
++static constexpr double POOL_PRESSURE_CROWDED_BAR = 2.0;
+ 
+ StorageValueInformation::StorageValueInformation(const HLS_managerConstRef _HLS_mgr, const unsigned int _function_id)
+     : number_of_storage_values(0),
+@@ -89,6 +100,59 @@ void StorageValueInformation::Initialize()
+          }
+       }
+    }
++
++   /// Pool pressure: how many storage values queue for the registers of each pool. This is the
++   /// demand side of the same ratio a list scheduler reads as operations per instance of a
++   /// functional unit type: the registers of a pool are the instances, and the storage values
++   /// of the pool are what must take turns in them. It is counted over the storage values
++   /// already numbered, which is all of them by the time register binding calls Initialize.
++   pool_demand.clear();
++   mean_pool_demand = 0.0;
++   auto counted_storage_values = 0ULL;
++   for(const auto& sv2var : sv2variable)
++   {
++      const auto var_it = vw2info.find(sv2var.second.first);
++      if(var_it == vw2info.end())
++      {
++         continue;
++      }
++      ++pool_demand[register_pool(var_it->second)];
++      ++counted_storage_values;
++   }
++   if(!pool_demand.empty())
++   {
++      mean_pool_demand = static_cast<double>(counted_storage_values) / static_cast<double>(pool_demand.size());
++   }
++}
++
++std::pair<unsigned int, unsigned long long> StorageValueInformation::register_pool(const VarInfo& var_info)
++{
++   /// the kind has to be part of the key for the same reason are_storage_value_compatible keeps
++   /// isInt and isReal equal: a signed, a floating point and a plain value of the same width are
++   /// read back differently and never share a register, so they never compete for the same ones
++   const auto kind = var_info.isInt ? 1u : (var_info.isReal ? 2u : 0u);
++   return std::make_pair(kind, ceil_pow2(var_info.size));
++}
++
++unsigned int StorageValueInformation::pool_pressure_tier(const VarInfo& var_info) const
++{
++   if(pool_demand.empty() || mean_pool_demand <= 0.0)
++   {
++      /// no storage value is numbered yet, so there is no pressure to read: answer as the
++      /// unconditional width-class subsumption did, which is what the tiers are a refinement of
++      return 1;
++   }
++   const auto pool_it = pool_demand.find(register_pool(var_info));
++   const auto demand = pool_it == pool_demand.end() ? 0.0 : static_cast<double>(pool_it->second);
++   if(demand >= POOL_PRESSURE_CROWDED_BAR * mean_pool_demand)
++   {
++      return 2;
++   }
++   if(demand >= POOL_PRESSURE_SPARSE_BAR * mean_pool_demand)
++   {
++      return 1;
++   }
++   return 0;
+ }
+ 
+ unsigned int StorageValueInformation::get_number_of_storage_values() const
+@@ -378,22 +442,38 @@ bool StorageValueInformation::are_storage_value_compatible(unsigned int storage_
+    const auto isReal2 = varInfo2.isReal;
+    const auto size1 = varInfo1.size;
+    const auto size2 = varInfo2.size;
+-   /// Width-class subsumption. Stock bambu declares two storage values of different width in
+-   /// conflict: exactly equal width for signed and floating point values, equal ceil_pow2
+-   /// class for everything else. That is a packing rule and not a correctness one, because a
+-   /// register is sized at its widest bound value (reg_binding::compute_bitsize) and every
+-   /// consumer reads back only its own precision, so a narrow value already sits inside a
+-   /// wider register whenever the two fall in the same class. Two values of the same kind may
+-   /// therefore share a register while their width classes stay within
+-   /// REGISTER_WIDTH_CLASS_SPREAD of each other, which merges the separate width pools the
+-   /// inlined soft-float operators produce and lets the colouring drop whole registers of the
+-   /// narrower class.
++   /// Width-class subsumption, with pool pressure deciding how far it reaches. Stock bambu
++   /// declares two storage values of different width in conflict: exactly equal width for
++   /// signed and floating point values, equal ceil_pow2 class for everything else. That is a
++   /// packing rule and not a correctness one, because a register is sized at its widest bound
++   /// value (reg_binding::compute_bitsize) and every consumer reads back only its own
++   /// precision, so a narrow value already sits inside a wider register whenever the two fall
++   /// in the same class, and two values of the same kind may share a register while their
++   /// width classes stay a bounded spread apart.
++   ///
++   /// Granting that spread everywhere is what the unconditional rule did, and it saved no
++   /// register: it only moved narrow values into wide registers whose pool had room to spare,
++   /// and every such move adds an input to that register's multiplexer and lengthens the path
++   /// into it. Which merges can save a register is a question of pressure, not of fit: a pool
++   /// whose storage values must queue many to a register is where two pools' peaks actually
++   /// compete and where interchanging their registers can drop one, while a pool holding a
++   /// handful of values can give up almost nothing however wide it is. So read the pressure
++   /// first and let the exact width fit decide only under equal pressure: the spread a pair
++   /// gets is the one its *less* crowded pool earns, since a merge is as cheap as its cheaper
++   /// side is cheap but can only save as much as its emptier side holds. A sparse pool falls
++   /// back to equal classes, an average one keeps one power of two of slack, and two crowded
++   /// pools -- the wide pools the inlined soft-float operators of this kernel fill -- are
++   /// allowed two, which opens merges the unconditional rule never reached.
+    const auto class1 = ceil_pow2(size1);
+    const auto class2 = ceil_pow2(size2);
+    const auto wide_class = class1 > class2 ? class1 : class2;
+    const auto narrow_class = class1 > class2 ? class2 : class1;
+-   const auto are_value_bitsize_compatible = isInt1 == isInt2 && isReal1 == isReal2 &&
+-                                             wide_class <= narrow_class * REGISTER_WIDTH_CLASS_SPREAD;
++   const auto pressure_tier = std::min(pool_pressure_tier(varInfo1), pool_pressure_tier(varInfo2));
++   const auto width_class_spread = pressure_tier == 0 ? REGISTER_WIDTH_CLASS_SPREAD_SPARSE :
++                                   pressure_tier == 1 ? REGISTER_WIDTH_CLASS_SPREAD_AVERAGE :
++                                                        REGISTER_WIDTH_CLASS_SPREAD_CROWDED;
++   const auto are_value_bitsize_compatible =
++       isInt1 == isInt2 && isReal1 == isReal2 && wide_class <= narrow_class * width_class_spread;
+ 
+    if(!are_value_bitsize_compatible)
+    {
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.hpp b/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+index a50251db7..8a5a1077e 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+@@ -34,6 +34,9 @@
+ #include "op_graph.hpp"
+ #include "refcount.hpp"
+ 
++#include <map>
++#include <utility>
++
+ class fu_binding;
+ CONSTREF_FORWARD_DECL(HLS_manager);
+ CONSTREF_FORWARD_DECL(fu_binding);
+@@ -89,6 +92,29 @@ class StorageValueInformation
+    /// functional unit assignments
+    const fu_binding* fu;
+ 
++   /// Register pool pressure. A pool is one kind of value -- signed, floating point or plain
++   /// bits -- at one ceil_pow2 width class, which is the granularity the width rule of
++   /// are_storage_value_compatible lets registers be interchanged at; the demand is how many
++   /// storage values must queue for the registers of that pool. Filled by Initialize over the
++   /// storage values already numbered, so it is empty until register binding numbers them.
++   std::map<std::pair<unsigned int, unsigned long long>, unsigned int> pool_demand;
++
++   /// the mean demand over the pools of pool_demand: the bar the pressure tiers are taken
++   /// against, so that pressure is read per pool and not as an absolute count
++   double mean_pool_demand{0.0};
++
++   /**
++    * return the register pool a variable belongs to: its kind and its ceil_pow2 width class
++    * @param var_info is the precomputed information of the variable
++    */
++   static std::pair<unsigned int, unsigned long long> register_pool(const VarInfo& var_info);
++
++   /**
++    * return how crowded a variable's register pool is: 0 sparse, 1 average, 2 crowded
++    * @param var_info is the precomputed information of the variable
++    */
++   unsigned int pool_pressure_tier(const VarInfo& var_info) const;
++
+  public:
+    StorageValueInformation(const HLS_managerConstRef HLS_mgr, const unsigned int function_id);
+ 

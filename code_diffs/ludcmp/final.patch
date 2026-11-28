@@ -1,0 +1,120 @@
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..ca90c55fd 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -84,7 +84,16 @@ struct spec_hierarchical_clustering : public hierarchical_clustering<>
+ };
+ #endif
+ 
+-#define DEFAULT_SMALL_NORMALIZED_RESOURCE_AREA 2.0
++/// The area, in units of the multiplexer a share would add in front of it, below which a functional unit is held too
++/// small to be worth sharing. compute_normalized_area returns resource_area / mux_area, so the number is the break-even
++/// of one two-way share read directly: merging two units saves one unit and pays the new muxes the merge needs, and
++/// compute_condition2 only ever fires on a share that needs at least one of them (_w <= threshold2 is exactly
++/// total_muxes >= 1). At 1.0 a unit is shared as soon as it is worth the multiplexing it costs; the stock 2.0 is that
++/// break-even with a factor of two of safety on top, and on a datapath of same-width integer units that factor refuses
++/// every mid-size unit -- adders, comparators, selects -- and leaves only the shares that need no mux at all.
++/// The two gates that protect the schedule are untouched: a share still needs one mux delay of slack at both ends
++/// (compute_condition1), and two operations chained inside one control step are still never put on one unit.
++#define DEFAULT_SMALL_NORMALIZED_RESOURCE_AREA 1.0
+ #define MODULE_BINDING_MUX_MARGIN 1.0
+ #define DSP_MARGIN 1.0
+ #define CLOCK_MARGIN 0.97
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..38a270ae4 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3166,9 +3166,92 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+          connection_time = std::max(connection_time, connection_offset);
+       }
+ 
++      /// Give back the register hand-over that a chained value never pays.
++      ///
++      /// Every delay in the characterized library is a register-to-register measurement: the number recorded for an
++      /// operation holds the clock-to-Q of the register its operands come out of, the logic itself, and the setup of
++      /// the register its result goes into. get_correction_time hands exactly one get_setup_hold_time() of that back,
++      /// once per operation and with the operation standing on its own, so a chain of k operations packed into one
++      /// control step is still charged k-1 hand-overs the netlist does not have: inside a control step there is one
++      /// clock-to-Q at the front, one setup at the back, and wires in between.
++      ///
++      /// This is the blind spot the reference nodes act on one component away, read from the model's side. What costs
++      /// in the netlist is a producer and its consumer over a data edge -- a control or an anti dependence hands over
++      /// nothing -- and what it costs is the control step boundary the value crosses, a register and one write source
++      /// of the multiplexer in front of it. bambu's own correction only ever reaches that hand-over with an operation
++      /// alone, never with the pair, exactly as its compatibility weight only ever reaches a producer/consumer pair
++      /// that happens to sit on one unit type. So the hand-over is handed back on the hop the two ends may really
++      /// share a control step on, whatever functional units they were bound to, and it is kept in full on every hop
++      /// the scheduler is not allowed to chain, where the value is latched and the charge is real.
++      ///
++      /// The credit is one setup-hold time and never more, and never more than half of the consumer's own corrected
++      /// delay, so an operation is never given back more hand-over than it has logic to hand over, and the modelled
++      /// cost of a chained pair always stays below the cost of the same pair split over two control steps.
++      const auto chained_handover_credit = [&]() -> double {
++         if(first_operation == ENTRY_ID || first_operation == EXIT_ID || second_operation == ENTRY_ID ||
++            second_operation == EXIT_ID)
++         {
++            return 0.0;
++         }
++         /// only a data edge carries a value: the first operation has to define the value the second one reads
++         const auto first_ga = GetPointer<const assign_stmt>(IRM->GetIRNode(first_operation));
++         if(!first_ga)
++         {
++            return 0.0;
++         }
++         const auto first_sn = GetPointer<const ssa_node>(first_ga->op0);
++         if(!first_sn)
++         {
++            return 0.0;
++         }
++         const auto is_read_by_second = [&]() -> bool {
++            for(const auto& use : first_sn->CGetUseStmts())
++            {
++               if(use.first && use.first->index == second_operation)
++               {
++                  return true;
++               }
++            }
++            return false;
++         }();
++         if(!is_read_by_second)
++         {
++            return 0.0;
++         }
++         /// where the scheduler may not chain the pair the value is latched, and then the hand-over really happens
++         if(!CanBeChained(first_operation, second_operation))
++         {
++            return 0.0;
++         }
++         /// a memory access, a call and a multi-cycle unit all hand over through a register that does exist
++         if(behavioral_helper->IsLoad(first_operation) || behavioral_helper->IsStore(first_operation) ||
++            behavioral_helper->IsLoad(second_operation) || behavioral_helper->IsStore(second_operation))
++         {
++            return 0.0;
++         }
++         if(!is_operation_bounded(first_operation) || !is_operation_bounded(second_operation))
++         {
++            return 0.0;
++         }
++         if(GetCycleLatency(first_operation) > 1 || GetCycleLatency(second_operation) > 1)
++         {
++            return 0.0;
++         }
++         /// the hand-over handed back is part of the consumer's own characterized number, so it is bounded by the
++         /// logic that number holds
++         const auto second_latency = GetTimeLatency(second_operation, fu_binding::UNKNOWN);
++         if(second_latency.first <= epsilon)
++         {
++            return 0.0;
++         }
++         return std::min(get_setup_hold_time(), 0.5 * second_latency.first);
++      }();
++      connection_time -= chained_handover_credit;
++
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "<--Computed overall connection time " + STR(first_operation) + "-->" + STR(second_operation) +
+-                         ": " + STR(connection_time));
++                         ": " + STR(connection_time) + " (chained hand-over credit " +
++                         STR(chained_handover_credit) + ")");
+       return store_connection_time(connection_time);
+    }
+ }

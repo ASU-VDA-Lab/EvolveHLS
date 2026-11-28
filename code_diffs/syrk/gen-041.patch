@@ -1,0 +1,402 @@
+# syrk, generation 41
+# commit a2f75b9db54d18889e37042c4d5b67a45303091d
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 41
+
+summary: parametric_list_based gives an operation whose result is read only in a later control step back to the control step of its reader, when that creates no new value crossing a boundary and leaves the state it moves into no longer than it already is
+
+hypothesis: syrk cycles are at a structural floor and the period is at a local optimum, so the prize left is area. Nothing may be chained after an unbounded bus load, because CanBeChained refuses a chained predecessor that is unbounded, so the inner loop is two control steps, the loads and then the two soft-float calls with the store; a third state would cost half the cycles again for a period the origin measured at 2.4986 ns, a losing trade. Area is 0.767 of the origin at weight 0.4, and the soft-float datapath that is 70 percent of the cells is fixed, so what is left is the 29 percent carried by registers and the port muxes feeding them. ASAP placement is what inflates that share: the list loop puts every operation in the earliest control step in which it is ready, so a result ready early and read late is carried across a state boundary in a register the hardware does not need, when it could have been computed in the reader own step from operands that cross that boundary anyway. Move such an operation into the step of its earliest reader when every reader sits in that one step, every operand already crosses into it, the chained cone is bounded, and no re-timed operation ends later than the state already ends. No control step is created, so the cycle count should not move; storage values, registers and the muxes that carry them should fall, and area with them.
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 173c1594def084164bdd878477242d49779432d4
+
+parent commit: fa8084003c96af2cd25ac4678a1edb6f67b7c72c
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.660104864739; best 0.551839999176
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired, bought the area it was aimed at, and was overrun by one side effect. Area moved where it was pointed: estimated MUX21 area 16587 to 14744, down 11.1 percent, instances 7950 to 7756, real area 12759.2 to 12471.4, down 2.3 percent. It bought no registers, 18 registers at lower bound 17 before and after and 452 flip-flops both times, and storage values went 26 to 27 rather than down. The price is a control step. BB8, the inner j loop, reports maxII 4 where the incumbent reports 3, and the function went 15 control steps and 13 states to 16 and 14: cycles 23410 to 30312, up 29.5 percent, 3.26 per inner iteration instead of 2.52. The period rose too, 3.3437 to 3.7023 ns, because the state the moves pack into is now the longest one, minimum slack 2.6058 to 0.5877 ns of the 10 ns budget. Attribution 0.660105 against the bar 0.551840 rejects. The cause is identified and it is two guards, not the idea. First, a candidate already sitting in its basic block last control step is excluded but the target step is allowed to be that last step, so a compacted value is still computing when the next basic block starts, it enters live_vertices, and the next block first unbounded bus access is postponed by a step; requiring the target step to be at least two below the end of the block closes that. Second, the step_bound guard that was meant to hold the period fixed is vacuous in any state holding a bus access, because ending_time of an unbounded operation is clamped to the end of its state and the bound then reads as the whole clock budget; taking the bound from bounded operations only closes that. Tuned 0.653212 at flags/t005, enable_fsmx false, is the winner and adds 1.0 percent on top of the compiler change: the same 30312 cycles and 16 control steps, area 12466.6, period 3.6326. The other five proposals bought nothing, and why is itself a result: cprf 0.9, cprf 0.95, clock_scale 1.9 and registered_inputs auto are all bit-identical to the attribution trial down to the rtl fingerprint a17167c1e5334f05, and cprf 0.9 stacked on enable_fsmx false is bit-identical to enable_fsmx false alone. cprf 0.9 was the strongest knob this pair ever measured, rel 0.854 in gen-06; it is inert now because this patch has already spent the model slack it exploited, and with 0.5877 ns of believed slack left a ten percent budget trim has nothing left to decide. reference 0.895754.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp, src/HLS/scheduling/parametric_list_based.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..25c051ea8 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -63,6 +63,7 @@
+ #include "utility.hpp"
+ #include "xml_document.hpp"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #if !HAVE_UNORDERED
+@@ -2223,6 +2224,19 @@ bool parametric_list_based::exec(
+       tabu_table.clear();
+       return false;
+    }
++   if(!LPBB_predicate)
++   {
++      /// The list loop above is as-soon-as-possible: an operation goes in the earliest control step in which it is
++      /// ready and fits. A result that is ready early but read late is then carried across a state boundary in a
++      /// register the hardware does not need. Give those operations back to the step of their reader.
++      const auto compacted =
++          CompactValueLifetimes(operations, schedule, res_binding, initialCycle, steps, setup_hold_time);
++      if(compacted)
++      {
++         PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level,
++                       "   " + STR(compacted) + " operations moved to the control step of their reader");
++      }
++   }
+    schedule.set_csteps(steps);
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "   List Based finished");
+    return true;
+@@ -2306,6 +2320,304 @@ unsigned parametric_list_based::computeLatestStep(
+    return latest_cs;
+ }
+ 
++unsigned parametric_list_based::CompactValueLifetimes(
++    const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, Schedule& schedule,
++    const fu_bindingRef res_binding, const unsigned int initialCycle, const unsigned int steps,
++    const double setup_hold_time)
++{
++   /// nothing to compact in a basic block that holds a single control step
++   if(steps < initialCycle + 2)
++   {
++      return 0;
++   }
++   /// Operations whose control step is decided by something other than when their operands are ready: a memory
++   /// access or a call carries the unbounded and the port bookkeeping of the state it sits in, a phi sits on the
++   /// basic block boundary, a control operation is tied to the last step of its basic block. None of them is ours to
++   /// move.
++   const auto is_movable_type = [](unsigned int node_type) -> bool {
++      return (node_type & static_cast<unsigned int>(
++                              TYPE_PHI | TYPE_VPHI | TYPE_LOAD | TYPE_STORE | TYPE_EXTERNAL | TYPE_RW | TYPE_MULTIIF |
++                              TYPE_RET | TYPE_GOTO | TYPE_LABEL | TYPE_MEMCPY | TYPE_INIT | TYPE_NOP | TYPE_OPAQUE |
++                              TYPE_ATOMIC | TYPE_FIRST_OP | TYPE_LAST_OP)) == 0;
++   };
++   /// an operation competing for a constrained unit may not be moved: its step carries a resource decision
++   const auto has_infinite_resources = [&](OpGraph::vertex_descriptor v) -> bool {
++      unsigned fu_id;
++      unsigned int number_fu = INFINITE_UINT;
++      if(!HLS->allocation_information->is_vertex_bounded_with(v, fu_id))
++      {
++         number_fu = HLS->allocation_information->min_number_of_resources(v);
++      }
++      else if(!HLS->allocation_information->is_vertex_bounded(fu_id))
++      {
++         number_fu = HLS->allocation_information->get_number_fu(fu_id);
++      }
++      return number_fu == INFINITE_UINT;
++   };
++   /// recompute one operation's times inside the control step it now sits in; false when the model forbids the
++   /// chaining or when the operation no longer fits the clock budget of that step
++   const auto retime = [&](OpGraph::vertex_descriptor u, unsigned int cs, double& st, double& et) -> bool {
++      double stage_period = 0.0;
++      double phi_extra_time = 0.0;
++      bool cannot_be_chained = false;
++      compute_starting_ending_time_asap(operations, u, res_binding->get_assign(u), cs, st, et, stage_period,
++                                        cannot_be_chained, res_binding, schedule, phi_extra_time, setup_hold_time);
++      if(cannot_be_chained || stage_period != 0.0)
++      {
++         return false;
++      }
++      return et + setup_hold_time + phi_extra_time <= double(cs + 1) * clock_cycle - 10 * EPSILON;
++   };
++
++   /// The candidates, latest control step first and node id as the tie break, so that the sweep is deterministic and
++   /// a reader that moves lets the operations feeding it follow in the same sweep.
++   std::vector<OpGraph::vertex_descriptor> candidates;
++   for(const auto v : operations)
++   {
++      if(!schedule.is_scheduled(v))
++      {
++         continue;
++      }
++      const auto& info = flow_graph.CGetNodeInfo(v);
++      if(!is_movable_type(info.node_type))
++      {
++         continue;
++      }
++      const auto cs = schedule.get_cstep(v).second;
++      if(cs < initialCycle || cs + 1 >= steps || schedule.get_cstep_end(v).second != cs)
++      {
++         continue;
++      }
++      const auto fu_type = res_binding->get_assign(v);
++      if(!HLS->allocation_information->is_operation_bounded(flow_graph, v, fu_type) ||
++         HLS->allocation_information->get_initiation_time(fu_type, v) != 0 ||
++         HLS->allocation_information->get_cycles(fu_type, v, flow_graph) > 1 || !has_infinite_resources(v))
++      {
++         continue;
++      }
++      candidates.push_back(v);
++   }
++   std::stable_sort(candidates.begin(), candidates.end(),
++                    [&](OpGraph::vertex_descriptor a, OpGraph::vertex_descriptor b) -> bool {
++                       const auto cs_a = schedule.get_cstep(a).second;
++                       const auto cs_b = schedule.get_cstep(b).second;
++                       if(cs_a != cs_b)
++                       {
++                          return cs_a > cs_b;
++                       }
++                       return flow_graph.CGetNodeInfo(a).GetNodeId() < flow_graph.CGetNodeInfo(b).GetNodeId();
++                    });
++
++   unsigned moved = 0;
++   for(const auto v : candidates)
++   {
++      const auto cs = schedule.get_cstep(v).second;
++      const auto cs_end = schedule.get_cstep_end(v).second;
++      if(cs_end != cs)
++      {
++         continue;
++      }
++      /// Every reader of the result of v must sit in one and the same later control step. A reader outside this
++      /// basic block, a phi reader, or readers spread over more than one step all keep the value on a boundary
++      /// whatever we do here, so there is no register to save.
++      auto target_cs = steps;
++      auto readers = 0u;
++      for(const auto oe : flow_graph.out_edges(v))
++      {
++         const auto tgt = flow_graph.target(oe);
++         if(operations.find(tgt) == operations.end() || !schedule.is_scheduled(tgt) ||
++            (flow_graph.CGetNodeInfo(tgt).node_type & (TYPE_PHI | TYPE_VPHI)))
++         {
++            readers = 0;
++            break;
++         }
++         const auto tgt_cs = schedule.get_cstep(tgt).second;
++         if(readers && tgt_cs != target_cs)
++         {
++            readers = 0;
++            break;
++         }
++         ++readers;
++         target_cs = tgt_cs;
++      }
++      if(readers == 0 || target_cs <= cs || target_cs >= steps)
++      {
++         continue;
++      }
++
++      /// Every operand of v must already cross into target_cs, otherwise the register taken off the output of v
++      /// reappears on one of its inputs and the move buys nothing. A phi operand and an operand read by somebody
++      /// else at or after target_cs are already carried; so is an operand read outside this basic block.
++      bool operands_crossing = true;
++      for(const auto ie : flow_graph.in_edges(v))
++      {
++         const auto src = flow_graph.source(ie);
++         if(operations.find(src) == operations.end())
++         {
++            continue;
++         }
++         if(!schedule.is_scheduled(src))
++         {
++            operands_crossing = false;
++            break;
++         }
++         if(flow_graph.CGetNodeInfo(src).node_type & (TYPE_PHI | TYPE_VPHI))
++         {
++            continue;
++         }
++         if(schedule.get_cstep_end(src).second >= target_cs)
++         {
++            continue;
++         }
++         bool crosses_anyway = false;
++         for(const auto oe : flow_graph.out_edges(src))
++         {
++            const auto other = flow_graph.target(oe);
++            if(other == v)
++            {
++               continue;
++            }
++            if(operations.find(other) == operations.end() || !schedule.is_scheduled(other) ||
++               (flow_graph.CGetNodeInfo(other).node_type & (TYPE_PHI | TYPE_VPHI)) ||
++               schedule.get_cstep(other).second >= target_cs)
++            {
++               crosses_anyway = true;
++               break;
++            }
++         }
++         if(!crosses_anyway)
++         {
++            operands_crossing = false;
++            break;
++         }
++      }
++      if(!operands_crossing)
++      {
++         continue;
++      }
++
++      /// The operations of target_cs that end up chained behind v and so have to be re-timed with it. An unbounded
++      /// or multi-cycle reader is not ours to re-time: give up on this move instead.
++      std::vector<OpGraph::vertex_descriptor> retimed;
++      CustomUnorderedSet<OpGraph::vertex_descriptor> in_cone;
++      std::list<OpGraph::vertex_descriptor> to_visit;
++      retimed.push_back(v);
++      in_cone.insert(v);
++      to_visit.push_back(v);
++      bool cone_ok = true;
++      while(!to_visit.empty() && cone_ok)
++      {
++         const auto cur = to_visit.front();
++         to_visit.pop_front();
++         for(const auto oe : flow_graph.out_edges(cur))
++         {
++            const auto tgt = flow_graph.target(oe);
++            if(operations.find(tgt) == operations.end() || !schedule.is_scheduled(tgt) ||
++               schedule.get_cstep(tgt).second != target_cs || in_cone.find(tgt) != in_cone.end())
++            {
++               continue;
++            }
++            if(schedule.get_cstep_end(tgt).second != target_cs ||
++               !HLS->allocation_information->is_operation_bounded(flow_graph, tgt, res_binding->get_assign(tgt)))
++            {
++               cone_ok = false;
++               break;
++            }
++            in_cone.insert(tgt);
++            retimed.push_back(tgt);
++            to_visit.push_back(tgt);
++         }
++      }
++      if(!cone_ok)
++      {
++         continue;
++      }
++      std::stable_sort(retimed.begin() + 1, retimed.end(),
++                       [&](OpGraph::vertex_descriptor a, OpGraph::vertex_descriptor b) -> bool {
++                          return flow_graph.CGetNodeInfo(a).GetNodeId() < flow_graph.CGetNodeInfo(b).GetNodeId();
++                       });
++
++      /// How long target_cs is believed to be as it stands. The move must not make that state any longer: a state
++      /// that grows is paid for in the clock period, which costs more than the register this saves.
++      double step_bound = double(target_cs) * clock_cycle;
++      for(const auto u : operations)
++      {
++         if(schedule.is_scheduled(u) && schedule.get_cstep(u).second == target_cs)
++         {
++            step_bound = std::max(step_bound, ending_time[u]);
++         }
++      }
++
++      std::vector<double> old_starting_time;
++      std::vector<double> old_ending_time;
++      old_starting_time.reserve(retimed.size());
++      old_ending_time.reserve(retimed.size());
++      for(const auto u : retimed)
++      {
++         old_starting_time.push_back(starting_time[u]);
++         old_ending_time.push_back(ending_time[u]);
++      }
++
++      schedule.remove_sched(v);
++      schedule.set_execution(v, target_cs);
++      schedule.set_execution_end(v, target_cs);
++
++      /// The times of a chained cone only grow as it settles, so sweeping the re-timed set until nothing changes
++      /// converges in at most one sweep per operation.
++      bool feasible = true;
++      for(size_t sweep = 0; sweep <= retimed.size(); ++sweep)
++      {
++         bool changed = false;
++         for(const auto u : retimed)
++         {
++            double st = 0.0;
++            double et = 0.0;
++            if(!retime(u, target_cs, st, et) || et > step_bound + 10 * EPSILON)
++            {
++               feasible = false;
++               break;
++            }
++            if(st != starting_time[u] || et != ending_time[u])
++            {
++               changed = true;
++            }
++            starting_time[u] = st;
++            ending_time[u] = et;
++         }
++         if(!feasible || !changed)
++         {
++            break;
++         }
++      }
++
++      if(feasible)
++      {
++         for(const auto u : retimed)
++         {
++            const auto u_statement = flow_graph.CGetNodeInfo(u).GetNodeId();
++            schedule.starting_times[u_statement] = starting_time[u];
++            schedule.ending_times[u_statement] = ending_time[u];
++         }
++         ++moved;
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---" + flow_graph.CGetNodeInfo(v).vertex_name + " moved from control step " + STR(cs) +
++                            " to the control step of its reader " + STR(target_cs));
++      }
++      else
++      {
++         schedule.remove_sched(v);
++         schedule.set_execution(v, cs);
++         schedule.set_execution_end(v, cs_end);
++         for(size_t i = 0; i < retimed.size(); ++i)
++         {
++            starting_time[retimed[i]] = old_starting_time[i];
++            ending_time[retimed[i]] = old_ending_time[i];
++         }
++      }
++   }
++   return moved;
++}
++
+ void parametric_list_based::compute_starting_ending_time_asap(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor v,
+     const unsigned int fu_type, const unsigned int cs, double& current_starting_time, double& current_ending_time,
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..475bc8f64 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -126,6 +126,24 @@ class parametric_list_based : public SchedulingStep
+                               const CustomUnorderedSet<OpGraph::vertex_descriptor>& feedback_last_vertices,
+                               bool& moved_feedback_last_vertex);
+ 
++   /**
++    * Move every operation whose result is only read in a later control step into the control step of its earliest
++    * reader, when doing so creates no new value crossing a control step boundary and leaves the control step it moves
++    * into no longer than it already is. The list scheduler places an operation in the earliest control step in which
++    * it is ready, so a value ready early and read late is carried across a state boundary in a register that the
++    * hardware does not need. No control step is created or removed, so the cycle count cannot change.
++    * @param operations is the set of operations of the basic block just scheduled
++    * @param schedule is the scheduling state to update
++    * @param res_binding contains the binding information in use
++    * @param initialCycle is the first control step of this basic block
++    * @param steps is the control step after the last one of this basic block
++    * @param setup_hold_time is the timing budget reserved for setup/hold constraints
++    * @return the number of operations moved
++    */
++   unsigned CompactValueLifetimes(const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, Schedule& schedule,
++                                  const fu_bindingRef res_binding, unsigned int initialCycle, unsigned int steps,
++                                  double setup_hold_time);
++
+    /// The used metric
+    const ParametricListBased_Metric parametric_list_based_metric;
+ 

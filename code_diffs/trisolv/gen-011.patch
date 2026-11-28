@@ -1,0 +1,114 @@
+# trisolv, generation 11
+# commit c4df5eba0e9fa5cf69657d848354b20119d7b86d
+
+experiment: polybench-lane-c__nangate45__trisolv
+
+itr-count: 11
+
+summary: function allocation bounds each operation a function performs to the number of times it performs it, instead of leaving every datapath operation unbounded and so on the refusing path of module binding
+
+hypothesis: gen-07 showed that on this design the refusal of the binder to share is wrong: register binding admitted only a merge whose multiplexer a shared functional unit already paid for, and admitting the rest took 47 registers to 32 and 12.2 per cent off the flip-flops. Module binding refuses on the same grounds and at a far larger scale: 726 modules for 732 operations, 486 of them recorded as performance conflicts, with 111 ui_and_node_FU, 106 ui_shr_node_FU, 99 ui_shl_node_FU and 81 ui_or_node_FU standing as private copies. Every one of those refusals is gated on one test, get_number_fu of the unit equal to INFINITE_UINT. An unbounded unit gets slack-based binding: compute_condition1 and compute_condition2 zero the compatibility weight of any pair whose shared multiplexer would eat the slack of the operands, and the execution-frame check drops any pair whose two frames do not both fit one clock period. A bounded unit sets disabling_slack_based_binding, neither test runs, and the clique covering shares whatever does not actually conflict. Nothing in the flow ever bounds an ordinary datapath operation, so every one takes the refusing branch by default. gen-08 made this step size the body of a callee instead of trusting its name; take the same step over the operations the body performs. A function cannot use more instances of an operation than the number of times it performs it, so that count is a bound true by construction that no schedule can reach: sdc_scheduling2 expresses a resource bound as a sliding window over the last N operations of a type inside one basic block and a window as wide as the whole function never closes, AllocationInformation charges a bounded unit an input multiplexer of max_number_of_operations over N inputs, which is one input at this N, and max_resources of N never binds. Only the binding changes, so this is an area move at weight 0.4 with the achieved period as the exposure, 1.84 ns against a 5 ns nominal and 8.12 ns of slack against the 10 ns the scheduler used, the same risk gen-07 took and half-lost.
+
+suite fingerprint: ce0513ef687833d8b17e3d6c015517e3d14dda96980bd9e1f0f031d4c8a657bc
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 2fad945455de801510eba3bc0f027f943f205527
+
+parent commit: 72686e2178306bae4f49cf33509c2316447f5482
+
+operator: e2 2fad945455de801510eba3bc0f027f943f205527
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"binary","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":600,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.528324137879; best 0.528324137879
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism never fired and the generation is a reject on an exact tie. The attribution trial scored 0.528324137879 against the incumbent 0.528324137879 and its netlist is the incumbent netlist digit for digit: 726 modules, 486 performance conflicts, 111 ui_and_node_FU, 2576 cycles, effective period 1.88305 ns, area 14005.166, 29 registers, 32 muxes, DFF_X1 417, MUX2_X1 377. The exclusion list of the patch emptied the patch, and the cause is exact. operations_cfg_computation builds an ordinary datapath statement in two passes: it adds the operation as ASSIGN with add_type of TYPE_ASSIGN, then build_operation_recursive renames it to and_node, shr_node or mul_node and calls add_type of TYPE_GENERIC, which ORs rather than replaces once the type is no longer generic. So every datapath operation derived from a gimple assign carries both TYPE_ASSIGN and TYPE_GENERIC, and excluding TYPE_ASSIGN, meant to skip wires with nothing to share and a multiplexer to pay for, excluded the whole datapath. What was left was control and memory, which the same list excludes for their own reasons, so the loop wrote no bound at all, tech_constraint_value stayed INFINITE_UINT for every unit, and the operation-name lookup in allocation.cpp never read a constraint. The plumbing is otherwise verified, and the next step in this component is this patch with TYPE_ASSIGN dropped from the list and the wire-like operations separated some other way, because TYPE_ASSIGN does not name them: the exclusion actually wanted is the zero-area units, the 93 UUdata_converter_FU and 48 ASSIGN_GATE, which sharing would charge a multiplexer for nothing. The flag search added nothing on top, the attribution trial winning it outright and the tuned score being the same 0.528324137879, and it confirms the inertness from the other side: all four proposals reproduce their earlier measurements on the incumbent compiler to sixteen digits, fsm_encoding one-hot 0.539761509665 against gen-08, enable_fsmx false 0.535504761366, the two together 0.547682333630, and registered_inputs yes 0.563000068421 against gen-10. They were asked again because the patch was aimed at the multiplexer and select count that prices them; with that count unmoved they price the same, so the knobs of this stage stay closed on this base. The reference trial scored 0.975424974521.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index 6a2364d0b..6d577596f 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -277,6 +277,73 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       return body_size > 0 && body_size <= simple_body_max_operations;
+    };
+ 
++   /// Sizing the body answers how many instances of a *callee* a design should hold. The same question is
++   /// never asked about the operations the body itself performs, and the default answer the rest of the flow
++   /// gives is "as many as it likes". That default is not neutral: cdfc_module_binding takes one branch for a
++   /// functional unit whose count is INFINITE_UINT and another for a unit whose count is bounded. Unbounded,
++   /// it runs slack-based binding -- it zeroes the compatibility weight of any pair whose shared multiplexer
++   /// would eat the operands' slack (compute_condition1/compute_condition2) and it drops any pair whose two
++   /// execution frames do not both fit inside one clock period. Bounded, disabling_slack_based_binding is set,
++   /// neither test runs, and the clique covering shares whatever does not actually conflict. Nothing in the
++   /// flow ever bounds an ordinary datapath operation, so every one of them takes the refusing branch and the
++   /// netlist carries a private functional unit for operations that could have shared one.
++   ///
++   /// A function cannot use more instances of an operation than the number of times it performs it, so that
++   /// count is a bound that is true by construction and that no schedule can reach. Writing it down therefore
++   /// costs nothing and changes nothing upstream of binding: sdc_scheduling2 expresses a resource bound as a
++   /// sliding window over the last N operations of a type inside one basic block, and a window as wide as the
++   /// whole function never closes; AllocationInformation charges a bounded unit an input multiplexer of
++   /// max_number_of_operations/N inputs, which is one input at this N; and max_resources(N) never binds. What
++   /// the bound does change is that the unit is no longer unbounded, so the two refusals above stop firing and
++   /// the covering is free to share. Memory, call, control and assignment operations are left out: their
++   /// instance counts belong to the memory allocator and the interface, and an assignment is a wire with
++   /// nothing to share and a multiplexer to pay for.
++   const auto bound_operation_instances = [&](unsigned int fun_id) {
++      const auto fun_HLS = HLSMgr->get_HLS(fun_id);
++      if(!fun_HLS)
++      {
++         return;
++      }
++      const auto FB = HLSMgr->CGetFunctionBehavior(fun_id);
++      if(!FB->CGetBehavioralHelper()->has_implementation())
++      {
++         return;
++      }
++      constexpr unsigned int not_a_shareable_datapath_operation =
++          TYPE_ENTRY | TYPE_EXIT | TYPE_PHI | TYPE_VPHI | TYPE_GOTO | TYPE_LABEL | TYPE_RET | TYPE_NOP |
++          TYPE_INIT | TYPE_ASSIGN | TYPE_EXTERNAL | TYPE_RW | TYPE_LOAD | TYPE_STORE | TYPE_MEMCPY |
++          TYPE_MULTIIF | TYPE_ATOMIC | TYPE_TO_BE_REMOVED;
++      CustomMap<std::string, unsigned int> operation_count;
++      const auto op_graph = FB->GetOpGraph(FunctionBehavior::CFG);
++      for(const auto op : op_graph.CGetOperations())
++      {
++         const auto& op_info = op_graph.CGetNodeInfo(op);
++         if(op_info.node_type & not_a_shareable_datapath_operation)
++         {
++            continue;
++         }
++         ++operation_count[ir_helper::NormalizeTypename(op_info.GetOperation())];
++      }
++      const auto HLS_C = fun_HLS->HLS_C;
++      for(const auto& [op_name, count] : operation_count)
++      {
++         /// a bound already asked for, by the user or by an earlier step, has the last word
++         if(HLS_C->get_number_fu(op_name, WORK_LIBRARY) != INFINITE_UINT)
++         {
++            continue;
++         }
++         HLS_C->set_number_fu(op_name, WORK_LIBRARY, count);
++         INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                        "---Bounding " + op_name + " in " +
++                            FB->CGetBehavioralHelper()->GetFunctionName() + " to " + STR(count) +
++                            " instances, the number of times it is performed");
++      }
++   };
++   for(const auto funID : reached_from_all)
++   {
++      bound_operation_instances(funID);
++   }
++
+    for(const auto& top_fid : root_functions)
+    {
+       INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,

@@ -1,0 +1,983 @@
+diff --git a/src/HLS/binding/interconnection/mux_connection_binding.cpp b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+index bcaf78c71..e7fb7a6bc 100644
+--- a/src/HLS/binding/interconnection/mux_connection_binding.cpp
++++ b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+@@ -1498,6 +1498,43 @@ unsigned int mux_connection_binding::input_logic(const conn_binding::ConnectionS
+             level = GetPointer<mux_obj>(first)->get_level() + 1;
+          }
+ 
++         /// Only the TRUE input of a multiplexer costs the controller anything. The loops below
++         /// record an activation on this multiplexer's selector for every data transfer of
++         /// `first`, and never one for `second`: `second` is what the output carries while the
++         /// selector is zero. The controller decodes that activation set as a hard disjunction
++         /// over exactly the states it names -- fsm_controller gives the selector the default
++         /// value 1 in every state an activation starts from and 0 in all the others -- so the
++         /// selector of a multiplexer whose TRUE input is live in many states is reached through
++         /// a wide OR tree, and that tree stands in front of the multiplexer on every path
++         /// through it.
++         ///
++         /// The order the two inputs arrive in here says nothing about that cost: it is the order
++         /// of the connection's source map with the register sources moved to the front, so which
++         /// side lands on TRUE is arbitrary -- and a register feeding a shared functional unit is
++         /// usually the side that is read in the most states, which makes the arbitrary choice
++         /// systematically the expensive one. So measure both sides and give TRUE to the cheaper
++         /// one: the states its transfers start from first, the transfers themselves second, since
++         /// a state the selector is asserted in on some of its transitions and not others is
++         /// decoded with the condition of each of them. The two sides carry disjoint transitions,
++         /// one source per transition of a connection, so the activation set stays exactly as
++         /// large as the side that is kept, and nothing else moves: same tree, same shape, same
++         /// multiplexer count and names, same schedule. The decode of each selector simply moves
++         /// to the smaller of its two candidate activation sets.
++         const auto selector_cost = [&obj2var](const generic_objRef& src) {
++            CustomOrderedSet<FSMInfo::state_descriptor> states;
++            for(const auto& transfer : obj2var[src])
++            {
++               states.insert(std::get<2>(transfer));
++            }
++            return std::make_pair(states.size(), obj2var[src].size());
++         };
++         if(selector_cost(second) < selector_cost(first))
++         {
++            const generic_objRef cheaper = second;
++            second = first;
++            first = cheaper;
++         }
++
+          std::string mux_name =
+              "MUX_" + STR(iteration) + "_" + tgt_string + "_" + STR(level) + "_" + STR(level_map[level]++);
+          generic_objRef mux = generic_objRef(new mux_obj(first, second, level, mux_name, tgt));
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..074a47ffe 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -57,6 +57,9 @@
+ #include "utility.hpp"
+ #include <boost/range/adaptor/reversed.hpp>
+ 
++#include <algorithm>
++#include <map>
++
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+                                                    const HLSFlowStep_Type _hls_flow_step_type)
+@@ -112,6 +115,38 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// How large a called function's body may be, in operations, for a second module of it to be able
++/// to do any work. Two calls of a callee are in flight at once only when the callee retires inside
++/// a single control step; a larger callee is scheduled over several states, and then it is its own
++/// latency that sets the initiation interval of every loop calling it, which no number of modules
++/// changes.
++static const size_t SINGLE_STEP_OPERATIONS = 32;
++
++/// The total body size, in operations, that the reuse-pressure heuristic may duplicate, summed over
++/// the extra modules it grants. A module count is paid for in area whether the schedule uses it or
++/// not, so sharing relief is bought in bounded amounts.
++static const size_t DUPLICATION_OPERATION_BUDGET = 64;
++
++/// The operation classes the instance budget below is written for: the two plain integer adder
++/// classes, whose functional units are the full-adder and half-adder arrays that carry real
++/// combinational area, as opposed to the selects, comparisons and bit operations, which cost a row
++/// of cells each and whose instance count is not worth bounding.
++///
++/// Multiplication is deliberately left out, and the reason is a side effect of the bound rather
++/// than the area of a multiplier. A finite class constraint does not only cap the instances:
++/// allocation.cpp forces constant_id to zero and max_prec to zero for every unit it admits for a
++/// constrained class, so the class loses its constant-operand and its per-precision specialisation
++/// and one generic unit serves every width and every constant. On an adder that is the point of the
++/// bound -- it is what lets one array serve operations the covering could not otherwise merge -- but
++/// a constant multiplier is a different unit, not a wider one, and on this kind of kernel the
++/// constant-multiply specialisation is measured to be worth several percent, so bounding mul_node
++/// would buy sharing out of a cheaper unit.
++///
++/// The names are the operation names the technology library declares, not the unit names:
++/// ui_add_node_FU declares add_node. That is exactly the key allocation.cpp looks a class
++/// constraint up under, and the same string the operation graph reports for the vertex.
++static const std::set<std::string> budgeted_operation_classes = {"add_node", "sub_node"};
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -204,6 +239,247 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+          }
+       }
+    }
++
++   /// Reuse-pressure duplication, bounded by what a second module can actually do. The constraint
++   /// pass above pins every called function to a single module, so a callee reached from several
++   /// call points is read through sharing multiplexers. A module count is a cap, though, not a
++   /// request: the binder takes a second module only when the schedule holds two calls of the
++   /// callee at once, and it holds two at once only when the callee retires inside one control
++   /// step. For a multi-cycle callee the loops calling it take their minimum initiation interval
++   /// from the callee's own latency, so a raised cap is area the schedule never uses and sharing
++   /// multiplexers the second module never removes. So test the callee's body size first: a callee
++   /// small enough to be single-step gets one module per call point, ordered by sharing relief per
++   /// unit of area -- (call points - 1) / operations -- and bounded by a total duplicated body
++   /// size; every larger callee keeps its single module.
++   {
++      struct duplication_candidate
++      {
++         double pressure;
++         size_t operations;
++         std::string fu_name;
++         unsigned int modules;
++      };
++      const auto& call_graph = CGM.GetCallGraph();
++      std::vector<duplication_candidate> candidates;
++      for(const auto funid : functions_constrained)
++      {
++         const auto fu_name = functions::GetFUName(funid, HLSMgr);
++         const auto constraint_it = HLSMgr->global_resource_constraints.find(std::make_pair(fu_name, WORK_LIBRARY));
++         if(constraint_it == HLSMgr->global_resource_constraints.end() || constraint_it->second.first != 1)
++         {
++            /// left unconstrained, or already given a count of its own
++            continue;
++         }
++         unsigned int call_points = 0;
++         for(const auto& ie : call_graph.in_edges(CGM.GetVertex(funid)))
++         {
++            call_points += static_cast<unsigned int>(call_graph.CGetEdgeInfo(ie).direct_call_points.size());
++         }
++         const auto operations = HLSMgr->CGetFunctionBehavior(funid)->get_levels().size();
++         if(call_points < 2 || operations == 0)
++         {
++            /// one call point can never hold two concurrent calls, and an empty body has no area
++            continue;
++         }
++         if(operations > SINGLE_STEP_OPERATIONS)
++         {
++            /// scheduled over several states: the callers' initiation interval is this callee's own
++            /// latency, and a second module of it would never be given a call to run
++            INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                           "Not duplicating function " + fu_name + ": " + STR(operations) +
++                               " operations do not retire in one control step");
++            continue;
++         }
++         candidates.push_back({static_cast<double>(call_points - 1) / static_cast<double>(operations), operations,
++                               fu_name, call_points});
++      }
++      std::sort(candidates.begin(), candidates.end(),
++                [](const duplication_candidate& a, const duplication_candidate& b) {
++                   return a.pressure != b.pressure ? a.pressure > b.pressure : a.fu_name < b.fu_name;
++                });
++      size_t duplicated_operations = 0;
++      for(const auto& candidate : candidates)
++      {
++         const auto extra_body = candidate.operations * (candidate.modules - 1);
++         if(duplicated_operations + extra_body > DUPLICATION_OPERATION_BUDGET)
++         {
++            INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                           "Not duplicating function " + candidate.fu_name + ": " + STR(extra_body) +
++                               " more operations exceed the duplication budget");
++            continue;
++         }
++         duplicated_operations += extra_body;
++         HLSMgr->global_resource_constraints[std::make_pair(candidate.fu_name, WORK_LIBRARY)] =
++             std::make_pair(candidate.modules, 1U);
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                        "Duplicating function " + candidate.fu_name + " to " + STR(candidate.modules) +
++                            " resources (reuse pressure " + STR(candidate.pressure) + ", " + STR(extra_body) +
++                            " more operations)");
++      }
++   }
++
++   /// Concurrency-derived instance budget for the datapath operation classes, held no deeper than
++   /// it is wide.
++   ///
++   /// The duplication above asks one question about a called function -- can the schedule hold two
++   /// calls of it at once, and if not a module count buys no body -- and the stock flow never asks
++   /// it at all about the functional units a function allocates for its own operations. There a
++   /// class is left INFINITE_UINT, module binding instantiates as many units of it as its covering
++   /// finds convenient, and the area is whatever falls out. A count the flow never writes is a
++   /// count no heuristic can trade, and it is the count that decides the adder arrays, the largest
++   /// block of combinational area on a soft-float kernel.
++   ///
++   /// So write one, and derive both of its sides.
++   ///
++   /// The floor is concurrency. parametric_list_based schedules basic block by basic block, so two
++   /// operations in different blocks are never in the same control step and can never want two
++   /// units at once; the most operations of a class in any one basic block is therefore the most of
++   /// that class the schedule can ever run at once, and a budget at or above that number cannot
++   /// cost any block a control step, by construction. That is what makes it safe to write inside a
++   /// callee as well as in a root function: a bound that costs a leaf helper one control step costs
++   /// it a cycle of latency, and that latency is the minimum initiation interval of every loop
++   /// calling it, paid on every iteration.
++   ///
++   /// The floor alone is not the budget, though, and the reason is the other side of the bound. A
++   /// budget of b instances serving n operations of the class does not only remove instances: it
++   /// puts a sharing selector of about n / b inputs in front of each instance, in series with the
++   /// unit's own logic, and the selector's delay grows with the logarithm of that fan-in on every
++   /// operation of the class. Taken at the floor the two sides are not comparable at all -- a class
++   /// whose operations are spread one to a block takes a budget of 1 and funnels every one of its n
++   /// operations through a single n-input selector, which is the deepest selector the bound can
++   /// possibly build and sits in front of the cheapest unit it can possibly save.
++   ///
++   /// Both sides of the bound count the same class, so put them on the same scale and require the
++   /// bound to be no deeper than it is wide: the selector fan-in a budget implies, n / b, may not
++   /// exceed the budget b itself. The smallest budget that satisfies it is the integer square root
++   /// rounded up, and the budget written is the larger of that and the concurrency floor:
++   ///
++   ///   budget = max(concurrent, smallest b with b * b >= n)
++   ///
++   /// There is no constant to pick. The rule scales with the class rather than capping it -- a
++   /// class of 100 operations gets 10 instances behind 10-input selectors, not 1 instance behind a
++   /// 100-input one -- and it is never below the floor, so the control-step safety argument above
++   /// is inherited whole. Where it raises the floor it gives back selector depth and keeps the
++   /// merging, because a finite constraint of any size still makes allocation.cpp force constant_id
++   /// and max_prec to zero for the class, so one generic array still serves widths and constants
++   /// the covering could not merge before.
++   ///
++   /// Three live paths follow, all verified in the sources: allocation.cpp reads the class
++   /// constraint back under exactly this key (get_number_fu(curr_op_name, WORK_LIBRARY)) and hands
++   /// it to the binder's clique covering as max_resources; the admitted units become generic and
++   /// mergeable; and the unit's budget stops being infinite, which is the one condition the
++   /// parent's sharing-selector charge fires on, so these operations are scheduled as their own
++   /// logic plus the selector their budget implies -- now a shallower one.
++   ///
++   /// Where the budget would refuse nothing the constraint is still written, at the operation count
++   /// -- the loop below says why -- and every class counted is logged with all three numbers and
++   /// with whether the value written caps anything.
++   for(const auto funID : reached_from_all)
++   {
++      const auto fun_hls = HLSMgr->get_HLS(funID);
++      if(!fun_hls || !fun_hls->HLS_C)
++      {
++         continue;
++      }
++      const auto function_behavior = HLSMgr->CGetFunctionBehavior(funID);
++      if(!function_behavior->CGetBehavioralHelper()->has_implementation())
++      {
++         continue;
++      }
++      const auto fun_name = functions::GetFUName(funID, HLSMgr);
++      const auto op_graph = function_behavior->GetOpGraph(FunctionBehavior::CFG);
++      /// per class: how many operations of it this function holds, and how many sit in each block
++      std::map<std::string, size_t> class_operations;
++      std::map<std::string, std::map<unsigned int, size_t>> class_block_operations;
++      for(const auto op : op_graph.CGetOperations())
++      {
++         const auto& op_info = op_graph.CGetNodeInfo(op);
++         const auto op_class = ir_helper::NormalizeTypename(op_info.GetOperation());
++         if(budgeted_operation_classes.find(op_class) == budgeted_operation_classes.end())
++         {
++            continue;
++         }
++         ++class_operations[op_class];
++         ++class_block_operations[op_class][op_info.bb_index];
++      }
++      for(const auto& [op_class, operations] : class_operations)
++      {
++         /// the most of this class in any one basic block: the most the schedule can run at once
++         size_t concurrent = 0;
++         for(const auto& [bb_index, in_block] : class_block_operations.at(op_class))
++         {
++            concurrent = std::max(concurrent, in_block);
++         }
++         /// the shallowest budget: the smallest b whose selector fan-in b does not exceed b itself
++         size_t balanced = 1;
++         while(balanced * balanced < operations)
++         {
++            ++balanced;
++         }
++         const auto derived = std::max(concurrent, balanced);
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                        "---Operation class " + op_class + " in " + fun_name + ": " + STR(operations) +
++                            " operations, at most " + STR(concurrent) + " in one basic block, balanced at " +
++                            STR(balanced));
++         if(operations < 2)
++         {
++            /// one operation of the class: there is no second operation of it to merge with, so
++            /// making the class generic can only take its specialisation away
++            continue;
++         }
++         if(fun_hls->HLS_C->get_number_fu(op_class, WORK_LIBRARY) != INFINITE_UINT)
++         {
++            /// already constrained, by --constraints or by an earlier step: leave it alone
++            continue;
++         }
++         /// A derived budget that would refuse nothing is still written, at the operation count,
++         /// and the reason is that the two things a finite constraint does are separable and only
++         /// one of them is worth having here.
++         ///
++         /// The cap is one of them, and the covering does not read it. Written at the concurrency
++         /// floor the bound put 6 subtractor operations behind one instance; written by the balance
++         /// rule above it put them behind three; the two netlists were identical in every cell,
++         /// because allocation.cpp hands the value on as max_resources and
++         /// TS_WEIGHTED_CLIQUE_COVERING merges as far as its own cost function wants regardless.
++         /// What the cap did reach was the schedule, through the selector delay the value implies,
++         /// and that is the side that was paid for: the bound bought 8 percent of area for 9.3
++         /// percent of achieved period, and the period was the deep selectors a binding cap forces
++         /// in front of the units it starves.
++         ///
++         /// The other thing is the genericisation, and it is where the area came from. A finite
++         /// constraint makes allocation.cpp zero both halves of the key it admits a unit under --
++         /// constant_id and max_prec -- so the class stops being a family of per-width and
++         /// constant-operand units and becomes one array the covering may merge any operation of
++         /// onto. That is not a cap at all; it is permission.
++         ///
++         /// So ask for the permission without the cap. A constraint equal to the number of
++         /// operations of the class refuses no schedule -- every operation can still have an
++         /// instance of its own -- so no basic block can be told to wait for a unit, which is a
++         /// stronger safety argument than the concurrency floor's rather than a weaker one: it
++         /// holds for a class confined to a single block, where the floor can say nothing, and it
++         /// cannot cost a leaf helper the control step that would become the initiation interval of
++         /// every loop calling it. The implied selector fan-in is operations / budget, which is 1,
++         /// below the mux_ins < 2 early return of estimate_muxNto1_delay, so the sharing selector
++         /// charge is zero on these units and the overdraft gate in front of it returns zero at its
++         /// first guard: the modelled delay these operations are scheduled with does not move, and
++         /// neither do the gate's decisions on any other unit.
++         ///
++         /// What this reaches that the rule above cannot is the function that matters most on a
++         /// soft-float kernel. The derived budget writes nothing wherever it would refuse nothing,
++         /// which is exactly a class confined to one basic block, and that is how the largest
++         /// callee -- the one holding all ten worst paths and setting the minimum initiation
++         /// interval of both hot loops -- keeps its specialised adders and subtractors while the
++         /// root function's are merged.
++         const auto budget = std::min(derived, operations);
++         fun_hls->HLS_C->set_number_fu(op_class, WORK_LIBRARY, static_cast<unsigned int>(budget));
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                        "Budgeting operation class " + op_class + " in " + fun_name + " at " + STR(budget) +
++                            " instances against " + STR(operations) + " operations of the class, a selector of " +
++                            STR(operations / budget) + " inputs, concurrency floor " + STR(concurrent) +
++                            (budget < operations ? ", a cap" : ", capping nothing: for the merging alone"));
++      }
++   }
++
+    if(!parameters->isOption(OPT_top_functions_names))
+    {
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..903c94a5e 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -994,6 +994,152 @@ double AllocationInformation::estimate_muxNto1_delay(unsigned long long fu_prec,
+    return computeMuxTreeLevels(mux_ins) * mux_time_unit_raw(fu_prec);
+ }
+ 
++/// The delay of the sharing selector a finite instance budget forces in front of a unit.
++///
++/// A unit whose instance budget is finite and smaller than the number of operations mapped onto it
++/// is reached through a selector, and that selector is in series with the unit's own logic: the
++/// operation does not start when its control state is entered, it starts when the selector in front
++/// of the unit has settled. Stock bambu knows this and prices it -- GetConnectionTime charges an
++/// operation exactly estimate_muxNto1_delay(get_prec(fu), operations / instances) whenever
++/// get_number_fu is not INFINITE_UINT -- and then throws the whole price away, because
++/// --timing-model=SIMPLE clears OPT_estimate_logic_and_connections and makes GetConnectionTime
++/// return 0 before it computes anything. SIMPLE is not a limitation to work around here: it is
++/// measured on this pair as the better setting by 18.3 percent, so the selector is simply never
++/// charged, anywhere in the flow.
++///
++/// It is charged here instead, in the correction the scheduler subtracts from every operation's
++/// execution time, and the shape of the charge is the point. The selector is levied **once, at the
++/// unit's input boundary**, and sized by the depth of its tree over the unit's *instance budget* --
++/// computeMuxTreeLevels, the length of the containment chain -- and not once per operation, not
++/// once per level, and not per user. That is the one thing a selector's cost is known not to be on
++/// this design: additive over the entities it serves. The activation set of a multiplexer is the
++/// whole transfer set of its TRUE input, so a nested selector's set is *contained* in its parent's
++/// and the controller builds one disjunction and reuses it for every level above; a model that
++/// charges each level or each user its own full copy counts a cost that is paid once and destroys
++/// the sharing it was trying to price.
++///
++/// A unit with as many instances as users costs nothing, through the mux_ins < 2 early return of
++/// estimate_muxNto1_delay, so a private unit is untouched and this charge is selective by
++/// construction: on this pair it reaches the BRAM controller, whose two channels serve every load
++/// and store, and the proxied callees, whose single instance serves every call site -- which is
++/// where all ten worst paths start.
++///
++/// Every guard here is load-bearing, because allocation.cpp calls get_correction_time on a memory
++/// unit it has only just pushed, before fus_to_node_id is filled at all.
++///
++/// @param fu the functional unit index, as get_correction_time received it
++double AllocationInformation::sharing_selector_delay(unsigned int fu) const
++{
++   if(fu >= get_number_fu_types() || fu >= tech_constraints.size())
++   {
++      return 0.0;
++   }
++   const auto n_instances = tech_constraints[fu];
++   /// an unconstrained unit is duplicated as far as the binder wants and needs no selector
++   if(n_instances == INFINITE_UINT || n_instances == 0)
++   {
++      return 0.0;
++   }
++   const auto ops_it = fus_to_node_id.find(fu);
++   if(ops_it == fus_to_node_id.end() || precision_map.find(fu) == precision_map.end())
++   {
++      return 0.0;
++   }
++   const auto n_operations = static_cast<unsigned int>(ops_it->second.size());
++   return estimate_muxNto1_delay(get_prec(fu), n_operations / n_instances);
++}
++
++/// The most room past a zero correction the sharing selector charge may ever be granted on a unit,
++/// in setup-hold times. This is the cap on the graded room below, and it carries the whole safety
++/// argument of the clamp that room relaxes: a selector-fed operation's modelled delay exceeds its
++/// characterised execution time by at most this many setup-hold times, bounded and known, and two
++/// of them are still an order of magnitude under the control step it would take a cycle to
++/// overflow. Only a unit that leaves the whole price of its own selector unspent is granted all of
++/// it; the grading below hands out the fraction each unit has earned.
++static constexpr double SHARING_SELECTOR_OVERDRAFT = 2.0;
++
++/// How much room past a zero correction the sharing selector charge is granted on this unit, in
++/// seconds: the share of SHARING_SELECTOR_OVERDRAFT setup-hold times that the unit's own area
++/// margin against its selector has earned, and nothing at all on a unit the binder would have to
++/// pay for in registers.
++///
++/// The charge above is spent out of the operation's correction and stops at zero, and on the units
++/// it fires on that clamp -- a single setup-hold time -- and not the selector decides the price. A
++/// zero correction is not a physical limit on that price: it is the point where an operation's
++/// modelled delay equals its own characterised execution time, and the selector sits in series
++/// *after* that. Stock bambu prices this same quantity as connection_contribute and **adds** it on
++/// top of the characterised time rather than inside it, so a modelled delay above the characterised
++/// one is what the stock timing model does under --timing-model=EC, not an error. Charging past zero
++/// is charging the rest of the same selector, in the only place SIMPLE leaves to charge it.
++///
++/// What the room costs is the question, and it has been measured from three sides. Granted flat at
++/// one setup-hold time to every unit with a positive correction it bought 0.46 percent of achieved
++/// period for 0.42 percent *less* area, because the binder answered it by unsharing three top-level
++/// constant shifters: a constant shift is wiring, so paying for it twice is cheaper than the
++/// selector that shared it. Graded by selector depth -- more room to a unit whose selector is deeper
++/// than its own logic -- it bought 5.9 percent of period for 8.6 percent *more* area, and the area
++/// was not the units it fired on: 31 new flip-flops, 11 new multiplexers, one new storage value. The
++/// deeper charge had pushed operations the binder could not duplicate into steps that cut their
++/// chains, and a cut chain is a register. Gated on area instead, one flat setup-hold time withheld
++/// from every unit heavier than its own selector, it bought 6.7 percent of period for 2.05 percent
++/// of area with registers, flip-flops and storage values each falling by one. So depth is the wrong
++/// predictor of what the room costs and area is the right one, and what the gate had still left
++/// undecided is how *much* room a unit that passes it earns.
++///
++/// Both sides of that are LUT-equivalent areas this class already computes. The selector a finite
++/// budget forces in front of a unit costs estimate_muxNto1_area of its own, which the binder
++/// reclaims the moment it gives the unit another instance; the unit itself costs get_area, which is
++/// what the duplicate spends of that refund. So the surplus the unit leaves, selector_area minus
++/// get_area over selector_area, is the fraction of the selector's price that duplicating this unit
++/// does *not* consume -- how clearly the binder can answer a longer modelled delay with a second
++/// instance rather than a register. The room is that fraction of SHARING_SELECTOR_OVERDRAFT:
++///
++///   - a unit far cheaper than its selector, a constant shifter against a 32-bit mux tree, leaves
++///     nearly the whole refund unspent and buys nearly the whole cap, because unsharing it is very
++///     nearly free and it is exactly where the flat room was already paying;
++///   - a unit at half its selector's area buys one setup-hold time, the flat room the gate granted;
++///   - a unit just under the boundary leaves almost nothing unspent and buys almost no room, because
++///     its duplicate costs back what the selector gave up and the trade is a wash;
++///   - a unit heavier than its selector buys nothing, as before: the binder keeps the sharing and
++///     the only thing left for it to do with a longer operation is register the chain behind it.
++///
++/// The grading is in the area margin and nowhere else. It never grants room to a unit the gate
++/// refused, so it cannot reach the units whose answer is a register, and it is bounded above by
++/// SHARING_SELECTOR_OVERDRAFT on every unit it does reach.
++///
++/// Zero whenever the unit's area cannot be established, so an unknown never buys room, and zero on
++/// a selector of no area, which also keeps the margin's divisor positive.
++///
++/// @param fu the functional unit index, as get_correction_time received it
++double AllocationInformation::sharing_selector_overdraft(unsigned int fu) const
++{
++   /// no selector, no room: this call also carries every range guard of sharing_selector_delay, so
++   /// below it fu is in range and fus_to_node_id and precision_map both hold it
++   if(sharing_selector_delay(fu) <= 0.0)
++   {
++      return 0.0;
++   }
++   if(!has_to_be_synthetized(fu) || !GetPointerS<functional_unit>(list_of_FU[fu])->area_m)
++   {
++      return 0.0;
++   }
++   const auto n_operations = static_cast<unsigned int>(fus_to_node_id.find(fu)->second.size());
++   const auto selector_area = estimate_muxNto1_area(get_prec(fu), n_operations / tech_constraints[fu]);
++   /// a selector of no area refunds nothing, so there is no margin to grade by
++   if(selector_area <= 0.0)
++   {
++      return 0.0;
++   }
++   /// a unit heavier than the selector it is reached through cannot be duplicated out of the way
++   if(get_area(fu) > selector_area)
++   {
++      return 0.0;
++   }
++   /// the fraction of the selector's price the duplicate leaves unspent, in (0.0, 1.0]
++   const auto affordable_margin = (selector_area - get_area(fu)) / selector_area;
++   return SHARING_SELECTOR_OVERDRAFT * affordable_margin * get_setup_hold_time();
++}
++
+ double AllocationInformation::estimate_muxNto1_area(unsigned long long fu_prec, unsigned int mux_ins) const
+ {
+    if(mux_ins < 2)
+@@ -2739,6 +2885,38 @@ double AllocationInformation::get_correction_time(unsigned int fu, const std::st
+          res_value = res_value + correction;
+       }
+    }
++   /// Spend part of the operation's correction on the sharing selector in front of its unit.
++   ///
++   /// The caller computes the operation's modelled delay as execution_time - correction, so taking
++   /// the selector out of the correction is what makes the operation look as long as it is: the
++   /// selector is in series with the unit, and under --timing-model=SIMPLE it is charged nowhere
++   /// else in the flow.
++   ///
++   /// The charge is held to a budget, and that budget is the whole safety argument: the operation's
++   /// own correction, plus the room the unit in front of it can afford past zero -- the share of
++   /// SHARING_SELECTOR_OVERDRAFT setup-hold times its area leaves unspent in the price of its own
++   /// selector, so a unit that is duplicated for almost nothing of what the selector refunds earns
++   /// nearly all of that room, a unit whose duplicate costs back the whole refund earns almost
++   /// none, and a unit heavier than its selector, which can only be registered, earns none. So a
++   /// selector-fed operation's modelled delay exceeds its characterised execution time by at most
++   /// SHARING_SELECTOR_OVERDRAFT setup-hold times, bounded and known and an order of magnitude
++   /// under the control step it would take a cycle to overflow, rather than unbounded inflation on
++   /// the units that happen to be most shared; and the room each unit gets is graded by how much of
++   /// its answer to it is logic the selector was already paying for.
++   ///
++   /// The room is granted only where the correction was positive, so the charge fires on exactly
++   /// the units it fired on before and the clamp stays one-sided: a correction another branch
++   /// already drove negative is left where it is instead of being charged further.
++   const auto selector_budget = res_value > 0.0 ? res_value + sharing_selector_overdraft(fu) : 0.0;
++   const auto selector_charge = std::min(sharing_selector_delay(fu), selector_budget);
++   if(selector_charge > 0.0)
++   {
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Applying sharing selector charge " + STR(selector_charge) + " (unconstrained " +
++                         STR(sharing_selector_delay(fu)) + ", affordable overdraft " +
++                         STR(sharing_selector_overdraft(fu)) + ")");
++      res_value = res_value - selector_charge;
++   }
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Correction is " + STR(res_value));
+    return res_value;
+ }
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..5fc38e7f9 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -899,6 +899,34 @@ class AllocationInformation
+     */
+    double estimate_mux_area(unsigned int fu_name) const;
+ 
++   /**
++    * Return the delay of the sharing selector a finite instance budget forces in front of a unit.
++    * Sized by the depth of the selector tree over the unit's instance budget and levied once, at
++    * the unit's input boundary: the same quantity GetConnectionTime computes and then discards
++    * under --timing-model=SIMPLE. Zero for a unit with as many instances as users.
++    * @param fu is the functional unit id
++    * @return the selector delay in series with fu, or 0.0 when fu needs no selector
++    */
++   double sharing_selector_delay(unsigned int fu) const;
++
++   /**
++    * Return how much room past a zero correction the sharing selector charge is granted on a unit,
++    * graded by what the unit leaves unspent in the price of the selector its instance budget forces
++    * in front of it. The binder reclaims that selector's area the moment it grants the unit another
++    * instance, and the duplicate spends the unit's own area of the refund, so the surplus fraction
++    * is how clearly the deeper modelled delay can be answered by duplicating rather than by
++    * registering the chain behind the unit. The room is that fraction of SHARING_SELECTOR_OVERDRAFT
++    * setup-hold times, so a unit far cheaper than its selector earns nearly all of it, a unit at
++    * half its selector's area earns one setup-hold time, and a unit just under the boundary earns
++    * almost none. Zero where the unit is heavier than its selector and the only answer left is a
++    * register, and zero whenever the unit's or the selector's area cannot be established, so an
++    * unknown never buys room.
++    * @param fu is the functional unit id
++    * @return the affordable overdraft in seconds, from 0.0 to SHARING_SELECTOR_OVERDRAFT setup-hold
++    * times
++    */
++   double sharing_selector_overdraft(unsigned int fu) const;
++
+    unsigned int get_worst_number_of_cycles(const unsigned int fu_name) const;
+ 
+    /**
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..fc282a845 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -331,7 +331,9 @@ parametric_list_based::parametric_list_based(const ParameterConstRef _parameters
+       flow_graph(_HLSMgr->CGetFunctionBehavior(_funId)->GetOpGraph(FunctionBehavior::FLSAODG)),
+       flow_graph_with_feedbacks(_HLSMgr->CGetFunctionBehavior(_funId)->GetOpGraph(FunctionBehavior::FFLSAODG)),
+       ending_time(&_HLSMgr->CGetFunctionBehavior(_funId)->GetOpGraphsCollection()),
+-      clock_cycle(0.0)
++      clock_cycle(0.0),
++      chaining_reach_fraction(1.0),
++      chaining_trial(false)
+ {
+    debug_level = parameters->get_class_debug_level(GET_CLASS(*this));
+ }
+@@ -522,6 +524,46 @@ const double parametric_list_based::EPSILON = 0.000000001;
+ 
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
++/// The per-step chained reach caps tried for each basic block, in the order they are tried, each
++/// as a fraction of the control step.
++///
++/// Every functional unit is characterised on its own, between registers, over worst-case inputs,
++/// and the list scheduler fills a control step greedily: it chains operations into the step until
++/// the next one no longer fits in the whole clock. The step the greedy pass fills first therefore
++/// carries the deepest chain in the block and every later step carries the remainder, so the
++/// register-to-register depth is unbalanced across the steps of a block -- and the deepest step is
++/// what the backend has to close, on every cycle of the run.
++///
++/// Lowering the cap moves operations out of the deep step into the shallow ones, which shortens
++/// the path the backend builds. It costs a control step wherever the block has no shallow step
++/// left to take them, and in a leaf arithmetic helper one extra control step raises the helper's
++/// cycle latency and with it the minimum initiation interval of every loop that calls it. So the
++/// cap is not predicted: the block is scheduled once with the whole step, then once per cap here,
++/// and the lowest cap whose schedule still uses the same number of control steps and the same
++/// initiation interval is the one kept. The schedule that is kept therefore occupies exactly the
++/// control steps the stock schedule occupied, so no function gains a state and the cycle count
++/// cannot move, whatever the caps do to the chains inside those steps.
++///
++/// This ladder is a grid, and on the blocks where the cap does refuse operations it is the grid
++/// that stops the search, not the block: the kept cap is binding -- the chains of the block reach
++/// right up to it -- and the next rung down is refused because it costs a control step. The cap
++/// the block can really afford therefore lies inside the rung, and CHAINED_REACH_REFINEMENTS
++/// bisections below go and find it.
++static const double CHAINED_REACH_CAPS[] = {0.9, 0.8, 0.7, 0.6, 0.5, 0.4};
++
++/// How many times the bracket between the tightest cap a block kept and the rung it refused is
++/// bisected, and how narrow that bracket has to get before bisecting it again buys nothing worth
++/// a re-schedule of the block. Three bisections place the cap within 0.0125 of the step of the
++/// boundary, an eighth of the rung it starts from.
++///
++/// Bisection is the right search here only because feasibility is answered by measurement and
++/// never by extrapolation: the block is scheduled under the candidate cap and the cap is kept only
++/// if that schedule still occupies the reference control steps and initiation interval. A cap that
++/// the greedy list scheduler happens to handle non-monotonically can therefore cost the search a
++/// tighter cap it would have accepted, but it can never let a cap through that moves a cycle.
++static const unsigned int CHAINED_REACH_REFINEMENTS = 3;
++static const double CHAINED_REACH_MIN_BRACKET = 0.02;
++
+ enum ResourceAttribute
+ {
+    NONE = 0,
+@@ -863,7 +905,10 @@ bool parametric_list_based::compute_minmaxII(
+    }
+    INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, output_level, "---  recMII=" + STR(recMII));
+    minII = std::max(minII, static_cast<unsigned>(std::max(resMII, recMII)));
+-   INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level, "---  minII=" + STR(minII));
++   if(!chaining_trial)
++   {
++      INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level, "---  minII=" + STR(minII));
++   }
+ 
+    std::vector<std::pair<OpGraph::vertex_descriptor, OpGraph::vertex_descriptor>> emptyVector;
+    CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> tabu_table_dummy;
+@@ -873,16 +918,22 @@ bool parametric_list_based::compute_minmaxII(
+ 
+    if(minII >= maxII)
+    {
+-      INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+-                     "---  Loop pipelining not interesting for loop (BB" + STR(bb_index) + ")");
+-      INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level, "---    Estimated maxII=" + STR(maxII));
++      if(!chaining_trial)
++      {
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                        "---  Loop pipelining not interesting for loop (BB" + STR(bb_index) + ")");
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level, "---    Estimated maxII=" + STR(maxII));
++      }
+       return false;
+    }
+    for(auto& op : Operations)
+    {
+       HLS->Rsch->remove_sched(op);
+    }
+-   INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level, "---  maxII=" + STR(maxII));
++   if(!chaining_trial)
++   {
++      INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level, "---  maxII=" + STR(maxII));
++   }
+    return true;
+ }
+ 
+@@ -1738,6 +1789,34 @@ bool parametric_list_based::exec(
+                   black_list.at(fu_type).insert(current_vertex);
+                   continue;
+                }
++               else if(chaining_reach_fraction < 1.0 && is_current_vertex_bounded &&
++                       current_starting_time > (current_cycle_starting_time + 10 * EPSILON) &&
++                       current_ending_time <= (current_cycle_ending_time + 10 * EPSILON) &&
++                       (current_ending_time - current_cycle_starting_time) >
++                           ((chaining_reach_fraction * clock_cycle) + 10 * EPSILON))
++               {
++                  /// Everything the stock conditions allow, and this operation is chained behind
++                  /// earlier operations of this same control step and retires inside it. The chain
++                  /// from the start of the step to this operation's output is the depth the backend
++                  /// has to close in this step, and it is past the cap in force for this block, so
++                  /// cut it here: the operation waits for the next step, where its inputs come out
++                  /// of a register and the cap can no longer refuse it. Deferring is therefore by
++                  /// one step and the loop always makes progress. Whether the block can afford the
++                  /// cut at all is not decided here: InternalExec keeps this schedule only if the
++                  /// block still fits in the control steps and the initiation interval it had with
++                  /// no cap.
++                  PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                "                  chain reaches past the cap in force -> ending time " +
++                                    std::to_string(current_ending_time) + " step starts at " +
++                                    std::to_string(current_cycle_starting_time) + " cap " +
++                                    std::to_string(chaining_reach_fraction * clock_cycle));
++                  if(black_list.find(fu_type) == black_list.end())
++                  {
++                     black_list.emplace(fu_type, OpVertexSet(&FB->GetOpGraphsCollection()));
++                  }
++                  black_list.at(fu_type).insert(current_vertex);
++                  continue;
++               }
+                if(!schedulable)
+                {
+                   if(LPBB_predicate)
+@@ -2697,86 +2776,178 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+       PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "performing scheduling of basic block " + STR(BBI.block->number));
+       PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level,
+                     "  .operations: " + STR(operations.size()) + " LPBB=" + (isLPBB ? "T" : "F"));
+-      if(isLPBB)
+-      {
+-         unsigned minII = minIIBC, maxII;
+-         std::vector<std::pair<OpGraph::vertex_descriptor, OpGraph::vertex_descriptor>> toBeScheduled;
+-         auto doLP = false;
+-         doLP = compute_minmaxII(bb_operations, operations, ctrl_steps, BBI.block->number, minII, maxII, toBeScheduled);
+-         if(FB->is_function_pipelined())
++      const auto clean_sched = [&]() {
++         /// revert to the no solution case
++         for(auto& op : operations)
+          {
+-            if(!doLP && FB->get_initiation_time() != maxII)
+-            {
+-               THROW_ERROR("Function pipelining not possible with II=" + STR(FB->get_initiation_time()));
+-            }
+-            if(FB->get_initiation_time() > minII)
+-            {
+-               minII = FB->get_initiation_time();
+-            }
+-            else if(FB->get_initiation_time() < minII)
+-            {
+-               THROW_ERROR("Function pipelining not possible with II=" + STR(FB->get_initiation_time()));
+-            }
++            HLS->Rsch->remove_sched(op);
+          }
+-         auto clean_sched = [&]() {
+-            /// revert to the no solution case
+-            for(auto& op : operations)
++      };
++      /// Schedules this basic block under the chained reach cap currently in force and returns the
++      /// initiation interval of the pipelined solution found for it, or 0 when it is not pipelined.
++      /// It is called once per candidate cap and once more for the cap that is kept, so it must
++      /// leave nothing of its own behind: every attempt starts from clean_sched() and exec()
++      /// rewrites the schedule, the starting and ending times and the binding of every operation
++      /// it schedules.
++      const auto schedule_block = [&]() -> unsigned {
++         unsigned found_II = 0;
++         if(isLPBB)
++         {
++            unsigned minII = minIIBC, maxII;
++            std::vector<std::pair<OpGraph::vertex_descriptor, OpGraph::vertex_descriptor>> toBeScheduled;
++            auto doLP = false;
++            doLP =
++                compute_minmaxII(bb_operations, operations, ctrl_steps, BBI.block->number, minII, maxII, toBeScheduled);
++            if(FB->is_function_pipelined())
+             {
+-               HLS->Rsch->remove_sched(op);
++               if(!doLP && FB->get_initiation_time() != maxII)
++               {
++                  THROW_ERROR("Function pipelining not possible with II=" + STR(FB->get_initiation_time()));
++               }
++               if(FB->get_initiation_time() > minII)
++               {
++                  minII = FB->get_initiation_time();
++               }
++               else if(FB->get_initiation_time() < minII)
++               {
++                  THROW_ERROR("Function pipelining not possible with II=" + STR(FB->get_initiation_time()));
++               }
+             }
+-         };
+-         if(doLP)
+-         {
+-            doLP = false;
+-            CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> tabu_table;
+-            for(unsigned II = minII; II < maxII; ++II)
++            if(doLP)
+             {
+-               PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "  .trying II=" + STR(II));
+-               bool res_sched = false;
+-               do
++               doLP = false;
++               CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> tabu_table;
++               for(unsigned II = minII; II < maxII; ++II)
+                {
+-                  res_sched = exec<true>(operations, ctrl_steps, II, toBeScheduled, maxII, tabu_table);
+-                  if(!res_sched && !tabu_table.empty())
++                  PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "  .trying II=" + STR(II));
++                  bool res_sched = false;
++                  do
++                  {
++                     res_sched = exec<true>(operations, ctrl_steps, II, toBeScheduled, maxII, tabu_table);
++                     if(!res_sched && !tabu_table.empty())
++                     {
++                        clean_sched();
++                     }
++                  } while(!res_sched && !tabu_table.empty());
++                  if(res_sched)
++                  {
++                     doLP = true;
++                     found_II = II;
++                     if(!chaining_trial)
++                     {
++                        INDENT_OUT_MEX(
++                            OUTPUT_LEVEL_MINIMUM, output_level,
++                            "---  II=" + STR(II) + " solution found" +
++                                (FB->is_function_pipelined() ? "" : (" for loop (BB" + STR(BBI.block->number) + ")")));
++                     }
++                     HLS->Rsch->AddLoopPipelinedInfor(BBI.block->number, II);
++                     break;
++                  }
++                  else
+                   {
+                      clean_sched();
+                   }
+-               } while(!res_sched && !tabu_table.empty());
+-               if(res_sched)
+-               {
+-                  doLP = true;
+-                  INDENT_OUT_MEX(
+-                      OUTPUT_LEVEL_MINIMUM, output_level,
+-                      "---  II=" + STR(II) + " solution found" +
+-                          (FB->is_function_pipelined() ? "" : (" for loop (BB" + STR(BBI.block->number) + ")")));
+-                  HLS->Rsch->AddLoopPipelinedInfor(BBI.block->number, II);
+-                  break;
+                }
+-               else
++               if(!doLP)
+                {
+-                  clean_sched();
++                  if(FB->is_function_pipelined())
++                  {
++                     THROW_ERROR("Function pipelining not possible with II=" + STR(minII));
++                  }
++                  if(!chaining_trial)
++                  {
++                     INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                                    "---  Loop pipelining not possible for loop (BB" + STR(BBI.block->number) + ")");
++                  }
++                  exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
+                }
+             }
+-            if(!doLP)
++            else if(FB->is_function_pipelined())
+             {
+-               if(FB->is_function_pipelined())
+-               {
+-                  THROW_ERROR("Function pipelining not possible with II=" + STR(minII));
+-               }
+-               INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+-                              "---  Loop pipelining not possible for loop (BB" + STR(BBI.block->number) + ")");
++               clean_sched();
+                exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
++               FB->disable_function_pipelining();
+             }
+          }
+-         else if(FB->is_function_pipelined())
++         else
+          {
+-            clean_sched();
+             exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
+-            FB->disable_function_pipelining();
+          }
++         return found_II;
++      };
++
++      /// Balance the chains inside the control steps this block already occupies. The block is
++      /// scheduled with the whole step first, which fixes how many control steps and which
++      /// initiation interval it is allowed to use, and then once under each cap of
++      /// CHAINED_REACH_CAPS: the lowest cap that still fits in that allowance is kept, so the
++      /// schedule that survives moves operations out of the block's deepest step without the block
++      /// ever gaining a step and without the cycle count moving. Function pipelining is left out:
++      /// it is decided once, by disable_function_pipelining(), and cannot be re-decided per
++      /// attempt.
++      ///
++      /// Where the ladder is refused a rung, the search does not stop there. The block kept the
++      /// rung above and was refused this one, so the tightest cap it can afford lies between the
++      /// two, and on the blocks where the cap refuses operations at all that is where the depth
++      /// left on the table is: the kept cap is binding, the chains reach right up to it, and what
++      /// holds the search is the 0.1 rung of the grid rather than the block. So bisect that
++      /// bracket, keeping every cap whose own schedule is measured to fit in the reference
++      /// allowance, and the cap that survives is the boundary to within an eighth of a rung.
++      const auto steps_before = ctrl_steps;
++      auto kept_cap = 1.0;
++      if(!FB->is_function_pipelined())
++      {
++         chaining_trial = true;
++         chaining_reach_fraction = 1.0;
++         const auto reference_II = schedule_block();
++         const auto reference_steps = HLS->Rsch->get_csteps() - steps_before;
++         /// Schedules this block under cap and answers whether that schedule still occupies the
++         /// control steps and the initiation interval the uncapped reference occupied. This is the
++         /// guard, and it is a measurement of the schedule the cap actually produced, so a cap it
++         /// passes cannot move a cycle however it was arrived at.
++         const auto cap_is_feasible = [&](const double cap) -> bool {
++            clean_sched();
++            chaining_reach_fraction = cap;
++            const auto trial_II = schedule_block();
++            return (HLS->Rsch->get_csteps() - steps_before) == reference_steps && trial_II == reference_II;
++         };
++         /// The tightest cap the block was refused, or 0.0 while the ladder has refused nothing:
++         /// a block that walks the ladder to its floor has no bracket to bisect, because nothing
++         /// below the floor has been shown to cost it anything.
++         auto refused_cap = 0.0;
++         for(const auto cap : CHAINED_REACH_CAPS)
++         {
++            if(!cap_is_feasible(cap))
++            {
++               refused_cap = cap;
++               break;
++            }
++            kept_cap = cap;
++         }
++         for(auto refinement = 0u; refinement < CHAINED_REACH_REFINEMENTS && refused_cap > 0.0 &&
++                                   (kept_cap - refused_cap) > CHAINED_REACH_MIN_BRACKET;
++             ++refinement)
++         {
++            const auto cap = 0.5 * (kept_cap + refused_cap);
++            if(cap_is_feasible(cap))
++            {
++               kept_cap = cap;
++            }
++            else
++            {
++               refused_cap = cap;
++            }
++         }
++         clean_sched();
++         chaining_trial = false;
+       }
+-      else
++      chaining_reach_fraction = kept_cap;
++      schedule_block();
++      chaining_reach_fraction = 1.0;
++      if(kept_cap < 1.0)
+       {
+-         exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                        "---  Chains of (BB" + STR(BBI.block->number) + ") balanced to " + STR(kept_cap) +
++                            " of the control step");
+       }
+ 
+       ctrl_steps = HLS->Rsch->get_csteps();
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..03746d726 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -144,6 +144,21 @@ class parametric_list_based : public SchedulingStep
+    /// The clock cycle
+    double clock_cycle;
+ 
++   /// The fraction of a control step a chain of operations may reach into, in force for the
++   /// basic block being scheduled. 1.0 is the stock behaviour: a chain may fill the whole step.
++   /// InternalExec lowers it and re-schedules the block, keeping the lowest value that costs the
++   /// block neither a control step nor initiation interval, so that the deepest step of the block
++   /// is balanced against the others without the cycle count ever moving. The values tried are the
++   /// CHAINED_REACH_CAPS ladder and then, where the ladder was refused a rung, the bisections of
++   /// the bracket between the rung the block kept and the rung it was refused, so the value kept is
++   /// not a rung of the ladder but the boundary the ladder found, to within an eighth of a rung.
++   double chaining_reach_fraction;
++
++   /// True while a block is being scheduled only to find out what a cap costs it. The schedule of
++   /// such an attempt is thrown away, so it must not report an initiation interval of its own: the
++   /// block is scheduled once more, with this false, under the cap that is kept.
++   bool chaining_trial;
++
+    /// memoization table used for connection estimation
+    CustomUnorderedMapUnstable<std::pair<OpGraph::vertex_descriptor, unsigned int>, bool> is_complex;
+ 

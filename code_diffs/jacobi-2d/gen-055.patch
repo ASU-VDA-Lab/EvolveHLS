@@ -1,0 +1,134 @@
+# jacobi-2d, generation 55
+# commit e6c4a9b29d598dccb81d6436ba1de6d32264bdb6
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 55
+
+summary: choose a storage value's register among the colours the chordal elimination order leaves free by affinity to the values already in them, instead of by lowest index
+
+hypothesis: the chordal allocator builds a maximum cardinality search order and then calls boost::sequential_vertex_coloring, which gives each storage value the lowest numbered colour its already coloured neighbours leave free. The order is what makes the allocator good -- along it a vertex meets its coloured neighbours as a clique, so some colour below the clique number is always free and the register count comes out optimal -- but the colour choice itself was an arbitrary tie-break, and at most steps several open colours are free. That choice is not free of cost: two storage values sharing a register share its input port, so the multiplexer in front of it needs one input per distinct source writing it. Values written by the same functional unit instance, or tied through a phi, cost that multiplexer nothing; values written from unrelated units each add an input to it and a level to the tree feeding it. bambu already sizes that relation in get_compatibility_weight -- 5 for two values from the same unit instance or related through a phi, 4 when they share inputs, 3 when one reads the other, 1 for values with nothing in common -- but only the weighted allocators read it and this one threw it away. So keep the order and, among the colours a value may still take, give it the register holding the value it is most affine to; ties keep the lowest index, which is what left edge sorting did, so where no affinity separates the open colours the binding is unchanged and the patch is a strict refinement of it. The register count cannot drift: a new colour is opened only when every open colour is forbidden, and k forbidden colours need k distinct coloured neighbours, so the count stays inside the bound the lowest index rule obeyed. It should move area, weighted 0.4, through a smaller multiplexer network in front of the registers and at the units' inputs, and latency only through the shorter paths that network leaves.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9d8ec81f8238b10495861ea3aa3eca9d387586aa
+
+parent commit: 9ee1f5c78919f0584edec940b2f6613a5db6026c
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.12,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.855106613716; best 0.368113867191
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, costs 0.855107 against a bar of 0.368114, so the candidate rejects, and the tuned score 0.573769 does not reach it either: the search winner was flags/t009, registered_inputs=no with clock_scale 1.12, worth 32.9 percent over the attribution trial, while the reference trial costs 0.855107, the same number, because every low-level knob in the incumbent configuration already sits at its stock value. The mechanism is live, and the trials show it independently of the diff. shared_input_registers changes nothing but get_compatibility_weight, which stock chordal colouring never reads, so on the incumbent compiler it cannot move a CHORDAL_COLORING binding at all; here it moves every trial it appears in -- t006 0.855847 against t001 0.855107, t007 0.707262 against t003 0.727725, t010 0.713809 against t008 0.742775. Where the design has room those newly read weights are worth 2.8 and 3.9 percent; at the incumbent flags they cost 0.09 percent. The register count never drifted: 19 registers against a lower bound of 19 in both the attribution and the tuned run, so the affinity tie-break spent its freedom only on which values share which register, never on how many there are, and the bound argument behind it held. What it cannot do is reach the bar, because this branch does not lose on registers. At clock_scale 1.0 both loops schedule at II 19 against min_ii 4, iteration latency 27, 64 control steps, 100 states and 100502 cycles; the parent commit predicted exactly that, a control step too short to hold its address multiplexer, so the load stops chaining. The tuned run at clock_scale 1.12 puts II back to 8, iteration latency 13, 36 control steps, 50 states and 43222 cycles, and that one period change is worth more than everything binding did here: 19035.2 um2 with 69 muxes at the attribution flags against 18383.0 um2 with 74 muxes tuned. The lead left behind is the combination the proposals missed -- shared_input_registers with registered_inputs=no and clock_scale 1.12 -- since the two knobs that each beat their own baseline were never measured together with the winning period.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..858ee8a8b 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -165,12 +165,87 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+       }
+    }
+ 
+-   /// sequential vertex coloring based on left edge sorting
+-   auto num_colors = boost::sequential_vertex_coloring(
+-       cg,
+-       boost::make_iterator_property_map(vertex_order.begin(), boost::identity_property_map(),
+-                                         boost::graph_traits<conflict_graph>::null_vertex()),
+-       color);
++   /// Sequential vertex coloring over the elimination order above, with the colour chosen by
++   /// affinity instead of by index.
++   ///
++   /// The order is what makes this allocator good: colouring along a maximum cardinality search
++   /// order, a vertex meets its already coloured neighbours as a clique, so some colour below the
++   /// clique number is always free and the register count comes out optimal. What the colour
++   /// *choice* was is a different matter: sequential_vertex_coloring took the lowest free index,
++   /// an arbitrary tie-break, and at most steps several open colours are free. That choice is not
++   /// free of cost. Two storage values sharing a register share the register's input port, so the
++   /// multiplexer in front of it needs one input per distinct source writing it; values written by
++   /// the same functional unit instance, or tied through a phi, cost that multiplexer nothing,
++   /// while values written from unrelated units each add an input to it and a level to the tree
++   /// feeding it.
++   ///
++   /// bambu already sizes that relation -- get_compatibility_weight returns 5 for two values
++   /// written by the same unit instance or related through a phi, 4 when they share inputs, 3 when
++   /// one reads the other, 1 for values with nothing in common -- but only the weighted allocators
++   /// read it, and this one threw it away. So keep the order, and among the colours a value may
++   /// still take, give it the register holding the value it is most affine to. Ties keep the
++   /// lowest index, which is exactly what left edge sorting did, so where no affinity separates
++   /// the open colours the binding is the one this allocator produced before.
++   ///
++   /// The register count cannot drift: a new colour is opened only when every open colour is
++   /// forbidden, and k forbidden colours need k distinct coloured neighbours, so the count stays
++   /// inside the bound the lowest-index rule obeyed -- the clique number, wherever the elimination
++   /// order is a perfect one.
++   std::vector<bool> assigned(cg_num_vertices, false);
++   std::vector<std::vector<unsigned int>> color_members;
++   std::vector<bool> forbidden;
++   cg_vertices_size_type num_colors = 0;
++
++   for(unsigned int i = 0; i < cg_num_vertices; ++i)
++   {
++      const auto vx = vertex_order[i];
++      const auto vx_index = static_cast<unsigned int>(get(boost::vertex_index, cg, vx));
++      forbidden.assign(static_cast<size_t>(num_colors), false);
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         const auto adj_index = static_cast<unsigned int>(get(boost::vertex_index, cg, adj));
++         if(assigned[adj_index])
++         {
++            forbidden[static_cast<size_t>(color[adj])] = true;
++         }
++      }
++      bool reused = false;
++      cg_vertices_size_type chosen_color = 0;
++      int chosen_affinity = 0;
++      for(cg_vertices_size_type c = 0; c < num_colors; ++c)
++      {
++         if(forbidden[static_cast<size_t>(c)])
++         {
++            continue;
++         }
++         /// how close this value is to the closest value already in that register
++         int affinity = 0;
++         for(const auto member : color_members[static_cast<size_t>(c)])
++         {
++            const auto weight = HLS->storage_value_information->get_compatibility_weight(vx_index, member);
++            if(weight > affinity)
++            {
++               affinity = weight;
++            }
++         }
++         if(!reused || affinity > chosen_affinity)
++         {
++            reused = true;
++            chosen_color = c;
++            chosen_affinity = affinity;
++         }
++      }
++      if(!reused)
++      {
++         /// every open register conflicts with this value: it needs one of its own
++         chosen_color = num_colors;
++         ++num_colors;
++         color_members.push_back(std::vector<unsigned int>());
++      }
++      color[vx] = chosen_color;
++      assigned[vx_index] = true;
++      color_members[static_cast<size_t>(chosen_color)].push_back(vx_index);
++   }
+ 
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));

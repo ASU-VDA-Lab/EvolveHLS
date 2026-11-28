@@ -1,0 +1,128 @@
+# gemm, generation 9
+# commit 00ad5142a0a38e6ea6e3de9f43511a07720271e0
+
+experiment: polybench-lane-b__nangate45__gemm
+
+itr-count: 09
+
+summary: scheduling: price the shared memory port select on a chained load instead of refusing the chaining
+
+hypothesis: The scored latency is cycles times the achieved period and the cycles of this design are its control steps, so a control step that exists for no timing reason is pure cost. The list scheduler holds one such rule. asyncCond in CheckSchedulabilityConditions refuses a load any chaining at all, whatever the timing of the step says, whenever the load is served by a one cycle direct access port whose variable has more references than the port has channels: the port is multiplexed and the FSM state picks the reference that owns it, so the stock rule treats the state decode as an impossibility and pushes every address computation into an earlier control step. The same decode is already a delay, not an impossibility, on the other side of the same loop: the fsm_correction term of compute_starting_ending_time_asap charges EstimateControllerDelay when a shared port load feeds an operation inside its own step. This generation adds the consumer side of that charge. A chained load on a shared port pays EstimateControllerDelay on its starting time, and asyncCond becomes the step fit test every other operation answers, in MultiCond0 form: whether the load, so delayed, still closes its first cycle inside the step. A load that starts at the step boundary owns the port from the first instant of the state and pays nothing, so the charge reaches only chainings the stock rule did not allow at all and the schedule can only get shorter. It should cut control steps wherever an address is computed for a shared array, and with them cycles, states and the FSM decode that all ten worst paths of this design start from.
+
+suite fingerprint: 2a76a06cad7df436a6fa3213486fc9b0052c4a42c8a2411cafbcad58547e4a7a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: ba93e16857c83f0828984e268ca9d96cfd4d7c9f
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.7,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":150,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.645812671651; best 0.645812671651
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The patch is dead code on this pair and the reason is a one line predicate. The attribution trial scores 0.645812671651343 against the bar of 0.645812671651343, the same number to fifteen digits, and its whole digest is the incumbent one: 64562 cycles, 19 control steps, 17 states, 3.0784566600560286 ns of achieved period, 13328.729 of area, 33 registers against a lower bound of 31, 563 flip-flops, 756 MUX2_X1, 56 performance conflicts, and a scheduler minimum slack of 1.0441699275845906 ns, every figure to every digit the incumbent prints. The gate is is_one_cycle_direct_access_memory_unit, which allocation_information grants only to MEMORY_TYPE_ASYNCHRONOUS units and to the DPROXY and DPROXYN controllers. This design carries memory_policy ALL_BRAM and one BMEMORY_CTRLN over arrays of 500 and 600 words against a distram_threshold of 256, so every load here is served by a synchronous BRAM port and the predicate is false for all of them: asyncCond never fired in the stock compiler either, and a charge on a condition that never holds moves nothing. The measurement is still worth its cycles, because the one proposal that attacks memory chaining from the other side prices the lever: no_chain_memories true, measured here for the first time, scores 1.016561, 57.4 percent worse than the attribution and worse than the origin, so the chaining of BRAM operations the stock scheduler already does is worth more than a third of this design. The live veto on it is in the same component and the same file: check_non_direct_operation_chaining refuses a load or a store any control step it would share with a dependent LOAD served by an indirect unit, with no timing test at all, and the inner loop of gemm is exactly that shape, a store of C that depends through the multiply and the add on the two loads that feed it. That is the next step in this component, and unlike asyncCond it is reached on every memory operation this design has. The flag search carried the generation and found a new configuration. Proposal 4, clock_scale 1.7, won with tuned 0.641412450879 in flags/t006: it holds all 64562 cycles, 19 control steps and 17 states, lets the achieved period up 0.25 percent from 3.0785 to 3.0863 ns, and takes 1.61 percent off the area, 13328.729 to 13113.800, by cutting performance conflicts 56 to 46 and instances 8135 to 7927 for one more register and eight more flip-flops. Only the pair with shared_input_registers had ever been measured at 1.7, at 0.647, so the knob alone was never seen. Proposal 3, cprf 0.95, scores 0.641412453783, the same schedule as the winner to eight digits at the 8.25 ns synthesis target, which places the schedule change between a budget of 7.43 and 7.65 ns rather than at either configuration. The budget below that is flat and then falls off a cliff: cprf 0.85 at 0.645812671651 reproduces the attribution netlist exactly, cprf 0.85 with clock_scale 1.7 does too to eight digits, cprf 0.8 costs 3.2 percent at 0.666523, and clock_scale 1.6 is over the 21 control step cliff at 0.818293, 26.7 percent. fsm_encoding one-hot cost 3.9 percent at 0.671099 even though the critical path starts at Controller_i.present_state bit 4, so the decode is not what that path is made of. reference 0.915472.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..f4a058a75 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -364,6 +364,34 @@ static bool has_element_in_common(const std::set<std::string>& set1, const std::
+    return false;
+ }
+ 
++/**
++ * True when the unit serving a memory operation is a one cycle direct access port that the design
++ * shares between more references than the port has channels. Such a port is multiplexed and the
++ * FSM state is what picks the reference owning it in this control step, so an operation reaching
++ * the port cannot present its address before the state has been decoded. The predecessor side of
++ * compute_starting_ending_time_asap already charges that decode to whatever a shared port load
++ * feeds inside its own step; this is the same port, seen from the operation that drives it.
++ */
++static bool is_shared_memory_port(const hlsRef& HLS, const HLS_managerRef& HLSMgr,
++                                  const ParameterConstRef& parameters, unsigned int fu_type)
++{
++   if(!HLS->allocation_information->is_one_cycle_direct_access_memory_unit(fu_type))
++   {
++      return false;
++   }
++   /// a duplicated read-only memory gives every reference its own port, so nothing is shared
++   if(HLS->allocation_information->is_readonly_memory_unit(fu_type) && parameters->isOption(OPT_rom_duplication) &&
++      parameters->getOption<bool>(OPT_rom_duplication))
++   {
++      return false;
++   }
++   const auto memory_var = HLS->allocation_information->is_memory_unit(fu_type) ?
++                               HLS->allocation_information->get_memory_var(fu_type) :
++                               HLS->allocation_information->get_proxy_memory_var(fu_type);
++   return HLSMgr->Rmem->get_maximum_references(memory_var) >
++          HLS->allocation_information->get_number_channels(fu_type);
++}
++
+ void parametric_list_based::CheckSchedulabilityConditions(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor& current_vertex,
+     unsigned int current_cycle, double& current_starting_time, double& current_ending_time,
+@@ -420,14 +448,19 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    {
+       return;
+    }
++   /// Chaining a load onto a shared memory port costs the state decode that hands it the port,
++   /// which compute_starting_ending_time_asap has already added to current_starting_time. What
++   /// is left to ask is the question asked of every other operation: whether the load, so
++   /// delayed, still ends inside this control step. The stock rule asked nothing and refused the
++   /// chaining on the structure of the port alone, which spends a control step wherever an
++   /// address is computed for a shared array even when the step has the whole clock period of
++   /// room left. The form of the test is MultiCond0's, the one that prices a bounded operation
++   /// of one or more cycles: the first cycle has to close.
+    asyncCond = (current_starting_time > ccst) && (curr_vertex_type & TYPE_LOAD) &&
+-               HLS->allocation_information->is_one_cycle_direct_access_memory_unit(fu_type) &&
+-               (!HLS->allocation_information->is_readonly_memory_unit(fu_type) ||
+-                (!HLS->Param->isOption(OPT_rom_duplication) || !parameters->getOption<bool>(OPT_rom_duplication))) &&
+-               ((HLSMgr->Rmem->get_maximum_references(HLS->allocation_information->is_memory_unit(fu_type) ?
+-                                                          HLS->allocation_information->get_memory_var(fu_type) :
+-                                                          HLS->allocation_information->get_proxy_memory_var(fu_type))) >
+-                HLS->allocation_information->get_number_channels(fu_type));
++               is_shared_memory_port(HLS, HLSMgr, parameters, fu_type) &&
++               (current_ending_time - (n_cycles > 1 ? (n_cycles - 1) : 0) * clock_cycle + setup_hold_time +
++                    phi_extra_time + (complex_op ? scheduling_mux_margins : 0) >
++                current_cycle_ending_time);
+    if(asyncCond)
+    {
+       return;
+@@ -2400,6 +2433,26 @@ void parametric_list_based::compute_starting_ending_time_asap(
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--");
+    }
+ 
++   /// A load on a memory port the design shares cannot present its address before the FSM has
++   /// decoded the state that gives it the port. The stock rule (asyncCond in
++   /// CheckSchedulabilityConditions) refuses such a load any chaining at all, whatever the
++   /// timing of the step says, so every address computation is pushed into an earlier control
++   /// step and the step that holds it is spent on the port select rather than on logic that
++   /// does not fit. The select is a delay, not an impossibility: charge it here, as the
++   /// predecessor loop above already charges the same decode when a shared port load feeds an
++   /// operation inside its own step, and let the step-fit tests price the chaining like any
++   /// other. A load that starts at the step boundary owns the port from the state's first
++   /// instant and pays nothing, so the charge only reaches chainings the stock rule did not
++   /// allow at all and the schedule can only get shorter.
++   if(current_starting_time > double(cs) * clock_cycle + (10 * EPSILON) && (op_info.node_type & TYPE_LOAD) &&
++      is_shared_memory_port(HLS, HLSMgr, parameters, fu_type))
++   {
++      const auto port_select_time = HLS->allocation_information->EstimateControllerDelay();
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Shared memory port select charged to " + op_info.vertex_name + ": " + STR(port_select_time));
++      current_starting_time += port_select_time;
++   }
++
+    double op_execution_time;
+    compute_exec_stage_time(fu_type, stage_period, cs, flow_graph, v, op_execution_time, phi_extra_time,
+                            current_starting_time, setup_hold_time);

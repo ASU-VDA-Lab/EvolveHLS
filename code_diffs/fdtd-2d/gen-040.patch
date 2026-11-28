@@ -1,0 +1,69 @@
+# fdtd-2d, generation 40
+# commit cc533f0a34562cf323d6e06f31541e1c3ae183d9
+
+experiment: polybench-lane-c__nangate45__fdtd-2d
+
+itr-count: 40
+
+summary: the dominator function allocation also shares a called function whose only caller is the scope it is allocated in, its minimum-caller threshold tuned from two to one
+
+hypothesis: fun_dominator_allocation builds a shared, single-instance module for a called function only when at least two distinct functions call it. A function whose only caller is the scope that would host it hits the "Skipped because called only by one other function" rule and is left unconstrained, so module allocation gives it tech_constraints=INFINITE_UINT and the list scheduler and the module binder are free to replicate it over its call points. On fdtd-2d the soft-float helpers are exactly that case: with inlining held back, __float_sube8m23b_127nih survives with seven call points and one caller, kernel_fdtd_2d, and at the smallest inline costs the float multiplier and adder survive the same way. The patch names that rule_s threshold min_shared_function_callers and tunes it from the stock 2 to 1, so such a function is shared too: it becomes a WRAPPED_PROXY module with set_number_fu 1, which pins the soft-float datapath to one copy and lets the list scheduler see that limit before it schedules. It should move area down by removing replicated soft-float units, and move cycles up by serializing the call points on one instance; latency carries weight 0.6, so the trade has to be strong. The pass is read only when a called function survives inlining, so the patch cannot move the attribution trial at the incumbent inline_max_cost=1000.
+
+suite fingerprint: d2429c20903fd1d29dd2ccc0b9c122ab01b4773088c26510b6e3ae0ed5531402
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 32426bfefd48f313817c6e7a7a426c54ceb48130
+
+parent commit: 7e59a793902fedc3cfcc4bac0a631c2c81bb6cbf
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.55,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":1000,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.701729172672; best 0.595159460865
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is invisible where the decision is made and gains almost nothing where it is visible. Attribution 0.701729172672 against the bar of 0.595159460865, the incumbent compiler under the same flags, 17.9 percent worse; the tuned score is the same 0.701729172672 because the attribution trial won the search and no proposal beat it. At the incumbent inline_max_cost=1000 every soft-float helper is inlined into kernel_fdtd_2d, the call subgraph holds one vertex and the pass exits at "Empty thread", so the attribution trial measures the parent_s compiler: its cost is exactly sibling gen-39_s 0.701729172672, both being gen-04_s RTL. All six proposals lowered inline_max_cost to keep a helper as a function, the only operating point where the threshold is read, and the logs confirm the mechanism fired: t003 schedules WRAPPED_PROXY_PREF___float_sube8m23b_127nih and t005 the wrapped sub, mul and add. The win is thin. t003 at inline 400 costs 0.703902100853 with area 21183.44, cycles 74066, 54 control steps, 58 allocated multiplexers and 702 flip-flops, against gen-01 flags/t005 unshared at the same inline 400 with area 21687.24, the same 74066 cycles and 54 control steps, 61 multiplexers and 713 flip-flops: about 2 percent of area for no cycles, though gen-01_s compiler is not this one minus the patch, so that is a comparison and not an attribution. t005 at inline 10 shares the sub, the multiplier and the adder and shows the ceiling of the direction: against the attribution trial it cuts modules 2135 to 182, flip-flops 763 to 520 and registers 43 to 24, yet area only falls 27732.36 to 21983.31 while cycles double, 40826 to 82298, for 0.759396457163. The rest: inline 100 0.734709033502, inline 100 with clock_scale 1.7 0.793179113209, inline 10 with registered_inputs=yes 0.783670977947, inline 10 with clock_scale 1.7 0.823733567134. The reference trial scored 0.860059449454. The lesson for this component is that the stock threshold of two callers is right for a single-kernel design: the three soft-float helpers cannot be shared with each other, so pinning each to one instance removes replication the binder was not doing anyway, and the proxy wrapper is then paid for nothing. Area from this direction would need the one-instance constraint without the wrapper, which is module_allocation_s lever, not this component_s.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..1abeed852 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,13 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// Minimum number of distinct calling functions a called function must have before a shared,
++/// single-instance module is built for it in the scope that dominates its call sites. The stock
++/// value is 2: a function whose only caller is that scope is left unconstrained, so module
++/// allocation may replicate it over its call points. At 1 such a function is shared as well, which
++/// pins it to one instance before scheduling.
++static const size_t min_shared_function_callers = 1;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -515,10 +522,13 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                                HLSMgr->CGetFunctionBehavior(funID)->CGetBehavioralHelper()->GetFunctionName());
+             THROW_ASSERT(where_used.at(fu_name).size() > 0 || indirectlyCalled.at(fu_name),
+                          fu_name + " not used anywhere");
+-            if(where_used.at(fu_name).size() == 1 && funID == *where_used.at(fu_name).begin())
++            const auto n_calling_functions = where_used.at(fu_name).size();
++            if(n_calling_functions > 0 && n_calling_functions < min_shared_function_callers &&
++               funID == *where_used.at(fu_name).begin())
+             {
+                INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
+-                              "---Skipped because called only by one other function");
++                              "---Skipped because called by fewer than " + STR(min_shared_function_callers) +
++                                  " functions");
+                continue;
+             }
+             const auto fnode = HLSMgr->get_ir_manager()->GetFunction(fu_name);

@@ -1,0 +1,117 @@
+# syrk, generation 9
+# commit bf3e3538164b35af1e5696091f9b1c4a8647aac1
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 09
+
+summary: parametric_list_based charges an operation chained into the control step of a combinational submodule call only the flat-datapath share of that call in-step delay, because chaining the two puts the module cone and this operation inside one state that synthesis flattens
+
+hypothesis: BB8, the inner loop of kernel_syrk, takes four control steps -- the two loads, the shared __float_mule call, the __float_adde call, the store of the C element -- and the one that need not be there is the fourth. The adde call is charged 8.3596 ns of the 10 ns scheduling period: estimate_call_delay reports clock_budget minus the callee minimum slack, 10 - 5.8202 = 4.1798 ns, and then divides it by the gen-02 flat datapath credit so the caller does not inherit the callee claim. With 8.3596 ns charged there is no room to chain the store, so the body needs a fourth state. The gen-06 cprf 0.9 trial measured exactly what happens when that charge falls: the call charge drops by one minus cprf, times the clock period, to 6.3596 ns, the store chains into the adde step, BB8 becomes three control steps, cycles fall 30312 to 23410 and the real critical path falls as well, 3.6072 to 3.3894 ns, cost 0.670 to 0.572. So the three-state body is reachable and timing-safe; only the call charge stands in the way, and no flag reaches it, clock_scale being at its 2.0 ceiling and cprf buying it only by trimming the budget it is measured against. The flat datapath credit rests on a property: a unit characterized standing alone between its own registers carries boundary overhead that disappears once it is one gate cone among many inside a single state, which synthesis flattens and re-optimizes. estimate_call_delay takes that credit back out for the number it reports to the caller, which is right while the question is whether the call fits a state of its own, and backwards for an operation chained into the control step of the call itself: chaining is the flattened-state condition the credit tests for. So a successor chained after a bounded single-step call to a module that add_library marked COMBINATIONAL sees the credited share of the in-step delay of the call, while the placement of the call keeps the full charge, so no state is opened that the module alone could not meet. Cycles down with the control step that comes out, latency down with them.
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 064668f45d446225b1446190d8004eaaa6ff7b5a
+
+parent commit: 064668f45d446225b1446190d8004eaaa6ff7b5a
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.579125282461; best 0.667264617822
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: the mechanism fired where it was aimed and the compiler change alone carries the generation. Attribution 0.579125 against the bar 0.667265, a gain of 0.0881 on the incumbent compiler and the largest single step this pair has taken. BB8 lost its fourth control step exactly as predicted: 16 control steps to 15, 14 states to 13, cycles 30312 to 23410, down 22.8 percent, and the real critical path fell with them, 3.6072 to 3.3339 ns, down 7.6 percent, so latency 109342 to 78077, down 28.6 percent. Area paid 13279.253 to 13663.356, up 2.9 percent, muxes 19 to 18, storage values 27 to 26, flip-flops 452 unchanged, MUX2_X1 577 to 523: the merged state buys its cycles with combinational area, not with registers. Timing is not tight -- 3.3339 ns against the 5.0 ns nominal clock, and the believed slack of the scheduler is unchanged at 0.5877 ns, so the credit moved one state boundary and did not spend the model headroom. The flag search then confirmed the credit absorbed the knob it was derived from: cprf 0.95, 0.9 and 0.85 all scored 0.579125282461326, bit-identical to the attribution trial, where cprf 0.9 was worth 0.572 against 0.670 on the parent compiler -- the schedule is now insensitive to the budget trim across 0.85 to 1.0 because the merge it bought is already taken, and 0.85 no longer approaches the FAIL boundary gen-06 found at 0.8. The winner is proposal 3, enable_fsmx true at flags/t005, tuned 0.574620: area 13663.356 to 13263.823 at identical 23410 cycles for 3.3339 to 3.4019 ns of path, 0.0045 below the attribution trial, which is the same 0.0025 to 0.0045 that knob has been worth on every compiler this pair has measured, and it is a low-level knob so nothing is adopted. constmultdiv_score delay, constmul_kcm_enable false and fsm_encoding binary were all bit-identical to the attribution trial: no constant multiplication is scored or lowered on this design and the third encoding value is inert, which closes three untried knobs. Reference 0.740958.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..de252cce7 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -520,6 +520,19 @@ void parametric_list_based::CheckSchedulabilityConditions(
+ 
+ const double parametric_list_based::EPSILON = 0.000000001;
+ 
++/// Share of the characterized delay of a combinational submodule call that is charged to an operation chained after
++/// that call inside the same control step.
++///
++/// The delay of such a call is the module's path measured with the module standing alone between its own registers,
++/// and AllocationInformation::estimate_call_delay reports it to the caller with the flat datapath credit taken back
++/// out, because the caller is free to give the call a state of its own and must then see the whole boundary overhead.
++/// An operation chained into the call's control step is the case that credit was written for: the module is then one
++/// gate cone among others inside a single state, and synthesis flattens that state and re-optimizes it as a whole.
++/// This is the same share AllocationInformation credits an operation of a flat datapath function, for the same
++/// reason, and it is applied once, at the call boundary, to the part of the call's delay that lies inside this
++/// control step -- never to the call's own placement, and never to a chain of ordinary operations.
++static const double FLATTENED_CALL_DELAY_SHARE = 0.5;
++
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
+ enum ResourceAttribute
+@@ -2375,7 +2388,55 @@ void parametric_list_based::compute_starting_ending_time_asap(
+                                    0.0;
+       /// ending time is equal to the connection time plus the controller time and
+       /// the operation ending time
+-      double local_ending_time = connection_time + fsm_correction + ending_time.find(from_vertex)->second;
++      double from_ending_time = ending_time.find(from_vertex)->second;
++      /// A call to a combinational submodule that ends in this control step is not standing between its own registers
++      /// any more: chaining this operation after it puts the module's whole cone and this operation's logic inside one
++      /// state, which synthesis flattens and re-optimizes as a single cone. The delay such a call is charged is the
++      /// module's characterized path, measured with the module alone between its own registers and reported to the
++      /// caller undiscounted, so that the caller may also give the call a state of its own. That boundary overhead is
++      /// real for a call that owns its state and it is not there for a call whose state carries this operation too,
++      /// which is the very condition the flat datapath credit tests for. So charge this operation only the share of
++      /// the call's in-step delay that survives the flattening. The call's own placement is untouched and keeps the
++      /// full charge: a state is never opened that the module alone could not meet.
++      const auto credit_flattened_call = [&]() -> bool {
++         if(schedule.get_cstep_end(from_vertex).second != cs)
++         {
++            return false;
++         }
++         if(!(from_info.node_type & TYPE_EXTERNAL))
++         {
++            return false;
++         }
++         /// a call whose execution spans more than this control step is charged whole clock periods for its
++         /// intermediate stages, which are state boundaries and not one flattened cone
++         if(schedule.get_cstep(from_vertex).second != schedule.get_cstep_end(from_vertex).second)
++         {
++            return false;
++         }
++         /// an unbounded call had its ending time clamped to the step boundary, not computed from a path
++         if(!HLS->allocation_information->is_operation_bounded(flow_graph, from_vertex, from_fu_type))
++         {
++            return false;
++         }
++         const auto from_fu = GetPointer<functional_unit>(HLS->allocation_information->get_fu(from_fu_type));
++         return from_fu && from_fu->logical_type == functional_unit::COMBINATIONAL;
++      };
++      if(credit_flattened_call())
++      {
++         const auto cs_starting_time = double(cs) * clock_cycle;
++         const auto from_start = starting_time.find(from_vertex) != starting_time.end() ?
++                                     std::max(starting_time.find(from_vertex)->second, cs_starting_time) :
++                                     cs_starting_time;
++         const auto call_delay_in_cs = from_ending_time - from_start;
++         if(call_delay_in_cs > 0.0)
++         {
++            from_ending_time -= (1.0 - FLATTENED_CALL_DELAY_SHARE) * call_delay_in_cs;
++            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                           "---chained combinational call " + from_info.vertex_name + " credited, ending time " +
++                               STR(ending_time.find(from_vertex)->second) + " seen as " + STR(from_ending_time));
++         }
++      }
++      double local_ending_time = connection_time + fsm_correction + from_ending_time;
+       current_starting_time = std::max(current_starting_time, local_ending_time);
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "---current_starting_time of " + op_info.vertex_name + " updated to " +

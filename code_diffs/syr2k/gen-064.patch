@@ -1,0 +1,110 @@
+# syr2k, generation 64
+# commit 09fe3762ee1182b57fbbd834e45316f4eb384f87
+
+experiment: polybench-lane-e__nangate45__syr2k
+
+itr-count: 64
+
+summary: scheduling bounds the step of the multi-way branch that ends a basic block against the part of a combinational chain that stays inside that block, instead of against the worst timing path leaving the operation wherever that path ends
+
+hypothesis: the deferral of the parent selected nothing because the latest step and the solved step coincide everywhere, and the lesson of the parent names the suspect: the last statement constraint binds every operation of a block whose last statement is a MULTI_READ_COND against that branch, with the weight ceil(max_delay/clock)-1, where max_delay is the worst path the delay graph finds leaving the operation, including paths that end in another basic block. A chain that crosses a block boundary says nothing about when the branch of this block may fire: the far end of that chain already carries its own timing constraint, which keeps a register boundary between the two ends wherever either is scheduled, and the cross-block part of the path carries no connection contribution either, because GetConnectionTime is charged only when both ends share a basic block. Counting it again against the branch can only move the end of the block away from the work the block closes. The mechanism: a second delay graph carrying only the DFG edges whose two ends sit in the same basic block, built and initialised beside the existing one, and the last statement constraint reads its weight from that graph. Expected: the branch of each loop block falls one or more control steps earlier, so the 21 control steps and the 64822 cycles fall, and every operation between the old and the new step of the branch stops holding a storage value, a register and one more input on the multiplexer feeding it, which is where the 25802 of 82154 estimated mux area and the 919 MUX2_X1 cells sit; whatever slack the relaxation opens, the deferral of the parent then has something to place.
+
+suite fingerprint: a53491eb0e96632d251d63f41ce99dd5978b53659b3a46724ea13aac2f21e66f
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9ccff91323fba137d66b77d6cdb0e5ed415bba1f
+
+parent commit: 736e195e8fd63ea51096f683e678b27aa813645f
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.77,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.557475289253; best 0.557475289253
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the relaxation changed no weight that binds, so the attribution trial reproduced the incumbent netlist exactly. Its score is 0.5574752892530326 against a bar of 0.5574752892530326, equal to sixteen digits and so not strictly better, and the tuned score is the same number because the winning trial is the attribution trial itself. The evaluator wrote no rtl.diff at all this time, so the generated Verilog is bit identical and not merely equivalent: 64822 cycles, 21 control steps, 19 states, 34 storage values, 21 registers against a lower bound of 20, 28 muxes, 548 flip flops, 919 MUX2_X1, 101 modules, area 14401.772, 8668 instances, 25802 of 82154 estimated area as mux area, 3.1713067680640785 ns effective period and 5.68 ns slack. The reason, and the lesson of this node, is that the last statement constraint on a branch is a maximum over the whole block: the branch sits no earlier than the maximum over the operations of the block of the solved step plus the weight, and only the operation that attains that maximum can move it. Lowering the weight of every other operation changes nothing, and the operation that attains it here is the one carrying the in-block float add and multiply chain, whose worst path never left its block to begin with, so its weight is the same in both delay graphs. The cross-block part of the delay graph, which this patch took out of the measure, was never the binding part. This narrows the lesson of the parent instead of confirming it: the end of a block on this pair is held by the delay of the in-block float chain itself, so a scheduling node has to change the constraint of that chain, its delay, whether its edges may chain, or the resource sequence that orders it, and not which operations are measured against the branch. The flag search paid for three results and one of them is a knob identity. cprf and clock_scale are not two knobs for the scheduler but one product: cprf 0.95 alone cost 0.6408321969583806 and clock_scale 1.68 alone cost 0.5641104705298878, both clearly worse, yet the two together cost 0.557475293367542, back on the plateau to nine digits, because 0.95 times 1.68 is 1.596 against 0.9 times 1.77, or 1.593, for the incumbent; the schedule follows the product, so a later proposal should move the product and not either factor. clock_scale 1.85 cost 0.5811460811299013, which with the 1.68 row makes the incumbent product a two sided optimum. constmultdiv_score, never moved on this pair before, is inert at area: 0.5574752892530326, bit identical to the attribution trial, so the weighted default already picks the same lowering. mux_margins, also never moved here, is firmly bad at 0.1: 0.8164529968137564, as bad as the reference trial, because reserving the controller delay inside the timing of every operation lengthens the schedule. No proposal beat the attribution trial, and the reference trial with stock low level values cost 0.8147460951851724.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index 0dc8bcdb9..2df9c3a9d 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -252,6 +252,13 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+ 
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Adding timing constraints");
+    DAG_SSSP ssspSolver(loop_operations.size());
++   /// The same delay graph, restricted to the timing paths that never leave the basic block they start in. The
++   /// last-statement constraint below says when the multi-way branch that ends a block may fire, and what holds that
++   /// branch back is the part of an operation's combinational chain that has to finish inside the block; the part of
++   /// the chain that crosses into another block is already spaced by that chain's own timing constraint, which keeps a
++   /// register boundary between the two ends wherever they are scheduled, so it has nothing to say about this block's
++   /// end and must not push the branch later
++   DAG_SSSP ssspSolverLocal(loop_operations.size());
+    std::map<unsigned int, double> op_timing;
+    std::set<unsigned int> op_multicycles;
+    std::list<OpGraph::vertex_descriptor> unbounded_operations;
+@@ -331,10 +338,15 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                            "---DFG dependence delay " + op_info.vertex_name + "-" + tgt_info.vertex_name + " " +
+                                STR(edge_delay));
+             ssspSolver.add_edge(op_varindex, operation_to_varindex.at(tgt), -edge_delay);
++            if(op_info.bb_index == tgt_info.bb_index)
++            {
++               ssspSolverLocal.add_edge(op_varindex, operation_to_varindex.at(tgt), -edge_delay);
++            }
+          }
+       }
+    }
+    ssspSolver.init();
++   ssspSolverLocal.init();
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Built the delay graph");
+ 
+    for(const auto operation : loop_operations)
+@@ -368,10 +380,28 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+          auto laststmt_type = laststmt_info.node_type;
+          if((laststmt_type & TYPE_MULTIIF) != 0)
+          {
++            /// The chain this operation still has to finish inside its own block, which is what the branch that ends
++            /// the block has to wait for. The worst path leaving the operation is the wrong measure here: a chain that
++            /// crosses into another block already has its own timing constraint on its far end, and that constraint
++            /// keeps a register boundary between the two ends wherever the branch sits, so counting it again against
++            /// the branch only moves the end of the block away from the work it closes
++            std::vector<double> local_vals;
++            ssspSolverLocal.exec(op_varindex, local_vals);
++            double local_max_delay = 0.0;
++            unsigned int local_val_index = 0;
++            for(auto v : local_vals)
++            {
++               const auto del = -v;
++               if(del > 0.0)
++               {
++                  local_max_delay = std::max(local_max_delay, del + op_timing.at(local_val_index) + setupDelay);
++               }
++               ++local_val_index;
++            }
+             int w = 0;
+-            if(max_delay != 0.0)
++            if(local_max_delay != 0.0)
+             {
+-               w = static_cast<int>(std::ceil((max_delay) / clock_period)) - 1;
++               w = static_cast<int>(std::ceil((local_max_delay) / clock_period)) - 1;
+             }
+             if(operation_to_varindex.count(laststmt) == 0)
+             {
+@@ -386,7 +416,8 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+             solver.add_constraint(op_varindex, laststmt_index, -w);
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                            "---last statement constraint " + op_info.vertex_name + "-" + laststmt_info.vertex_name +
+-                               " " + STR(w) + " " + STR(max_delay));
++                               " " + STR(w) + " " + STR(local_max_delay) + " inside the block, against " +
++                               STR(max_delay) + " over every path");
+          }
+       }
+    }

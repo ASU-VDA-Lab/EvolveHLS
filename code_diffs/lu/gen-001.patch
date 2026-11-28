@@ -1,0 +1,98 @@
+# lu, generation 1
+# commit 4415af1fcf94d58e9368977927be3a650859d35e
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 01
+
+summary: fun_dominator_allocation gives every large callee an explicit one-instance budget
+
+hypothesis: a callee nobody constrains reaches module allocation as INFINITE_UINT, so the list scheduler prices it as if every call site could own a copy and only the binder folds the copies back. Walk the reached functions, measure each body by its operation count, and write a one-instance budget into the global resource constraints for every callee at or above 32 operations, leaving the small ones unconstrained where replication is cheap. On lu the large callees are the soft float helpers, the biggest modules in the design, so the budget should hold area down through tech_constraints and shorten the critical path through buildFSM, which registers a constrained unit inputs when its call sites are muxed.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.659048430921938,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.647941023232; best 0.647941023232
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.647941023232 against an incumbent of 0.647941023232, equal to the last digit, so the compiler change is inert on this pair. Same area 16226.268, same 104726 cycles, same 27 states, same 124 modules. The reason is visible in the critical path, which runs through p_float_sube8m23b_127nih_68_i0. The soft float helpers of lu are already proxied modules, and allocation already pins a proxy to one instance, so a budget of one adds nothing they did not have. The budget is redundant here, not wrong, but a later generation in this component has to change which functions become proxies, or how their call sites are muxed, rather than how many instances they are allowed. The flag search did find a win on top. The tuned score is 0.632732636809 from the proposal registered_inputs=no, flags/t004, which drops 104726 cycles to 89816 and 27 states to 25 for 0.3 percent more area, against a reference trial of 0.957323232353. That win rides on the incumbent compiler, not on this patch, and acceptance rests on the attribution trial, which did not beat the bar.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..5d137978a 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,13 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++namespace
++{
++   /// A callee whose body holds at least this many operations counts as a large module: the soft float and
++   /// soft integer helpers of a numeric kernel sit well above it, a thin wrapper well below it.
++   constexpr size_t LARGE_CALLEE_OPERATIONS = 32U;
++} // namespace
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -204,6 +211,44 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+          }
+       }
+    }
++   /// Heuristic instance budget for the called functions.
++   /// A callee nobody constrained reaches module allocation as INFINITE_UINT: the list scheduler prices it as
++   /// if every call site could own a copy, and only the binder folds the copies back afterwards. The large
++   /// callees of a numeric kernel -- the soft float and soft integer helpers -- are the modules whose area
++   /// that costs, so give each of them an explicit budget of one instance. The small callees stay
++   /// unconstrained, because replicating cheap logic buys parallelism for very little area. The budget also
++   /// tells the callee's own controller that its inputs are muxed between call sites, which is what decides
++   /// registered inputs. A function the caller already constrained keeps the constraint it was given.
++   for(const auto fun_id : reached_from_all)
++   {
++      if(root_functions.count(fun_id) || functions_constrained.count(fun_id))
++      {
++         continue;
++      }
++      const auto callee_FB = HLSMgr->CGetFunctionBehavior(fun_id);
++      if(!callee_FB || !callee_FB->CGetBehavioralHelper()->has_implementation())
++      {
++         continue;
++      }
++      const auto callee_fu_name = functions::GetFUName(fun_id, HLSMgr);
++      if(callee_fu_name.find(STR_CST_interface_parameter_keyword) != std::string::npos ||
++         simple_functions.count(callee_fu_name) ||
++         HLSMgr->global_resource_constraints.count(std::make_pair(callee_fu_name, WORK_LIBRARY)) ||
++         HLSMgr->global_resource_constraints.count(std::make_pair(callee_fu_name, INTERFACE_LIBRARY)))
++      {
++         continue;
++      }
++      const auto callee_operations = callee_FB->GetOpGraphsCollection().CGetOperations().size();
++      if(callee_operations < LARGE_CALLEE_OPERATIONS)
++      {
++         continue;
++      }
++      HLSMgr->global_resource_constraints[std::make_pair(callee_fu_name, WORK_LIBRARY)] = std::make_pair(1U, 1U);
++      INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                     "---Instance budget 1 for large callee " + callee_fu_name + " (" + STR(callee_operations) +
++                         " operations)");
++   }
++
+    if(!parameters->isOption(OPT_top_functions_names))
+    {
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,

@@ -1,0 +1,375 @@
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+index 9b5e76b16..53a6491d0 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+@@ -40,6 +40,21 @@
+ 
+ #include "config_HAVE_ASSERTS.hpp"
+ 
++#include <algorithm>
++#include <utility>
++
++/// the smallest fan-in width that makes a unit instance a congested one. Below it a
++/// multiplexer tree is at most three inputs deep, one more input is a single 2 to 1 mux, and
++/// the fan-in bonus is cheap enough in delay to be worth its area wherever it applies
++static const size_t min_congested_fan_in = 4;
++
++/// a unit instance is congested when its fan-in is at least this share of the widest fan-in
++/// in the function, written as a numerator over a denominator. The marginal delay of one
++/// more multiplexer input grows with the depth of the tree it joins, while the area a merge
++/// saves does not, so the cut is a band below the deepest trees rather than their rank
++static const size_t congested_fan_in_num = 1;
++static const size_t congested_fan_in_den = 2;
++
+ StorageValueInformation::StorageValueInformation(const HLS_managerConstRef _HLS_mgr, const unsigned int _function_id)
+     : number_of_storage_values(0),
+       HLS_mgr(_HLS_mgr),
+@@ -84,6 +99,173 @@ void StorageValueInformation::Initialize()
+          }
+       }
+    }
++   compute_fan_in_ports();
++}
++
++unsigned long long StorageValueInformation::fan_in_key(unsigned int fu_unit, unsigned int fu_unit_index, size_t port)
++{
++   return (static_cast<unsigned long long>(fu_unit) << 40) |
++          ((static_cast<unsigned long long>(fu_unit_index) & 0xFFFFFFFFULL) << 8) |
++          (static_cast<unsigned long long>(port) & 0xFFULL);
++}
++
++unsigned long long StorageValueInformation::fan_in_unit(unsigned long long key)
++{
++   /// drop the port index: what is left identifies the unit instance alone
++   return key >> 8;
++}
++
++void StorageValueInformation::compute_fan_in_ports()
++{
++   var2fanin.clear();
++   if(!fu)
++   {
++      return;
++   }
++   /// one pass over the operations: every operation bound to a definite unit instance
++   /// contributes a fan-in key to each variable it reads
++   for(const auto op : data.vertices())
++   {
++      const auto& op_info = data.CGetNodeInfo(op);
++      if(op_info.node_type & (TYPE_ENTRY | TYPE_EXIT))
++      {
++         continue;
++      }
++      const auto op_id = op_info.GetNodeId();
++      if(!fu->is_assigned(op_id))
++      {
++         continue;
++      }
++      const auto unit = fu->get_assign(op_id);
++      const auto unit_index = fu->get_index(op);
++      if(unit_index == INFINITE_UINT)
++      {
++         continue;
++      }
++      const auto var_read = HLS_mgr->get_required_values(function_id, op);
++      for(size_t port = 0; port < var_read.size(); ++port)
++      {
++         const auto var = std::get<0>(var_read[port]);
++         /// only values that may end up in a register are of interest here
++         if(var == 0 || vw2info.find(var) == vw2info.end())
++         {
++            continue;
++         }
++         var2fanin[var].push_back(fan_in_key(unit, unit_index, port));
++      }
++   }
++   for(auto& var_keys : var2fanin)
++   {
++      auto& keys = var_keys.second;
++      std::sort(keys.begin(), keys.end());
++      keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
++   }
++   compute_congested_fan_in_units();
++}
++
++void StorageValueInformation::compute_congested_fan_in_units()
++{
++   congested_fan_in_units.clear();
++   /// the fan-in width of a unit instance is the number of distinct candidate values that
++   /// reach any of its input ports: it is the size of the multiplexer trees in front of it
++   std::vector<std::pair<unsigned long long, unsigned int>> unit_var;
++   for(const auto& var_keys : var2fanin)
++   {
++      for(const auto key : var_keys.second)
++      {
++         unit_var.push_back(std::make_pair(fan_in_unit(key), var_keys.first));
++      }
++   }
++   /// sorted and duplicate free, so the instances come out in a fixed order whatever order
++   /// var2fanin was walked in, and each instance's values form one run
++   std::sort(unit_var.begin(), unit_var.end());
++   unit_var.erase(std::unique(unit_var.begin(), unit_var.end()), unit_var.end());
++   /// one width per instance, in increasing instance order
++   std::vector<std::pair<unsigned long long, size_t>> unit_width;
++   for(size_t i = 0; i < unit_var.size();)
++   {
++      const auto unit = unit_var[i].first;
++      size_t fan_in = 0;
++      while(i < unit_var.size() && unit_var[i].first == unit)
++      {
++         ++fan_in;
++         ++i;
++      }
++      unit_width.push_back(std::make_pair(unit, fan_in));
++   }
++   size_t widest = 0;
++   for(const auto& uw : unit_width)
++   {
++      widest = std::max(widest, uw.second);
++   }
++   /// no multiplexer tree in the function is deep enough for a merge to cost delay: the
++   /// bonus then applies to every unit instance alike
++   if(widest < min_congested_fan_in)
++   {
++      return;
++   }
++   /// rounded up, so the widest instance is always inside its own band
++   const auto share = (widest * congested_fan_in_num + congested_fan_in_den - 1) / congested_fan_in_den;
++   const auto cut = std::max(min_congested_fan_in, share);
++   for(const auto& uw : unit_width)
++   {
++      if(uw.second >= cut)
++      {
++         /// unit_width is in increasing instance order, so this stays sorted
++         congested_fan_in_units.push_back(uw.first);
++      }
++   }
++}
++
++bool StorageValueInformation::is_congested_fan_in_unit(unsigned long long unit) const
++{
++   return std::binary_search(congested_fan_in_units.begin(), congested_fan_in_units.end(), unit);
++}
++
++bool StorageValueInformation::share_a_fan_in_port(unsigned int var1, unsigned int var2) const
++{
++   const auto it1 = var2fanin.find(var1);
++   if(it1 == var2fanin.end())
++   {
++      return false;
++   }
++   const auto it2 = var2fanin.find(var2);
++   if(it2 == var2fanin.end())
++   {
++      return false;
++   }
++   /// both key sets are sorted and duplicate free: walk them together
++   const auto& keys1 = it1->second;
++   const auto& keys2 = it2->second;
++   auto i = keys1.cbegin();
++   auto j = keys2.cbegin();
++   while(i != keys1.cend() && j != keys2.cend())
++   {
++      if(*i < *j)
++      {
++         ++i;
++      }
++      else if(*j < *i)
++      {
++         ++j;
++      }
++      else
++      {
++         /// a shared fan-in port. Merging two inputs of its multiplexer saves area wherever
++         /// it happens, because interconnect area is a sum over the units; but the clock
++         /// period is a maximum over the paths, and what one more input costs in delay grows
++         /// with the depth of the tree it joins. Withhold the bonus from every instance in
++         /// the congested band and keep it on the shallow trees, where the merge is one
++         /// 2 to 1 multiplexer and its area saving is the same as anywhere else
++         if(!is_congested_fan_in_unit(fan_in_unit(*i)))
++         {
++            return true;
++         }
++         ++i;
++         ++j;
++      }
++   }
++   return false;
+ }
+ 
+ unsigned int StorageValueInformation::get_number_of_storage_values() const
+@@ -329,6 +511,15 @@ int StorageValueInformation::get_compatibility_weight(unsigned int storage_value
+          return 2;
+       }
+    }
++   /// the two values have no producer-side affinity, so nothing above applies. Look at the
++   /// consumer side instead: when the same functional unit instance reads both of them on the
++   /// same input port, one register in place of two merges two inputs of that port's
++   /// multiplexer. That ranks above bare same-unit affinity, which saves nothing by itself,
++   /// and below sharing the producing instance, which removes an input mux outright.
++   if(share_a_fan_in_port(var1, var2))
++   {
++      return 3;
++   }
+    return 1;
+ }
+ 
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.hpp b/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+index a50251db7..b1b503c7c 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+@@ -34,6 +34,8 @@
+ #include "op_graph.hpp"
+ #include "refcount.hpp"
+ 
++#include <vector>
++
+ class fu_binding;
+ CONSTREF_FORWARD_DECL(HLS_manager);
+ CONSTREF_FORWARD_DECL(fu_binding);
+@@ -77,6 +79,37 @@ class StorageValueInformation
+    /// store precomputed info associated with a variable
+    CustomUnorderedMap<unsigned int, VarInfo> vw2info;
+ 
++   /// for each variable, the sorted set of functional-unit input ports reading it; each key
++   /// identifies one (functional unit, unit instance, port index) triple, so two variables
++   /// sharing a key are read by the same unit instance on the same port
++   CustomUnorderedMap<unsigned int, std::vector<unsigned long long>> var2fanin;
++
++   /// the unit instances with a congested fan-in: those carrying the deepest input
++   /// multiplexer trees of the function, whose muxes must not be widened any further. Each is
++   /// a fan-in key with its port index dropped, and the vector is sorted
++   std::vector<unsigned long long> congested_fan_in_units;
++
++   /// pack a (functional unit, unit instance, port index) triple into one fan-in key
++   static unsigned long long fan_in_key(unsigned int fu_unit, unsigned int fu_unit_index, size_t port);
++
++   /// the unit instance part of a fan-in key, with the port index dropped
++   static unsigned long long fan_in_unit(unsigned long long key);
++
++   /// compute var2fanin from the current functional unit binding
++   void compute_fan_in_ports();
++
++   /// pick the band of widest fan-in unit instances out of var2fanin
++   void compute_congested_fan_in_units();
++
++   /// whether this unit instance is one of the congested ones
++   bool is_congested_fan_in_unit(unsigned long long unit) const;
++
++   /**
++    * return true when the two variables are read by the same functional unit instance on the
++    * same input port: binding them to a single register merges two inputs of that port's mux
++    */
++   bool share_a_fan_in_port(unsigned int var1, unsigned int var2) const;
++
+    /// The HLS manager
+    const HLS_managerConstRef HLS_mgr;
+ 
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..213dc4a42 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2743,6 +2743,63 @@ double AllocationInformation::get_correction_time(unsigned int fu, const std::st
+    return res_value;
+ }
+ 
++double AllocationInformation::EstimateLastStepDelay() const
++{
++   if(!hls || !hls->Rsch)
++   {
++      return 0.0;
++   }
++   const auto clock_budget = HLS_C->get_clock_period_resource_fraction() * HLS_C->get_clock_period();
++   if(clock_budget <= 0.0)
++   {
++      return 0.0;
++   }
++   const auto& schedule = hls->Rsch;
++   /// the control step the function finishes in. Only the operations ending in that step are on
++   /// the path a caller sees: everything that ends earlier is cut by a register of this module
++   double last_step = 0.0;
++   bool has_last_step = false;
++   for(const auto op : hls->operations)
++   {
++      const auto statement_index = op_graph.CGetNodeInfo(op).GetNodeId();
++      if(statement_index == ENTRY_ID || statement_index == EXIT_ID || !schedule->is_scheduled(statement_index))
++      {
++         continue;
++      }
++      const auto step = static_cast<double>(schedule->get_cstep_end(statement_index).second);
++      if(!has_last_step || step > last_step)
++      {
++         last_step = step;
++         has_last_step = true;
++      }
++   }
++   if(!has_last_step)
++   {
++      return 0.0;
++   }
++   /// the longest path inside that step, measured from where the step starts. The schedule's own
++   /// times are used, so this is the same arithmetic the caller composes the call delay with
++   double last_step_delay = 0.0;
++   for(const auto op : hls->operations)
++   {
++      const auto statement_index = op_graph.CGetNodeInfo(op).GetNodeId();
++      if(statement_index == ENTRY_ID || statement_index == EXIT_ID || !schedule->is_scheduled(statement_index))
++      {
++         continue;
++      }
++      if(static_cast<double>(schedule->get_cstep_end(statement_index).second) != last_step)
++      {
++         continue;
++      }
++      const auto delay = schedule->GetEndingTime(statement_index) - (last_step * clock_budget);
++      if(delay > last_step_delay)
++      {
++         last_step_delay = delay;
++      }
++   }
++   return last_step_delay;
++}
++
+ double AllocationInformation::estimate_call_delay() const
+ {
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Estimating call delay");
+@@ -2764,6 +2821,19 @@ double AllocationInformation::estimate_call_delay() const
+               STR(minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0));
+       call_delay -= minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0;
+    }
++   /// The slack of the last control step, measured on this function's own schedule instead of
++   /// assumed away. setMinimumSlack is never called anywhere in the tree, so minimumSlack stays
++   /// at its initial maximum and the subtraction above is always skipped: a bounded module is
++   /// then credited the whole clock budget for its last state whatever that state really costs,
++   /// and nothing in a caller can ever be chained after a call. The clock period is a maximum
++   /// over paths, so the credit belongs to the one path that leaves the module's last state
++   const auto last_step_delay = EstimateLastStepDelay();
++   if(last_step_delay > 0.0 && last_step_delay < call_delay)
++   {
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Measured last control step delay " + STR(last_step_delay));
++      call_delay = last_step_delay;
++   }
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Call delay without slack " + STR(call_delay));
+    if(call_delay < 0.0)
+    {
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..058b46171 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -303,6 +303,15 @@ class AllocationInformation
+     */
+    CustomSet<unsigned int> GetZeroDistanceOperations(const unsigned int statement_index) const;
+ 
++   /**
++    * Return the delay of the last control step of this function's own schedule: the longest path
++    * that runs inside the step the function finishes in. A caller of this function as a module
++    * sees exactly that path on the edge it finishes on, so it is what the call costs the caller's
++    * step; the whole clock budget is the right answer only when that step is full.
++    * @return the delay measured inside the last control step, zero when there is no schedule yet
++    */
++   double EstimateLastStepDelay() const;
++
+  public:
+    /**
+     * Constructor

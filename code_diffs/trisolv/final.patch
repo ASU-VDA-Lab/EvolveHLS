@@ -1,0 +1,617 @@
+diff --git a/src/HLS/binding/interconnection/mux_connection_binding.cpp b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+index bcaf78c71..4c0dcd282 100644
+--- a/src/HLS/binding/interconnection/mux_connection_binding.cpp
++++ b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+@@ -1363,6 +1363,150 @@ void mux_connection_binding::create_connections()
+    INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level, "<--Ended execution of interconnection binding");
+ }
+ 
++void mux_connection_binding::collect_input_groups()
++{
++   obj_input_groups.clear();
++   arrival_cache.clear();
++   arrival_active.clear();
++
++   for(const auto& connection : HLS->Rconn->get_data_transfers())
++   {
++      const auto tgt = std::get<0>(connection.first);
++      std::vector<generic_objRef> sources;
++      unsigned long long bitsize = 1;
++      for(const auto& src : connection.second)
++      {
++         sources.push_back(src.first);
++         for(const auto& var : src.second)
++         {
++            const auto precision = static_cast<unsigned long long>(std::get<1>(var));
++            if(precision > bitsize)
++            {
++               bitsize = precision;
++            }
++         }
++      }
++      obj_input_groups[tgt.get()].push_back(std::make_pair(sources, bitsize));
++   }
++}
++
++double mux_connection_binding::accumulated_arrival(const generic_objRef& obj)
++{
++   switch(obj->get_type())
++   {
++      case generic_obj::REGISTER:
++      case generic_obj::DATA_PORT:
++      case generic_obj::COMMAND_PORT:
++      {
++         /// a flip-flop output, a constant and a primary input port are all driven before the state begins, so
++         /// static timing analysis sees them at time zero and they can afford the bottom of a multiplexer tree
++         return 0.0;
++      }
++      default:
++      {
++         break;
++      }
++   }
++
++   const auto cached = arrival_cache.find(obj.get());
++   if(cached != arrival_cache.end())
++   {
++      return cached->second;
++   }
++   /// a register cuts every loop of the datapath, since it answers zero above without looking at its own
++   /// sources, so what is left here is acyclic. The guard is what makes that a property of this function and
++   /// not an assumption about the graph it is handed.
++   if(arrival_active.count(obj.get()))
++   {
++      return 0.0;
++   }
++
++   double own_delay = chained_arrival_floor;
++   bool result_is_registered = false;
++   switch(obj->get_type())
++   {
++      case generic_obj::FUNCTIONAL_UNIT:
++      {
++         const auto unit = GetPointer<funit_obj>(obj);
++         if(unit)
++         {
++            const auto fu_type = unit->get_fu();
++            if(HLS->allocation_information->get_worst_number_of_cycles(fu_type) > 1)
++            {
++               /// a unit that takes more than one cycle captures its own result, so in the state where that
++               /// result is read the net is driven by the unit's output register and not by its logic
++               result_is_registered = true;
++            }
++            else
++            {
++               const auto delay = HLS->allocation_information->get_worst_execution_time(fu_type);
++               own_delay = delay > chained_arrival_floor ? delay : chained_arrival_floor;
++            }
++         }
++         break;
++      }
++      case generic_obj::UU_CONV_CONN_OBJ:
++      case generic_obj::UI_CONV_CONN_OBJ:
++      case generic_obj::IU_CONV_CONN_OBJ:
++      case generic_obj::II_CONV_CONN_OBJ:
++      case generic_obj::FF_CONV_CONN_OBJ:
++      case generic_obj::I_ASSIGN_CONN_OBJ:
++      case generic_obj::U_ASSIGN_CONN_OBJ:
++      case generic_obj::F_ASSIGN_CONN_OBJ:
++      {
++         /// a bit-width adaptor and an assignment compute nothing: they widen, narrow or rename the value of
++         /// the object behind them, so they carry its time and add none of their own
++         own_delay = 0.0;
++         break;
++      }
++      default:
++      {
++         /// address adders, multi-unbounded controllers and the rest: driven by logic inside the state, but with
++         /// no unit of their own to price
++         break;
++      }
++   }
++
++   double arrival = 0.0;
++   if(!result_is_registered)
++   {
++      arrival_active.insert(obj.get());
++      const auto groups = obj_input_groups.find(obj.get());
++      if(groups != obj_input_groups.end())
++      {
++         for(const auto& group : groups->second)
++         {
++            double group_arrival = 0.0;
++            for(const auto& source : group.first)
++            {
++               const auto source_arrival = accumulated_arrival(source);
++               if(source_arrival > group_arrival)
++               {
++                  group_arrival = source_arrival;
++               }
++            }
++            if(group.first.size() > 1)
++            {
++               /// this port will get a multiplexer tree of its own, built by the loop below over as many
++               /// sources as it has, and the value crosses it before it reaches this object's logic
++               const auto width = group.second > max_priced_mux_width ? max_priced_mux_width : group.second;
++               group_arrival += HLS->allocation_information->estimate_muxNto1_delay(
++                   width, static_cast<unsigned int>(group.first.size()));
++            }
++            if(group_arrival > arrival)
++            {
++               arrival = group_arrival;
++            }
++         }
++      }
++      arrival_active.erase(obj.get());
++      arrival += own_delay;
++   }
++
++   arrival_cache[obj.get()] = arrival;
++   return arrival;
++}
++
+ unsigned int mux_connection_binding::mux_interconnection()
+ {
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "Starting datapath interconnection based on mux architecture");
+@@ -1370,6 +1514,8 @@ unsigned int mux_connection_binding::mux_interconnection()
+    unsigned int allocated_mux = 0;
+    unsigned int iteration = 0;
+ 
++   collect_input_groups();
++
+    for(const auto& connection : HLS->Rconn->get_data_transfers())
+    {
+       const generic_objRef unit = std::get<0>(connection.first);
+@@ -1480,6 +1626,41 @@ unsigned int mux_connection_binding::input_logic(const conn_binding::ConnectionS
+       }
+    }
+ 
++   /// The loop below builds a balanced binary tree of 2:1 multiplexers over this queue: it takes the two
++   /// elements at the front, pushes the multiplexer joining them at the back, and repeats, so a source taken
++   /// early sits furthest from the root and the source left last enters the root multiplexer alone. A source's
++   /// position in the queue therefore sets how many multiplexer delays its value crosses on the way to the
++   /// target, and the queue above was filled with one bit of timing information: a source whose own object is a
++   /// REGISTER to the front, everything else to the back in the order of the sources map.
++   ///
++   /// Rank the sources by the time their value actually arrives and sort the queue ascending, so that the
++   /// earliest source sits deepest, where the tree's delay hides under the slack that source has, and the latest
++   /// source enters the root. The rank is an accumulated arrival time, walked back over the datapath to the
++   /// nearest object that is ready when the state begins, and not the delay of the unit that produces the value:
++   /// with the whole kernel inlined the datapath is one long chain, in which the wide adders and shifters with
++   /// the large characterized delays sit early, right behind the registers, and the one-bit and, or and select
++   /// glue with almost no delay of its own sits at the end of the chain. The own delay of the producing unit is
++   /// therefore anti-correlated with the arrival time on this design, and ranking by it promotes the early wide
++   /// units and buries the late glue, which is the opposite of what the tree needs.
++   ///
++   /// The tree keeps exactly the multiplexers it had, so neither the number of registers nor the number of
++   /// multiplexers nor the cycle count can move: this changes only which value crosses how many of them.
++   /// Two sources make a single multiplexer and have no depth to win, so they are left exactly as they were
++   /// rather than have their true and false inputs swapped for nothing.
++   if(to_allocate.size() > 2)
++   {
++      std::map<const generic_obj*, double> arrival;
++      for(const auto& source : to_allocate)
++      {
++         arrival[source.get()] = accumulated_arrival(source);
++      }
++      /// std::list::sort is stable, so sources of equal arrival time -- every register, port and constant among
++      /// them -- keep the order the fill above gave them
++      to_allocate.sort([&arrival](const generic_objRef& first, const generic_objRef& second) {
++         return arrival.at(first.get()) < arrival.at(second.get());
++      });
++   }
++
+    std::string tgt_string = tgt->get_string() + "_" + STR(op);
+    if(to_allocate.size() > 1)
+    {
+diff --git a/src/HLS/binding/interconnection/mux_connection_binding.hpp b/src/HLS/binding/interconnection/mux_connection_binding.hpp
+index eb52748ad..3b796af74 100644
+--- a/src/HLS/binding/interconnection/mux_connection_binding.hpp
++++ b/src/HLS/binding/interconnection/mux_connection_binding.hpp
+@@ -37,6 +37,11 @@
+ #include "graph.hpp"
+ #include "hls_manager.hpp"
+ 
++#include <map>
++#include <set>
++#include <utility>
++#include <vector>
++
+ class OpGraph;
+ REF_FORWARD_DECL(conn_binding);
+ 
+@@ -80,11 +85,51 @@ class mux_connection_binding : public conn_binding_creator
+    /// connection cache
+    std::map<std::tuple<unsigned int, cacheType, const HLS_manager::io_binding_type>, generic_objRef> connCache;
+ 
++   /// One entry per object that is the target of at least one connection: the sources feeding each of its input
++   /// ports, and the width of the widest value that crosses that port. One port of one object is one entry of the
++   /// vector, so the inputs of an object stay separated the way the hardware separates them. Keyed by raw pointer
++   /// and only ever looked up, never iterated, so it adds no ordering of its own to the datapath.
++   std::map<const generic_obj*, std::vector<std::pair<std::vector<generic_objRef>, unsigned long long>>>
++       obj_input_groups;
++
++   /// memo of accumulated_arrival, and the objects whose arrival time is being computed further up the recursion
++   std::map<const generic_obj*, double> arrival_cache;
++   std::set<const generic_obj*> arrival_active;
++
++   /// smallest arrival time given to an object that combinational logic drives inside the state, so that any such
++   /// object ranks after a register output, a constant and a primary input port even when the technology library
++   /// credits the unit behind it with no delay at all
++   static constexpr double chained_arrival_floor = 1e-6;
++
++   /// widest multiplexer the technology library is asked to price. The delay of a multiplexer is per bit, so a
++   /// wider one costs what this one costs; the cap only keeps a width the library has no MUX2_GATE for out of
++   /// estimate_muxNto1_delay.
++   static constexpr unsigned long long max_priced_mux_width = 64;
++
+    /**
+     * Performs specialization of interconnections using mux architecture.
+     */
+    unsigned int mux_interconnection();
+ 
++   /**
++    * Fill obj_input_groups out of the data transfers, so that accumulated_arrival can walk the datapath
++    * backwards from any connection source.
++    */
++   void collect_input_groups();
++
++   /**
++    * Time, inside the control step, at which an object presents its value, accumulated back over the datapath to
++    * the nearest thing that is ready when the state begins. A register output, a primary input port and a
++    * constant return zero; a conversion or an assignment object only rewires its input and carries that input's
++    * time; a functional unit output is the worst of its inputs plus the delay of the unit, except that a unit
++    * taking more than one cycle captures its own result and so is ready at the start of the state too. An input
++    * port with more than one source also crosses the multiplexer tree built for it. The worst source of a port is
++    * taken over every state, because the net is one net and static timing analysis sees one arrival time on it.
++    * @param obj is the object whose output is being timed
++    * @return the estimated arrival time in the same unit as the technology library delays
++    */
++   double accumulated_arrival(const generic_objRef& obj);
++
+    /**
+     * Computes logic for inputs. The connection can become directed or by multiplexer. If multiplexers are
+     * allocated, then decoding logic is created.
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..6f4a780aa 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -115,6 +115,36 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    std::vector<std::vector<unsigned int>> label(cg_num_vertices);
+    std::vector<unsigned int> seq(cg_num_vertices, NO_ORDER);
+ 
++   /// The tie-break weight of the maximum cardinality search below.
++   ///
++   /// On a chordal graph the search followed by the greedy coloring is exact, and the tie-break cannot matter. This
++   /// conflict graph is not chordal -- it returns more colors than the maximum number of simultaneously live values
++   /// -- and on a non-chordal graph the tie-break is the only thing left that decides the answer. The tie-break was
++   /// `lex_compare_gt` alone, which is false on two equal labels, so a tie went to the lowest storage value index,
++   /// that is to the order the storage values happened to be created in; the very first pick is always storage
++   /// value 0, since every label is empty then. Ties are not rare here: create_conflict_graph puts an edge between
++   /// every pair of values of different size, so the graph is the join of its size classes and numbering any vertex
++   /// raises the label of every vertex outside its class at the same time.
++   ///
++   /// What the tie-break should carry is the quantity that costs a register. Between two size classes the edges are
++   /// complete, so the coloring must give them disjoint color sets whatever order it runs in; the conflict that
++   /// costs a color is one with a value of the *same* size, the only kind that could have shared the register at
++   /// all -- which is exactly `are_storage_value_compatible`. So weigh each value by how many of its conflicts are
++   /// with a value it could otherwise have shared a register with.
++   std::vector<unsigned int> same_class_conflicts(cg_num_vertices, 0);
++   for(unsigned int vj = 1; vj < cg_num_vertices; ++vj)
++   {
++      for(unsigned int vi = 0; vi < vj; ++vi)
++      {
++         if(HLS->storage_value_information->are_storage_value_compatible(vi, vj) &&
++            boost::edge(boost::vertex(vi, cg), boost::vertex(vj, cg), cg).second)
++         {
++            ++same_class_conflicts[vi];
++            ++same_class_conflicts[vj];
++         }
++      }
++   }
++
+    for(unsigned int irev = 0; irev < cg_num_vertices; ++irev)
+    {
+       unsigned int i = cg_num_vertices - irev - 1;
+@@ -135,6 +165,16 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+             {
+                vx_index = vindex;
+             }
++            /// Equal labels: take the value with the fewest same-size conflicts. vertex_order is filled from the
++            /// top index down and the coloring runs up from index 0, so the vertex picked last is colored first.
++            /// Picking the least constrained value next leaves the most constrained ones to be numbered last and
++            /// therefore colored first, which is the largest-degree-first order greedy coloring needs, applied
++            /// inside each size class. A tie on the weight as well keeps the lowest index, as before.
++            else if(!lex_compare_gt(label[vx_index], label[vindex]) &&
++                    same_class_conflicts[vindex] < same_class_conflicts[vx_index])
++            {
++               vx_index = vindex;
++            }
+          }
+       }
+       THROW_ASSERT(found, "maximal not found");
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..b3e308dea 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -566,5 +566,182 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level, "<--");
+    }
+ 
++   /// How many instances of one piece of hardware a design gets is the question this step owns, and the rule
++   /// above answers it for a callee: one shared module where a dominator covers every call point, one per
++   /// caller otherwise. On a kernel the inliner has collapsed into one function the call graph has a single
++   /// vertex and that rule is silent. The same question exists one level down -- how many instances of an
++   /// operation unit a function gets -- and the only step that answers it is module binding, by a price
++   /// this step cannot reach, the price living in module allocation.
++   ///
++   /// It can still override that price's conclusion: HLS_C::set_number_fu on an operation name caps every
++   /// unit implementing that operation, module allocation honours the cap, and module binding hands it to
++   /// the clique covering as max_resources. Two things decide whether that is worth doing.
++   ///
++   /// The first is the cost in cycles, and the bound that has none is the largest number of the operation
++   /// inside a single basic block. A control step belongs to one basic block, so a cap there leaves every
++   /// block the room it was going to use and forces only the sharing that crosses basic blocks -- which is
++   /// where the duplication comes from, each block of a collapsed kernel carrying its own copy of the same
++   /// arithmetic.
++   ///
++   /// The second is the cost in achieved period, and that is where an unrestricted cap loses, because
++   /// nothing in the flow charges for it. The multiplexer a forced share adds is inserted by module
++   /// binding, which runs after scheduling, so the scheduler's own minimum slack and estimated frequency
++   /// do not move at all while the real critical path can grow by three quarters. And what a share really
++   /// costs is not that multiplexer's own delay but the concatenation it creates: static timing analysis
++   /// sees one net, so a unit bound to several operations presents on that one net the worst operand
++   /// arrival of any of them followed by the worst consumer chain of any of them. Sharing two units that
++   /// sit in the middle of a long combinational chain therefore splices one operation's input cone onto
++   /// another's output cone, and the result is a path no operation of the design ever had.
++   ///
++   /// So spend the cap only where there is no output cone to splice onto: on an operation whose result is
++   /// read by memory operations and by nothing else. Such an operation computes an address, or the datum a
++   /// store writes, and either way a memory port captures its result. The net it drives ends at that port,
++   /// so a share there can add the multiplexer's own delay to a path that was already bounded at both ends
++   /// and can never join two pieces of arithmetic together.
++   ///
++   /// Reading that off the data flow graph, rather than off a list of names, is what lets the test say so
++   /// of a chain of address arithmetic as a whole: a result consumed only by memory operations is
++   /// memory-bound, and so is a result consumed only by memory operations and by other memory-bound
++   /// operations. A result that reaches anything else -- another unit's operand, a comparison, a value
++   /// some later state reads back -- is refused, because its cone is exactly what must not be joined.
++   ///
++   /// The kinds stay restricted to the units that build a carry chain or a partial-product tree, since
++   /// only those hold more gates than the multiplexers a share adds: a bitwise and, or, xor, select,
++   /// compare or constant shift is one gate per bit or none, cheaper than the single multiplexer a share
++   /// would put in front of each of its inputs, and it should be left duplicated however many copies of it
++   /// the design has.
++   {
++      /// The operation names the operation graph and the technology library share after lowering -- the
++      /// library unit ui_gep_node_FU carries the operation gep_node -- so a cap written here is found by
++      /// module allocation for every unit of every width that implements the operation.
++      static const CustomOrderedSet<std::string> priced_operations = {
++          "gep_node",        "add_node",        "sub_node",  "addsub_node",    "ternary_add_node",
++          "ternary_as_node", "ternary_sa_node", "ternary_ss_node", "mul_node",       "widen_mul_node",
++          "idiv_node",       "irem_node",       "udiv_node"};
++      for(const auto funID : reached_from_all)
++      {
++         const auto FB = HLSMgr->CGetFunctionBehavior(funID);
++         const auto BH = FB->CGetBehavioralHelper();
++         if(!BH->has_implementation())
++         {
++            continue;
++         }
++         const auto fun_HLS = HLSMgr->get_HLS(funID);
++         if(!fun_HLS)
++         {
++            continue;
++         }
++         if(functions_constrained.find(funID) != functions_constrained.end())
++         {
++            /// the user asked for a count on this function: do not argue with it
++            continue;
++         }
++         const auto dfg = FB->GetOpGraph(FunctionBehavior::DFG);
++
++         CustomMap<OpGraph::vertex_descriptor, std::string> candidates;
++         for(const auto v : dfg.vertices())
++         {
++            const auto op_name = ir_helper::NormalizeTypename(dfg.CGetNodeInfo(v).GetOperation());
++            if(priced_operations.count(op_name))
++            {
++               candidates[v] = op_name;
++            }
++         }
++
++         /// The greatest fixpoint of "every consumer of this result is a memory operation, or another
++         /// candidate that is itself memory-bound": assume every candidate qualifies, then drop the ones
++         /// that do not until nothing changes. A candidate with no consumer at all is dropped too, a
++         /// result nothing reads being bounded by nothing. Dropping is monotone -- the set only shrinks,
++         /// and a consumer outside it never re-enters -- so the result does not depend on the order the
++         /// candidates are visited in.
++         CustomOrderedSet<OpGraph::vertex_descriptor> memory_bound;
++         for(const auto& [v, op_name] : candidates)
++         {
++            memory_bound.insert(v);
++         }
++         bool changed = true;
++         while(changed)
++         {
++            changed = false;
++            for(const auto& [v, op_name] : candidates)
++            {
++               if(!memory_bound.count(v))
++               {
++                  continue;
++               }
++               bool has_consumer = false;
++               bool all_captured = true;
++               for(const auto& oe : dfg.out_edges(v))
++               {
++                  has_consumer = true;
++                  const auto tgt = dfg.target(oe);
++                  if((dfg.CGetNodeInfo(tgt).node_type & (TYPE_LOAD | TYPE_STORE)) || memory_bound.count(tgt))
++                  {
++                     continue;
++                  }
++                  all_captured = false;
++                  break;
++               }
++               if(!has_consumer || !all_captured)
++               {
++                  memory_bound.erase(v);
++                  changed = true;
++               }
++            }
++         }
++
++         /// total counts the operations of one kind, bound_total the memory-bound ones among them, and
++         /// per_bb the memory-bound ones in each basic block
++         CustomMap<std::string, unsigned int> total;
++         CustomMap<std::string, unsigned int> bound_total;
++         CustomMap<std::string, CustomMap<unsigned int, unsigned int>> per_bb;
++         for(const auto& [v, op_name] : candidates)
++         {
++            ++total[op_name];
++            if(!memory_bound.count(v))
++            {
++               continue;
++            }
++            ++bound_total[op_name];
++            ++per_bb[op_name][dfg.CGetNodeInfo(v).bb_index];
++         }
++         for(const auto& [op_name, n_total] : total)
++         {
++            if(bound_total.find(op_name) == bound_total.end() || bound_total.at(op_name) != n_total)
++            {
++               /// at least one operation of this kind feeds something a memory port does not capture. The
++               /// cap names a kind and not one operation, so module allocation applies it to every unit
++               /// implementing the kind and the clique covering is free to spend it on exactly the
++               /// operation whose cone must not be joined. Refuse the kind rather than guess.
++               continue;
++            }
++            unsigned int peak = 0;
++            for(const auto& [bb_index, n_in_bb] : per_bb.at(op_name))
++            {
++               peak = n_in_bb > peak ? n_in_bb : peak;
++            }
++            if(peak == 0 || peak >= n_total)
++            {
++               /// one basic block holds them all, so no share of this operation crosses a basic block and
++               /// the cap would only write down the instance count the design already has
++               continue;
++            }
++            if(fun_HLS->HLS_C->get_number_fu(op_name, WORK_LIBRARY) != INFINITE_UINT)
++            {
++               /// something already decided this count -- a constraint read from the command line or from
++               /// the propagation above -- and that decision is not this rule's to overwrite
++               continue;
++            }
++            fun_HLS->HLS_C->set_number_fu(op_name, WORK_LIBRARY, peak);
++            INDENT_OUT_MEX(OUTPUT_LEVEL_VERBOSE, output_level,
++                           "---Capping " + op_name + " in " + BH->GetFunctionName() + " at " + STR(peak) +
++                               " instances: " + STR(n_total) + " operations, every one of them read only by "
++                               "memory operations, of which the busiest basic block holds " +
++                               STR(peak) + ", so a share of one adds a multiplexer to a net a memory port "
++                                           "already captures and splices no two chains together");
++         }
++      }
++   }
++
+    return DesignFlowStep_Status::SUCCESS;
+ }
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..8df95ce59 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2793,6 +2793,32 @@ double AllocationInformation::estimate_call_delay() const
+    return call_delay;
+ }
+ 
++double AllocationInformation::one_gate_deep_area(unsigned long long fu_prec) const
++{
++   /// The references below are standard-cell characterizations, so the correction belongs to the standard-cell flow
++   /// and to no other: an FPGA target's area numbers are counts of logic blocks and carry no comparable harness.
++   const auto vendor = hls_manager->GetParameterFromParameterOrDeviceOrDefault<std::string>("vendor", HLS_D, "");
++   const auto family = hls_manager->GetParameterFromParameterOrDeviceOrDefault<std::string>("family", HLS_D, "");
++   const bool is_openroad_target = vendor == "Generic" || family.find("yosysOpenROAD") != std::string::npos;
++   if(!is_openroad_target)
++   {
++      return 0.0;
++   }
++   const technology_managerRef TM = HLS_D->get_technology_manager();
++   const auto f_unit_gate =
++       TM->get_fu("ui_and_node_FU_" + STR(fu_prec) + "_" + STR(fu_prec) + "_" + STR(fu_prec), LIBRARY_STD_FU);
++   if(!f_unit_gate)
++   {
++      return 0.0;
++   }
++   const auto fu_gate = GetPointer<functional_unit>(f_unit_gate);
++   if(!fu_gate || !fu_gate->area_m)
++   {
++      return 0.0;
++   }
++   return area_estimation::get_lut_equivalent_area(HLS_D, fu_gate->area_m);
++}
++
+ double AllocationInformation::compute_normalized_area(unsigned int fu_s1) const
+ {
+    double mux_area = estimate_mux_area(fu_s1);
+@@ -2802,6 +2828,36 @@ double AllocationInformation::compute_normalized_area(unsigned int fu_s1) const
+    {
+       resource_area = mux_area;
+    }
++   /// This ratio is the whole of what module binding asks before it keeps a compatibility edge: cond2 in
++   /// cdfc_module_binding compares it against small_normalized_resource_area, 2.0, and an edge whose weight is
++   /// under the threshold is set to zero, which is to say deleted. The question it is meant to ask is physical --
++   /// does this unit hold more gates than the two multiplexer layers a share would pay for it -- and both numbers
++   /// going into it are characterized standalone *module* areas, which carry the harness the module was measured
++   /// in and not only the gates it builds. The harness is what dominates them. At 32 bits this library prices a
++   /// bitwise and of two variables at 1772, MUX2_GATE at 1844, an addition at 2020, a shift right by a computed
++   /// amount at 2061 and a shift left by one at 2067: every combinational operator it has inside a 17 per cent
++   /// band, for netlists that differ by a factor of five, since a 32-bit and is 32 cells one gate deep while a
++   /// 32-bit barrel shifter is five layers of 32 select cells. So every ratio formed from them lands between 0.96
++   /// and 1.12, every unit tests as cheaper than two multiplexers, and every edge is deleted -- which is why 726
++   /// modules are allocated for 732 operations on this design.
++   /// The harness is the same for every operator of a given width, so it cancels out of a difference. Credit each
++   /// side with what it carries above this library's own one-gate-deep unit at the same width, and the ratio
++   /// becomes the gate depth a share really saves against the one layer it really pays. Keep the uncorrected pair
++   /// whenever either side is not strictly positive, so a unit at or below one gate level -- the and itself, a
++   /// shift the allocator folded a constant amount into, a unit whose area was measured as a count of another
++   /// technology's blocks -- falls back to the number it had and stays unshared, which is the right answer for it:
++   /// duplicating a unit that builds no gate beats putting a multiplexer in front of it.
++   const auto baseline_area = one_gate_deep_area(resize_1_8_pow2(get_prec(fu_s1)));
++   if(baseline_area > 0.0)
++   {
++      const auto resource_gate_area = resource_area - baseline_area;
++      const auto mux_gate_area = mux_area - baseline_area;
++      if(resource_gate_area > 0.0 && mux_gate_area > 0.0)
++      {
++         resource_area = resource_gate_area;
++         mux_area = mux_gate_area;
++      }
++   }
+    const auto fu_name = list_of_FU[fu_s1]->get_name();
+    if(parameters->IsParameter("no-share-max") && parameters->GetParameter<int>("no-share-max") &&
+       (fu_name.find("max_node_FU_") != std::string::npos || fu_name.find("min_node_FU_") != std::string::npos))
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..9a6a664d3 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -746,6 +746,19 @@ class AllocationInformation
+     */
+    std::string get_string_name(unsigned int fu_name) const;
+ 
++   /**
++    * @brief The area this library charges for one gate level at the given width.
++    *
++    * Every area number in a characterized library is the area of a standalone module: the gates of the operator
++    * plus the harness it was measured in. The harness is the same for every operator of a given width, so it
++    * cancels out of a difference, and this library's own one-gate-deep unit -- a bitwise and of two variables, which
++    * is exactly one cell per bit -- is the cheapest multi-bit operator it has. Its number is therefore the baseline
++    * an operator's own gates sit on top of.
++    * @param fu_prec is the bitsize of the data, already resized to a characterized width.
++    * @return the baseline area, or 0.0 when it cannot be read and the caller keeps the numbers it had.
++    */
++   double one_gate_deep_area(unsigned long long fu_prec) const;
++
+    /**
+     * compute a number representing the "weight" of the functional unit
+     * @param fu_s1 is the functional unit id

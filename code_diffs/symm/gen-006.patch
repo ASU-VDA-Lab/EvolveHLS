@@ -1,0 +1,64 @@
+# symm, generation 6
+# commit f3f0e6ba7800dd625baa14a0402f1f6c332727dc
+
+experiment: polybench-lane-b__nangate45__symm
+
+itr-count: 06
+
+summary: the list scheduler serves the functional unit with the longer worst execution time first in a control step, instead of the faster one
+
+hypothesis: resource_ordering_functor decides the order in which functional unit types are served inside a control step, and ready_resources.begin() is taken first. Its second key is we_a < we_b, the faster unit first. Under scheduler=list1 that order is the whole ordering decision the scheduler makes: list1 is STATIC_FIXED, get_scheduling_priority() is empty, so every operation has the default priority 0 and each queue falls back to vertex name. A control step is exclusive between memory operations and external read-write calls (LoadStoreFunctionConflict, FunctionLoadStoreConflict) and admits one call per proxy group (proxyFunCond), so whichever unit is served first takes the step. This patch inverts that one key to longest first, the longest-processing-time-first rule for makespan under a resource constraint, so the multi-cycle float proxy calls of symm claim the step and the fast memory and integer work fills in behind them. It should cut cycles, the 0.6-weighted term, by not deferring a long call by a full latency each time a load wins its step.
+
+suite fingerprint: c21da0913407fd8c7ef96af92e5c6f0e50598b06246ce4c0b3abce5919b8b08b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 902b371cb079bacb833dd65de36b37f98c069ba4
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.6,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.831238022963; best 0.690523073693
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired and the direction is wrong, decisively. The RTL changed and the attribution trial scores 0.831238 against the bar 0.690523, the worst node yet on this pair: cycles rose 28.9 percent, 26993 to 34796, control steps 26 to 27, and the effective period rose from 3.314 ns to 3.5603 ns, so latency went from 89459 ns to 123884 ns. Area is the only metric that improved, 15702.512 against the incumbent run 15991.9, with mux instances at 37 and MUX2 cells at 1031. Under weights 0.6 latency and 0.4 area, with origin latency 141085 ns and origin area 20632, that is 0.6 of 0.8780 plus 0.4 of 0.7611. The reading: the long units here are the multi-cycle float proxy calls, which already span several steps, while the loads are what the next iteration waits on. Serving the calls first blacklists the loads out of that step by FunctionLoadStoreConflict and serialises the iteration, so longest-first buys no overlap and loses a step of memory work every time. Fastest-first is not a backwards weight on this kernel; it is what lets the cheap memory and integer work hide under a call that is multi-cycle anyway. The flag search did not recover it: the winner was proposal 5, clock_scale=1.6, at tuned 0.823849 against reference 0.948268, and it only shortened the path to an effective 3.4375 ns at the same 34796 cycles while costing 16258.186 of area; 1.7 scored 0.872780, so under this schedule the clock floor moved down from 1.65 but the gain is 0.9 percent and nowhere near the bar. Two facts for the next step. First, inline_max_cost does not bind on symm below about 300: 120, 200 and 300 all scored 0.8312380230 to every digit of the attribution trial, 500 scored 0.848415, and gen-05 already has 1000 at area 45393, so the interval 60 to 300 is dead and no later generation should spend trials in it. Second, fsm_encoding=one-hot scored 0.897371 here against 0.750 in gen-04, so its sign tracks the step structure and it is not a free win. A next version should leave the resource service order alone and look instead at which operations are allowed to share a step, because that, not the service order, is what pins the cycle count.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..23ec63823 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -135,7 +135,14 @@ struct resource_ordering_functor
+     * functor function used to compare two resources with respect to their performances
+     * @param a is the first resource
+     * @param b is the second resource
+-    * @return true when a is faster than b
++    * @return true when a has to be served before b in a control step
++    *
++    * The execution time key is weighted the long way round: the unit with the longer worst
++    * execution time is served first. A control step is exclusive between memory operations and
++    * external read-write calls, and admits one call per proxy group, so the unit served first
++    * takes the step. Giving it to the slowest unit is the longest-processing-time-first rule for
++    * makespan under a resource constraint; giving it to the fastest one, as a weight of the other
++    * sign does, fills the step with short operations and defers every long one by a full latency.
+     */
+    bool operator()(const unsigned int& a, const unsigned int& b) const
+    {
+@@ -157,7 +164,7 @@ struct resource_ordering_functor
+       double we_b = all->get_worst_execution_time(b);
+       double wa_a = all->get_area(a);
+       double wa_b = all->get_area(b);
+-      return ((wm_a > wm_b) || (wm_a == wm_b && we_a < we_b) || (wm_a == wm_b && we_a == we_b && wa_a < wa_b) ||
++      return ((wm_a > wm_b) || (wm_a == wm_b && we_a > we_b) || (wm_a == wm_b && we_a == we_b && wa_a < wa_b) ||
+               (wm_a == wm_b && we_a == we_b && wa_a == wa_b && aFunName < bFunName));
+    }
+ };

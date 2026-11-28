@@ -1,0 +1,70 @@
+# lu, generation 69
+# commit 86f49afaf0200a73ac5a631fdacede91395b86e9
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 69
+
+summary: a bounded callee with a state boundary of its own returns its result from its own register, so the caller is charged only the handshake decode and that register setup, not a share of the callee path
+
+hypothesis: the only accept on this path, gen-05, won by charging a bounded callee the measured path divided by its stage count: that freed about 4 ns in the state where a float result lands, the inner loop lost a control step and cycles fell 89186 to 74276. Every node since then shrank or added a sub-nanosecond connection term and every one was inert, because gen-63 showed the connection-time model keeps 0.63 ns of unspent slack on the critical state. The rewarded direction is therefore large relief on the call charge, not more delay terms, and gen-05 stopped half way: it still charges a multi-state callee path/stages, about 3.85 ns, in the caller result state. __float_sube8m23b_127nih has minCycles 2 and two states, and the hls.log records its done port as registered, so the value it returns is produced in its last state and crosses that boundary through its own registers. The caller reads a register output in the cycle done is high, so its own state has to absorb only the handshake decode and that register setup; the callee inner path is already paid for by the cycles the caller spends waiting on done_port, and charging a share of it prices that logic a second time in a state where it does not run. __float_mule8m23b_127nih has minCycles 1 and no boundary of its own, so it keeps the parent bound exactly and the mechanism is purely additive. The metric to move is latency through the cycle count: about 3.65 ns freed in the subtract result state should let the inner loop store and address arithmetic chain there and drop a control step from 24. The risk is a longer achieved path, which at 5.41 ns of slack against the 5.0 ns nominal clock costs score but cannot miss the clock.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: 7850f478fb33b8a50ba91fab6a6fea25576063f1
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.62,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":160,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.530709203208; best 0.530709203208
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.530709203208 against a bar of 0.530709203208, equal to the last digit, so the compiler change does not clear it and the generation rejects. The tuned score is the same number, because the winner is the attribution trial itself and none of the eight proposals beat it. At the incumbent clock scale 1.62 the patch is inert in the netlist: rtl.sha is 94118ecd0476e722, the incumbent own fingerprint bit for bit, with the same 74276 cycles, 24 control steps, 23 states, 31 registers against a bound of 29, 48 multiplexers, 416 modules, 657 flip-flops, 15936.857 area and 2.6925156089035003 ns path at 5.407484391096499 ns of slack, and kernel_lu scheduling slack unchanged at 0.069169925584589009. The patch is nonetheless live and the flag search says how: the loop analysis now reports minII=3 for BB2 and BB11 where the parent reported minII=4, so the 3.65 ns really left the subtract recurrence, but the list scheduler spends it nowhere at this budget. The five tighter clock probes are the result. On the incumbent compiler clock_scale 1.55, 1.58 and 1.60 all built at 26 control steps and 2.80 to 2.91 ns of path; here 1.44, 1.50, 1.54, 1.58 and 1.60 all FAIL the nominal clock, and t007 at 1.60 shows why: 26 control steps and 25 states as before, but an achieved path of 5.765203588818233 ns against the 5.0 ns nominal, 2.1 times the parent value at the same step count. The freed 3.65 ns is therefore not free at all; the subtract result does reach the caller through combinational logic, and the scheduler, told the hop costs nothing, chains about 3 ns of real logic behind it. The two looser probes confirm the plateau is unmoved: 1.68 is 0.565243680550, the same number the parent measured for 1.68 on the incumbent compiler, and 1.76 is 0.670975425783; inline_max_cost 180, the one untried value between the losing 160 neighbours, is 0.644765904202. The reference trial is 0.737472235039. Co-simulation passes 1 of 1 and the winning run closes its 5.0 ns nominal clock. The lesson for this component is that gen-05 divisor is already at the limit of what the subtract tail can give up: the callee result is not behind a register from the caller point of view, so any further relief on the call charge is paid back as achieved path, and this branch should stop re-pricing the call. What is left in module_allocation is the cycle count itself, since minII is now 3 while the inner loop still runs in 4 control steps.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 800a26b0b..7e998dd64 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2822,8 +2822,27 @@ double AllocationInformation::estimate_call_delay() const
+    double call_delay;
+    if(measured_slack)
+    {
+-      /// the done/start handshake is decoded in the same cycle as the module's output path
+-      call_delay = (HLS_C->get_clock_period() - minimumSlack) / callee_stages + ctrl_delay;
++      if(callee_stages > 1)
++      {
++         /// A bounded callee that runs in more than one cycle has at least one state boundary of its own, so the
++         /// value it returns is produced in its last state and crosses that boundary through the callee's own
++         /// registers; buildFSM registers the done port of such a module for the same reason. The caller reads the
++         /// result in the cycle done is high, which means it reads a register output, not the end of a combinational
++         /// chain. What the caller's own state has to absorb is therefore the handshake decode and the setup of that
++         /// register, not a share of the callee's internal path: every nanosecond of that path is already paid for by
++         /// the cycles the caller spends waiting on done_port. Charging a share of it, as the parent does, prices the
++         /// callee's logic a second time in a state where it does not run, and that charge is what stops the caller
++         /// chaining the consumer of the result into the same state.
++         call_delay = ctrl_delay + get_setup_hold_time();
++      }
++      else
++      {
++         /// A single-state callee has no boundary of its own: the caller drives its operands into a combinational
++         /// chain and samples the result into the caller's registers in the same cycle, so the caller really is
++         /// exposed to the whole measured path. Keep the bound exactly as it was.
++         /// the done/start handshake is decoded in the same cycle as the module's output path
++         call_delay = (HLS_C->get_clock_period() - minimumSlack) / callee_stages + ctrl_delay;
++      }
+    }
+    else
+    {

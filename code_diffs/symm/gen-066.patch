@@ -1,0 +1,96 @@
+# symm, generation 66
+# commit b2e07a6ec3cc751b4601c5d140e81a8dcd2feb8b
+
+experiment: polybench-lane-b__nangate45__symm
+
+itr-count: 66
+
+summary: an operation that reads and writes no memory may share a control step with the store it is ordered after, instead of every successor of a store being pushed into a later step
+
+hypothesis: CanBeChained refuses chaining after a store with no condition at all, allocation_information.cpp line 3332. A store computes no value: all it leaves behind is the memory state it writes, and that state is reachable only by an operation that touches memory itself, so an operation that neither reads nor writes memory has no combinational path out of a store and the edge that orders it after the store carries ordering alone. gen-10 closed the compatibility-weight direction on this kernel and named the cycle count, 26993 at an achieved ii of 5 against min_ii 3, as the half of the score symm has never moved without paying area; this refusal costs control steps at no area at all. The patch replaces the unconditional refusal with a reachability test: a store still refuses a successor that is a load, a store, bound to a memory or proxy memory unit, or unbounded, and lets every other successor chain, where GetConnectionTime and the controller correction already price the step it joins. The stock PI-registered refusal below it was dead for stores and becomes reachable, so its unguarded GetFuType call is replaced by the is_operation_PI_registered overload that asks for a functional unit only when the operation has one. It should cut cycles with no area change, which is the trade every earlier attempt on symm lost.
+
+suite fingerprint: c21da0913407fd8c7ef96af92e5c6f0e50598b06246ce4c0b3abce5919b8b08b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 44dec8e27a9f31ca51b81b8d819d50d688fe5152
+
+parent commit: 9e124dd99fc608d96c76841c19f4fa6a928312c1
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.7,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.85,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.703184327501; best 0.621519313647
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is bit-identical to the parent on symm. The attribution trial scores 0.703184327501 against the bar 0.621519313647, and its RTL fingerprint ef1167be77d53047 is gen-49's trial t001 fingerprint and so gen-10's netlist to the bit: area 15872.222, cycles 26048, effective period 3.570053698158551, 24 control steps, 27 states, 38 muxes, 978 MUX2_X1 cells, 21 registers, 52 storage values, 9778 instances, BB2 at II=5 with iteration_latency 6 against min_ii 3 and max_ii 6, slack 4.329946301841449 ns against the 5 ns nominal clock. So not one store on this kernel gained a chainable successor. The cause is the shape of the kernel, not the test: parametric_list_based consults CanBeChained only for a predecessor whose control step ends in the step the candidate would start in, and it schedules one basic block at a time, so the only successors a store can reach in the same step live in its own block. In symm's BB2 the store to C closes the recurrence, and every operation ordered after it is either the next iteration's access to the same array, which the new reachability test still refuses, or sits in another basic block, which this scheduler never chains into. That closes store chaining on symm: CanBeChained is not a lever on a kernel whose store is the last operation of its block, and no later generation here should spend another patch on it; the mechanism needs a block with two or more stores, or a scheduler that chains across blocks. The flag search added 0.022069588821 on top of an inert compiler: the winner is proposal 4, clock_scale 1.70 at 0.681114738680, which holds cycles at 26048 and area at 15866.634 while the period falls to 3.3717589119547595 from the attribution's 3.570053698158551, against reference 0.989676386796. Four flag facts for later generations, all under SIMPLE on this RTL. clock_scale has two plateaus and a cliff: 1.45 scores 0.698529761495, 1.50 and 1.58 share one RTL at 0.703184332419 and 0.703184327501, 1.66 and 1.70 share the winning RTL at 0.681114741139 and 0.681114738680, and 1.75 falls off it to 0.729811352963, so the band is 1.66 to 1.70 and the pair's 1.58 notch is stale. timing_model=EC at 1.66 scores 0.716994374350 against SIMPLE's 0.681114741139, so SIMPLE still wins at the top of the band. fsm_encoding=one-hot at 1.70 scores 0.728733095642 against auto's 0.681114738680, a clear loss at the high end where it was neutral near the incumbent. And one knob is now closed: distram_threshold=2048 scored 0.703184327501, inert to every digit of the attribution trial, because memory_policy=ALL_BRAM decides the storage whatever the threshold says, so no later generation should spend a trial on it.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..8f18a1801 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3331,8 +3331,41 @@ bool AllocationInformation::CanBeChained(const unsigned int first_statement_inde
+    auto first_store = behavioral_helper->IsStore(first_statement_index);
+    if(first_store)
+    {
+-      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--No because first is a store");
+-      return false;
++      /// A store computes no value: all it leaves behind is the memory state it writes, and that
++      /// state is reachable only by an operation that touches memory itself. An operation that
++      /// neither reads nor writes memory has no combinational path out of a store at all, so the
++      /// edge that orders it after the store carries ordering alone and the two can share a
++      /// control step. Refuse the chain for the successors the store can really reach, and leave
++      /// the step of the others to the connection time and the controller correction that already
++      /// price it
++      const auto second_reaches_memory = [&]() -> bool {
++         if(behavioral_helper->IsLoad(second_statement_index) ||
++            behavioral_helper->IsStore(second_statement_index))
++         {
++            return true;
++         }
++         if(!CanImplementSetNotEmpty(second_statement_index))
++         {
++            return false;
++         }
++         const auto second_fu_type = GetFuType(second_statement_index);
++         return is_memory_unit(second_fu_type) || is_proxy_memory_unit(second_fu_type) ||
++                is_direct_access_memory_unit(second_fu_type) || is_indirect_access_memory_unit(second_fu_type);
++      }();
++      if(second_reaches_memory)
++      {
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "<--No because first is a store and second reaches its memory");
++         return false;
++      }
++      if(!is_operation_bounded(second_statement_index))
++      {
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "<--No because first is a store and second is unbounded");
++         return false;
++      }
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---First is a store the second operation cannot reach");
+    }
+    if(not is_operation_bounded(first_statement_index))
+    {
+@@ -3359,8 +3392,10 @@ bool AllocationInformation::CanBeChained(const unsigned int first_statement_inde
+    }
+    auto second_store = behavioral_helper->IsStore(second_statement_index);
+ 
++   /// reachable with a store as first operation now that a store no longer refuses every
++   /// successor, so the functional unit of the second operation is asked for only when it has one
+    if(first_store && !(!is_operation_bounded(second_statement_index)) &&
+-      is_operation_PI_registered(second_statement_index, GetFuType(second_statement_index)))
++      is_operation_PI_registered(second_statement_index))
+    {
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--");
+       return false;

@@ -1,0 +1,520 @@
+# syrk, generation 42
+# commit fbef5e6971bc7fe68bdaec63a9ed4b793a1764d6
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 42
+
+summary: the register refinement carries an explicit write-port cost of each colour class, counting the distinct source signals written into it, and accepts a move only when the registers in use or the mux inputs strictly drop
+
+hypothesis: gen-36 lifted the strongest-tie rule onto the chordal colouring and lost 2.57 percent of area, and its rtl.diff named the defect: two of the three mux inputs the moves bought were the output of one shared constant converter. The cause is the scale the rule reads. get_compatibility_weight returns 1 to 8, and of those only 5, same functional-unit instance, means the two values are written by one signal; 2 (same unit type), 3 (one reads the other) and 4 (common inputs) are operand-side affinity, which a register write port never pays for. That the write-port cost is the instance count is verifiable in this component: fu_binding::bind keeps one funit_obj per (unit, index) pair in its unique table, and conn_binding::add_data_transfer keys a connection by its source object, so every transfer leaving one instance towards one register port collapses into a single mux input. New mechanism: give StorageValueInformation a get_write_port_source that names that signal, and give the refinement an explicit cost model built on it -- each class carries the multiset of the source signals of its values, so the exact cost of a move is known before it is made, and the pass keeps the pair (registers in use, total mux inputs) and accepts a move only when that pair strictly drops in lexicographic order. Two kinds of move survive and nothing else does: a value alone in its colour joining a conflict-free class, which frees a register for at most one input because the emptied register loses its own, and a value joining a class that already holds its own source when it was the last of that source where it was, which removes an input and adds none. The affinity score keeps the one job it is good at, ranking the destinations among moves the cost test already accepted. This should hold the 23410 cycles and 13 states that gen-31 showed immovable here and take area out of the 551 MUX2_X1 and the 18 registers against a lower bound of 17.
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 173c1594def084164bdd878477242d49779432d4
+
+parent commit: cc47966d53379a2816708e465fa43f7b78b4c338
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.551839999176; best 0.551839999176
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the cost test is right about the parent and it refuses every move on this colouring, so the patch is inert. Attribution 0.551839999176 is digit-identical to the bar 0.551839999176 and so is every field of the digest: area 12382.034, 23410 cycles, 13 states, 15 control steps, critical path 3.35 ns, 26 storage values in 18 registers against a lower bound of 17, 18 MUX2_GATE, MUX2_X1 551, DFF_X1 454, 8895 nets. Tuned 0.551839999176 is the attribution trial itself and no proposal beat it; reference 0.764996586989. The diagnosis is confirmed and the mechanism is sound, but a strict-descent test cannot reach what the parent reached. The parent moved four values out of reg_0 and its diff accounts for a net of one mux input: reg_0 went from six source signals to two, minus four, while three other registers gained one each, plus three. Taken one at a time those moves cost nothing and buy nothing -- a value leaves as the last of its source, minus one, and lands in a class that does not hold its source, plus one, so every single move is exactly cost-neutral -- and the one move that is worth minus one only becomes available after a sibling of its own source has already been placed in the destination by a cost-neutral move. The gate refuses the enabling plateau, so the improving move is never reachable, which is why nothing happened here while the parent moved four values. The register count is also locally optimal: no value alone in its colour can legally join another class, so the gap from 18 to the lower bound 17 is not one move wide. That is the next step in this component, and it is a mechanism and not a parameter: evaluate the migration of a whole source group, all the values of one signal in one class, as a single step, so the plateau is crossed atomically and only the net cost is charged; or admit cost-neutral moves under a bound and keep the best colouring seen. The flag search closes two knobs and adds nothing. inline_max_cost=20 at flags/t004 and inline_max_cost=10 at flags/t005 are both digit-identical to 60, so the flat region gen-38 and gen-39 measured at 30, 45 and 80 reaches down to the bottom of the domain and inline_max_cost is now spent on this pair at and below 60, a loss only above it at 100, 120 and 200. shared_input_registers=true costs 0.13 percent at flags/t003 0.552578349479 and the same composed with inline_max_cost=20 at flags/t006 0.552578349479, digit-identical to each other, which says the two knobs do not interact and matches the 0.1 percent gen-39 measured on the incumbent compiler; the knob opens the 6-7-8 branch of get_compatibility_weight, and under this patch that branch only ranks accepted moves, of which there are none, so its remaining effect is its own and not the refinement.
+
+targeted files: src/HLS/binding/register/algorithms/register_affinity_refinement.hpp, src/HLS/binding/register/algorithms/chordal_coloring_register.cpp, src/HLS/binding/register/algorithms/vertex_coloring_register.cpp, src/HLS/binding/storage_value_insertion/storage_value_information.cpp, src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index dd54b820e..dff107cb5 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -180,16 +180,18 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    /// number of registers on a chordal conflict graph, and it says nothing at all
+    /// about which values end up sharing one: the lowest free colour is whichever
+    /// class the search order happened to fill first. A register's write port
+-   /// carries one mux input per distinct producer bound to it, so two colourings
+-   /// with the same register count are not the same netlist.
++   /// carries one mux input per distinct source signal bound to it, so two
++   /// colourings with the same register count are not the same netlist.
+    ///
+-   /// Refine the colouring by the strongest producer tie, the same rule
+-   /// vertex_coloring_register applies to its DSATUR colouring: the rule reads the
+-   /// conflict graph and the colouring only, so it holds for any order that
+-   /// produced them, and it never moves a value into an unused colour, so the
+-   /// optimal register count this binder is chosen for cannot grow.
++   /// Refine the colouring against the write-port cost of its classes, the same
++   /// rule vertex_coloring_register applies to its DSATUR colouring: it reads the
++   /// conflict graph, the colouring and the source of each value only, so it holds
++   /// for any order that produced them, it accepts a move only when the registers
++   /// in use or the mux inputs strictly drop, and it never moves a value into an
++   /// unused colour, so the optimal register count this binder is chosen for
++   /// cannot grow.
+    const auto refined_colors =
+-       refine_coloring_by_strongest_tie(cg, color_vec, *HLS->storage_value_information, cg_num_vertices);
++       refine_coloring_by_write_port_cost(cg, color_vec, *HLS->storage_value_information, cg_num_vertices);
+    if(refined_colors > 0 && refined_colors < num_colors)
+    {
+       num_colors = refined_colors;
+diff --git a/src/HLS/binding/register/algorithms/register_affinity_refinement.hpp b/src/HLS/binding/register/algorithms/register_affinity_refinement.hpp
+index 9ddd111a0..5b80ca623 100644
+--- a/src/HLS/binding/register/algorithms/register_affinity_refinement.hpp
++++ b/src/HLS/binding/register/algorithms/register_affinity_refinement.hpp
+@@ -20,16 +20,16 @@
+  */
+ /**
+  * @file register_affinity_refinement.hpp
+- * @brief Strongest-tie refinement of a register colouring, shared by the
++ * @brief Write-port cost refinement of a register colouring, shared by the
+  * colouring-based register binders
+  *
+  * A colouring binder decides how many registers are needed and then keeps one
+  * arbitrary colouring among the many with that count. Which colouring it keeps
+  * is not free: a register's write port carries one mux input per distinct
+- * producer bound to it. The refinement here is the only part of a colouring
+- * binder that asks what a colour class costs, so it is kept out of any one
+- * binder's translation unit and applied by each of them to the colouring it
+- * produced.
++ * source signal bound to it. The refinement here is the only part of a
++ * colouring binder that asks what a colour class costs, so it is kept out of
++ * any one binder's translation unit and applied by each of them to the
++ * colouring it produced.
+  *
+  */
+ #ifndef REGISTER_AFFINITY_REFINEMENT_HPP
+@@ -38,69 +38,100 @@
+ #include "storage_value_information.hpp"
+ 
+ #include <boost/graph/adjacency_list.hpp>
++#include <boost/range/iterator_range.hpp>
+ 
+ #include <algorithm>
+ #include <cstddef>
++#include <map>
++#include <utility>
+ #include <vector>
+ 
+-/// Largest number of storage values for which the affinity refinement below is
++/// Largest number of storage values for which the refinement below is
+ /// attempted: it asks StorageValueInformation for every pair of values, so the
+ /// pass is quadratic and is skipped on large functions.
+ #define REGISTER_AFFINITY_MAX_STORAGE_VALUES 1024u
+ 
++/// Largest number of improvement rounds. Each accepted move lowers the
++/// objective below, which is bounded, so the loop ends on its own; the bound
++/// keeps the pass linear in the number of rounds on a large function.
++#define REGISTER_AFFINITY_MAX_ROUNDS 64u
++
+ /**
+- * Strongest-tie refinement of a register colouring.
++ * Write-port cost refinement of a register colouring.
+  *
+  * A colouring binder fixes how many registers are needed and then keeps an
+  * arbitrary colouring among the many with that count, although the colour
+- * classes are not equally cheap: a register's write port carries one mux input
+- * per distinct producer bound to it.
+- * StorageValueInformation::get_compatibility_weight already scores that
+- * affinity -- its top value means the two storage values come out of the same
+- * functional-unit instance, or share the same operand port of the same complex
+- * operation, and 1 means no tie at all -- but only the weighted-clique binder
+- * ever reads it; a colouring binder sees the conflict graph alone.
+- *
+- * What the netlist pays for is the number of distinct producers in a class, not
+- * the total score of a value against its future neighbours. Moving a value into
+- * a class that already holds a value from its own producer adds no mux input;
+- * moving it into any other class adds exactly one, however many weak ties the
+- * class offers and however large it is. This pass therefore judges a class by
+- * the *strongest* tie the value has with its occupants, and moves the value only
+- * when another class offers a strictly stronger tie than the one it already has
+- * -- so an accumulation of unrelated weight-1 occupants never attracts it.
+- * Among the classes tied at the strongest tie it takes the least occupied one,
+- * because the write-port mux now sits inside a state that synthesis flattens
+- * into one cone, where its width is path as well as area.
+- *
+- * A value is only ever moved into a colour that is already in use, so the number
+- * of registers can stay equal or drop but never grows; a value alone in its
+- * colour is scored 0 and so joins the class it ties best with, trading one
+- * register's flip-flops for at most one mux input. Emptied colours are
+- * renumbered away so that the reported register count stays exact.
+- *
+- * The rule reads the conflict graph and the colouring and nothing else, so it
+- * applies to any colouring of that graph whatever order produced it: the DSATUR
+- * saturation order of vertex_coloring_register and the maximum-cardinality
+- * search order of chordal_coloring_register alike.
++ * classes are not equally cheap. What the netlist charges for a class is the
++ * number of distinct source signals written into it:
++ * StorageValueInformation::get_write_port_source names that signal, one per
++ * functional-unit instance, because fu_binding keeps one object per instance
++ * and conn_binding merges every transfer that leaves it towards one register
++ * port into a single mux input.
++ *
++ * The earlier form of this pass ranked a destination class by
++ * get_compatibility_weight, the affinity score the weighted-clique binder
++ * reads, and moved a value whenever some class offered a stronger score. That
++ * score is not the write-port cost: of its values only "same functional-unit
++ * instance" means a shared source signal, while "shared operand", "one reads
++ * the other" and "common inputs" are operand-side affinity, which a write-port
++ * mux never pays for. Moving on such a score removes no input at the class the
++ * value leaves and adds a full one at the class it lands on -- measurably so,
++ * where two of the inputs it bought were the output of one shared constant
++ * converter.
++ *
++ * The mechanism added here is an explicit cost model of the colouring with an
++ * accept test on it. Every class carries the multiset of the source signals of
++ * its values, so the exact cost of moving a value between two classes is known
++ * before the move: the class it leaves loses an input only when the value was
++ * the last one there from its signal, and the class it joins gains one unless
++ * it already holds that signal. The pass keeps the pair
++ *
++ *   (number of registers in use, total number of write-port mux inputs)
++ *
++ * and accepts a move only when that pair strictly drops in lexicographic
++ * order. Two kinds of move pass the test, and nothing else does:
++ *
++ *  - a value alone in its colour joins a conflict-free class, which frees a
++ *    whole register and its flip-flops for at most one new mux input, since
++ *    the emptied register loses its own input as well;
++ *  - a value joins a class that already holds its own source signal, when it
++ *    was the last value of that signal where it was, which removes one mux
++ *    input and adds none.
++ *
++ * A value is only ever moved into a colour already in use, so the number of
++ * registers can drop but never grow, and the optimal count a binder is chosen
++ * for is kept. Emptied colours are renumbered away so the reported register
++ * count stays exact.
++ *
++ * The affinity score keeps the one job it is good at: among the moves that pass
++ * the cost test it ranks the destinations, strongest tie first and then least
++ * occupied, so a value that may legally land in several equally cheap classes
++ * goes to the one it shares most with.
++ *
++ * The rule reads the conflict graph, the colouring and the source identities
++ * only, so it applies to any colouring of that graph whatever order produced
++ * it: the DSATUR saturation order of vertex_coloring_register and the
++ * maximum-cardinality search order of chordal_coloring_register alike.
+  *
+  * @param cg is the conflict graph the colouring was computed on
+  * @param color_vec is the colouring, refined in place
+- * @param svi is the storage value information the affinity is read from
++ * @param svi is the storage value information the sources and the affinity are
++ * read from
+  * @param n_values is the number of storage values
+  * @return the number of registers actually used after the refinement, or 0 when
+  * the refinement did not run
+  */
+ template <typename conflict_graph_type, typename color_type>
+-unsigned int refine_coloring_by_strongest_tie(const conflict_graph_type& cg, std::vector<color_type>& color_vec,
+-                                              const StorageValueInformation& svi, unsigned int n_values)
++unsigned int refine_coloring_by_write_port_cost(const conflict_graph_type& cg, std::vector<color_type>& color_vec,
++                                                const StorageValueInformation& svi, unsigned int n_values)
+ {
+    if(n_values < 2 || n_values > REGISTER_AFFINITY_MAX_STORAGE_VALUES)
+    {
+       return 0;
+    }
++   const size_t n = n_values;
+    size_t n_colors = 0;
+-   for(unsigned int v = 0; v < n_values; ++v)
++   for(size_t v = 0; v < n; ++v)
+    {
+       n_colors = std::max(n_colors, static_cast<size_t>(color_vec[v]) + 1);
+    }
+@@ -108,87 +139,160 @@ unsigned int refine_coloring_by_strongest_tie(const conflict_graph_type& cg, std
+    {
+       return static_cast<unsigned int>(n_colors);
+    }
+-   /// the colour classes
+-   std::vector<std::vector<unsigned int>> members(n_colors);
+-   for(unsigned int v = 0; v < n_values; ++v)
+-   {
+-      members[static_cast<size_t>(color_vec[v])].push_back(v);
+-   }
+-   /// cached pairwise affinity: get_compatibility_weight walks the data flow
+-   /// graph, so each pair is asked for exactly once
+-   std::vector<int> affinity(static_cast<size_t>(n_values) * n_values, 0);
+-   for(unsigned int v = 0; v < n_values; ++v)
++
++   /// the write-port source signal of every value, as a dense identifier
++   std::vector<size_t> source(n, 0);
+    {
+-      for(unsigned int u = v + 1; u < n_values; ++u)
++      std::map<std::pair<unsigned int, unsigned int>, size_t> source_id;
++      for(size_t v = 0; v < n; ++v)
+       {
+-         const auto w = svi.get_compatibility_weight(v, u);
+-         affinity[static_cast<size_t>(v) * n_values + u] = w;
+-         affinity[static_cast<size_t>(u) * n_values + v] = w;
++         const auto key = svi.get_write_port_source(static_cast<unsigned int>(v));
++         const auto it = source_id.find(key);
++         if(it == source_id.end())
++         {
++            source[v] = source_id.size();
++            source_id.emplace(key, source[v]);
++         }
++         else
++         {
++            source[v] = it->second;
++         }
+       }
+    }
+-   /// a value may join a colour class only when it conflicts with none of its
+-   /// members; the conflict graph already carries both the liveness conflicts
+-   /// and the bitsize incompatibilities
+-   const auto conflicts_with_class = [&](unsigned int v, const std::vector<unsigned int>& klass) {
+-      for(const auto u : klass)
++   size_t n_sources = 0;
++   for(size_t v = 0; v < n; ++v)
++   {
++      n_sources = std::max(n_sources, source[v] + 1);
++   }
++
++   /// the colour classes, and how many values of each source each of them holds:
++   /// a source present in a class is exactly one input of its write-port mux
++   std::vector<std::vector<size_t>> members(n_colors);
++   std::vector<unsigned int> src_count(n_colors * n_sources, 0);
++   for(size_t v = 0; v < n; ++v)
++   {
++      const auto c = static_cast<size_t>(color_vec[v]);
++      members[c].push_back(v);
++      ++src_count[c * n_sources + source[v]];
++   }
++
++   /// how many members of each class conflict with each value: a value may join
++   /// a class only when that count is zero. The conflict graph already carries
++   /// both the liveness conflicts and the bitsize incompatibilities, and the
++   /// count is maintained on every move, so the test stays constant time.
++   std::vector<unsigned int> class_conflicts(n_colors * n, 0);
++   for(size_t v = 0; v < n; ++v)
++   {
++      const auto c = static_cast<size_t>(color_vec[v]);
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(boost::vertex(v, cg), cg)))
+       {
+-         if(u != v && boost::edge(boost::vertex(v, cg), boost::vertex(u, cg), cg).second)
++         const size_t u = get(boost::vertex_index, cg, adj);
++         if(u != v)
+          {
+-            return true;
++            ++class_conflicts[c * n + u];
+          }
+       }
+-      return false;
+-   };
+-   /// the strongest tie the value has with any occupant of the class: the mux
+-   /// input it can share there, and not the sum of its scores against all of
+-   /// them, which only measures how crowded the class is
+-   const auto strongest_tie = [&](unsigned int v, const std::vector<unsigned int>& klass) {
++   }
++
++   /// cached pairwise affinity, used only to rank the moves the cost test
++   /// already accepted: get_compatibility_weight walks the data flow graph, so
++   /// each pair is asked for exactly once
++   std::vector<int> affinity(n * n, 0);
++   for(size_t v = 0; v < n; ++v)
++   {
++      for(size_t u = v + 1; u < n; ++u)
++      {
++         const auto w = svi.get_compatibility_weight(static_cast<unsigned int>(v), static_cast<unsigned int>(u));
++         affinity[v * n + u] = w;
++         affinity[u * n + v] = w;
++      }
++   }
++   const auto strongest_tie = [&](size_t v, const std::vector<size_t>& klass) {
+       int best = 0;
+       for(const auto u : klass)
+       {
+          if(u != v)
+          {
+-            best = std::max(best, affinity[static_cast<size_t>(v) * n_values + u]);
++            best = std::max(best, affinity[v * n + u]);
+          }
+       }
+       return best;
+    };
+-   /// one sweep in index order, so the binding stays deterministic
+-   for(unsigned int v = 0; v < n_values; ++v)
++
++   /// improvement rounds in index order, so the binding stays deterministic
++   for(unsigned int round = 0; round < REGISTER_AFFINITY_MAX_ROUNDS; ++round)
+    {
+-      const auto from = static_cast<size_t>(color_vec[v]);
+-      const auto tie_here = strongest_tie(v, members[from]);
+-      auto best_color = from;
+-      auto best_tie = tie_here;
+-      size_t best_occupancy = 0;
+-      for(size_t c = 0; c < n_colors; ++c)
++      bool moved = false;
++      for(size_t v = 0; v < n; ++v)
+       {
+-         if(c == from || members[c].empty() || conflicts_with_class(v, members[c]))
++         const auto from = static_cast<size_t>(color_vec[v]);
++         /// the two deltas the class it leaves contributes: they do not depend
++         /// on where the value goes
++         const int d_regs_out = members[from].size() == 1 ? -1 : 0;
++         const int d_src_out = src_count[from * n_sources + source[v]] == 1 ? -1 : 0;
++         auto best_color = from;
++         int best_d_regs = 0;
++         int best_d_src = 0;
++         int best_tie = -1;
++         size_t best_occupancy = 0;
++         for(size_t c = 0; c < n_colors; ++c)
+          {
+-            continue;
++            if(c == from || members[c].empty() || class_conflicts[c * n + v] != 0)
++            {
++               continue;
++            }
++            const int d_regs = d_regs_out;
++            const int d_src = d_src_out + (src_count[c * n_sources + source[v]] == 0 ? 1 : 0);
++            /// the accept test: the pair (registers, mux inputs) must strictly
++            /// drop. A stronger affinity alone never buys a move.
++            if(!(d_regs < 0 || (d_regs == 0 && d_src < 0)))
++            {
++               continue;
++            }
++            const auto tie = strongest_tie(v, members[c]);
++            const auto occupancy = members[c].size();
++            const bool better = best_color == from || d_regs < best_d_regs ||
++                                (d_regs == best_d_regs &&
++                                 (d_src < best_d_src ||
++                                  (d_src == best_d_src &&
++                                   (tie > best_tie || (tie == best_tie && occupancy < best_occupancy)))));
++            if(better)
++            {
++               best_color = c;
++               best_d_regs = d_regs;
++               best_d_src = d_src;
++               best_tie = tie;
++               best_occupancy = occupancy;
++            }
+          }
+-         const auto tie_there = strongest_tie(v, members[c]);
+-         /// only a strictly stronger tie than the value already has is worth a
+-         /// move: a class full of unrelated occupants offers it nothing
+-         if(tie_there <= tie_here)
++         if(best_color == from)
+          {
+             continue;
+          }
+-         if(tie_there > best_tie || (tie_there == best_tie && members[c].size() < best_occupancy))
++         /// apply the move and carry the three incremental structures with it
++         for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(boost::vertex(v, cg), cg)))
+          {
+-            best_tie = tie_there;
+-            best_occupancy = members[c].size();
+-            best_color = c;
++            const size_t u = get(boost::vertex_index, cg, adj);
++            if(u != v)
++            {
++               --class_conflicts[from * n + u];
++               ++class_conflicts[best_color * n + u];
++            }
+          }
+-      }
+-      if(best_color != from)
+-      {
++         --src_count[from * n_sources + source[v]];
++         ++src_count[best_color * n_sources + source[v]];
+          auto& old_class = members[from];
+          old_class.erase(std::find(old_class.begin(), old_class.end(), v));
+          members[best_color].push_back(v);
+          color_vec[v] = static_cast<color_type>(best_color);
++         moved = true;
++      }
++      if(!moved)
++      {
++         break;
+       }
+    }
++
+    /// renumber so that the registers are contiguous
+    std::vector<size_t> remap(n_colors, 0);
+    unsigned int used_colors = 0;
+@@ -200,7 +304,7 @@ unsigned int refine_coloring_by_strongest_tie(const conflict_graph_type& cg, std
+          ++used_colors;
+       }
+    }
+-   for(unsigned int v = 0; v < n_values; ++v)
++   for(size_t v = 0; v < n; ++v)
+    {
+       color_vec[v] = static_cast<color_type>(remap[static_cast<size_t>(color_vec[v])]);
+    }
+diff --git a/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp b/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
+index 0ad26b9b1..6f7cd5916 100644
+--- a/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
+@@ -68,7 +68,7 @@ DesignFlowStep_Status vertex_coloring_register::RegisterBinding()
+ 
+    /// keep that number of registers and improve which values share each one
+    const auto refined_colors =
+-       refine_coloring_by_strongest_tie(cg, color_vec, *HLS->storage_value_information, cg_num_vertices);
++       refine_coloring_by_write_port_cost(cg, color_vec, *HLS->storage_value_information, cg_num_vertices);
+    if(refined_colors > 0)
+    {
+       num_colors = std::min(num_colors, refined_colors);
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+index 9b5e76b16..47e09f7bc 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+@@ -97,6 +97,24 @@ std::pair<unsigned int, unsigned int> StorageValueInformation::get_variable(unsi
+    return sv2variable.at(storage_value_index);
+ }
+ 
++std::pair<unsigned int, unsigned int>
++StorageValueInformation::get_write_port_source(unsigned int storage_value_index) const
++{
++   const auto var = get_variable(storage_value_index).first;
++   const auto var_it = vw2info.find(var);
++   /// No producing operation is known here, or the value arrives on a primary
++   /// input: mux_connection_binding then takes the source of the transfer from
++   /// the parameter port of that variable, so the variable itself is the source.
++   /// INFINITE_UINT is never a functional-unit identifier, so these keys cannot
++   /// collide with the instance keys below.
++   if(!fu || var_it == vw2info.end() || var_it->second.is_parameter ||
++      var_it->second.fu_unit_index == INFINITE_UINT)
++   {
++      return std::make_pair(INFINITE_UINT, var);
++   }
++   return std::make_pair(var_it->second.fu_unit, var_it->second.fu_unit_index);
++}
++
+ int StorageValueInformation::get_compatibility_weight(unsigned int storage_value_index1,
+                                                       unsigned int storage_value_index2) const
+ {
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.hpp b/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+index a50251db7..c3c763a93 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+@@ -126,6 +126,24 @@ class StorageValueInformation
+     */
+    std::pair<unsigned int, unsigned int> get_variable(unsigned int storage_value_index) const;
+ 
++   /**
++    * Return the identity of the hardware signal that writes a storage value.
++    *
++    * fu_binding::bind keeps one funit_obj per (functional unit, instance index)
++    * pair in its unique table, and conn_binding::add_data_transfer keys a
++    * connection by its source object, so all the transfers that leave one
++    * instance towards one register port collapse into a single input of that
++    * register write-port multiplexer. Two storage values with the same identity
++    * are therefore written by one signal and share one mux input wherever they
++    * are bound together; two values with different identities need one input
++    * each. A value whose producing instance is not resolved, and a value that
++    * arrives on a parameter port, is identified by its own variable.
++    *
++    * This is what the netlist charges for a colour class, as opposed to
++    * get_compatibility_weight below, which also scores operand-side affinity.
++    */
++   std::pair<unsigned int, unsigned int> get_write_port_source(unsigned int storage_value_index) const;
++
+    /**
+     * return a weight that estimate how much two storage values are compatible.
+     * An high value returned means an high compatibility between the two storage values.

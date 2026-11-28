@@ -1,0 +1,202 @@
+# gemver, generation 81
+# commit b2444e36d4c3b0197b0145c4487fee87d094ed50
+
+experiment: polybench-lane-a__nangate45__gemver
+
+itr-count: 81
+
+summary: size the caller period budget to the widest pair of calls it is billed for, so a producer call and the consumer call it feeds can share one control step instead of taking one each
+
+hypothesis: every accepted node on this path bought cycles by widening one budget until work split across states folded into one, and the caller budget is still measured against the period, so it holds at most one call. add_library publishes a called module execution time of cprf times the callee period budget, and the caller resource budget is cprf of its own, so the same cprf stands on both sides and the comparison is between the two period budgets. The dominant pattern in every inner loop here is a multiply feeding an add, charged 6.99 and 11.70 ns, 18.69 ns in all, against a caller resource budget of 10.35 ns: the pair does not fit, the add alone does not fit, and one dependence chain costs two states. The new base is the two widest leaf budgets summed, which bounds any producer to consumer chain of calls and degenerates to the widest single call where there is one helper, taken past that sum by FUN_CALL_CHAIN_SCALE 1.05 so the pair leaves a residue once it is in. The metric this should move is cycles, through the caller control step count, against a rise in the achieved path, since a wider state chains more real logic and latency is cycles times that path.
+
+suite fingerprint: b89906b735fa86d57ed221f869ccabf2e43efb127dfc9d4b85d512de9facfe6c
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: b9f9121af1c0eb268484a3f51b92815aba1e96ef
+
+parent commit: beb03d59ab92475a5aa093508084256a8b86421f
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: FAIL
+
+verification: FAIL gemver, nangate45: critical path 6.058083317577418 ns exceeds the 5.0 ns nominal clock, clock not met
+
+decision: reject
+
+reason: the attribution trial, flags/t001, the patch under the incumbent flags, synthesises but closes nothing: area 19836.152 at a critical path of 6.058083317577418 ns against a 5.0 ns nominal clock. A design that misses its clock is a FAIL reject and there is no score. The mechanism fired exactly as designed and the log reads it back: the caller is given a call pair of 13 plus 7.7701149425287355 ns, a period budget of 21.808620689655172 ns and a resource budget of 19.628 ns, and on that budget control steps go 28 to 24, states 46 to 32, cycles 10288 to 8808, a drop of 14.4 percent, flip-flops 357 to 325, muxes 55 to 54 and area 20164.928 to 19836.152, so the widening cost no area at all. The loop bounds moved with it: BB2 minII 3 to 2 and maxII 5 to 4, BB9 maxII 4 to 3, and BB15 and BB16 keep II 1 at maxII 4 to 3. What did not happen is the fold the patch was named for. The caller minimum slack is 6.2129836082233396 against a 19.628 ns resource budget, so the worst step holds 13.415 ns, the 11.70 ns add call plus 1.7 ns of chained work, and not the 18.69 ns pair: the scheduler never put a multiply call and the add it feeds in one step, and every cycle gained came from ordinary chaining behind calls, which is the lever gen-78 already owns. The price is the finding, and it corrects a reading this path has been carrying. The achieved path goes 4.105622 to 6.058083 ns, 47.5 percent, for 14.4 percent of cycles. This patch was sized on the belief that the design had 5.894378 ns of headroom, that being the slack gen-74 recorded; that slack is against the 10.0 ns period ORFS is given at clock_scale 2.0, not against the 5.0 ns clock the result is scored against, where gen-74 had 0.894378 ns. The headroom is a seventh of what was assumed. Measured against the real figure the budget lever is far more finely bounded than this component has treated it: gen-78 spent 0.349 ns of path, 39 percent of the headroom, for 13.7 percent of cycles, so the caller resource budget may be taken from 10.35 ns to about 14 ns and no further, and 19.628 ns is roughly three times past that ceiling. The four proposals all FAIL for the same reason and two of them still answer their question. clock_scale 1.9, flags/t005, reproduces the attribution area to the digit at 19836.152 and the path to the seventh digit, so it is inert on this compiler as it was at gen-80 and the knob stays pinned at 2.0: the caller budget is proportional to the period under the new base exactly as it was under the old one, so nothing the schedule depends on is a function of the scale. inline_max_cost 800, flags/t006, is the first value of that knob to reach this design: area 39089.234, 97 percent above the attribution trial, so between 400 and 800 the inliner reaches the float helper bodies themselves, and the knob is answered on the high side at a cost that needs no second look. fsm_encoding one-hot, flags/t003, area 19672.295 at a path of 6.244430, and enable_fsmx false, flags/t004, area 19727.357 at a path of 6.066410, both move the netlist but neither closes the clock, so their question is unanswered and waits for a schedule that does. The reference trial, flags/t002, stock low-level values, is the one trial that closes, area 18637.023 at a path of 2.748403, and that is the stock schedule and not this patch.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index f95250ff4..79ca1789d 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -215,36 +215,56 @@ static constexpr unsigned FUN_LEAF_MIN_CALL_POINTS = 2;
+ /// caller needs at all.
+ ///
+ /// The two budgets meet at one number, the residue a call leaves at the end of
+-/// its control step: the caller's budget, minus what that call is charged. A
+-/// call is charged the helper's budget, so when the two are equal the residue
+-/// is zero, the call fills its state exactly, and every piece of the caller's
+-/// own work has to start a state of its own. Widening the caller leaves a
+-/// residue for that work to chain into, and the states shed this way are paid
+-/// back once per iteration of every loop holding them.
++/// its control step: the caller's resource budget, minus what that call is
++/// charged. A call is charged cprf times the helper's budget -- add_library
++/// publishes exactly that as the called module's execution time, and the
++/// caller's resource budget is cprf times the caller's own budget, so the same
++/// cprf stands on both sides and the comparison is simply between the two period
++/// budgets. When the two are equal the residue is zero, the call fills its state
++/// exactly, and every piece of the caller's own work has to start a state of its
++/// own.
+ ///
+-/// The leaf rule above moves the other term of the same difference, and moves
+-/// it for every call. A leaf is charged its own depth share of
+-/// FUN_LEAF_DEEPEST_BUDGET_SCALE, so the residue behind its call is
+-/// FUN_TOP_BUDGET_RELAXATION minus that share: widest behind the shallowest
+-/// leaf, which asks least, and narrowest behind the deepest, which asks most
+-/// because its chain is the longest one any call has to hold. The caller's own
+-/// work is therefore offered the most room exactly where offering it costs
+-/// nothing, and the deepest call is billed for its chain rather than for the
+-/// whole period -- the residue there is the part of this lever the ranking rule
+-/// could not reach, since a leaf pinned at the period leaves none at all.
++/// What the old rule missed is that a control step does not hold one call. The
++/// caller's data flow chains calls: a helper's result is the operand of the next
++/// helper, and the pair is a single dependence chain that the scheduler would
++/// put in one control step if the step were wide enough to hold it. Measured on
++/// this design, the pattern that dominates every inner loop is a multiply
++/// feeding an add -- `A[i][j] + u1[i]*v1[j]` and the same shape in three more
++/// loops. The multiply is charged 6.99 ns and the add 11.70 ns, 18.69 ns in all,
++/// against a caller resource budget of 10.35 ns. Not only does the pair not fit:
++/// the add alone does not fit, so it fills its state, the multiply fills a state
++/// of its own, and the chain costs two states where the work in it is one
++/// dependence chain.
+ ///
+-/// The price is that a wider state chains more real logic, so the path the
+-/// design finally achieves grows, and total latency is cycles times that path.
+-/// FUN_TOP_BUDGET_RELAXATION is therefore kept small: enough of a residue for
+-/// the caller's own operations to chain behind a call, far short of the
+-/// relaxation at which the caller stops splitting its deep chains at all.
++/// So the caller's budget is measured against the widest *pair* of calls it is
++/// billed for, rather than against the period. The widest pair is the bound on
++/// any producer-to-consumer chain of calls, since no two calls can be charged
++/// more than the two widest ones are, and it degenerates to the widest single
++/// call on a design that has only one helper -- which is the most a chain can
++/// hold there. FUN_CALL_CHAIN_SCALE is how far past that sum the caller is
++/// taken, and the margin is what leaves a residue once the pair is in: at 1.05
++/// the caller gets 21.81 ns, a resource budget of 19.63 ns, and the 18.69 ns
++/// pair leaves 0.94 ns behind it.
+ ///
+-/// The relaxation stays with the caller, and is spent only where it buys that
+-/// separation -- where there is a deepest leaf for it to be measured against, so
+-/// that the period the backend constrains the design with is the one asked of
+-/// it. With no helper at all, moving the caller's budget alone would be nothing
+-/// but a change of the period asked for.
++/// The price is the usual one and it is larger here than it has been, because
++/// one number sets both halves: the same widening that lets a call chain fold
++/// also gives every control step holding no call 19.63 ns to chain into instead
++/// of 10.35, a wider state chains more real logic, the path the design finally
++/// achieves grows, and total latency is cycles times that path. What makes it
++/// affordable is measured rather than assumed. This design is constrained at a
++/// 10 ns clock and achieves 4.106 ns, so 59 per cent of the period is unused,
++/// and the one earlier widening of this budget that was measured -- from 10.35
++/// to 13.455 ns of resource budget -- bought 13.7 per cent of cycles for 8.5 per
++/// cent of path and 1.1 per cent of area. The scheduler's model over-estimates
++/// what a state costs by about two and a half times here, which is why the
++/// budget can be taken this far before the clock is in danger.
++///
++/// The old period base is kept as a floor, so a design whose helpers all ask
++/// less than the period asked for keeps the relaxation it had, and the whole
++/// rule is spent only where a deepest leaf was found, so the relaxation
++/// separates the caller from a helper instead of restating the period.
+ static constexpr double FUN_TOP_BUDGET_RELAXATION = 1.15;
++static constexpr double FUN_CALL_CHAIN_SCALE = 1.05;
+ 
+ /// Longest dependence chain, counted in operations, through a function's data
+ /// flow graph. The data flow graph carries no feedback edge, so it is a DAG and
+@@ -314,6 +334,14 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+    /// callees' latency inside it, and moving a caller and its callee would
+    /// compound.
+    size_t pinned_leaf_count = 0;
++   /// The two widest period budgets handed to any two distinct leaves. A call is
++   /// charged cprf times the callee's budget and the caller's resource budget is
++   /// cprf of its own, so the sum of these two is, in the caller's own units, the
++   /// most any producer-to-consumer chain of calls can be charged for one
++   /// control step. With a single leaf the second is zero and the sum is that
++   /// leaf's budget, which is likewise the most a chain can hold there.
++   double widest_leaf_budget = 0.0;
++   double second_leaf_budget = 0.0;
+    {
+       const auto& call_graph = CGM.GetCallGraph();
+       std::vector<std::pair<unsigned int, unsigned>> leaf_depths;
+@@ -380,6 +408,16 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+          const auto fraction = scaled < FUN_LEAF_MIN_BUDGET_FRACTION ? FUN_LEAF_MIN_BUDGET_FRACTION : scaled;
+          const auto budget = leaf_hls->HLS_C->get_clock_period() * fraction;
+          leaf_hls->HLS_C->set_clock_period(budget);
++         /// Keep the two widest budgets over distinct leaves, in order.
++         if(budget > widest_leaf_budget)
++         {
++            second_leaf_budget = widest_leaf_budget;
++            widest_leaf_budget = budget;
++         }
++         else if(budget > second_leaf_budget)
++         {
++            second_leaf_budget = budget;
++         }
+          if(!shallow)
+          {
+             /// The deepest leaf is what the caller's own relaxation below is
+@@ -393,15 +431,20 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+    }
+ 
+    /// Widen the budget of every function that holds the call sites, past the
+-   /// budget its helpers are charged for a call. The helpers keep whatever the
+-   /// discount above left them, so no call's latency in states moves and the
+-   /// initiation interval they bound stays where it is, while the caller gets a
+-   /// residue at the end of each call's state for its own work to chain into,
+-   /// and sheds the states that work would otherwise have taken. The residue is
+-   /// widest behind the discounted calls and narrowest behind the deepest leaf,
+-   /// which is the one that must not be touched. Applied only where a helper is
+-   /// still standing on the period asked for, so the relaxation separates the
+-   /// caller from a helper instead of simply restating the period.
++   /// widest pair of calls it is billed for. The helpers keep whatever the rule
++   /// above left them, so no call's latency in states moves and the initiation
++   /// interval they bound stays where it is, while the caller gets a control
++   /// step wide enough to hold a chain of calls rather than a single one, and
++   /// sheds the states that chain would otherwise have been split across --
++   /// along with a residue at the end of it for the caller's own work. The base
++   /// is the two widest leaf budgets summed, not the period: a producer and the
++   /// consumer it feeds are charged those two budgets, both carry the same cprf
++   /// as the caller's resource budget does, so clearing their sum is exactly
++   /// clearing the fit for any call chain. The period base is kept as a floor,
++   /// so a design whose helpers all ask less than the period asked for keeps the
++   /// relaxation it had. Applied only where a deepest leaf was found, so the
++   /// relaxation separates the caller from a helper instead of simply restating
++   /// the period.
+    if(pinned_leaf_count)
+    {
+       for(const auto top_fid : root_functions)
+@@ -411,11 +454,14 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+          {
+             continue;
+          }
+-         const auto budget = top_hls->HLS_C->get_clock_period() * FUN_TOP_BUDGET_RELAXATION;
++         const auto period_base = top_hls->HLS_C->get_clock_period() * FUN_TOP_BUDGET_RELAXATION;
++         const auto chain_base = (widest_leaf_budget + second_leaf_budget) * FUN_CALL_CHAIN_SCALE;
++         const auto budget = chain_base > period_base ? chain_base : period_base;
+          top_hls->HLS_C->set_clock_period(budget);
+          INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                         "Caller function " + functions::GetFUName(top_fid, HLSMgr) + ": " + STR(pinned_leaf_count) +
+-                            " leaf helpers left on the period asked for, period budget " + STR(budget) + " ns");
++                            " leaf helpers counted, widest call pair " + STR(widest_leaf_budget) + " + " +
++                            STR(second_leaf_budget) + " ns, period budget " + STR(budget) + " ns");
+       }
+    }
+ 

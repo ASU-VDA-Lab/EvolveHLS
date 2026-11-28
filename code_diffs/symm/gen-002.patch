@@ -1,0 +1,75 @@
+# symm, generation 2
+# commit b6373d12784f235468d7283ca13c484a0744a3f2
+
+experiment: polybench-lane-b__nangate45__symm
+
+itr-count: 02
+
+summary: a called function last cycle is credited with the slack its own schedule left instead of the whole clock period, less one 32-bit mux delay held back for the proxy
+
+hypothesis: add_library characterises every synthesised sub-function as a WORK_LIBRARY unit whose last cycle costs estimate_call_delay, and with function proxies on -- the default, and what this pair runs -- that estimate is the whole clock budget, so the control step in which a call ends is declared full and nothing can be chained after it. The schedule of the callee reports how much of the budget it did not use: on symm the soft-float multiplier leaves 3.39 ns of its 9.67 ns and the adder 0.63 ns, and that slack is real, since the measured critical path is 4.03 ns, 2.4 times under what the model credits. The only thing standing between a proxied call and the shared module is the proxy input multiplexing, one 32-bit mux, so credit a call with clock_budget minus the callee slack beyond one 32-bit mux delay. That is the formula bambu already uses when proxies are disabled, held back by the mux. It should fold the converters and address arithmetic that follow the float multiply into the control step of the multiply and take a cycle out of the BB2 body, which runs at II=5 with an iteration latency of 6, so it should cut cycles and so latency. The flag search already showed this design wants more chaining: clock_scale rose to 1.934 against a 2.0 ceiling because cycles fall faster than the achieved period grows. The risk runs the other way, that newly chained work pushes the achieved path past the 0.97 ns of headroom it has under the 5.0 ns nominal clock.
+
+suite fingerprint: c21da0913407fd8c7ef96af92e5c6f0e50598b06246ce4c0b3abce5919b8b08b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.75,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.75162671523; best 0.75162671523
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: inert under the incumbent flags. The RTL hash of the attribution trial is 468cf3bde7e0361e, the same hash the incumbent run carries, so area 15767.416, cycles 26048 and the 4.026 ns path are unchanged and the score matches the bar to the last digit, 0.751627 against 0.751627, a reject. The characterisation did change: the multiplier call now costs 9.67 ns less its 3.39 ns of slack less a 32-bit mux, the adder 9.67 less 0.63 less the same. The schedule did not: 24 control steps, minimum slack 5e-10, minII=3, II=5, iteration latency 6 and 27 states are identical. cannotBeChained3 in parametric_list_based says why -- the only consumer of the multiply in the loop body is the adder call, an EXTERNAL operation of two cycles with unregistered primary inputs, and such an operation may not start mid-step however early its operand arrives. Freeing time before a call buys nothing when what follows a call is another call. The flag search still reached tuned 0.737876 on proposal 2, clock_scale 1.75 alone: 26993 cycles at a 3.745 ns path, latency down 3.6 percent for 0.8 percent more area, against reference 0.989676. That is under the 0.751627 bar, but it was measured on a compiler this patch leaves bit-identical, so it is a flag result and not the doing of the patch. enable_fsmx alone was second at 0.740515, timing_model=SIMPLE cost 0.779222, and clock_scale 1.6 and 1.4 fell to 0.768372 and 0.813717, so the period this design wants is lower than the 1.934 the pre-run adopted. Two readings for the next step: the chaining budget is not what binds this loop, and the rule that an unregistered multi-cycle call must begin a control step is.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..572e72e3d 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2750,20 +2750,21 @@ double AllocationInformation::estimate_call_delay() const
+    double scheduling_mux_margins = parameters->getOption<double>(OPT_scheduling_mux_margins) * mux_time_unit(32);
+    auto dfp_P =
+        parameters->isOption(OPT_disable_function_proxy) && parameters->getOption<bool>(OPT_disable_function_proxy);
+-   double call_delay;
+-   if(!dfp_P)
+-   {
+-      call_delay = clock_budget;
+-   }
+-   else
+-   {
+-      call_delay = clock_budget;
+-      INDENT_DBG_MEX(
+-          DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+-          "---Minimum slack " +
+-              STR(minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0));
+-      call_delay -= minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0;
+-   }
++   /// The part of its clock budget this function's own schedule did not use. Its last
++   /// control step ends this much before the period, so a caller that stops at the call
++   /// is told the step is full when that much of it is still free.
++   const auto callee_slack =
++       minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0.0;
++   /// Only the proxy's input multiplexing stands between a proxied call and the shared
++   /// module, so reclaim the slack and keep one 32-bit mux delay of it in reserve. With
++   /// proxies disabled there is no mux to pay for and nothing is held back, which is the
++   /// estimate this function already made on that path.
++   const auto proxy_reserve = dfp_P ? 0.0 : mux_time_unit(32);
++   const auto reclaimed_slack = callee_slack > proxy_reserve ? callee_slack - proxy_reserve : 0.0;
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                  "---Minimum slack " + STR(callee_slack) + ", proxy reserve " + STR(proxy_reserve) +
++                      ", reclaimed " + STR(reclaimed_slack));
++   double call_delay = clock_budget - reclaimed_slack;
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Call delay without slack " + STR(call_delay));
+    if(call_delay < 0.0)
+    {

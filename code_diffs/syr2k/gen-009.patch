@@ -1,0 +1,151 @@
+# syr2k, generation 9
+# commit ccf651942d3cb0109c3ec5ff2ab8ccc25ad4a802
+
+experiment: polybench-lane-e__nangate45__syr2k
+
+itr-count: 09
+
+summary: scheduling declines to chain a combinational operation behind a called module inside one control step when the operation has a whole control step of mobility
+
+hypothesis: the parent proved that loosening the step boundary buys nothing on this pair, and the measurement says why: BB8, the hot k loop, takes maxII=9 control steps and is resource bound on one __float_mul (3 control steps, 1 state, 1 cycle) and one __float_add (4 control steps, 2 states, 2 cycles), so no chaining decision changes the 21 control steps or the 64822 cycles. What chaining does change is the synthesized period, and the period is 0.6 of the score through latency = cycles x effective period. The incumbent timing report names the path exactly: Controller present_state through three MUX2_X1 (0.60 ns), then the p_float_mule8m23b instance (1.46 ns), then about 1.2 ns of kernel glue in the same control step, then three more MUX2_X1 into Datapath_i.reg_0, 3.49 ns against a 5.0 ns nominal clock, 30 percent of it unused. Every condition in CheckSchedulabilityConditions asks only whether a charged chain fits the step, and the charges are the library worst case, so the module and the tail it feeds land in one step whenever their charges happen to fit; the charge says nothing about which decision costs the real path more. This patch keeps the parent tolerance and adds its converse: a bounded single cycle operation with delay of its own, fed by a called module that ends in this very control step, is blacklisted for the step when the chain already standing in front of it has spent more than CHAIN_BREAK_MIN_FRACTION=0.25 of the step budget and the operation has at least one whole control step of mobility, read as the ASAP minus ALAP priority of the mobility metric. The mobility guard is what makes the move free: the step the operation lands in is one the ALAP bound says the block was going to spend anyway. A blacklisted operation returns to the priority queue at the end of the step and then starts at the step boundary, so the deferral is at most one step and cannot livelock. Called modules, multi-cycle operations, zero delay operations and loop pipelining attempts are excluded. It should cut the effective period at the cost of one register between the module and its tail, and leave the control steps alone.
+
+suite fingerprint: a53491eb0e96632d251d63f41ce99dd5978b53659b3a46724ea13aac2f21e66f
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9ccff91323fba137d66b77d6cdb0e5ed415bba1f
+
+parent commit: dd6a06b41cf82f481c78ccf122ba853f05d7edd4
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.75,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.75,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.590853219657; best 0.557475290167
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism did what it was built to do and the registers it needs cost more than the path it saves, and it fired in the wrong function. The attribution score is 0.590853219657 against the incumbent bar of 0.557475290167, and the tuned score is 0.573018310739, won by proposal 8, cprf 0.75, the only proposal that beat the attribution trial. Against the same configuration on the incumbent compiler, 0.585 at cprf 0.9 and clock_scale 1.75, the trade is visible in both directions: control steps stay at 21 and cycles at 64822 exactly as predicted, the worst path falls 3.49 to 3.41 ns and the effective period 3.528 to 3.4539, so the latency ratio improves 0.4856 to 0.4753 and gains 0.0062; but area rises 14306.81 to 14893.07, the area ratio 0.7341 to 0.7641, and that costs 0.0120, for a net 0.0058 against the patch. The register count is where it went: MUX2_X1 falls 1055 to 845 while DFF_X1 rises 590 to 622 and register_SE 29 to 35, and the hls.log says those six registers are not in the kernel, whose storage values stay at 34, registers at 21 and muxes at 28. They are inside __float_add, whose storage values and registers nearly double, 8 to 14, and whose minimum slack falls 1.1499 to 0.7891; __float_mul changed too, minimum slack 3.7217 to 2.4717, with its 3 control steps and 1 state intact. So the called-module guard admits operations inside the soft-float bodies, where a broken chain buys a register and no path, because the kernel path the patch was aimed at is only 0.08 ns shorter. The flag search is the more valuable half of this generation. cprf 0.75 is the first budget below 0.85 tried on this pair and it is the best configuration seen here: 0.573018310739, path 3.19 ns, effective period 3.2303, and it buys that with no extra control step, 21 and 64822 cycles again, for 28 um2 of area. The budget below 0.85 is live and cheap, against the parent finding that 0.85 to 1.0 was inert. Everything else on this axis is dear. cprf 1.0 costs 0.6348. mux_margins is ruinous: 0.3 and 0.5 give the identical 0.7966 and 1.0 gives 0.8216, so switching EstimateControllerDelay on as a correction on every DFG edge buys far more steps than period; 0.5 with clock_scale 2.0 recovers only to 0.7106. no_chain_memories costs 0.7186. no_chaining is catastrophic at 3.3807, about 5.7 times the attribution, which settles the extreme of the trade: the period cannot pay for unchaining this design. reference 0.817119595921. Timing was never at risk, final slack 5.296 ns against the scaled clock and 1.59 ns of scheduler slack. The lesson for this component is that a chain break has to be denied to the soft-float module schedules and allowed only in the kernel, and that the cheap seat on this pair is a step budget below 0.85 rather than any code change to how chains are admitted.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index 1c84c7f8c..9d81b2156 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -373,6 +373,18 @@ static bool has_element_in_common(const std::set<std::string>& set1, const std::
+ /// occupancy of any step stays below (1 + fraction) times the step budget.
+ static const double CHAINING_STEP_TOLERANCE = 0.05;
+ 
++/// Share of a control step that a chain already standing in front of an operation must occupy before that chain is
++/// worth breaking. The tolerance above admits a chain whose charged completion misses the step boundary by a hair,
++/// because the charge is the library's worst case and the synthesized path has room to spare. The same gap between
++/// charge and path has a converse: whenever a charged chain does fit, the list scheduler takes it, so the step that
++/// holds a called module also holds the whole combinational tail that the module feeds, and the synthesized path of
++/// that step carries both. The charge says nothing about which of the two decisions costs the real path more. This
++/// share says how much of the step the chain ahead of an operation must already have spent before the operation is
++/// moved out of the step instead -- and it is only ever moved when it has a whole control step of mobility, so the
++/// move cannot lengthen the block's critical path in the ALAP sense. The stock value of this share is 1.0, that is
++/// no chain is ever broken.
++static const double CHAIN_BREAK_MIN_FRACTION = 0.25;
++
+ void parametric_list_based::CheckSchedulabilityConditions(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor& current_vertex,
+     unsigned int current_cycle, double& current_starting_time, double& current_ending_time,
+@@ -1551,6 +1563,70 @@ bool parametric_list_based::exec(
+                    FunctionLoadStoreConflict, proxyFunCond, local_unbounded_RW, seeMulticycle,
+                    is_current_vertex_bounded);
+ 
++               /// True when a called module finishes in this very control step and feeds this operation, so that
++               /// scheduling the operation here chains it behind that module inside one step.
++               const auto chainedBehindCalledModule = [&]() -> bool {
++                  for(const auto& ei : flow_graph.in_edges(current_vertex))
++                  {
++                     const auto from_vertex = flow_graph.source(ei);
++                     if(operations.find(from_vertex) == operations.end())
++                     {
++                        continue;
++                     }
++                     const auto& from_info = flow_graph.CGetNodeInfo(from_vertex);
++                     if(from_info.node_type & (TYPE_PHI | TYPE_VPHI))
++                     {
++                        continue;
++                     }
++                     if((from_info.node_type & TYPE_EXTERNAL) &&
++                        schedule.get_cstep_end(from_vertex).second == current_cycle)
++                     {
++                        return true;
++                     }
++                  }
++                  return false;
++               };
++               /// Decline a chain that buys nothing. Every condition above asks only whether a charged chain fits
++               /// the control step, and the charges are the technology library's worst case, so a called module and
++               /// the combinational tail it feeds land in one step whenever their charges happen to fit, and the
++               /// synthesized path of that step is then the module plus the tail. Move the tail out of the step
++               /// instead, but only when the operation has a whole control step of mobility, so that the ALAP bound
++               /// of the basic block is not touched and the step the operation lands in is one the block was going
++               /// to spend anyway. Only a bounded single cycle operation with delay of its own is moved: a called
++               /// module or a multi-cycle operation would cost a step of its own, and a zero delay operation would
++               /// buy a register and no path. Loop pipelining attempts are left alone, their feasibility search
++               /// reads the schedule it asked for.
++               const auto chainBreakCond = [&]() -> bool {
++                  if(LPBB_predicate || parametric_list_based_metric == ParametricListBased_Metric::STATIC_FIXED)
++                  {
++                     /// without a mobility metric there is no mobility to read
++                     return false;
++                  }
++                  if(!is_current_vertex_bounded || n_cycles > 1 ||
++                     (curr_vertex_type &
++                      (TYPE_EXTERNAL | TYPE_RET | TYPE_GOTO | TYPE_MULTIIF | TYPE_PHI | TYPE_VPHI)))
++                  {
++                     return false;
++                  }
++                  if(current_ending_time - current_starting_time <= setup_hold_time)
++                  {
++                     /// it puts nothing of its own on the path
++                     return false;
++                  }
++                  if(current_starting_time - current_cycle_starting_time <= CHAIN_BREAK_MIN_FRACTION * clock_cycle)
++                  {
++                     /// the chain standing in front of it is too short to be worth a register
++                     return false;
++                  }
++                  /// the priority of a mobility metric is ASAP minus ALAP, so a whole control step of mobility is
++                  /// a priority of at most minus one control step
++                  if(static_cast<int>(CTRL_STEP_MULTIPLIER) + (*Priority)[current_vertex] > 0)
++                  {
++                     return false;
++                  }
++                  return chainedBehindCalledModule();
++               };
++
+                /// checking if predecessors have finished
+                if(predecessorsCond)
+                {
+@@ -1750,6 +1826,21 @@ bool parametric_list_based::exec(
+                   black_list.at(fu_type).insert(current_vertex);
+                   continue;
+                }
++               else if(chainBreakCond())
++               {
++                  PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                "                  the chain of a called module is not worth taking: starting time "
++                                "is " +
++                                    std::to_string(current_starting_time) + " step start is " +
++                                    std::to_string(current_cycle_starting_time) + " mobility is " +
++                                    std::to_string(-(*Priority)[current_vertex]));
++                  if(black_list.find(fu_type) == black_list.end())
++                  {
++                     black_list.emplace(fu_type, OpVertexSet(&FB->GetOpGraphsCollection()));
++                  }
++                  black_list.at(fu_type).insert(current_vertex);
++                  continue;
++               }
+                if(!schedulable)
+                {
+                   if(LPBB_predicate)

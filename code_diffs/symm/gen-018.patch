@@ -1,0 +1,69 @@
+# symm, generation 18
+# commit cbcc2a420f905243b5d50b02fe179712c7c1a8dd
+
+experiment: polybench-lane-b__nangate45__symm
+
+itr-count: 18
+
+summary: a caller is charged 0.8 of the measured delay of the callee last control step instead of all of it
+
+hypothesis: gen-15 replaced the whole clock budget with the measured delay of the callee last control step and bought 17 percent of the cycles. This generation tunes the coefficient on that measurement. EstimateLastStepDelay takes the maximum over every operation that ends in the callee last control step, but a caller only sees the operation that drives this module output port: every other operation ending in that step is cut by a register of this module before the port is reached. The maximum is therefore an upper bound on what the call costs the caller step, and charging all of it sits at the most pessimistic point of that bound. A coefficient below 1.0 returns the difference to the caller as chaining room, so it should move cycles and not area, the same half of the score gen-15 moved. 0.8 was chosen against the measured headroom: the incumbent worst path is 3.66 ns against the 5.0 ns nominal clock, 1.34 ns of room, and 0.2 times the 7.5 ns clock budget is 1.5 ns in the worst case, so one conservative step down should stay inside the nominal clock. Two facts limited the choice of lever. First, timing_model=SIMPLE in the incumbent configuration sets OPT_estimate_logic_and_connections false, so GetConnectionTime and EstimateControllerDelay both return zero and every connection-time parameter in this component -- connection_offset, fanout_coefficient, output_carry_connection_time, the 1.5 setup-hold controller floor -- is dead under the flags the patch is judged under. Second, compute_normalized_area of a 32-bit adder on nangate45 is 2115/1844 = 1.147, already below the binder small_normalized_resource_area gate of 2.0, so the area credit path that feeds which compatibility edges exist is already saturated and the add_library fake area of 2000 reaches nothing: cond1 in cdfc_module_binding excludes WORK_LIBRARY and can_be_clustered is behind an undefined HC_APPROACH.
+
+suite fingerprint: c21da0913407fd8c7ef96af92e5c6f0e50598b06246ce4c0b3abce5919b8b08b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 44dec8e27a9f31ca51b81b8d819d50d688fe5152
+
+parent commit: 44dec8e27a9f31ca51b81b8d819d50d688fe5152
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.5,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: FAIL
+
+verification: FAIL symm, nangate45: the attribution trial misses the nominal clock. flags/t001 finished with exit_code 0 and no result.json: ppa.txt reports PERIOD=6.365507023881675 ns against the 5.0 ns nominal clock, with SLACK=1.134492976118325 ns positive inside the 7.5 ns scheduling clock. Positive scheduler slack and a netlist that misses the nominal period is the signature of a credit that is too generous.
+
+decision: reject
+
+reason: the coefficient is on the same axis as clock_scale and 0.8 overshot. The attribution trial is the FAIL above: the worst path grew 3.66 to 6.37 ns, plus 74 percent, far past the 1.34 ns of headroom the 0.2 times 7.5 ns estimate predicted, so the chaining the freed credit allows compounds across more than one call boundary in a step. The whole clock_scale ceiling moved with it. Of ten trials only two produced a result: the reference at 0.857086 (flags/t002) and proposal 1, clock_scale 1.35, at 0.636570 (flags/t003). Everything at 1.45 and above failed on the nominal clock -- 1.45 at 6.011 ns (t004), one-hot at 1.5 at 6.686 ns (t008) -- where on the incumbent compiler 1.8 still closed. The ceiling therefore fell from above 1.8 to between 1.35 and 1.45, and 0.1 of clock_scale now costs 2.5 ns of path (3.503 at 1.35 against 6.011 at 1.45), which is one discrete chaining decision, not a trend. The one passing proposal is worth recording even though it cannot carry the decision: at clock_scale 1.35 it reproduces the incumbent tuned schedule exactly -- cycles 21890, 23 control steps, 25 states, 34 muxes, 47 storage values, BB2 at II=4 with iteration_latency 6, min_ii 3 and max_ii 6, all identical to gen-15 t008 -- and beats it only on the period, 3.503 against 3.5766 ns, for 0.636570 against the incumbent tuned 0.642370, with area 16013.732 against 15959.468 and scheduler slack 0.570 ns. So 0.8 of the credit at clock_scale 1.35 and all of it at 1.5 are the same schedule: the coefficient buys nothing the clock_scale knob does not already buy, and it spends the nominal-clock margin to do it. The next generation in this component should not tune this coefficient further. The open question gen-15 left is still open and still untouched by a parameter: min_ii is 3 against the achieved II of 4, the float adder is a 2-state non-pipelined WORK_LIBRARY module, and with one instance two adds per iteration cost 4 cycles whatever the call delay model says. The one control step left in the interval needs the module stage period and initiation time that add_library sets to 0.0 at line 236, which is a mechanism, not a threshold.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 213dc4a42..ce20c836f 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2743,8 +2743,14 @@ double AllocationInformation::get_correction_time(unsigned int fu, const std::st
+    return res_value;
+ }
+ 
++/// Fraction of the measured last-control-step delay charged to a caller of a bounded module.
++/// 1.0 charges the whole maximum over the operations ending in that step; the rest of the step is
++/// then unreachable from the caller whatever path the module's output port really has
++#define LAST_STEP_DELAY_COEFFICIENT 0.8
++
+ double AllocationInformation::EstimateLastStepDelay() const
+ {
++   const double last_step_delay_coefficient = LAST_STEP_DELAY_COEFFICIENT;
+    if(!hls || !hls->Rsch)
+    {
+       return 0.0;
+@@ -2797,7 +2803,12 @@ double AllocationInformation::EstimateLastStepDelay() const
+          last_step_delay = delay;
+       }
+    }
+-   return last_step_delay;
++   /// The maximum above runs over every operation ending in the last step, but a caller only sees
++   /// the one that drives this module's output port: every other operation ending in that step is
++   /// cut by a register of this module before the port. The maximum is therefore an upper bound on
++   /// what the call costs the caller's step, and crediting all of it sits at the most pessimistic
++   /// point of that bound. This coefficient is how much of the bound is charged to the caller
++   return last_step_delay * last_step_delay_coefficient;
+ }
+ 
+ double AllocationInformation::estimate_call_delay() const

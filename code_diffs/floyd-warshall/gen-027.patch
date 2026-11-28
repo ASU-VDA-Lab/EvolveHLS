@@ -1,0 +1,141 @@
+# floyd-warshall, generation 27
+# commit 6ec99f88f0d1862218d1909900f8c0c791b5f6fb
+
+experiment: polybench-lane-b__nangate45__floyd-warshall
+
+itr-count: 27
+
+summary: budget a wildcard-constrained function against its own concurrent call points and an operation cap for duplication, instead of pinning every function the wildcard matches to one instance
+
+hypothesis: nothing on the path from the origin to gen-23 has touched function_allocation, so the mechanism is added to the stock heuristic. The experimental setup sets the function constraints option to a bare wildcard, and fun_dominator_allocation reads that wildcard as one instance of every reached non-top function, registered in global_resource_constraints and copied into every function HLS_C by HLS_manager::create_HLS, so it is the constraint and not the schedule that decides how many copies of a callee exist. The blanket one is right where it bites, it stops bambu replicating a whole function body per call point, and needlessly tight where it does not: when one caller holds several direct calls to the same function, the single instance serialises them whatever room the control step has. So read the silence as a budget instead of a constant. WildcardInstanceBudget walks the callee in-edges of the full call graph, takes the largest direct_call_points count any single caller makes, which is the only set of calls that could overlap since two callers hold the callee at two different times, and caps it by one plus 128 over the callee operation count from get_levels, because every instance past the first costs the callee whole body. One call point, a callee with no body, or a body over the duplication budget all keep the stock single instance, and an explicit count in the constraint is untouched. The metric this aims at is latency on a design whose callees are small and multiply called. On this pair I expect it to move nothing, and said so before measuring: under the incumbent flags inline_max_cost 1000 inlines both __float_adde8m23b_127nih and __float_lte8m23b_127nih into kernel_floyd_warshall, the call graph is left with one vertex, and Exec returns at its two-vertex Empty thread guard, so the attribution trial should reproduce the gen-23 RTL exactly. The flag proposals were therefore aimed at the inline_max_cost values that bring the calls back, the only regime where the new code runs at all.
+
+suite fingerprint: 9ddfca34be52c259dd3b8e697a568854536d20e18c8bf49638956a8504bbaf2b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: de7dd3738542202845c950c9bb1ee1fadce6072d
+
+parent commit: 5c9c7f480fe1d510835720da0813738a105ad032
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":10,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.527316541291; best 0.447575786975
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert on this pair and the attribution trial says so to the last digit. The candidate under the incumbent flags scores 0.527316541291, the gen-23 score, against the bar 0.447575786975: 82862 cycles, area 7340.004, period 1.397657ns, 11 control steps, 9 states, 289 flip-flops, 291 modules, all of it the parent netlist, because inline_max_cost 1000 inlines both soft-float calls and leaves one vertex in the call graph. That was predicted, not discovered. Where the new code did run it still chose the stock answer, and the logs name it: the four un-inlined trials print Constraining function __float_adde8m23b_127nih with 1 resources and the same line for __float_lte8m23b_127nih, one direct call point each in one caller and both bodies far over the 128-operation duplication budget, so the derived budget equals the blanket one everywhere it was computed. Common subexpression elimination at O2 leaves the inner body issuing each soft-float operation once, so no configuration of this design can exercise the mechanism, and the node is inert rather than wrong. The flag search paid for the generation instead. The tuned score is 0.515739380958, 2.2 percent under the attribution, and the winner is proposal 5, inline_max_cost 10 with fsm_encoding one-hot: it un-inlines both soft-float functions and takes the realized period 1.397657ns to 1.356634ns and area 7340.004 to 7207.802 at identical 82862 cycles, because a call module costs the same three cycles the inlined body did. On this pair un-inlining is free in latency and pays in area and path, and the ladder is monotone in that direction: inline 60 alone 0.526718 at 90 modules, inline 60 with one-hot 0.519343 at area 7146.888, inline 10 alone 0.520786 at 49 modules, inline 10 with one-hot 0.515739, while one-hot alone on the inlined netlist is 0.536905, worse than binary, the sign it also had on gen-23 and gen-25 and the opposite of its sign on the eight-state FSM of gen-16. clock_scale 1.6 reproduces the winner to the eighth decimal at 0.515739410091, so the 10ns step is still slack with the calls back, and constmultdiv_score area returns the one-hot netlist byte for byte at 0.536905, since this design holds no constant multiply or divide. The row that matters most for the mechanism is proposal 7, inline_max_cost 10 with function_proxy true, which drops the wildcard constraint entirely and enables the shared function proxies: 1.115372371009, cycles 82862 to 136862, period 1.397657ns to 3.517885ns, area to 7533.652, flip-flops 289 to 385, 9 states to 11. The proxy arbitration lands on the critical path and its handshake costs two states, so the blanket single instance earns its keep here by more than a factor of two in cost. That bounds what this mechanism should ever grant: the operation cap is the right shape of guard, not a parameter to loosen. Timing is nowhere near at risk, the winner closes with 8.643ns slack on the 10ns constraint and its worst path, 1.36ns, is register to register. The findings to carry forward are that on a single-function kernel with everything inlined function_allocation has no lever at all, and that un-inlining the soft-float core is worth 2.2 percent on this branch for free in cycles.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp, src/HLS/function_allocation/fun_dominator_allocation.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..07cc3bae4 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -55,8 +55,14 @@
+ #include "technology_manager.hpp"
+ #include "technology_node.hpp"
+ #include "utility.hpp"
++#include <algorithm>
+ #include <boost/range/adaptor/reversed.hpp>
+ 
++/// The operations a wildcard function constraint may spend on duplicating one callee to overlap its concurrent
++/// calls. Every instance past the first costs the callee's whole body, so this budget buys several copies of a
++/// small helper and none of a soft-float core.
++static const size_t WILDCARD_DUPLICATION_OP_BUDGET = 128;
++
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+                                                    const HLSFlowStep_Type _hls_flow_step_type)
+@@ -117,6 +123,41 @@ bool fun_dominator_allocation::HasToBeExecuted() const
+    return !already_executed;
+ }
+ 
++unsigned fun_dominator_allocation::WildcardInstanceBudget(unsigned int called_fu_id) const
++{
++   const auto& CGM = HLSMgr->CGetCallGraphManager();
++   if(!CGM.IsVertex(called_fu_id))
++   {
++      return 1;
++   }
++   const auto& call_graph = CGM.GetCallGraph();
++   const auto called_vertex = CGM.GetVertex(called_fu_id);
++   /// Only the calls one caller makes could overlap: two callers hold the callee at two different times, which is
++   /// what the shared function and its proxies are for, not what a second instance would buy.
++   size_t concurrent_calls = 0;
++   for(const auto& ie : call_graph.in_edges(called_vertex))
++   {
++      concurrent_calls = std::max(concurrent_calls, call_graph.CGetEdgeInfo(ie).direct_call_points.size());
++   }
++   if(concurrent_calls < 2)
++   {
++      return 1;
++   }
++   const auto callee_ops = HLSMgr->CGetFunctionBehavior(called_fu_id)->get_levels().size();
++   if(callee_ops == 0)
++   {
++      return 1;
++   }
++   /// One body is free, it is the instance the blanket constraint already grants; the duplication budget pays for
++   /// the ones after it.
++   const auto affordable_instances = 1 + (WILDCARD_DUPLICATION_OP_BUDGET / callee_ops);
++   const auto budget = std::min(concurrent_calls, affordable_instances);
++   INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                  "---Wildcard instance budget for " + functions::GetFUName(called_fu_id, HLSMgr) + ": " + STR(budget) +
++                      " (" + STR(concurrent_calls) + " concurrent calls, " + STR(callee_ops) + " operations)");
++   return static_cast<unsigned>(budget);
++}
++
+ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ {
+    already_executed = true;
+@@ -178,7 +219,10 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = 1;
++                  /// The pattern carries no count. A wildcard said nothing about this function in particular, so
++                  /// budget its instances against its own call graph; a pattern naming one function asked for one.
++                  const auto by_wildcard = !splitted.at(0).empty() && splitted.at(0).at(0) == '*';
++                  num_resources = by_wildcard ? WildcardInstanceBudget(funid) : 1;
+                }
+                else if(splitted.size() == 2)
+                {
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.hpp b/src/HLS/function_allocation/fun_dominator_allocation.hpp
+index 64759e7c0..9315eacdf 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.hpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.hpp
+@@ -40,6 +40,27 @@ class fun_dominator_allocation : public function_allocation
+    /// list of trivial function that does not require to be proxied
+    static const std::set<std::string> simple_functions;
+ 
++   /**
++    * Return the number of instances a wildcard function constraint grants one callee.
++    *
++    * A wildcard pattern constrains a function without saying how many instances of it to keep, and the stock
++    * reading of that silence is one instance for every function the wildcard matches. That blanket one is right
++    * where it bites -- it stops bambu from replicating a whole function body per call point -- and needlessly
++    * tight where it does not: when one caller holds several direct calls to the same function, the single
++    * instance serialises them whatever room the schedule has, because the constraint and not the schedule
++    * decided. So read the silence as a budget instead of as a constant: grant one instance per call that could
++    * overlap, which is the largest number of direct call points any single caller makes, and cap that by the
++    * operations the duplication is allowed to cost, since every instance past the first costs the callee's whole
++    * body. A small helper called several times from one caller may then overlap its calls, while one call point,
++    * a callee with no body, or a body too large to duplicate all keep the stock single instance.
++    *
++    * An explicit count in the constraint is untouched: only the count a wildcard leaves unsaid is derived here.
++    *
++    * @param called_fu_id is the function the wildcard matched
++    * @return the number of instances to constrain it to, never less than one
++    */
++   unsigned WildcardInstanceBudget(unsigned int called_fu_id) const;
++
+  public:
+    fun_dominator_allocation(
+        const ParameterConstRef _parameters, const HLS_managerRef HLSMgr, const DesignFlowManager& design_flow_manager,

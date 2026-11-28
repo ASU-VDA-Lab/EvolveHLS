@@ -1,0 +1,371 @@
+# syrk, generation 93
+# commit 4e885276e4490e964633b5119a1488f3f6e7c417
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 93
+
+summary: the register colouring refinement costs the read side of a colour class too, one mux input per functional-unit input port any of its values is read at, and still accepts a move only when the registers or the total mux inputs strictly drop
+
+hypothesis: the refinement this path added costs a colour class only where it is written, by the distinct source signals bound to it. The netlist charges the read side as well. mux_connection_binding::connect_to_registers calls conn_binding::add_data_transfer with the register object as the source and the triple of functional-unit object, port_num and port_index as the target, and conn_binding stores the sources of one such target keyed by the source object, so the mux in front of one input port of one functional-unit instance carries exactly one input per distinct register that feeds it; port_num there is the operand index of get_required_values, as mux_connection_binding.cpp line 1185 shows. Two values read at one port cost that port one input when they share a register and one each when they do not, and the write-port-only objective is blind to that, which is why it refused every move here: with 18 registers against a lower bound of 17 and 26 storage values, no move both empties a class and removes a write-port input. StorageValueInformation::get_read_port_sinks names the ports of every value by the triple of functional unit, instance and operand; the refinement now keeps a per-port occupancy of every colour class, its objective pair becomes the registers in use and the write-port inputs plus the read-port inputs, and the accept test on that pair is unchanged. The target is area, the one margin the parent left open: the single knob that moves the mux count on this pair is shared_input_registers, which at gen-87 flags/t006 took the HLS muxes from 18 to 16 and the area from 12382.034 to 12099.542, and it works by exactly this effect.
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 173c1594def084164bdd878477242d49779432d4
+
+parent commit: b1b1f64a461367f135f835938bc13a88c27d7b81
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.553734293353; best 0.551839999176
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism binds and it moves the netlist the way it was meant to, but it buys area with critical path, and at these weights that trade loses. The attribution trial at flags/t001, the candidate under the incumbent flags, scores 0.553734293353 against the bar 0.551839999176, so this rejects by 0.34 percent. It is the first patch in this component on this path that is not inert. Against the parent digest it takes the HLS muxes from 18 to 17 and MUX2_GATE with them, the bambu mux-area estimate from 16587 to 14744, a cut of 11.1 percent, the instances from 7721 to 7517, the nets from 8895 to 8691, and the synthesized area from 12382.034 to 12270.313, a cut of 0.90 percent. Everything the parent found pinned stayed pinned: 23410 cycles, 15 control steps, 13 states, 26 storage values, 18 registers against a lower bound of 17, 452 flip flops and 454 DFF_X1, all unchanged. What it paid is the critical path, 3.381057973738562 ns to 3.4420651747563253 ns, up 1.80 percent, and with the cycle count fixed that is the whole latency term; at latency 0.6 and area 0.4 the 1.80 percent of path costs 0.0046 while the 0.90 percent of area returns 0.0031, which is the 0.0019 the score moved. MUX2_X1 rising 551 to 589 while the HLS mux count fell names the mistake exactly: the two sides of the cost are priced the same, so the pass removed a port mux and widened instead the write-port muxes of the classes it packed, and on this pair the write port is the critical path, every one of the ten worst paths running from a controller state bit to a reg_out1 flip flop of a datapath register. The next step in this direction is to price the read side against the write side rather than equal to it, or to refuse a move that widens the write port of a register whose output feeds the tightest state. Tuned 0.551179412641 at flags/t003 is proposal 1, shared_input_registers=True, and it is below the bar, but it is the flag winning and not the compiler: its area 12099.542, its 576 MUX2_X1 and its 16 muxes reproduce gen-87 flags/t006 on the parent compiler, so the patch is exactly inert under that flag, which is consistent with the pass finding no accepted move once the affinity already groups the same-port values. Proposals 2, 3 and 5 scored 0.551179412641 to the digit, so constmultdiv_score=area, fsm_encoding=binary and constmul_kcm_enable=False stay inert on top of it, and proposal 4, those inert knobs without shared_input_registers, scored the attribution 0.553734293353 to the digit. Reference 0.649520038444.
+
+targeted files: src/HLS/binding/register/algorithms/register_affinity_refinement.hpp, src/HLS/binding/storage_value_insertion/storage_value_information.cpp, src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/register_affinity_refinement.hpp b/src/HLS/binding/register/algorithms/register_affinity_refinement.hpp
+index 5b80ca623..c666f7e60 100644
+--- a/src/HLS/binding/register/algorithms/register_affinity_refinement.hpp
++++ b/src/HLS/binding/register/algorithms/register_affinity_refinement.hpp
+@@ -86,10 +86,15 @@
+  * the last one there from its signal, and the class it joins gains one unless
+  * it already holds that signal. The pass keeps the pair
+  *
+- *   (number of registers in use, total number of write-port mux inputs)
++ *   (number of registers in use, total number of mux inputs)
+  *
+  * and accepts a move only when that pair strictly drops in lexicographic
+- * order. Two kinds of move pass the test, and nothing else does:
++ * order.
++ *
++ * The second component counts both sides a register is charged on.
++ *
++ * The write-port side is the one above: one input per distinct source signal
++ * written into a class. Two kinds of move pass on it alone:
+  *
+  *  - a value alone in its colour joins a conflict-free class, which frees a
+  *    whole register and its flip-flops for at most one new mux input, since
+@@ -98,6 +103,29 @@
+  *    was the last value of that signal where it was, which removes one mux
+  *    input and adds none.
+  *
++ * The read-port side is what StorageValueInformation::get_read_port_sinks
++ * names, and it is the mechanism this revision adds. The multiplexer in front
++ * of one input port of one functional-unit instance carries one input per
++ * distinct register that feeds it, because
++ * mux_connection_binding::connect_to_registers keys every such transfer by the
++ * register object: conn_variables[ConnectionTarget(fu_obj, port_num,
++ * port_index)][reg_obj]. So a colour class claims one input at every port any
++ * of its values is read at, however many of its values are read there, and a
++ * move changes that count exactly as it changes the write-port count -- the
++ * port the value leaves loses an input only when the value was the last one of
++ * its class read there, and the port it joins gains one unless the destination
++ * class is read there already.
++ *
++ * Counting only the write-port side made the pass blind to the whole read side
++ * of the datapath, where a shared unit's operand ports are: a move that gathers
++ * in one register two values read at one port of one shared unit removes an
++ * input from that port's mux and was refused, because on the write side it is
++ * neutral. With both sides counted the pass also trades between them, and
++ * accepts a move that buys one write-port input back for two read-port ones.
++ * The register count still dominates: a move that frees a register is taken
++ * whatever it costs in mux inputs, because a register is flip-flops as well as
++ * a mux.
++ *
+  * A value is only ever moved into a colour already in use, so the number of
+  * registers can drop but never grow, and the optimal count a binder is chosen
+  * for is kept. Emptied colours are renumbered away so the reported register
+@@ -108,10 +136,10 @@
+  * occupied, so a value that may legally land in several equally cheap classes
+  * goes to the one it shares most with.
+  *
+- * The rule reads the conflict graph, the colouring and the source identities
+- * only, so it applies to any colouring of that graph whatever order produced
+- * it: the DSATUR saturation order of vertex_coloring_register and the
+- * maximum-cardinality search order of chordal_coloring_register alike.
++ * The rule reads the conflict graph, the colouring, the source identities and
++ * the read ports only, so it applies to any colouring of that graph whatever
++ * order produced it: the DSATUR saturation order of vertex_coloring_register
++ * and the maximum-cardinality search order of chordal_coloring_register alike.
+  *
+  * @param cg is the conflict graph the colouring was computed on
+  * @param color_vec is the colouring, refined in place
+@@ -165,17 +193,65 @@ unsigned int refine_coloring_by_write_port_cost(const conflict_graph_type& cg, s
+       n_sources = std::max(n_sources, source[v] + 1);
+    }
+ 
++   /// the functional-unit input ports every value is read at, as dense
++   /// identifiers: a class present at a port is exactly one input of that port's
++   /// mux, the same way a source present in a class is one input of its
++   /// write-port mux
++   const auto sinks = svi.get_read_port_sinks();
++   size_t n_ports = 0;
++   for(size_t v = 0; v < n && v < sinks.size(); ++v)
++   {
++      for(const auto p : sinks[v])
++      {
++         n_ports = std::max(n_ports, static_cast<size_t>(p) + 1);
++      }
++   }
++
+    /// the colour classes, and how many values of each source each of them holds:
+    /// a source present in a class is exactly one input of its write-port mux
+    std::vector<std::vector<size_t>> members(n_colors);
+    std::vector<unsigned int> src_count(n_colors * n_sources, 0);
++   /// how many values of each class are read at each port
++   std::vector<unsigned int> port_count(n_ports * n_colors, 0);
+    for(size_t v = 0; v < n; ++v)
+    {
+       const auto c = static_cast<size_t>(color_vec[v]);
+       members[c].push_back(v);
+       ++src_count[c * n_sources + source[v]];
++      if(v < sinks.size())
++      {
++         for(const auto p : sinks[v])
++         {
++            ++port_count[static_cast<size_t>(p) * n_colors + c];
++         }
++      }
+    }
+ 
++   /// the read-side delta of moving value v out of class "from" and into class
++   /// "to": the port it leaves loses an input only when v was the last value of
++   /// that class read there, and the port it joins gains one unless that class is
++   /// read there already
++   const auto read_delta = [&](size_t v, size_t from, size_t to) {
++      int delta = 0;
++      if(v >= sinks.size())
++      {
++         return delta;
++      }
++      for(const auto p : sinks[v])
++      {
++         const auto port = static_cast<size_t>(p) * n_colors;
++         if(port_count[port + from] == 1)
++         {
++            --delta;
++         }
++         if(port_count[port + to] == 0)
++         {
++            ++delta;
++         }
++      }
++      return delta;
++   };
++
+    /// how many members of each class conflict with each value: a value may join
+    /// a class only when that count is zero. The conflict graph already carries
+    /// both the liveness conflicts and the bitsize incompatibilities, and the
+@@ -232,7 +308,7 @@ unsigned int refine_coloring_by_write_port_cost(const conflict_graph_type& cg, s
+          const int d_src_out = src_count[from * n_sources + source[v]] == 1 ? -1 : 0;
+          auto best_color = from;
+          int best_d_regs = 0;
+-         int best_d_src = 0;
++         int best_d_mux = 0;
+          int best_tie = -1;
+          size_t best_occupancy = 0;
+          for(size_t c = 0; c < n_colors; ++c)
+@@ -242,10 +318,13 @@ unsigned int refine_coloring_by_write_port_cost(const conflict_graph_type& cg, s
+                continue;
+             }
+             const int d_regs = d_regs_out;
++            /// the write-port side: one input per distinct source signal of a class
+             const int d_src = d_src_out + (src_count[c * n_sources + source[v]] == 0 ? 1 : 0);
++            /// the read-port side: one input per distinct register at a port
++            const int d_mux = d_src + read_delta(v, from, c);
+             /// the accept test: the pair (registers, mux inputs) must strictly
+             /// drop. A stronger affinity alone never buys a move.
+-            if(!(d_regs < 0 || (d_regs == 0 && d_src < 0)))
++            if(!(d_regs < 0 || (d_regs == 0 && d_mux < 0)))
+             {
+                continue;
+             }
+@@ -253,14 +332,14 @@ unsigned int refine_coloring_by_write_port_cost(const conflict_graph_type& cg, s
+             const auto occupancy = members[c].size();
+             const bool better = best_color == from || d_regs < best_d_regs ||
+                                 (d_regs == best_d_regs &&
+-                                 (d_src < best_d_src ||
+-                                  (d_src == best_d_src &&
++                                 (d_mux < best_d_mux ||
++                                  (d_mux == best_d_mux &&
+                                    (tie > best_tie || (tie == best_tie && occupancy < best_occupancy)))));
+             if(better)
+             {
+                best_color = c;
+                best_d_regs = d_regs;
+-               best_d_src = d_src;
++               best_d_mux = d_mux;
+                best_tie = tie;
+                best_occupancy = occupancy;
+             }
+@@ -281,6 +360,15 @@ unsigned int refine_coloring_by_write_port_cost(const conflict_graph_type& cg, s
+          }
+          --src_count[from * n_sources + source[v]];
+          ++src_count[best_color * n_sources + source[v]];
++         if(v < sinks.size())
++         {
++            for(const auto p : sinks[v])
++            {
++               const auto port = static_cast<size_t>(p) * n_colors;
++               --port_count[port + from];
++               ++port_count[port + best_color];
++            }
++         }
+          auto& old_class = members[from];
+          old_class.erase(std::find(old_class.begin(), old_class.end(), v));
+          members[best_color].push_back(v);
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+index 47e09f7bc..ed615ab8c 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+@@ -40,6 +40,12 @@
+ 
+ #include "config_HAVE_ASSERTS.hpp"
+ 
++#include <algorithm>
++#include <map>
++#include <tuple>
++#include <utility>
++#include <vector>
++
+ StorageValueInformation::StorageValueInformation(const HLS_managerConstRef _HLS_mgr, const unsigned int _function_id)
+     : number_of_storage_values(0),
+       HLS_mgr(_HLS_mgr),
+@@ -115,6 +121,75 @@ StorageValueInformation::get_write_port_source(unsigned int storage_value_index)
+    return std::make_pair(var_it->second.fu_unit, var_it->second.fu_unit_index);
+ }
+ 
++std::vector<std::vector<unsigned int>> StorageValueInformation::get_read_port_sinks() const
++{
++   std::vector<std::vector<unsigned int>> sinks(number_of_storage_values);
++   if(!fu)
++   {
++      return sinks;
++   }
++   /// A variable read by an operation is read out of whichever register holds the
++   /// storage value of that variable, so every storage value of the variable
++   /// claims the port. Outside a pipelined function there is exactly one.
++   CustomUnorderedMap<unsigned int, std::vector<unsigned int>> var2sv;
++   for(const auto& sv_var : sv2variable)
++   {
++      if(sv_var.first < number_of_storage_values)
++      {
++         var2sv[sv_var.second.first].push_back(sv_var.first);
++      }
++   }
++
++   /// (functional unit, instance, operand) -> dense port identifier
++   std::map<std::pair<std::pair<unsigned int, unsigned int>, unsigned int>, unsigned int> port_id;
++   for(const auto op : data.vertices())
++   {
++      if(!fu->is_assigned(op))
++      {
++         continue;
++      }
++      const auto fu_unit = fu->get_assign(op);
++      const auto fu_unit_index = fu->get_index(op);
++      /// An operation whose instance is not resolved claims no shared port: the
++      /// mux it feeds is not known here, exactly as in get_write_port_source.
++      if(fu_unit_index == INFINITE_UINT)
++      {
++         continue;
++      }
++      const auto var_read = HLS_mgr->get_required_values(function_id, op);
++      for(unsigned int operand = 0; operand < var_read.size(); ++operand)
++      {
++         const auto var = std::get<0>(var_read[operand]);
++         /// a null variable is an immediate value of the operation, not a read
++         if(var == 0)
++         {
++            continue;
++         }
++         const auto var_it = var2sv.find(var);
++         if(var_it == var2sv.end())
++         {
++            continue;
++         }
++         const auto key = std::make_pair(std::make_pair(fu_unit, fu_unit_index), operand);
++         auto id_it = port_id.find(key);
++         if(id_it == port_id.end())
++         {
++            id_it = port_id.emplace(key, static_cast<unsigned int>(port_id.size())).first;
++         }
++         for(const auto sv : var_it->second)
++         {
++            sinks[sv].push_back(id_it->second);
++         }
++      }
++   }
++   for(auto& value_sinks : sinks)
++   {
++      std::sort(value_sinks.begin(), value_sinks.end());
++      value_sinks.erase(std::unique(value_sinks.begin(), value_sinks.end()), value_sinks.end());
++   }
++   return sinks;
++}
++
+ int StorageValueInformation::get_compatibility_weight(unsigned int storage_value_index1,
+                                                       unsigned int storage_value_index2) const
+ {
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.hpp b/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+index c3c763a93..0ab3ef00c 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+@@ -34,6 +34,9 @@
+ #include "op_graph.hpp"
+ #include "refcount.hpp"
+ 
++#include <utility>
++#include <vector>
++
+ class fu_binding;
+ CONSTREF_FORWARD_DECL(HLS_manager);
+ CONSTREF_FORWARD_DECL(fu_binding);
+@@ -144,6 +147,36 @@ class StorageValueInformation
+     */
+    std::pair<unsigned int, unsigned int> get_write_port_source(unsigned int storage_value_index) const;
+ 
++   /**
++    * Return, for every storage value, the identities of the functional-unit input
++    * ports that read it, as dense identifiers.
++    *
++    * get_write_port_source above names what a colour class costs on the side
++    * where it is written. A register is also charged on the side where it is
++    * read: mux_connection_binding::connect_to_registers calls
++    * conn_binding::add_data_transfer(reg_obj, fu_obj, port_num, port_index, ...)
++    * and that stores conn_variables[ConnectionTarget(fu_obj, port_num,
++    * port_index)][reg_obj], so the multiplexer in front of one input port of one
++    * functional-unit instance carries exactly one input per distinct register
++    * that feeds it. port_num there is the operand index of get_required_values,
++    * so a port is identified by the triple (functional unit, instance, operand).
++    *
++    * Two storage values read at one such port cost that port a single mux input
++    * when they are bound to one register and one input each when they are not.
++    * The returned sets are what a register binder needs to see that side of the
++    * cost: the ports of the values in a colour class, counted without repetition
++    * per class, are the inputs the class claims across the datapath.
++    *
++    * The entry of a storage value whose reads are all chained straight out of
++    * the producing unit is an over-estimate by at most those reads, which costs
++    * a colour class a port it does not really claim; the identities are exact
++    * wherever a read does go through a register.
++    *
++    * @return one entry per storage value index below
++    * get_number_of_storage_values(), each sorted and without repetition
++    */
++   std::vector<std::vector<unsigned int>> get_read_port_sinks() const;
++
+    /**
+     * return a weight that estimate how much two storage values are compatible.
+     * An high value returned means an high compatibility between the two storage values.

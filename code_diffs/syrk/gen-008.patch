@@ -1,0 +1,130 @@
+# syrk, generation 8
+# commit 1b836f339032e7c91e351796eb7a5db1ce0c1d01
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 08
+
+summary: fun_dominator_allocation keeps a wildcard one-resource cap only when the function body is larger than the port multiplexing one shared instance needs, instead of capping every reached function unconditionally
+
+hypothesis: the path from the origin rewards one move: an unconditioned cost assumption inside a heuristic is replaced by a test of the property it assumes. gen-02 did it for delay -- a unit is charged boundary overhead only when its function is not one flat combinational cone -- and went from 1 to 0.670293. The one unconditioned assumption left in this component is the wildcard one-resource function constraint: the balanced setup installs it so nothing reached from the top replicates per call point, and it is paid by every reached function whatever that function costs. gen-01 dropped it on a structural test, single caller through at most four call points, and lost 60.2 percent area, because a structural test says nothing about cost. Weigh the two sides instead: replicating costs the whole body once per extra call point, sharing costs one multiplexer input per parameter port plus one for the return, per extra call point, so the cap is earned exactly when the body is larger than that port multiplexing. On syrk __float_mule is 173 operations and __float_adde 205 against 3 port multiplexer inputs, so the cap must survive on both and the node should be inert; if any metric moves, the cost test is mis-scaled and the margin it keeps the cap by is not two orders of magnitude after all.
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 064668f45d446225b1446190d8004eaaa6ff7b5a
+
+parent commit: fa8084003c96af2cd25ac4678a1edb6f67b7c72c
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.670292707864; best 0.667264617822
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the cost test fired as drafted and kept the cap on both soft-float functions, so the node is inert: the attribution trial is the parent's netlist down to the digest -- area 13279.253, cycles 30312, 14 states, 89 modules, 19 multiplexers, 577 MUX2_X1, register_SE 18, 452 flip-flops -- and attribution 0.670293 against the bar 0.667265 rejects, 0.0030 short. The margin the test keeps the cap by is the predicted two orders of magnitude, 173 and 205 body operations against 3 port multiplexer inputs, so no threshold short of an absurd one relaxes it here and the guard can only ever fire on a wrapper smaller than its own port multiplexing. With gen-01's measurement this closes the component for this design: under the incumbent configuration fun_dominator_allocation's only live effect on syrk is the two set_number_fu calls of one resource on kernel_syrk -- function_proxy false makes io_proxies_only skip every shared-function allocation, and both callees sit in functions_constrained so the dominator map is empty -- and 1 instance is already optimal, since the float chain is serial and a second __float_mule buys no cycle at 8020 um2. The flag search did better than the patch: enable_fsmx true won at flags/t008 with 0.667804, area 13279.253 to 13248.661 and effective period 3.6072 to 3.5892 ns at identical 30312 cycles, 0.00249 below the attribution trial but still 0.00054 above the incumbent. proposal 8 scored it bit-identically, and inline_max_cost 10 and 30 both scored exactly the attribution trial, so nothing is inlined at 60 and the low end of that knob is inert. registered_inputs yes cost 0.883251 alone and 0.882579 with one-hot: forcing the parameter register stage onto the two one-state soft-float modules is the single most expensive move measured on this compiler, which is gen-02's lesson from the other side. fsm_encoding one-hot costs a steady 0.003 to 0.004 on this compiler, 0.673061 on the attribution trial and 0.671185 on top of enable_fsmx. reference 0.850666. The lesson for later nodes: enable_fsmx true alone is untried on the incumbent's compiler -- gen-07 only measured it paired with shared_input_registers, which cost 0.697 on its own account -- and it is worth 0.00249 on the parent's, so it is the cheapest open move left; function_allocation is exhausted for syrk and the tree should spend its generations elsewhere.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..1e3bffbe1 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,48 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// Multiplexer inputs one shared instance needs per extra call point on top of its parameter ports:
++/// the one the return value is muxed through.
++static const size_t shared_instance_return_mux_inputs = 1;
++
++/**
++ * Count the call points of a function over the whole call graph.
++ * @param CGM is the call graph manager
++ * @param fun_id is the called function
++ * @return the number of call points, and false when the callers cannot be enumerated because the
++ *         address of the function is taken
++ */
++static std::pair<size_t, bool> CallPointCount(const CallGraphManager& CGM, unsigned int fun_id)
++{
++   const auto& CG = CGM.GetCallGraph();
++   const auto called_vertex = CGM.GetVertex(fun_id);
++   size_t call_points = 0;
++   for(const auto& ie : CG.in_edges(called_vertex))
++   {
++      const auto& info = CG.CGetEdgeInfo(ie);
++      if(info.function_addresses.size())
++      {
++         return std::make_pair(call_points, false);
++      }
++      call_points += info.direct_call_points.size() + info.indirect_call_points.size();
++   }
++   return std::make_pair(call_points, true);
++}
++
++/**
++ * Count the operations in the body of a function, the only size measure available this early: this
++ * step runs before module allocation, so no unit has been credited an area yet.
++ * @param HLSMgr is the HLS manager
++ * @param fun_id is the function
++ * @return the number of operations, the entry and exit vertices of the control flow graph excluded
++ */
++static size_t FunctionBodyOperations(const HLS_managerRef& HLSMgr, unsigned int fun_id)
++{
++   const auto op_graph = HLSMgr->CGetFunctionBehavior(fun_id)->GetOpGraph(FunctionBehavior::CFG);
++   const auto n_vertices = static_cast<size_t>(op_graph.num_vertices());
++   return n_vertices > 2 ? n_vertices - 2 : 0;
++}
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -174,6 +216,40 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                                      (splitted.at(0).size() > 1 && splitted.at(0).at(0) == '*' &&
+                                       fu_name.find(splitted.at(0).substr(1)) == 0)))
+             {
++               /// A wildcard pattern with no resource count is a default: the balanced setups install
++               /// "*" so that nothing reached from the top is replicated once per call point. The cap
++               /// it installs is an area claim, and an unconditioned one -- every reached function
++               /// pays it whatever that function costs. Weigh the two sides instead of assuming.
++               /// Replicating a function costs its whole body once per extra call point. Sharing one
++               /// instance costs, per extra call point, one multiplexer input on each parameter port
++               /// and one on the return value. So the cap is earned exactly when the body is larger
++               /// than the port multiplexing one extra call point adds, which is the common case by a
++               /// wide margin and keeps the cap wherever it buys area. A wrapper whose body is
++               /// smaller than its own port multiplexing -- the shape of the hard-coded
++               /// simple_functions list this step already carries for the sharing decision -- is left
++               /// to module binding, which sizes it from the schedule and pays no mux for it. A
++               /// function named explicitly, or given a count, keeps the constraint it was asked for.
++               const auto cap_BH = HLSMgr->CGetFunctionBehavior(funid)->CGetBehavioralHelper();
++               if(splitted.size() == 1 && splitted.at(0).find('*') != std::string::npos &&
++                  cap_BH->has_implementation())
++               {
++                  const auto [call_points, enumerable] = CallPointCount(CGM, funid);
++                  if(enumerable && call_points > 1)
++                  {
++                     const auto body_operations = FunctionBodyOperations(HLSMgr, funid);
++                     const auto port_mux_inputs =
++                         cap_BH->GetParameters().size() + shared_instance_return_mux_inputs;
++                     if(body_operations <= port_mux_inputs)
++                     {
++                        INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                                       "Leaving function " + fu_name + " unconstrained: " +
++                                           STR(body_operations) + " operations against " +
++                                           STR(port_mux_inputs) + " port multiplexer inputs over " +
++                                           STR(call_points) + " call points");
++                        continue;
++                     }
++                  }
++               }
+                functions_constrained.insert(funid);
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)

@@ -1,0 +1,66 @@
+# gesummv, generation 38
+# commit 3fc23cb6fb9f162471f12796812a2ff16c2ddaa3
+
+experiment: polybench-lane-a__nangate45__gesummv
+
+itr-count: 38
+
+summary: narrow the per block clock budget descent from a rung of one twentieth to one fiftieth, and raise the rung cap in proportion, so the budget kept sits closer to the block own refusal point instead of up to one coarse rung above it
+
+hypothesis: gen-19 replaced the fixed grid with a descent that re-measures the block longest occupied control step and asks for a budget a fixed fraction under it, stopping at the first rung the guard refuses. The rung size is therefore pure precision loss: the loop keeps the last rung that was free, so the budget it ends on sits above the block true refusal point by at most one rung, and at one twentieth that is up to five per cent of the block longest step left unclaimed. The longest step is what the period pays for. The rung buys nothing else, because every rung is re-measured and the guard, not the rung, decides what is kept; one twentieth was inherited from the gen-16 grid, where it was a fraction of the global clock and not of the block. Take it to one fiftieth and raise the cap from 32 to 96 so the finer rung can still cross the same geometric distance. Should cut the effective period at unchanged cycles, since the guard that protects latency, same last control step and same occupancy, is untouched. If instead the refusal is a cliff the coarse rung already landed on, the netlist will not move and the rung size is not a lever.
+
+suite fingerprint: 88e682cbd7cd09ac0fd50d614c79a0d98678d2ec66c92c07df3c05a65d23c682
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 80ebd3f2a31205968e4b1595d232e58f83485ce2
+
+parent commit: 48364234d86cc2a3535bb2b6be7d3059cfe47b18
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"G","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"WEIGHTED_TS","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.542421917703; best 0.537770254364
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.542421917703 against the incumbent 0.537770254364, 0.86 per cent above the bar, so the generation rejects; the tuned score is 0.542417394105, the winner being proposal 8, inline_max_cost=200, which beats the attribution trial by 8.3e-06 relative and so added nothing the compiler had not already won. The rung size was a lever, and a large one. Against the parent gen-19, run at these same flags, the cycle structure is bit identical, 15568 cycles, 15 control steps, 21 states, 19 registers against a lower bound of 15, 34 storage values, 24 muxes, 577 flip flops, identical fu_counts, BB6 unchanged at minII 2, maxII 5, II 2 and iteration latency 6, and the reported scheduler slack identical at 1.3275503298072728; what moved is delay. Effective period falls 3.488356 to 3.380017, down 3.11 per cent, and area 16532.699 to 16245.95, down 1.73 per cent, for a cost of 0.554384 to 0.542422, down 2.16 per cent. MUX2_X1 1085 to 1009, INV_X1 1130 to 1098, NAND2_X1 851 to 843, instances 10288 to 10130, nets 11970 to 11810. Both directions moved together and both are far outside the roughly 1.2 per cent band gen-14 marked as not attributable, and the cycle side is unchanged to the last digit, so this is the schedule and not downstream tie breaking: the coarse rung was overshooting the refusal point, exactly as the hypothesis said, and the finer rung collects the residue for free. This node is now the third best in the tree, behind gen-29 0.537770 and gen-23 0.540918, and by a wide margin the best scheduling node, the previous best being gen-16 at 0.553847. The second result is the answer to the question gen-19 left open. cprf is now spent: 0.85 reaches the attribution score 0.5424219177033832 to sixteen digits, so a fifteen per cent global tightening is bit identical to no tightening at all, and 0.7 costs 0.548559 while 0.95 costs 0.552716. The gen-16 cprf=0.7 period gain has been absorbed by the per block ladder, which now takes it without paying the control steps the global knob charged for it, so a scheduling step that wants more period cannot get it from the global budget and must attack BB6, the pipelined loop body the balancer excludes by construction. Third, no_chain_memories is a clear loss at 0.578654, the worst of the eight, so the memory chain is not what owns the critical path here. Fourth, the collapse gen-19 noticed is now the rule on this pair rather than the exception: the eight proposals reach four netlists, with constmultdiv_score=area and cprf=0.95 tying at 0.5527162637950109, fsm_encoding=binary and cprf=0.7 tying at 0.548558628053708, and cprf=0.85 and cprf=0.7 with score area both tying the attribution trial, three further pairs of distinct flag points landing on one netlist each. All ten trials completed and none failed. Verification passed with 6.620 ns of slack on the scaled clock against the 5 ns nominal wall. The reference trial is 0.700926.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index 5b7b5545f..faa37e97f 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2862,8 +2862,23 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+          /// keeps its latency, and a block whose longest step cannot shrink for free simply
+          /// stops at the last rung that was free. The only floor left is the mux margins,
+          /// under which Exec refuses to schedule at all.
+-         constexpr double BALANCE_SQUEEZE = 0.05;
+-         constexpr unsigned BALANCE_MAX_RUNGS = 32;
++         ///
++         /// The rung size is what the descent costs in precision. The loop stops at the
++         /// first rung the guard refuses, so the budget it keeps sits above the block's own
++         /// refusal point by at most one rung: with a rung of one twentieth, up to five per
++         /// cent of that block's longest step is left unclaimed, and the longest step is
++         /// what the period pays for. The rung buys nothing else -- it is not a step size
++         /// that has to trade against noise, because every rung is re-measured and the
++         /// guard, not the rung, decides what is kept -- so the only reason it was one
++         /// twentieth is that it inherited the grid's spacing, which was a fraction of the
++         /// global clock and not of the block. Make it one fiftieth and the residue falls
++         /// with it. A finer rung needs more of them to cross the same distance, since the
++         /// descent is geometric in the measured step: the cap must clear the ratio between
++         /// a block's stock longest step and its refusal point, so raise it in proportion
++         /// and leave margin. The cap is a backstop against a block that never refuses, not
++         /// a budget the descent is expected to spend.
++         constexpr double BALANCE_SQUEEZE = 0.02;
++         constexpr unsigned BALANCE_MAX_RUNGS = 96;
+          const auto full_budget =
+              HLS->HLS_C->get_clock_period_resource_fraction() * HLS->HLS_C->get_clock_period();
+          const auto mux_margins = parameters->getOption<double>(OPT_scheduling_mux_margins) *

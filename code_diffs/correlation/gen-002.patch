@@ -1,0 +1,88 @@
+# correlation, generation 2
+# commit 66632f2c16a51a02e4edd0d783930cc2804f8c4f
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 02
+
+summary: credit one register-overhead delay back to every single-cycle non-memory unit, capped at half its own credited delay, so chained operations stop paying it at each link
+
+hypothesis: a unit characterized register-to-register carries, besides the one setup time get_correction_time already removes, the launching register clock-to-output delay and the characterization load; that overhead is paid once by a control step, not by every operation chained inside it, so charging it per operation counts it again at each link of the long bit-level chains the inlined soft-float operators of correlation produce. Crediting one further register delay to combinational non-memory units, never more than half the delay the unit is about to be credited with, should let the list scheduler pack more operations per control step and cut cycles, the metric weighted 0.6, while wide or deep units keep their real logic delay; the bar closes its clock with a 4.18 ns path, so the slack to spend is there.
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.636489726649; best 0.720887449288
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: the attribution trial, the patched compiler under the incumbent flags, scores 0.636490 against the bar of 0.720887, so the compiler change carries the gain on its own. Cycles fall from 42193 to 30454, 28 percent fewer, and control steps from 45 to 39, as the cheaper credited delay packs more of each soft-float chain into one step, while area edges down from 33048 to 32887. What that costs is real path, 4.18 ns rising to 4.68 ns, which the 10 ns clock absorbs with 5.28 ns of slack, so the effective period rises by only 13 percent and the cycle saving dominates. The flag search adds a little on top. Trial t006, timing_model=SIMPLE, the one proposal that replaces the same delay model this patch corrects, wins with tuned 0.612183, cycles 29648, area 32521, states 53, and it is the only proposal that beat the attribution trial; the three clock_scale steps down from 2.0 and distram_threshold=2048 did not. The reference trial, with stock low-level values, scores 0.918922.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..40fb92c80 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2323,6 +2323,12 @@ std::string AllocationInformation::get_latency_string(const std::string& lat) co
+ }
+ 
+ #define ARRAY_CORRECTION 0
++
++/// Largest share of a single-cycle unit's credited delay that the chained-operation register
++/// overhead credit may take back. Half keeps every unit at least half of its own logic delay, so
++/// the credit can only matter where the characterization overhead dominates the logic.
++static const double CHAINING_OVERHEAD_FRACTION = 0.5;
++
+ double AllocationInformation::get_correction_time(unsigned int fu, const std::string& operation_name,
+                                                   unsigned int n_ins) const
+ {
+@@ -2739,6 +2745,35 @@ double AllocationInformation::get_correction_time(unsigned int fu, const std::st
+          res_value = res_value + correction;
+       }
+    }
++   /// Chained-operation register overhead credit.
++   /// A unit's characterized execution time is a register-to-register measurement: besides the one
++   /// setup time removed above it still carries the launching register's clock-to-output delay and
++   /// the load the characterization drove. That overhead is paid once by the control step, not by
++   /// every operation chained inside it, so charging it per operation counts it again at each link
++   /// of a chain. Credit one further register delay to the combinational, non-memory units, and
++   /// never take more than CHAINING_OVERHEAD_FRACTION of the delay the unit is about to be credited
++   /// with, so that a wide or deep unit -- whose time is real logic -- keeps its delay while the
++   /// shallow bit-level operations stop paying the overhead over and over along a chain.
++   if(memory_type.empty() && memory_ctrl_type.empty() && elmt_bitsize == 0 && !is_a_proxy && !is_single_variable &&
++      has_to_be_synthetized(fu))
++   {
++      const auto fu_operation =
++          GetPointerS<functional_unit>(current_fu)->get_operation(ir_helper::NormalizeTypename(operation_name));
++      const auto op_timing = fu_operation ? GetPointer<operation>(fu_operation) : nullptr;
++      if(op_timing && op_timing->time_m && op_timing->time_m->get_cycles() == 0 &&
++         op_timing->time_m->get_initiation_time() == 0u)
++      {
++         const auto credited_delay = time_m_execution_time(op_timing) - res_value;
++         if(credited_delay > 0.0)
++         {
++            const auto overhead_credit =
++                std::min(get_setup_hold_time(), CHAINING_OVERHEAD_FRACTION * credited_delay);
++            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                           "---Applying chained-operation register overhead credit " + STR(overhead_credit));
++            res_value = res_value + overhead_credit;
++         }
++      }
++   }
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Correction is " + STR(res_value));
+    return res_value;
+ }

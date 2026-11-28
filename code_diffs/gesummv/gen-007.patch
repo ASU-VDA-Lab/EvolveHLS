@@ -1,0 +1,116 @@
+# gesummv, generation 7
+# commit 39c6dd3fa0aa733a642a012a8e296b2bb5ed1f24
+
+experiment: polybench-lane-a__nangate45__gesummv
+
+itr-count: 07
+
+summary: size each storage value low-affinity register-sharing budget by how much of the schedule its register is already live, instead of handing every value the same two partners
+
+hypothesis: gen-01 replaced a flat per-function instance cap by a cap sized on the pressure that function actually sees, with a ceiling. The parent does the opposite inside register binding: every storage value gets the same budget of two low-affinity partners, whatever its register is doing. A value live into one state out of thirteen leaves its register idle almost the whole schedule and can absorb partners nearly free, while a loop accumulator live into most states has no idle time to lend, so each partner it takes buys almost no merging and still adds one input to its multiplexer, whose select logic then sits on the path of a register read in many states. That is exactly where the parent lost: all ten of its reported critical paths start at the controller present_state register and end on three merged registers, and the 3.13 percent longer period cost more than the register cut gave back. Count the FSM states each value is live into in the loop that already builds the interference graph, grant about total_states over live_states minus one partners capped at two, and nothing to a value that fills more than half the schedule. Since the pair test needs budget on both endpoints, one busy endpoint refuses the edge. Should keep the registers the flat budget won and give back the period it spent.
+
+suite fingerprint: 88e682cbd7cd09ac0fd50d614c79a0d98678d2ec66c92c07df3c05a65d23c682
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 00a073ee877da41802a8f911248c9cd39f182c7c
+
+operator: e2 17650b675351f5ef3109a7225bd1cfdabc18e577
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"G","inline_max_cost":300,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"WEIGHTED_TS","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.646931968198; best 0.65372967307
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: the first node to beat the origin. The attribution trial scores 0.646932 against the incumbent at 0.653730, so the compiler change alone under the incumbent flags is 1.04 percent better and the generation accepts; the tuned score is the same 0.646932 because the attribution trial won the search outright and none of the six proposals beat it. The reference trial, the incumbent high-level values with stock low-level ones, is 0.975455, so nearly all of the gain is the tuned flag point and this patch on top of it. Against the parent the mechanism did something sharper than expected: registers stay at 33 and datapath muxes at 36, storage values at 60, cycles at 15396 and control steps at 13, so the budget did not shrink the sharing, it moved it. Area falls 18077.891 to 17777.047, 1.66 percent, against an origin area of 17255.686, worth 0.4 times 0.01743 equals 0.00697 of score, and the effective period falls 4.87962 to 4.84026 nanoseconds, 0.81 percent, worth 0.6 times 0.00317 equals 0.00190: together the 0.00888 that separates 0.655815 from 0.646932. Flip-flops go 633 to 626 and sequential area 2863.224 to 2808.960 at an unchanged register count, which says the merged groups are now made of narrower values. The critical path moved as intended: the parent ended eight of its ten worst paths on reg_8, this one ends seven on reg_13 and the rest on reg_17 and reg_14, at 4.80 nanoseconds instead of 4.88, still starting at present_state. Slack is 5.16 nanoseconds on the 5 nanosecond nominal clock. Four facts for the tree from the flag trials. fsm_encoding one-hot, the obvious answer to a path that starts at the controller, is worse here too at 0.656072, and one-hot with constmultdiv_score delay is worse still at 0.672200, so the present_state start is not where the remaining delay is. enable_fsmx, measured for the first time on this design, costs 1.9 percent at 0.659372. inline_max_cost 275 and 320 both score exactly the attribution score, so 300 sits on a plateau and the 6.7 percent jump at 250 and the 35.7 percent jump at 350 are discrete inlining decisions flipping, not a gradient. One trial failed: constmultdiv_score delay alone, proposal 2, left no result, though the same value combined with one-hot completed, so its number is missing rather than bad. The next step is the one the parent asked for and this generation only half took: the budget still spends on values that are cheap by occupancy but wide in bits, and the mux count did not fall, so sizing the same budget by bit width, or refusing a partner whose register already feeds a chained operation, is where the remaining period lives.
+
+targeted files: src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+index b44944cf0..c22ea3a14 100644
+--- a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
++++ b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+@@ -162,9 +162,17 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+       {
+          interferenceGraphClass interferenceGraph;
+          const auto states = HLS->fsm_info->vertices();
++         /// Occupancy of each storage value: the number of FSM states it is live into, and the
++         /// number of states in the schedule. A value live into one state out of thirteen leaves
++         /// its register idle almost all the time; a loop accumulator live into nearly every
++         /// state keeps it busy and has no room to lend. Both counts come free from the loop
++         /// that builds the interference graph.
++         unsigned total_states = 0;
++         std::vector<unsigned> live_states(number_of_storage_values, 0);
+          /// create the interference graph
+          for(const auto state : states)
+          {
++            ++total_states;
+             const auto& live = HLS->Rliv->getLiveInFsmVariables(state);
+             register_lower_bound = std::max(static_cast<unsigned int>(live.size()), register_lower_bound);
+             const auto k_end = live.cend();
+@@ -174,6 +182,7 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+                ++k_inner;
+                const auto v1 = HLS->storage_value_information->get_storage_value_index(state, k->first, k->second);
+                THROW_ASSERT(v1 < number_of_storage_values, "wrong compatibility graph index");
++               ++live_states[v1];
+                while(k_inner != k_end)
+                {
+                   const auto v2 =
+@@ -199,14 +208,27 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+          ///
+          /// Admitting every weight-1 edge instead would put a multiplexer in front of
+          /// nearly every register, paying in area and in setup time for the register that
+-         /// closes the critical path. Spend a bounded budget: a storage value may take at
+-         /// most MAX_LOW_AFFINITY_EDGES low-affinity partners, and the pairs are offered
+-         /// the budget in order of how little sharing their endpoints already have, so it
+-         /// goes first to the values the old rule left isolated and never to values that
+-         /// are already free to share. The solver makes this a mop-up rather than a
+-         /// preference on its own: it covers one weight level at a time from the highest
+-         /// down, so a weight-1 edge is only ever used on what the high-affinity levels
+-         /// could not merge.
++         /// closes the critical path. Spend a bounded budget: a storage value may take a
++         /// limited number of low-affinity partners, and the pairs are offered the budget
++         /// in order of how little sharing their endpoints already have, so it goes first
++         /// to the values the old rule left isolated and never to values that are already
++         /// free to share. The solver makes this a mop-up rather than a preference on its
++         /// own: it covers one weight level at a time from the highest down, so a weight-1
++         /// edge is only ever used on what the high-affinity levels could not merge.
++         ///
++         /// The budget is sized per value by the room that value's register actually has,
++         /// not handed out flat. A flat budget treats a temporary live into one state and
++         /// an accumulator live into the whole loop body as equally free to share, and they
++         /// are not. A register already busy for most of the schedule has almost no idle
++         /// time left to lend, so every partner it takes buys very little merging while
++         /// still adding one input to its multiplexer -- and that multiplexer's select logic
++         /// lands on the path of a register whose output is read in many states, which is
++         /// where the flat budget lost its period. Occupancy is live_states/total_states, so
++         /// one register can hold about total_states/live_states values end to end: grant
++         /// that many partners less the value itself, capped at MAX_LOW_AFFINITY_EDGES, and
++         /// nothing at all to a value that already fills more than half the schedule. The
++         /// pair test below needs budget on both endpoints, so one busy endpoint is enough
++         /// to refuse an edge.
+          constexpr unsigned MAX_LOW_AFFINITY_EDGES = 2;
+          std::vector<unsigned> high_affinity_degree(number_of_storage_values, 0);
+          std::vector<std::pair<unsigned, unsigned>> low_affinity_pairs;
+@@ -245,6 +267,14 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+                           });
+ 
+          std::vector<unsigned> low_affinity_budget(number_of_storage_values, MAX_LOW_AFFINITY_EDGES);
++         for(auto v = 0U; v < number_of_storage_values; ++v)
++         {
++            /// A value never seen live into a state has no measured occupancy: leave it the
++            /// full budget, as the flat rule did, rather than read the missing count as busy.
++            const auto occupancy = live_states[v] ? live_states[v] : 1U;
++            const auto capacity = total_states / occupancy;
++            low_affinity_budget[v] = capacity > 1U ? std::min(capacity - 1U, MAX_LOW_AFFINITY_EDGES) : 0U;
++         }
+          for(const auto& low_affinity_pair : low_affinity_pairs)
+          {
+             const auto v1 = low_affinity_pair.first;

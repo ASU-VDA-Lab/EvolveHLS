@@ -1,0 +1,90 @@
+# trisolv, generation 6
+# commit a9c5456527d05406331bf6cb7d9a9a7342e0d64d
+
+experiment: polybench-lane-c__nangate45__trisolv
+
+itr-count: 06
+
+summary: the SDC timing constraints quantize a control step against 1.25 times the clock constraint, instead of against exactly it
+
+hypothesis: the delay model the SDC scheduler quantizes with is pessimistic in one direction only, and the scheduler is spending a clock constraint the result does not need. The incumbent schedules against 10 ns and post-synthesis STA measures a 1.88 ns critical path, 8.08 ns of slack, and gen-05 showed the direction pays: replacing the EC model with SIMPLE, which is that pessimism removed wholesale, cut cycles 3206 to 2576 and the real path 2.57 to 1.92 ns at once. clock_period_resource_fraction is bambu own parameter for this product and it can only shrink it, its domain ending at 1.0, while clock_scale is pinned at its domain maximum 2.0, so neither knob can spend the pessimism the model leaves on the table. SCHEDULING_STEP_BUDGET is that parameter other side: the quantization ceil(localDelay/clock_period)-1 divides by 1.25 clock_period instead, so a modelled step may overrun the constraint by a quarter and still cost one step. Every cycle-accurate term keeps the real clock_period, and the new w is floored at floor(del/clock_period), the whole clock cycles the path already holds, so a multi-cycle operation keeps its exact cycles-1 separation from its consumer. The relaxation only touches edges allocation already called chainable, so no chaining legality moves; it should cut control steps and, because one step off the inner loop body is about 780 of 2576 cycles, latency at weight 0.6, against a real path that has 8 ns of room to lengthen.
+
+suite fingerprint: ce0513ef687833d8b17e3d6c015517e3d14dda96980bd9e1f0f031d4c8a657bc
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: fc7d5c35f1d2f646aae2ee94bfa0b6642621193e
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":600,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"WEIGHTED_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.547747320281; best 0.547747320281
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the tune is inert, and the arithmetic says it had to be. The attribution trial scored 0.547747320281055, the incumbent score to every digit, with 2576 cycles, 14 control steps, 12 states, area 14656.068, effective_period_ns 1.9184998577249157 and the same cell counts; the scheduler own numbers are identical too, scheduler_fmax_mhz 101.46976615530988 and scheduler_slack_ns 0.1448476931601732, so the SDC solution itself never moved. The soundness floor is why. Write a queried path delay del as k whole clock periods plus a remainder r within one period, and let d be the consumer own delay plus setup: stock gives w = k + ceil((r+d)/clock_period) - 1, which is exactly k whenever r plus d stays within one period, and the floor floor(del/clock_period), which is k, pins the relaxed w to at least k. The two therefore agree on every pair but one whose r plus d overruns a whole period, and no pair on trisolv is in that window: the model fills its worst control step to 9.855 of its 10 ns and never crosses, so a budget that only forgives overruns has nothing to forgive. The useful result is that the step count here is set by the whole-cycle content of the paths, the memory and multi-cycle latencies, together with the dependence and no-chaining edges, and not by sub-period quantization; the 0.1448 ns of scheduler slack looks tight but is packing, not a boundary. The next step must change which edges carry a cycle, not the budget they are measured against, and a sound version of this tune would need the delay graph to carry a path cycle content apart from its combinational delay, which is a mechanism and not a parameter. The flag search confirms the configuration is already at the best corner of that product and paid only 0.9 per cent: tuned 0.5427871585204761 on proposal 5, fsm_encoding=one-hot, which kept 2576 cycles and 14 steps and bought area 14656.068 to 14490.615 and the path 1.9185 to 1.9093 ns. Shrinking the budget is steeply worse and monotone, cprf 0.9 scoring 0.6521460752655821, 0.8 0.7309999235774828 and 0.7 0.7475665318512931, and clock_scale 1.8 scored 0.6521460888816517, which reproduces cprf 0.9 to seven digits and confirms both knobs act through the same product. registered_inputs=yes reversed its EC behaviour and lost at 0.5829941903852425, and it does not compose with one-hot, the pair scoring 0.5897685019976753. The reference trial scored 1.1276268155749416.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..abdf865f3 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -135,6 +135,16 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                                   const ParameterConstRef parameters, int debug_level)
+ {
+    auto clock_period = HLS->HLS_C->get_clock_period() * HLS->HLS_C->get_clock_period_resource_fraction();
++   /// The budget a single control step is allowed to hold, as a fraction of the clock constraint the
++   /// timing constraints below are quantized against. clock_period_resource_fraction is the parameter for
++   /// this and it only shrinks the budget: its domain ends at 1.0, so the scheduler has no way to spend
++   /// the one-sided pessimism of the delay model, which is charged against a clock constraint the result
++   /// has to meet but is not the delay the result achieves. This is that parameter's other side. Only the
++   /// quantization of the timing constraints divides by it; every cycle-accurate term keeps the real
++   /// clock_period, and a floor of the whole cycles a path already holds keeps the budget from eating into
++   /// the separation a multi-cycle operation needs.
++   static constexpr double SCHEDULING_STEP_BUDGET = 1.25;
++   const auto step_budget = clock_period * SCHEDULING_STEP_BUDGET;
+    auto FB = HLSMgr->CGetFunctionBehavior(function_id);
+    auto behavioral_helper = FB->CGetBehavioralHelper();
+    const auto filtered_dfg_graph =
+@@ -310,6 +320,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+       auto op_varindex = operation_to_varindex.at(operation);
+       ssspSolver.exec(op_varindex, vals);
+       double max_delay = 0.0;
++      int max_cycle_floor = 0;
+       unsigned int val_index = 0;
+       for(auto v : vals)
+       {
+@@ -317,8 +328,15 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+          if(del > 0.0)
+          {
+             auto localDelay = del + op_timing.at(val_index) + setupDelay;
+-            int w = static_cast<int>(std::ceil((localDelay) / clock_period)) - 1;
++            /// Quantize against the step budget, but never below the whole clock cycles the path already
++            /// holds: the delay of a multi-cycle edge is (cycles-1)*clock_period plus its last stage, so
++            /// this floor keeps a multi-cycle operation separated from its consumer by exactly cycles-1
++            /// steps whatever the budget is, and leaves only the sub-period combinational remainder for
++            /// the budget to absorb.
++            const auto cycle_floor = static_cast<int>(std::floor(del / clock_period));
++            int w = std::max(static_cast<int>(std::ceil((localDelay) / step_budget)) - 1, cycle_floor);
+             max_delay = std::max(max_delay, localDelay);
++            max_cycle_floor = std::max(max_cycle_floor, cycle_floor);
+             solver.add_constraint(op_varindex, val_index, -w);
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                            "---timing constraint " + op_info.vertex_name + "-" + STR(val_index) + " " + STR(w) + " " +
+@@ -337,7 +355,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+             int w = 0;
+             if(max_delay != 0.0)
+             {
+-               w = static_cast<int>(std::ceil((max_delay) / clock_period)) - 1;
++               w = std::max(static_cast<int>(std::ceil((max_delay) / step_budget)) - 1, max_cycle_floor);
+             }
+             if(operation_to_varindex.count(laststmt) == 0)
+             {

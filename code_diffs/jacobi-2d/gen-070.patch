@@ -1,0 +1,75 @@
+# jacobi-2d, generation 70
+# commit afa742dd97588c99cf5cbb6d7bea63b8279f0614
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 70
+
+summary: order the functional-unit types a control step is offered to by the time each really takes from it, the precision it carries included, instead of by its raw speed and then its area
+
+hypothesis: a control step is a shared structure and resource_ordering_functor decides which functional-unit type is offered it first: indirect memory, then the smallest worst execution time, then the smallest area, then the name. The second key is the unit own combinational delay and nothing else; it leaves out what the value the unit writes still has to cross before the step can close, the input multiplexer of whatever reads it, and that delay is set by the precision of the value and not by the unit area. The third key, area, is a number in another currency and says nothing about how much of the step a wide unit eats. The reference gen-45 makes exactly this point one level down -- a mux_obj is as wide as the widest transfer routed through it, so the build order of a mux tree has to be in precision and not in whatever order the sources arrived -- so carry it up to the step: charge one 2-to-1 multiplexer at the unit own precision on top of its worst execution time, so the order is in one currency, time taken from the step, and leave area only as a tie-break under it. A narrow unit is then offered the step before a wide one of the same nominal speed, so a step is filled with the narrow work first and a wide unit, which carries its own mux delay anyway and usually needs a step to itself, is offered it last. Cycles, weighted 0.6, is what more operations per step should move, at an unchanged area.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9d8ec81f8238b10495861ea3aa3eca9d387586aa
+
+parent commit: 4ff24815289d8776a48a66f62af071d6b8320397
+
+operator: e2 335854b62b20ea2d4e2cfaf15bddf98ddb72a937
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.4,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.665108915327; best 0.368113867191
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, costs 0.665109 against a bar of 0.368114, so the candidate rejects, and the tuned score 0.459761 does not come near the bar either; the winner was flags/t006, proposal 4, registered_inputs=no with clock_scale 1.4, worth 30.9 percent over the attribution trial, and the reference trial costs the same 0.665109 because every low-level knob in the incumbent configuration is already stock. The mechanism did not fire at the nominal clock and the evidence is exact: flags/t001 rtl.sha is 5c8f602660ec3367, byte for byte the parent own attribution run at gen-49/flags/t001, and every digest number repeats it -- 52502 cycles in 64 control steps, II 9 on BB2 and BB10 against min_ii 4, 25769.8 um2, 675 flip-flops, 24 registers at a lower bound of 24, 80 multiplexers, an effective period of 2.5720 and 2.428 ns of slack. No step ever changed order, because the new term is small: one 2-to-1 multiplexer at nangate45 is a few tens of picoseconds, where two distinct units worst execution times differ by much more, and the units that do tie on execution time in this kernel tie on precision too, its integer work being one width throughout -- ui_shl, ui_shr, ui_and, ui_or and ui_select all at the same precision. So the width lever is unreachable here for the same reason it was at gen-45, where the data converters made every port uniform: there is no spread of precision at the point the order is taken. What the order did move shows up only once the period is long enough for several units to compete for one step. At clock_scale 1.4 with registered_inputs=no the netlist is a different one, rtl.sha bc8df285211bfda1 against the parent ae8edcdcacabd02f at the same configuration, and the schedule is identical on every count -- 23702 cycles, 34 control steps, 64 states, 129 storage values, 23 registers, 643 flip-flops and estimated_mux_area 42389 either way -- while the interconnect binding is not: 78 multiplexer objects against 85, 13228 instances against 13506, 14948 nets against 15226, 20731.2 um2 against 21127.1, 1.9 percent, and an effective period of 3.2121 against 3.3840, 5.1 percent, for 3.1 percent of cost. That is a permutation handed to the binder, not the width mechanism: nothing about the schedule moved, only the order the operations were taken within a step, so the next node in this component must not read it as the interconnect having got cheaper. The flag search is the firmer result on this branch. The clock curve has turned: 1.0 costs 0.513691, 1.12 0.469246, 1.25 0.478312, 1.4 0.459761, 1.55 0.489482 and 1.7 0.494480, so 1.4 is the optimum and nothing is left above it, where gen-49 could only see the curve still falling. clock_scale 1.4 without registered_inputs=no costs 0.603854, so the registering is doing most of that work and the clock the rest. no_chain_memories=True on top of the winner costs 0.490761, 6.7 percent worse, which says the memory chaining the step order protects with its memory-first key is paying for itself and should not be given up.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..061a05220 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -131,6 +131,23 @@ struct resource_ordering_functor
+    {
+    }
+ 
++   /**
++    * What one control step really pays to serve this unit.
++    *
++    * The worst execution time is the unit's own combinational delay and nothing else. It
++    * leaves out what the value the unit writes still has to cross before the step can
++    * close: the input multiplexer of whatever reads it. That multiplexer is as wide as the
++    * value routed through it, so its delay is set by the unit's own precision and not by
++    * the unit's area, and a wide unit eats more of the step than a narrow one of the same
++    * nominal speed. Charge one 2-to-1 multiplexer at the unit's precision on top of the
++    * execution time, so the order is in one currency -- time taken from the step -- and the
++    * precision each unit carries is part of it.
++    */
++   double step_cost(const unsigned int fu) const
++   {
++      return all->get_worst_execution_time(fu) + all->mux_time_unit(all->get_prec(fu));
++   }
++
+    /**
+     * functor function used to compare two resources with respect to their performances
+     * @param a is the first resource
+@@ -153,8 +170,9 @@ struct resource_ordering_functor
+ 
+       unsigned char wm_a = all->is_indirect_access_memory_unit(a) ? 1 : 0;
+       unsigned char wm_b = all->is_indirect_access_memory_unit(b) ? 1 : 0;
+-      double we_a = all->get_worst_execution_time(a);
+-      double we_b = all->get_worst_execution_time(b);
++      /// the time this unit takes from a control step, its own precision included
++      double we_a = step_cost(a);
++      double we_b = step_cost(b);
+       double wa_a = all->get_area(a);
+       double wa_b = all->get_area(b);
+       return ((wm_a > wm_b) || (wm_a == wm_b && we_a < we_b) || (wm_a == wm_b && we_a == we_b && wa_a < wa_b) ||

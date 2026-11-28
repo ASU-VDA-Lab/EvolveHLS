@@ -1,0 +1,122 @@
+# bicg, generation 9
+# commit 8c0a487133f10f3c3a67db46d35de37336cf2e13
+
+experiment: polybench-lane-c__nangate45__bicg
+
+itr-count: 09
+
+summary: scheduling: a multi-cycle operation is admitted to a control step only when its unit has a free instance in every modulo reservation slot it would occupy, not only in the slot it starts in
+
+hypothesis: the parent found that on bicg II=3 and II=4 are not abandoned for want of search effort, and pointed the next scheduling generation at the four-cycle-slot adder occupancy. The attribution trial log confirms the window: minII=3, maxII=6, II=5 solution found for BB8, so II=3 and II=4 were both tried and both died on a hard exit. Two __float_adde8m23b_127nih operations of two control steps each share one adder instance, so II=4 needs the adder busy in all four modulo slots with the two adds starting exactly two apart. The placement check tests a free instance only in the slot the operation starts in -- used_resources is a modulo reservation table indexed by (control step - initialCycle) % II -- and the placement charges only that slot. The later slots of a multi-cycle operation are charged afterwards, by the live vertex loop, and when one of them is already full BB_update_resources_use fails there and exec returns false with the tabu table cleared, which abandons the interval with no retry at all. That is why the parent widening the retry budget was inert: the budget is never reached. Check every slot the operation would occupy at placement instead, so a full later slot postpones the operation by one control step through the same black list every other placement refusal uses and the interval stays alive for the greedy loop to pack differently. Slot occupancy only grows inside one exec pass, so a slot found full stays full and the postponement loses no placement that would have survived. This should move cycles, through II, with no intended effect on area or path
+
+suite fingerprint: 1ca8cf37056496bea1aff7042ff151f279befce3cb9a6bc0f71a963d4c7765ad
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 662a2f1bf49b049a56a9585c4bc675be0323ea06
+
+parent commit: 1cf20f0503f6db88b0a29026d783f67b010d4a34
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.75,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.66421865708; best 0.66421865708
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: inert under the incumbent flags, like the parent. The attribution trial is bit for bit the incumbent run: score 0.66421865708 against a bar of 0.66421865708, equal to every digit, area 12748.316, 7293 cycles, 17 control steps, 20 states, 322 flip-flops, 12 registers, 38 storage values, 72 modules, 27 multiplexers, 524 MUX2_X1 cells, a 3.23 ns path and 4.846 ns of slack, and the loop report still gives BB8 ii=5, iteration_latency 6, min_ii 3, max_ii 6. So the lookahead either never fired at this budget or changed no placement, and the compiler change helped by nothing. The tuned score is 0.631057613647, better than the bar, from proposal 5, cprf 0.75 with clock_scale 2.0, trial flags/t007: it is the one trial of the ten that reached ii=4 on BB8, 5928 cycles against 7293, and it paid 12981.332 um2 against 12748.316, 1.8 percent of area, for 18.7 percent of the cycles. Its path is 3.52 ns with 6.44 ns of slack and 19 states. That win cannot be credited to this patch and is not claimed: cprf had never been moved by any generation, so no earlier compiler has been measured at that configuration, and a clean attribution needs cprf 0.75 with clock_scale 2.0 run on the gen-04 compiler. What the trial does establish is that the ii=4 schedule the parent argued for is real and sits inside the same minII=3, maxII=6 window the attribution trial searched. The rest of the cprf walk marks the knob: 0.95 is bit for bit the incumbent, 0.9 costs 0.681653, 0.8 costs 0.659084, a shade better than the bar, and the two further pairings of a tighter fraction with a longer period both land at 0.692104, 0.85 with 1.9 and 0.9 with 1.8, so what wins is not the effective budget alone -- 0.75 by 2.0 is 1.50 and gen-06 measured clock_scale 1.5 alone at 0.759932 with ii=6 -- but a 1.50 scheduling budget under a 2.0 synthesis target. Every one of those trials except t007 still reports ii=5. The two unexplored knobs are walls: no_chain_memories costs 0.761219 and takes BB8 to ii=6, though it does pipeline BB2 at ii=1, and mux_margins 0.1 costs 0.964628, because the controller delay it adds to every operation takes the adder to four control steps and minII to 5, so BB8 settles at ii=11. The reference trial, stock low-level values at clock_scale 1.0, scored 0.924362
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index f16fe92c2..daa550f39 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -565,6 +565,8 @@ struct resource_table
+    bool hasResource(unsigned fu);
+    void initResource(unsigned fu, unsigned n);
+    unsigned& getRefResource(unsigned fu);
++   /// Instances of fu already taken in the reservation slot of cs, zero when none is.
++   unsigned getResourceUse(unsigned fu, unsigned int cs);
+    unsigned& getRefAttribute();
+    unsigned& getRefAttribute(unsigned cs);
+    unsigned getDConstraint(unsigned constraintID);
+@@ -604,6 +606,16 @@ struct resource_table<true>
+       THROW_ASSERT(hasResource(fu), "unexpected condition");
+       return used_resources.at(current_cycle).at(fu);
+    }
++   unsigned getResourceUse(unsigned fu, unsigned int cs)
++   {
++      if(II == 0)
++      {
++         return 0;
++      }
++      const auto& slot = used_resources.at(cs % II);
++      const auto it = slot.find(fu);
++      return it == slot.end() ? 0 : it->second;
++   }
+    unsigned getDConstraint(unsigned constraintID)
+    {
+       if(Dconstraints.at(current_cycle).find(constraintID) == Dconstraints.at(current_cycle).end())
+@@ -661,6 +673,11 @@ struct resource_table<false>
+       THROW_ASSERT(hasResource(fu), "unexpected condition");
+       return used_resources.at(fu);
+    }
++   unsigned getResourceUse(unsigned fu, unsigned int)
++   {
++      const auto it = used_resources.find(fu);
++      return it == used_resources.end() ? 0 : it->second;
++   }
+    unsigned& getRefAttribute()
+    {
+       return used_attribute;
+@@ -1270,6 +1287,44 @@ bool parametric_list_based::exec(
+                }
+                bool schedulable =
+                    used_resources.getRefResource(fu_type) != HLS->allocation_information->get_number_fu(fu_type);
++               /// Modulo reservation lookahead over the slots a multi-cycle operation occupies.
++               ///
++               /// In a pipelined basic block used_resources is a modulo reservation table indexed by
++               /// (control step - initialCycle) % II, and the test above books the operation in the single
++               /// slot it starts in. An operation holding its unit for more than one control step also
++               /// takes the slots that follow, and those are charged only later, by the live vertex loop
++               /// above: when one of them is already full BB_update_resources_use fails there and the
++               /// interval is abandoned with the tabu table cleared, so the search gets no retry out of it.
++               /// Check every slot the operation would occupy here instead. A full later slot then
++               /// postpones the operation by one control step, through the same black list every other
++               /// placement refusal uses, and the interval stays alive for the greedy loop to pack
++               /// differently. Slot occupancy only grows inside one exec() pass, so a slot found full
++               /// stays full and the postponement loses no placement that would have survived.
++               if(LPBB_predicate && schedulable)
++               {
++                  const auto fu_number = HLS->allocation_information->get_number_fu(fu_type);
++                  if(fu_number != INFINITE_UINT &&
++                     HLS->allocation_information->is_operation_bounded(flow_graph, current_vertex, fu_type))
++                  {
++                     const auto unit_II = HLS->allocation_information->get_initiation_time(fu_type, current_vertex);
++                     const auto held_steps = static_cast<unsigned>(
++                         unit_II == 0 ? HLS->allocation_information->get_cycles(fu_type, current_vertex, flow_graph) :
++                                        unit_II);
++                     /// an operation cannot take a slot twice over, so never look past one full turn
++                     const auto occupancy = std::min(held_steps, LP_II);
++                     for(unsigned step = 1; step < occupancy; ++step)
++                     {
++                        if(used_resources.getResourceUse(fu_type, current_cycle + step - initialCycle) >= fu_number)
++                        {
++                           INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                          "---No free resource in the reservation slot of control step " +
++                                              STR(current_cycle + step) + " for " + current_info.vertex_name);
++                           schedulable = false;
++                           break;
++                        }
++                     }
++                  }
++               }
+                auto update_Infeasible = [&]() -> bool {
+                   unsigned infeasable_value;
+                   if(infeasable_counter.find(current_vertex) == infeasable_counter.end())

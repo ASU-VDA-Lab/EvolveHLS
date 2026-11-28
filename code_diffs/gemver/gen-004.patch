@@ -1,0 +1,120 @@
+# gemver, generation 4
+# commit 60ae1f162a01fd5bf6ae82fca46fb32925c5e6a4
+
+experiment: polybench-lane-a__nangate45__gemver
+
+itr-count: 04
+
+summary: let the chordal register allocator pick among the free colors by storage-value compatibility weight instead of by lowest index
+
+hypothesis: CHORDAL_COLORING is the incumbent register allocator. It builds the conflict graph, orders it by maximum cardinality search, then colors it with boost::sequential_vertex_coloring, which always takes the lowest free color. That choice is blind to which values are worth putting in one register, while the storage value layer already scores exactly that: get_compatibility_weight returns 5 for two values written by the same functional unit instance or by a PHI and its source, 4 for the same unit type with common inputs, 3 when one feeds the other, 2 for the same unit type, 1 for none. Two values from one instance share a register for free because the write mux keeps one input; two unrelated values each add one. The MCS order is a perfect elimination order, so the already colored neighbours of a vertex form a clique, and if every color in use is blocked that clique plus the vertex proves one more color is needed. Taking any free color and opening a new one only when none is free therefore still uses the chordal optimum, so the register count cannot rise and the schedule is untouched. The incumbent spends 1096 MUX2_X1 cells against 389 flip-flops, so register write muxing is a large share of its 17106 um2. Concentrating same-instance and PHI-paired values in one register should cut mux cells and shorten the register input mux on the critical path, moving area and the achieved period together while cycles stay at 17244.
+
+suite fingerprint: b89906b735fa86d57ed221f869ccabf2e43efb127dfc9d4b85d512de9facfe6c
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.4,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.588960104853; best 0.587762402016
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, flags/t001, the patch under the incumbent flags, scores 0.588960104853 against the incumbent 0.587762402016, a loss of 0.0012, or 0.2 percent. The mechanism fired exactly as predicted and the prediction was wrong about what that buys. Every structural guarantee held: registers stay at 17 against a lower bound of 16, storage values 73, cycles 17244, control steps 36, states 52, loops BB15 and BB16 both at ii 2, so the schedule is untouched and the register count did not rise, confirming that free-color choice on a perfect elimination order keeps the chordal optimum. The intended saving arrived too: RTL muxes fall 77 to 74 and MUX2_X1 cells fall 1096 to 920, a 16 percent cut, the largest mux reduction any trial in this pair has produced. It did not pay. Area rose 17106.461 to 17146.359 and the effective period 3.454566 to 3.460833 ns, and the cost gap splits almost evenly, 0.00059 of area and 0.00060 of period. The cell table says why, and this is the generalizable finding: the 176 MUX2_X1 cells did not leave the design, they were replaced by more and smaller gates. Total instances rise 11321 to 11479 and nets 12903 to 13117, with AOI21_X1 up 117, XNOR2_X1 up 82, INV_X1 up 60, NOR2_X1 up 58, HA_X1 up 54 and NOR3_X1 up 47, against AOI221_X1 down 25 and NAND2_X1 down 45. Packing same-instance values together makes each register write select cheaper but leaves the remaining values scattered, so the enable and select logic around the other registers becomes more irregular and the synthesizer spends more gates on it than the explicit muxes cost. Register write multiplexing on this design is therefore not the lever its 1096 mux cells suggest, and a later binding step should attack the mux depth on the actual critical path, which both runs report as a 3.42 ns path from the controller present_state to reg_1, reg_2 and reg_4 reg_out1, not the mux cell count. The tuned score is 0.588960104853, the attribution trial itself: no proposal beat it, so the flag search added nothing and nothing is credited to the flags. The proposals still settled two questions. shared_input_registers true, flags/t003, the knob whose only job is to enrich the weights this patch now consumes, cost 0.602237: it cut muxes further, 72, but area rose to 17621.969 and the period to 3.525198, so richer affinity makes the trade worse, not better. And the patch is only near-neutral at the incumbent clock: on the stock compiler clock_scale 1.5 scored 0.589241 and 1.6 scored 0.591354, while the patched compiler scores 0.604104 at 1.5, 0.602612 at 1.6 and 0.602460 at 1.7, about 0.015 worse at every relaxed clock, because the affinity packing lengthens the path, 3.574296 ns at 1.5 against the incumbent 3.42 class. The three shared_input_registers cross terms, flags/t008 to t010, scored 0.604273, 0.610654 and 0.604273, so the two knobs do not compound. The reference trial, flags/t002, stock low-level values, scores 0.888788409984.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..424ab6c6b 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -165,12 +165,73 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+       }
+    }
+ 
+-   /// sequential vertex coloring based on left edge sorting
+-   auto num_colors = boost::sequential_vertex_coloring(
+-       cg,
+-       boost::make_iterator_property_map(vertex_order.begin(), boost::identity_property_map(),
+-                                         boost::graph_traits<conflict_graph>::null_vertex()),
+-       color);
++   /// Sequential vertex coloring on the chordal order, choosing among the free
++   /// colors by register sharing affinity instead of by lowest index.
++   /// The order computed above is a perfect elimination order, so the already
++   /// colored neighbours of each vertex form a clique. If every color in use is
++   /// blocked, that clique together with the vertex needs one more color than is
++   /// in use, so a new color is unavoidable. Taking any free color, and opening a
++   /// new one only when none is free, therefore still uses the optimal number of
++   /// registers. That freedom is spent on the storage value compatibility weight,
++   /// which is above its floor of 1 exactly when sharing one register saves
++   /// interconnect: 5 for two values written by the same functional unit instance
++   /// or by a PHI and its source, 4 for the same unit type with common inputs,
++   /// 3 when one value feeds the other, 2 for the same unit type. Values with no
++   /// affinity score 0, so they fall back to the lowest free color as before.
++   cg_vertices_size_type num_colors = 0;
++   std::vector<bool> blocked;
++   std::vector<long long> affinity;
++   for(unsigned int i = 0; i < cg_num_vertices; ++i)
++   {
++      const auto vx = vertex_order[i];
++      const auto vx_index = static_cast<unsigned int>(get(boost::vertex_index, cg, vx));
++      blocked.assign(static_cast<size_t>(num_colors), false);
++      affinity.assign(static_cast<size_t>(num_colors), 0);
++      /// a color carried by a conflicting neighbour already colored is not free
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         const auto adj_index = static_cast<unsigned int>(get(boost::vertex_index, cg, adj));
++         if(seq[adj_index] < i)
++         {
++            blocked[static_cast<size_t>(color[adj])] = true;
++         }
++      }
++      /// accumulate the affinity of this value to every free color in use
++      for(unsigned int j = 0; j < i; ++j)
++      {
++         const auto u = vertex_order[j];
++         const auto u_color = static_cast<size_t>(color[u]);
++         if(!blocked[u_color])
++         {
++            const auto u_index = static_cast<unsigned int>(get(boost::vertex_index, cg, u));
++            affinity[u_color] +=
++                HLS->storage_value_information->get_compatibility_weight(vx_index, u_index) - 1;
++         }
++      }
++      cg_vertices_size_type chosen = num_colors;
++      long long best_affinity = 0;
++      bool reused = false;
++      for(cg_vertices_size_type c = 0; c < num_colors; ++c)
++      {
++         if(blocked[static_cast<size_t>(c)])
++         {
++            continue;
++         }
++         const auto c_affinity = affinity[static_cast<size_t>(c)];
++         if(!reused || c_affinity > best_affinity)
++         {
++            reused = true;
++            chosen = c;
++            best_affinity = c_affinity;
++         }
++      }
++      if(!reused)
++      {
++         chosen = num_colors;
++         ++num_colors;
++      }
++      color[vx] = chosen;
++   }
+ 
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));

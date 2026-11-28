@@ -1,0 +1,191 @@
+# covariance, generation 71
+# commit f608c1854f09af7c31a4f182df8bedc2fbe265cf
+
+experiment: polybench-lane-c__nangate45__covariance
+
+itr-count: 71
+
+summary: interconnection binding orders the leaves of every datapath multiplexer tree by a modelled arrival time inside the control step, so the earliest source absorbs the deep levels and the latest source sits one mux from the target
+
+hypothesis: input_logic builds each mux tree from a FIFO: it pushes REGISTER sources to the front of to_allocate and every other source to the back, then merges the two front entries into a 2:1 mux and appends that mux to the back, so a front entry ends at the deepest level and a back entry one mux from the target. That split is a one-bit arrival model and it is wrong in two places: a constant and a module input port reach this point as dataport_obj, type DATA_PORT, so they are grouped with late functional unit outputs and take the shallow slots a late output needs; and a functional unit's characterised delay is not read at all. gen-08 showed this tree's shape reaching the netlist -- every line of its rtl.diff was a selector_MUX name whose level and index moved, for 0.027 ns of period -- so the lever is verified. The new mechanism gives each leaf a modelled time at which its value becomes stable (0 for a register, data port, command port or multi-unbounded object; one setup-hold time for a converter, an assign object, an address adder or a functional unit with no characterised delay; the characterised execution time for a single-step functional unit; and for a multi-cycle one the part of that time which does not fill whole control steps, because the result leaves an internal stage register) and stable-sorts the leaves earliest first. It should cut the modelled delay through the deepest selector chains and so the achieved period, at unchanged cycles, because nothing above binding moves.
+
+suite fingerprint: 4788c5c85abead32be066eefdf253cacc9a3029ab62c95face76788733db8808
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 131bcd60e3c6b36c849ed101b89a07d3bed17f0f
+
+parent commit: af7637f43f4a353200a55e1406f897f9b5025c8b
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.88,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.85,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"SRT4","inline_max_cost":100,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.676668632747; best 0.563818584756
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the ordering reached the netlist hard -- 3858 changed lines in rtl.diff, 939 of them naming a MUX -- and it traded the wrong way. The attribution trial costs 0.676668632747 against the incumbent bar 0.563818584756, and the tuned score is the same 0.676668632747 because none of the eight proposals beat it; the reference trial sits at 0.998580759095. Against the parent's 0.666528662670 the patch loses 0.010140 and the two terms say exactly why: cycles, control steps, states and both initiation intervals are unmoved at 39241, 29, 33 and 2, modules fall 500 to 485, muxes 52 to 48 and area 20184.348 to 19941.752, worth -0.003325 of cost, while the achieved period rises 3.7555 to 3.8853 ns, worth +0.013455. So the trees did get cheaper and the mechanism did fire -- MUX_68 and MUX_152, both on ui_add_node inputs, collapse away and the iteration counter shifts by three -- but the chains on the limiting path got longer, not shorter: the worst path still runs Controller_i.present_state into p_float_adde8m23b_127nih_265_i0 registers and it is now 3.84 ns where the parent's was 3.72, and reg_0's tree gains a level-0 mux (MUX_112_reg_0_0_0_7), so it is a wider tree with the same depth bound and a worse realised path. The defect is the multi-cycle branch of the arrival model, and the numbers pin it: bambu schedules against a 9.40 ns clock and cprf 0.850 leaves a 7.99 ns combinational budget, so a two-cycle __float_adde8m23b_127nih has a characterised time just over 7.99 and the remainder model hands it an arrival under 1 ns. The heaviest unit in the design is therefore ranked earlier than an ordinary single-step adder and pushed to the deepest levels, which is the opposite of what was intended; the stock register/non-register split never makes that mistake because it puts every functional unit at the back unconditionally. The flag search confirms the new shapes are hostile to what used to help: enable_fsmx=True costs 0.694055782863 here, rel 1.0257, where it was rel 0.969 in gen-67 and 0.990 in gen-68; fsm_encoding=one-hot 0.690744301134; clock_scale=1.92 0.690727903643; shared_input_registers=False 0.698676230510 and with clock_scale=1.92 0.681528163177, the best proposal and still 0.0049 behind the attribution trial; the pair shared_input_registers=False,enable_fsmx=True that was the best recent pair at rel 0.960 is 0.701054025995 here; one-hot with enable_fsmx 0.706256651216; and registered_inputs=yes is worst at 0.749066337929, so the intended control -- registers in front of every shared input, making all leaves arrive at zero -- costs too much to isolate the ordering. For the next node in this component: keep the leaf ordering but give a multi-cycle unit the latest arrival rather than its remainder, since its result is read in the step where its last stage completes and nothing here can see how deep that stage is; equivalently, order only the single-step sources among themselves and leave every multi-cycle unit at the back where the stock split had it.
+
+targeted files: src/HLS/binding/interconnection/mux_connection_binding.cpp, src/HLS/binding/interconnection/mux_connection_binding.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/interconnection/mux_connection_binding.cpp b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+index bcaf78c71..a2dfd95ac 100644
+--- a/src/HLS/binding/interconnection/mux_connection_binding.cpp
++++ b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+@@ -49,6 +49,7 @@
+ #include "funit_obj.hpp"
+ #include "graph.hpp"
+ #include "hls.hpp"
++#include "hls_constraints.hpp"
+ #include "hls_manager.hpp"
+ #include "ir_helper.hpp"
+ #include "ir_manager.hpp"
+@@ -68,6 +69,11 @@
+ #include "technology_node.hpp"
+ #include "utility.hpp"
+ 
++#include <algorithm>
++#include <cmath>
++#include <utility>
++#include <vector>
++
+ #define USE_ALIGNMENT_INFO 1
+ 
+ namespace
+@@ -1385,6 +1391,68 @@ unsigned int mux_connection_binding::mux_interconnection()
+    return allocated_mux;
+ }
+ 
++double mux_connection_binding::source_arrival_time(const generic_objRef& src) const
++{
++   const auto& ai = HLS->allocation_information;
++   const auto setup = ai->get_setup_hold_time();
++   /// the slice of the clock period the scheduler leaves to combinational logic: the latest an
++   /// arrival estimate can usefully be
++   const auto budget = HLS->HLS_C->get_clock_period() * HLS->HLS_C->get_clock_period_resource_fraction();
++   switch(src->get_type())
++   {
++      case generic_obj::REGISTER:
++      case generic_obj::DATA_PORT:
++      case generic_obj::COMMAND_PORT:
++      case generic_obj::MULTI_UNBOUNDED_OBJ:
++         /// a register output, a module input port and a constant object are all stable when the
++         /// control step opens. Constants reach this point as dataport_obj, which is why the
++         /// register/non-register split cannot tell them from a functional unit output.
++         return 0.0;
++      case generic_obj::UU_CONV_CONN_OBJ:
++      case generic_obj::UI_CONV_CONN_OBJ:
++      case generic_obj::IU_CONV_CONN_OBJ:
++      case generic_obj::II_CONV_CONN_OBJ:
++      case generic_obj::FF_CONV_CONN_OBJ:
++      case generic_obj::I_ASSIGN_CONN_OBJ:
++      case generic_obj::U_ASSIGN_CONN_OBJ:
++      case generic_obj::F_ASSIGN_CONN_OBJ:
++         /// resize and rewiring: it adds no gate of its own, so it is ranked just behind the
++         /// objects that are stable at once and ahead of every real functional unit. The object
++         /// does not record what drives it, so one sitting on a functional unit output is ranked
++         /// early; that is the one case this estimate cannot see.
++         return setup;
++      case generic_obj::ADDER_CONN_OBJ:
++         /// an address adder: one carry chain, in front of a memory port
++         return setup;
++      case generic_obj::FUNCTIONAL_UNIT:
++      {
++         const auto* fu = GetPointer<funit_obj>(src);
++         if(!fu || fu->get_fu() >= ai->get_number_fu_types())
++         {
++            return budget;
++         }
++         const auto exec = ai->get_worst_execution_time(fu->get_fu());
++         if(exec <= 0.0)
++         {
++            /// no characterised delay: it is rewiring too
++            return setup;
++         }
++         if(exec <= budget)
++         {
++            /// single step: the whole characterised delay stands in front of this mux tree
++            return exec;
++         }
++         /// multi-cycle: the result leaves an internal stage register, so only the part of the
++         /// characterised delay that does not fill whole control steps is in front of the tree
++         return std::max(exec - std::floor(exec / budget) * budget, setup);
++      }
++      case generic_obj::CONNECTION_ELEMENT:
++      default:
++         /// a mux tree already standing between the source and here: the latest thing there is
++         return budget;
++   }
++}
++
+ unsigned int mux_connection_binding::input_logic(const conn_binding::ConnectionSources& srcs, const generic_objRef tgt,
+                                                  unsigned int op, unsigned int port_index, unsigned int iteration)
+ {
+@@ -1423,6 +1491,14 @@ unsigned int mux_connection_binding::input_logic(const conn_binding::ConnectionS
+ #endif
+ 
+    std::list<generic_objRef> to_allocate;
++   /// the tree leaves, each with the modelled time its value becomes stable. The merge loop below
++   /// takes the two front entries at every step and appends their mux to the back, so a front
++   /// entry ends up at the deepest level of the tree and the back entry one mux from the target.
++   /// Ordering the leaves earliest arrival first therefore spends the deep levels on the sources
++   /// that have the whole control step to cross them, and leaves the shallowest level to the
++   /// latest source. Equal arrivals keep the order srcs is iterated in, which GenericObjSorter
++   /// makes deterministic.
++   std::vector<std::pair<double, generic_objRef>> leaves;
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "  - Connection from: ");
+    for(const auto& src : srcs)
+    {
+@@ -1470,14 +1546,18 @@ unsigned int mux_connection_binding::input_logic(const conn_binding::ConnectionS
+          }
+ #endif
+       }
+-      if(src.first->get_type() != generic_obj::REGISTER)
+-      {
+-         to_allocate.push_back(src.first);
+-      }
+-      else
+-      {
+-         to_allocate.push_front(src.first);
+-      }
++      leaves.push_back(std::make_pair(source_arrival_time(src.first), src.first));
++   }
++
++   std::stable_sort(leaves.begin(), leaves.end(),
++                    [](const std::pair<double, generic_objRef>& a, const std::pair<double, generic_objRef>& b) {
++                       return a.first < b.first;
++                    });
++   for(const auto& leaf : leaves)
++   {
++      PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                    "     * Leaf " + leaf.second->get_string() + " arrives at " + STR(leaf.first));
++      to_allocate.push_back(leaf.second);
+    }
+ 
+    std::string tgt_string = tgt->get_string() + "_" + STR(op);
+diff --git a/src/HLS/binding/interconnection/mux_connection_binding.hpp b/src/HLS/binding/interconnection/mux_connection_binding.hpp
+index eb52748ad..54ef628a4 100644
+--- a/src/HLS/binding/interconnection/mux_connection_binding.hpp
++++ b/src/HLS/binding/interconnection/mux_connection_binding.hpp
+@@ -98,6 +98,15 @@ class mux_connection_binding : public conn_binding_creator
+    unsigned int input_logic(const conn_binding::ConnectionSources& src, const generic_objRef tgt, unsigned int op,
+                             unsigned int port_index, unsigned int iteration);
+ 
++   /**
++    * Modelled time, measured from the opening of the control step, at which the value a mux tree
++    * source drives becomes stable. It orders the leaves of the tree input_logic builds: an early
++    * source can afford the deep levels, a late one cannot.
++    * @param src is the source object feeding the mux tree
++    * @return the arrival time in the same unit as the clock period
++    */
++   double source_arrival_time(const generic_objRef& src) const;
++
+    /**
+     * Determine the actual interconnection
+     */

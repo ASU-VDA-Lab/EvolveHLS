@@ -1,0 +1,80 @@
+# heat-3d, generation 6
+# commit 12ae190ca7122e5bbbf8c1c22628492ec140b0a1
+
+experiment: polybench-lane-c__nangate45__heat-3d
+
+itr-count: 06
+
+summary: the list priority weighs the remaining height twice the spent depth, which on this design only permutes three call sites
+
+hypothesis: the priority that scheduler=list0 selects is priority_static_mobility, asap(v) minus alap(v). Since gen-03 made ALAP_fast a real reverse longest path, ALAP_fast leaves alap(v) equal to max_csteps minus rev(v), with rev(v) the longest path from v down to a sink, so that expression is asap(v) plus rev(v) minus max_csteps: the length of the longest path through v, in which the depth from the source and the height to the sink carry the same weight one. For a greedy list scheduler the depth of an operation that is already ready is spent and predicts nothing; only the height still says how much schedule is owed behind it. Weighting the ALAP term twice the ASAP term moves the metric from longest-path-through-v towards the textbook critical-path priority and keeps the depth as the tie-break among equal heights. The metric to move is latency, which here is cycles times the measured period: across the origin and every node measured so far cycles equal 10642 plus 5000 times II, and both innermost loops report ii 12 against min_ii 8 at iteration latency 20, so each initiation interval step is worth 5000 cycles, about seven percent of latency, under the 0.6 latency weight. Front-loading the long remaining chains was expected to shorten the iteration latency, which is what frees the stage boundary the modulo scheduler needs: it may place the loop branch only in the last residue of the first stage and only with no operation live across that boundary. No legality rule, delay model or chaining rule is touched, so the schedule can only get a different order, never an illegal one.
+
+suite fingerprint: a620ab047ce83d55db7247ee97fffb166b92d1d40e969bca044d44b0fe286139
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: efca1ca46ecb6cf52d030eeb37756f9eab52c0d2
+
+parent commit: efca1ca46ecb6cf52d030eeb37756f9eab52c0d2
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.1201482875357027,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.63026890214; best 0.63026890214
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the weight is inert on this design. The attribution trial costs 0.630269 against the incumbent 0.630269, equal to sixteen digits, and every measured quantity matches the incumbent run: area 23352.141, cycles 70642, effective period 3.0298 ns, slack 2.5709 ns, 56 control steps, 78 states, 30 registers, 135 muxes, 2570 MUX2_X1, 897 DFF_X1, 196 performance conflicts, ii 12 at min_ii 8 and iteration latency 20. Equal is not below, so the generation rejects. The RTL did change, and the 54-line diff says exactly how little: the index suffix of the three soft-float start wires permuted, add and mul moving up one and sub taking i00, with the same twelve, eight and six OR terms feeding them as before. The reason is structural and worth more than the number: priority_queues is indexed by functional unit type, so the mobility metric only ever orders operations that share one unit, and the choice between units is made by resource_ordering_functor, which never reads the priority. Inside one unit type on this kernel the operations are the loop body repeated, where asap plus twice rev ranks as asap plus rev does; only the three distinct soft-float call sites reordered, and they sit on separate units. Reweighting the mobility terms therefore cannot reach this schedule, and the next node in this component should not spend a generation on the priority metric. The flag search added nothing: the tuned score equals the attribution score, best_trial is flags/t001, and all eight proposals scored above it. They do settle the other half of the question. The flip was channels MEM_ACC_NN:2, aimed at the resource bound behind the gap between ii 12 and min_ii 8, and it worked on the bound and not on the gap: min_ii fell 8 to 6, iteration latency 20 to 17, control steps 56 to 50 and cycles 70642 to 67642, but ii stayed at 12, while area rose to 24175.1 and the period to 3.2477 ns for a cost of 0.648827, the best of the eight. A second memory channel halves resMII and still does not move the achieved initiation interval, so the 50 percent II gap is not resource-bound: it is the list-based modulo scheduler own feasibility rules, the loop branch confined to the last residue of the first stage with nothing live across it, and that is where the next node in scheduling should look. The remaining proposals priced the clock around the shorter schedule and all lost: clock_scale 1.25 at 0.649397, registered_inputs yes at 0.720121, no_chain_memories at 0.708638, clock_scale 1.0 at 0.735378, cprf 0.9 at 0.757869, registered_inputs yes with clock_scale 1.0 at 0.760785, clock_scale 1.06 at 0.762253. The reference trial, the incumbent high-level values with stock low-level values, costs 0.833246 and says nothing about this patch.
+
+targeted files: src/HLS/scheduling/priority.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/priority.cpp b/src/HLS/scheduling/priority.cpp
+index 5fa28cd2d..c02121989 100644
+--- a/src/HLS/scheduling/priority.cpp
++++ b/src/HLS/scheduling/priority.cpp
+@@ -31,6 +31,17 @@
+ #include "op_graph.hpp"
+ #include "schedule.hpp"
+ 
++/// How much the ALAP term weighs against the ASAP term in the mobility metric below.
++///
++/// ALAP_fast leaves alap(v) = max_csteps - rev(v), with rev(v) the longest path from v down to a
++/// sink, so the stock metric asap(v) - alap(v) is asap(v) + rev(v) - max_csteps: the length of the
++/// longest path through v, in which the depth from the source and the height to the sink count the
++/// same. For a greedy list scheduler the depth of an operation that is already ready is spent; only
++/// the height still predicts how much schedule is owed behind it. Weighting the ALAP term above the
++/// ASAP term moves the metric from "longest path through v" towards the critical-path priority,
++/// keeping the depth as the tie-break among equal heights. At 1 this is the stock metric.
++#define ALAP_PRIORITY_WEIGHT 2
++
+ priority_static_mobility::priority_static_mobility(const ASLAP& aslap)
+ {
+    const auto& asap = aslap.CGetASAP();
+@@ -44,7 +55,8 @@ priority_static_mobility::priority_static_mobility(const ASLAP& aslap)
+          continue;
+       }
+       /// Note that usually high priority in list based means low mobility.
+-      operator[](v) = static_cast<int>(asap.get_cstep(v).second - alap.get_cstep(v).second);
++      operator[](v) = static_cast<int>(asap.get_cstep(v).second) -
++                      ALAP_PRIORITY_WEIGHT * static_cast<int>(alap.get_cstep(v).second);
+    }
+ }
+ 
+@@ -62,8 +74,10 @@ priority_dynamic_mobility::priority_dynamic_mobility(const ASLAP& aslap, const O
+       {
+          continue;
+       }
+-      /// Note that usually high priority in list based means low mobility.
+-      operator[](v) = static_cast<int>(asap.get_cstep(v).second - alap.get_cstep(v).second);
++      /// Note that usually high priority in list based means low mobility. The same weighting as
++      /// the static metric: the aging term below only separates nodes of equal readiness age.
++      operator[](v) = static_cast<int>(asap.get_cstep(v).second) -
++                      ALAP_PRIORITY_WEIGHT * static_cast<int>(alap.get_cstep(v).second);
+    }
+ }
+ 

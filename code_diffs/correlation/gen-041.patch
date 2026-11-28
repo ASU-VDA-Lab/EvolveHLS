@@ -1,0 +1,83 @@
+# correlation, generation 41
+# commit 3184bb4ebcd795541a82662d89573c5278618db3
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 41
+
+summary: charge a chained data edge the decode delay of the state it is chained inside, so a control step that forwards a value combinationally pays for the controller that steers the receiving operation
+
+hypothesis: on this pair the scheduler estimate, not the silicon, sets the control steps: the budget is 10 ns at clock_scale 2.0, the parent estimates its longest step at 8.405 ns and the netlist closes at 4.33 ns. gen-18 measured that giving the estimate 1.13 ns back moves no scheduling decision, while mux_margins non-zero, which takes room away, moved the netlist to 38 control steps with 2.8 per cent less area for 26 more cycles. The one term that flag switches on is the state decoder delay, and it charges it to every data edge, a registered one included, which is more than the physics asks for: an edge whose value is captured at a step boundary gets the whole of the next state to settle. Charge it where it is really in the path instead, on a chained edge alone -- the predecessor ends in the control step this operation starts in, the same condition that makes the edge carry a connection time -- because forwarding a value inside one state makes the receiving operation act on it through the operand multiplexer select and the enable that the decoder of that very state produces. An operation with no chained predecessor is charged nothing, so a fresh control step can still hold any single operation and none can become unschedulable. It should split the longest estimated step, put fewer operations in one step, and let the binder fold the units that frees, which buys area at the small cycle cost the flag measured, while charging strictly less than the flag does.
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+parent commit: d2f150dcba7df33236cfbbb38f5e5b3b3f16c1b7
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.59560305933; best 0.59560305933
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, scores 0.595603 against the bar of 0.595603, and the tuned score is the same 0.595603 because no proposal beat the attribution trial, so this is a reject on a patch that is exactly inert. The hash proves it: trial t001 produced rtl.sha f14162fe71279563, the hash flags/on-incumbent recorded for the incumbent compiler in gen-20, gen-35 and gen-38, with 29648 cycles, 36 control steps, 53 states, 18 registers against a lower bound of 17, 78 muxes, 1797 MUX2_X1 cells, area 32323.785 and an effective period of 4.3631 ns. The cause is not the clock budget and it is worth recording exactly: --timing-model=SIMPLE sets OPT_estimate_logic_and_connections false at BambuParameter.cpp:1448, and under that option AllocationInformation::EstimateControllerDelay returns 0.0 at its first line and GetConnectionTime returns 0, so this charge is a multiple of zero at every chained edge. The same gate retroactively explains gen-38, whose per-edge multiplexer charge was built out of GetConnectionTime and was also exactly inert; the budget argument that node gave for itself was never needed. The mux_margins control is sharper still: trial t003, mux_margins 0.25, reproduces rtl.sha f14162fe71279563 and the attribution score to all digits, while on gen-38's compiler the same value gave 38 control steps, area 31654 and 0.600480. Both run under SIMPLE, so the margin term, which is library-derived and not gated, binds there and not here: the parent's doubled register credit raised the scheduler slack from 0.466 ns to 1.5955 ns and the margin is smaller than that, so the parent closed the one flag lever that was working on this pair, which is the real cost of a node that scored as inert. Of the other proposals, no_chaining true costs 4.413084, 7.4 times the bar, which puts a hard floor under every break-more-chains direction on correlation; fsm_encoding one-hot costs 2.4 per cent at 0.610030, and paired with clock_scale 1.95 the same 0.610030; inline_max_cost 60 costs 2.0 per cent at 0.607586, reversing what gen-18 read of it; clock_scale 1.95 reproduces rtl.sha f14162fe71279563 for 0.595603, inert. cprf 0.9 is the one unscored trial, synthesised at a 7.100 ns period with 2.900 ns of slack and area 32254.896 but with no simulation result written, so the search recorded it failed. The reference trial scores 1.096315. The lesson for this component is that a scheduling patch which charges time inside a control step is dead twice over from this node, once because every connection and controller estimate is zero under SIMPLE and once because the parent leaves 1.5955 ns of slack to absorb whatever survives, so the next scheduling node in this subtree has to change which operations share a step or which edges exist, or the pair has to flip timing_model to EC first, where gen-18 measured the connection estimates alive at 0.596337.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..9a39df3d2 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2306,6 +2306,12 @@ unsigned parametric_list_based::computeLatestStep(
+    return latest_cs;
+ }
+ 
++/// How much of the state decoder's delay a chained data edge is charged, in units of the estimated
++/// controller delay. One means the operation that receives a forwarded value waits for the whole
++/// decode of its own state before its input network is steered; the charge is paid once per
++/// operation, because the starting time takes the maximum over the operation's incoming edges.
++static const double CHAINED_EDGE_DECODE_SHARE = 1.0;
++
+ void parametric_list_based::compute_starting_ending_time_asap(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor v,
+     const unsigned int fu_type, const unsigned int cs, double& current_starting_time, double& current_ending_time,
+@@ -2365,6 +2371,29 @@ void parametric_list_based::compute_starting_ending_time_asap(
+          {
+             return HLS->allocation_information->EstimateControllerDelay();
+          }
++         /// A chained edge pays the decode of the state it is chained inside.
++         ///
++         /// Forwarding a value combinationally from one operation to another inside one control step
++         /// does not only build a data path between the two units: the second operation acts on that
++         /// value through the input network the controller steers, its operand multiplexer select and
++         /// its enable, and those signals come out of the state decoder of that very state. So the
++         /// decoder is in the path the moment a step forwards a value, and the model above charges it
++         /// to nobody. Note what the alternative is: with scheduling mux margins on, the branch above
++         /// charges the same decode delay to every data edge, a registered one included, and that is
++         /// too much -- an edge whose value is captured at a step boundary gets the whole of the next
++         /// state to settle, which is exactly the time the decoder needs, so it pays nothing here and
++         /// the setup-and-hold time already reserved at the boundary is its whole price.
++         ///
++         /// The charge therefore applies to a chained data edge and only to one: the condition is the
++         /// same one that makes this edge carry a connection time at all, that the predecessor *ends*
++         /// in the control step this operation starts in, so a multi-cycle producer whose last stage
++         /// lands in this step is charged while one that was captured earlier is not. An operation
++         /// with no chained predecessor is charged nothing, which keeps a fresh control step able to
++         /// hold any single operation and no operation able to become unschedulable.
++         if(schedule.get_cstep_end(from_vertex).second == cs)
++         {
++            return CHAINED_EDGE_DECODE_SHARE * HLS->allocation_information->EstimateControllerDelay();
++         }
+          return 0.0;
+       }();
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Controller correction=" + STR(fsm_correction));

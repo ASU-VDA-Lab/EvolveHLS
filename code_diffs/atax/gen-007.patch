@@ -1,0 +1,198 @@
+# atax, generation 7
+# commit 1c094bb4c42b29f20d070b7e8d1fd78013f00938
+
+experiment: polybench-lane-a__nangate45__atax
+
+itr-count: 07
+
+summary: count a register data input in distinct driver instances instead of summed pairwise compatibility weight
+
+hypothesis: gen-04 showed the chordal coloring register choice costs no registers and spent it on the sum of weight minus one over every member of a candidate register. That sum counts one physical multiplexer input once per member, so a register already holding k values from this value driver is credited k times for a saving that exists once and the choice drifts to the most populated register. The measurement agreed: muxes fell from 30 to 26 but area rose to 12247.70, the one term keeping gen-04 above the bar, because the surviving muxes concentrated on a few registers, each paying a wider data mux and a wider enable decode. The reference generation names the cost no synthesis removes at a capture boundary, the operand multiplexer plus the controller decode plus the setup at the capturing port, one of each per distinct driver and never one per value pair. Bring that floor into the choice: count the register data input in distinct driver instances, through a new get_writer_instance on StorageValueInformation, and take the admissible register whose distinct driver count grows least, breaking ties toward the one carrying fewest already. A register already holding this value driver still wins outright, so the gen-04 mechanism survives, and where it had no preference the multiplexers and the decode terms spread over the registers instead of piling onto one. This should hold the registers at the lower bound of 9 and the cycles at 9887, and move area and the achieved period by capping the widest register data mux and its decode.
+
+suite fingerprint: b89861fda1fe7a265da7f36131822464979570b30b991000e8ea35ae272642eb
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 5e49cc1e1ae080c8e4985885be508f4b0ebc574a
+
+parent commit: 23d1d1cd3a8267f95a418ba746576a61811f4e49
+
+operator: e2 5e49cc1e1ae080c8e4985885be508f4b0ebc574a
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.988318925885177,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"atp","cprf":0.75,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.61029391536; best 0.581947126379
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired and lost on both counts, and the negative is worth more than the number. The attribution trial scores 0.610294 against the incumbent bar of 0.581947 and against the parent 0.591633, so counting drivers is worse than the summed weight it replaced. Measured against the parent trial carrying exactly these flags, gen-04 flags/t003, every upstream step is identical: kernel_atax is 46 of 94 operations easy bound, 24 storage values, 85 modules, 19 control steps and 19 states, and the cycles are 9887 in both. Everything that changed is the register binding and what hangs off it. The register count rose from 9 to 10 and the log now reads sub-optimal against the lower bound of 9; flip-flops rose from 226 to 258; the allocated 2-to-1 multiplexers rose from 26 to 28; the MUX2_X1 cells rose from 333 to 474; area rose from 12247.70 to 12400.39 and the critical path from 3.24 to 3.42 ns, still ending on a register input with 6.49 ns of slack, so the nominal clock closes with room and the whole loss is area and period. Two findings follow. First, the free choice gen-04 assumed is not free. The premise is that the already coloured neighbours form a clique on a perfect elimination order, but create_conflict_graph adds a bitsize and int-versus-real incompatibility edge on top of every liveness edge, so the graph is not chordal, the maximum cardinality search order is not a perfect elimination order, and only the lowest free colour happened to reach 9. Any other tie-break can cost a register and here did, so the next step in this file must keep the lowest admissible colour as the fallback rather than replace it. Second, distinct drivers are a worse proxy than the summed weight, not a corrected one: spreading drivers over the registers widened more multiplexers than it narrowed, 474 mux2 cells against 333, so the bias toward one heavily shared register that the sum produced was earning its keep, and the boundary floor the reference established for a call delay does not transfer to a register data input. The flag search recovered 0.0036 on top, tuned 0.606666 at flags/t003, which is constmultdiv_score=atp, the same winner gen-04 and gen-06 found; no proposal beat the bar. The proposal built on the hypothesis failed too: fsm_encoding=one-hot at flags/t004 cost 0.612942 and with atp at t005 cost 0.630690, so a spread enable decode does not make one-hot pay here. constmultdiv_score=area at t006 and constmul_kcm_enable=False at t007 both scored 0.6102939153598097, bit for bit the attribution score, so neither reaches this design. inline_max_cost=400 at t009 cost 0.770408, far worse, which settles that pulling the float helpers into the caller is not the way to the recurrence in BB8. The reference trial is 0.973327.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp src/HLS/binding/storage_value_insertion/storage_value_information.cpp src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 2524c68af..94e0fffbb 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -39,6 +39,9 @@
+ #include "storage_value_information.hpp"
+ #include "utility.hpp"
+ 
++#include <limits>
++#include <set>
++#include <utility>
+ #include <vector>
+ 
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+@@ -167,26 +170,55 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    /// On a perfect elimination order the already coloured neighbours of a vertex form a clique. They
+    /// block exactly as many registers as the vertex has coloured neighbours, so a new register is opened
+    /// only when every open register is blocked, whatever admissible open register the vertex takes. The
+-   /// register count is the same for every such choice, so the choice is spent on the interconnect:
+-   /// among the admissible registers take the one whose values have the largest compatibility weight
+-   /// with this value. Values written by the same functional unit instance then land in the same
+-   /// register and its data input needs fewer and narrower multiplexers.
+-   /// The weight is the one the weighted clique allocator uses, and a weight of 1 means "no valuable
+-   /// sharing" there, so the score counts weight - 1. A register holding only unrelated values scores 0
+-   /// and does not attract, however many values it holds; with no valuable sharing anywhere the lowest
+-   /// admissible register wins and the binding is the left edge one.
++   /// register count is the same for every such choice, so the choice is spent on the interconnect.
++   ///
++   /// The unit that choice is scored in is the *distinct driver*. A value is captured into its register
++   /// from the functional unit instance that produced it, so the register's data input carries one
++   /// multiplexer input, one enable term in the controller's decode and one setup load per distinct
++   /// driver among its values - never one per pair of values. Scoring the choice by the summed pairwise
++   /// compatibility weight counts a single physical multiplexer input once for every value already in
++   /// the register that shares this value's driver, so it credits one saving many times over and the
++   /// choice drifts to the most populated register, which then pays the widest data multiplexer and the
++   /// widest enable decode of all.
++   ///
++   /// So count the drivers. Among the admissible registers take the one whose distinct driver count
++   /// grows least when this value joins it, and among those the one that carries fewest drivers already.
++   /// A register that already holds a value from this value's driver does not grow at all and still
++   /// wins outright, which is the saving the weight was a proxy for; where no register offers that
++   /// saving every register grows by exactly one and the least loaded one takes the value, so the
++   /// multiplexers and the decode terms spread over the registers instead of piling onto one. An
++   /// admissible register always beats opening a new one, so the register count is untouched.
++   using writer_key = std::pair<unsigned long long, unsigned long long>;
++   /// a value with no single identified driver - a parameter, a constant, an unindexed unit - is its own
++   /// input on the register, so key it on the value itself and it merges with nothing. A real functional
++   /// unit id never reaches the maximum of unsigned long long, so the two key spaces cannot collide.
++   const auto NO_WRITER = std::numeric_limits<unsigned long long>::max();
++   std::vector<writer_key> writer_of(cg_num_vertices);
++   for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
++   {
++      const auto writer = HLS->storage_value_information->get_writer_instance(vindex);
++      writer_of[vindex] = (writer.second == INFINITE_UINT) ?
++                              writer_key(NO_WRITER, static_cast<unsigned long long>(vindex)) :
++                              writer_key(static_cast<unsigned long long>(writer.first),
++                                         static_cast<unsigned long long>(writer.second));
++   }
++
+    const auto UNCOLORED = static_cast<cg_vertices_size_type>(cg_num_vertices);
+    for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
+    {
+       color[boost::vertex(vindex, cg)] = UNCOLORED;
+    }
+-   std::vector<std::vector<unsigned int>> color_class;
++   /// the distinct drivers already on each register's data input
++   std::vector<std::set<writer_key>> class_writers;
+    std::vector<bool> blocked;
+    cg_vertices_size_type num_colors = 0;
++   /// a growth of the driver count outranks any difference in the count already carried
++   const auto growth_rank = static_cast<long long>(cg_num_vertices) + 1;
+    for(unsigned int k = 0; k < cg_num_vertices; ++k)
+    {
+       const auto vx = vertex_order[k];
+       const auto vx_index = static_cast<unsigned int>(get(boost::vertex_index, cg, vx));
++      const auto& vx_writer = writer_of[vx_index];
+       blocked.assign(static_cast<size_t>(num_colors), false);
+       for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
+       {
+@@ -197,31 +229,29 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+          }
+       }
+       auto best_color = num_colors;
+-      long long best_affinity = -1;
++      auto best_cost = std::numeric_limits<long long>::max();
+       for(cg_vertices_size_type c = 0; c < num_colors; ++c)
+       {
+          if(blocked[static_cast<size_t>(c)])
+          {
+             continue;
+          }
+-         long long affinity = 0;
+-         for(const auto member : color_class[static_cast<size_t>(c)])
+-         {
+-            affinity += HLS->storage_value_information->get_compatibility_weight(vx_index, member) - 1;
+-         }
+-         if(affinity > best_affinity)
++         const auto& writers = class_writers[static_cast<size_t>(c)];
++         const long long grows = writers.count(vx_writer) ? 0 : 1;
++         const auto cost = grows * growth_rank + static_cast<long long>(writers.size());
++         if(cost < best_cost)
+          {
+-            best_affinity = affinity;
++            best_cost = cost;
+             best_color = c;
+          }
+       }
+       if(best_color == num_colors)
+       {
+          ++num_colors;
+-         color_class.resize(static_cast<size_t>(num_colors));
++         class_writers.resize(static_cast<size_t>(num_colors));
+       }
+       color[vx] = best_color;
+-      color_class[static_cast<size_t>(best_color)].push_back(vx_index);
++      class_writers[static_cast<size_t>(best_color)].insert(vx_writer);
+    }
+ 
+    /// finalize
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+index 9b5e76b16..84bafe5bc 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+@@ -337,6 +337,17 @@ int StorageValueInformation::get_max_weight() const
+    return 8;
+ }
+ 
++std::pair<unsigned, unsigned> StorageValueInformation::get_writer_instance(unsigned int storage_value_index) const
++{
++   const auto var = get_variable(storage_value_index).first;
++   const auto var_it = vw2info.find(var);
++   if(var_it == vw2info.end() || var_it->second.is_parameter)
++   {
++      return std::make_pair(0u, INFINITE_UINT);
++   }
++   return std::make_pair(var_it->second.fu_unit, var_it->second.fu_unit_index);
++}
++
+ void StorageValueInformation::set_storage_value_index(FSMInfo::state_descriptor, unsigned int variable,
+                                                       unsigned int stage, unsigned int sv)
+ {
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.hpp b/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+index a50251db7..2ff80ce3d 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+@@ -138,6 +138,17 @@ class StorageValueInformation
+     */
+    int get_max_weight() const;
+ 
++   /**
++    * return the functional unit instance that drives a storage value, as the pair
++    * (functional unit, instance index). The register a value is bound to is captured from that
++    * instance, so a register's data input carries one multiplexer input and one enable term per
++    * *distinct* driver among its values. The instance index is INFINITE_UINT when the driver is not
++    * a single identified instance: a parameter, a constant, or a unit whose instances are not
++    * indexed. Such a value is its own input on the register and shares nothing with any other.
++    * @param storage_value_index is the storage value
++    */
++   std::pair<unsigned, unsigned> get_writer_instance(unsigned int storage_value_index) const;
++
+    /**
+     * assign a storage value to a couple state-variable
+     * @param curr_state is the current state

@@ -1,0 +1,138 @@
+# symm, generation 1
+# commit 215c724a2fd8d715fff53811c5d127edbcd1c368
+
+experiment: polybench-lane-b__nangate45__symm
+
+itr-count: 01
+
+summary: a wildcard function constraint gives a second instance to its most call-point-contended match instead of one instance to every match
+
+hypothesis: under the default BALANCED setup bambu installs the match-everything wildcard as OPT_function_constraints, and fun_dominator_allocation reads a wildcard pattern as exactly one instance of every function it matches, however many call sites contend for it. A caller's resource-constrained initiation interval is the maximum over its units of ceil of call points over instances, so one instance of a heavily called function floors that interval whatever slack the clock leaves; the incumbent shows minII=4, maxII=8, II=6 on loop BB2 with 6.14 ns of slack on a 9.67 ns scheduled period. Because the interval is a maximum, a second instance of anything but the worst-contended function buys no interval at all while each extra soft-float copy costs its whole area, so this relieves only the single most contended wildcard match, by one instance, and only above 4 call points in its busiest caller. It should cut cycles, and so latency, for one unit of area.
+
+suite fingerprint: c21da0913407fd8c7ef96af92e5c6f0e50598b06246ce4c0b3abce5919b8b08b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.934026764741108,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.855753828793; best 0.783224192695
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired but ranked the wrong unit. Static call points put __float_mule8m23b_127nih above __float_adde8m23b_127nih, so the second instance went to the multiplier, fu_counts ui_mul_node_FU 2. BB2 min_ii stayed at 4, cycles fell only 31610 to 31124, -1.5 percent, and latency 111662 to 109842, while area rose 15906 to 20045, +26.0 percent: attribution score 0.855754 against the incumbent 0.783224, a reject. resMII counts operations inside the contended loop body, not static call points across the whole function; the outer j-loop body of symm holds four multiplies that inflate the multiplier count without sitting in the pipelined loop, and the adder remained the resMII=4 bottleneck. The flag search reached tuned 0.802911, reference 1.027618, on proposal registered_inputs=no, which is the same bottleneck seen from the flag side: dropping the callee input register stage took BB2 from min_ii 4, ii 6, iteration_latency 8 to min_ii 3, ii 5, iteration_latency 6, cycles to 25562, -19.1 percent, and moved the critical path onto p_float_adde8m23b_127nih_72 at a 3.885 ns effective period. It still lost because it carried this patch extra multiplier; on the one-multiplier incumbent compiler that same knob projects to about 0.73. Two readings for the next step: rank contention by operations in the loop body being pipelined, not by call points, and the adder is the unit worth relieving.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..9bd3fc71f 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -147,6 +147,35 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       }
+    }
+ 
++   /// The number of direct call points the busiest caller makes to a function. With a single
++   /// instance of that function, no caller can schedule its loop body at an initiation
++   /// interval below its own call point count, whatever slack the clock period leaves.
++   const auto& call_graph = CGM.GetCallGraph();
++   const auto busiest_caller_call_points = [&](unsigned int called_id) {
++      size_t worst = 0;
++      for(const auto& ie : call_graph.in_edges(CGM.GetVertex(called_id)))
++      {
++         const auto call_points = call_graph.CGetEdgeInfo(ie).direct_call_points.size();
++         if(call_points > worst)
++         {
++            worst = call_points;
++         }
++      }
++      return worst;
++   };
++
++   /// Bottleneck relief for wildcard function constraints. A wildcard pattern carries no
++   /// instance count, and the stock rule then gives every function it matches exactly one
++   /// instance, however many call sites contend for it. A caller's resource-constrained
++   /// initiation interval is the maximum over its units of ceil(call points / instances), so
++   /// a second instance of anything but the most contended function buys no interval at all,
++   /// while it always costs that function's whole area. Spend one extra instance, on the
++   /// single most contended wildcard match, and only once its contention is real.
++   static const size_t min_relieved_call_points = 4;
++   /// wildcard-matched functions left at the stock single instance, keyed by function id so
++   /// that equal call point counts always break the same way
++   CustomOrderedMap<unsigned int, std::string> wildcard_constrained;
++
+    // manage function constraints first
+    CustomOrderedSet<unsigned int> functions_constrained;
+    if(parameters->isOption(OPT_function_constraints))
+@@ -170,15 +199,22 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                continue;
+             }
+ 
+-            if(!splitted.empty() && (fu_name == splitted.at(0) || splitted.at(0) == "*" ||
+-                                     (splitted.at(0).size() > 1 && splitted.at(0).at(0) == '*' &&
+-                                      fu_name.find(splitted.at(0).substr(1)) == 0)))
++            const auto wildcard_match =
++                !splitted.empty() && (splitted.at(0) == "*" ||
++                                      (splitted.at(0).size() > 1 && splitted.at(0).at(0) == '*' &&
++                                       fu_name.find(splitted.at(0).substr(1)) == 0));
++            if(!splitted.empty() && (fu_name == splitted.at(0) || wildcard_match))
+             {
+                functions_constrained.insert(funid);
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+                   num_resources = 1;
++                  if(wildcard_match)
++                  {
++                     /// no count was asked for this one: it is a candidate for relief below
++                     wildcard_constrained[funid] = fu_name;
++                  }
+                }
+                else if(splitted.size() == 2)
+                {
+@@ -204,6 +240,36 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+          }
+       }
+    }
++
++   /// relieve the single most contended wildcard match, and nothing else
++   unsigned int bottleneck_id = 0;
++   size_t bottleneck_call_points = 0;
++   for(const auto& [funid, fu_name] : wildcard_constrained)
++   {
++      const auto constraint_it = HLSMgr->global_resource_constraints.find(std::make_pair(fu_name, WORK_LIBRARY));
++      if(constraint_it == HLSMgr->global_resource_constraints.end() ||
++         constraint_it->second != std::make_pair(1U, 1U))
++      {
++         /// an explicit pattern decided this one's count: leave it alone
++         continue;
++      }
++      const auto call_points = busiest_caller_call_points(funid);
++      if(call_points >= min_relieved_call_points && call_points > bottleneck_call_points)
++      {
++         bottleneck_call_points = call_points;
++         bottleneck_id = funid;
++      }
++   }
++   if(bottleneck_id)
++   {
++      const auto& bottleneck_name = wildcard_constrained.at(bottleneck_id);
++      HLSMgr->global_resource_constraints[std::make_pair(bottleneck_name, WORK_LIBRARY)] = std::make_pair(2U, 1U);
++      INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                     "Relieving function " + bottleneck_name +
++                         " with 2 resources: most contended wildcard match, " + STR(bottleneck_call_points) +
++                         " call points in its busiest caller");
++   }
++
+    if(!parameters->isOption(OPT_top_functions_names))
+    {
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,

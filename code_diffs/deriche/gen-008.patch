@@ -1,0 +1,182 @@
+# deriche, generation 8
+# commit ea71aef7106764680326feed5716c8b6c8a53421
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 08
+
+summary: a called leaf function gets two instances in the one caller that calls it most, instead of one everywhere
+
+hypothesis: with function proxies off, BAMBU-BALANCED installs the blanket wildcard function constraint and fun_dominator_allocation turns it into one instance of every called function in every caller. That count is flat: the same for a caller with one call point and for a caller with twenty-five, and the same for a leaf operator and for a function that drags a whole subtree behind it. On deriche the price of the flat rule is in the log. kernel_deriche holds one __float_adde, a two-cycle non-pipelined unit, for the four additive operations of each hot recurrence loop, and bambu itself reports the consequence as minII=8 and Loop pipelining not possible for BB2 and BB9, the two loops that carry most of the 60902 cycles. The patch gives a called function two instances instead of one, but only where the duplication is cheap and buys something: only leaves, because a second instance of a function with out edges would duplicate everything it reaches; only the single caller with the most direct call points, so the whole rule can never add more than one copy of each leaf to the design; and only functions matched by a blanket pattern that carries no resource count, because a number the user wrote is the user word. Halving the resource bound of the hot operators should cut control steps and cycles, which is the whole of the latency term at weight 0.6, for one extra copy each of the small soft-float operators at weight 0.4.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 91ef8a6d50e5e4b8e7c947984ad7cb37b681bd54
+
+parent commit: b200f8ea31bf46a49febb89a107b3a2c264f4174
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.45,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.602111810339; best 0.576507006933
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.602112 against a bar of 0.576507, so the compiler change is 4.44 percent worse than the incumbent and rejects. The mechanism fired, reached the netlist, and moved cycles exactly as the hypothesis said; it lost on area, by more than the hypothesis allowed for. The log shows the rule firing four times: kernel_deriche gets two __float_adde for its 13 call points and two __float_mule for its 25, and __ieee754_expf gets two __float_sube for its 8 call points and two __float_div for its 2. The reported minII of both hot loops falls from 8 to 5, control steps fall 75 to 70, FSM states 89 to 84, performance conflicts 421 to 12, and cycles fall 60902 to 53837, down 11.6 percent, at a near flat achieved critical path, 3.605922 ns to 3.637648 ns, so the latency term drops 10.8 percent. Area is what it cost: 68230.328 to 83244.438, up 22.0 percent, with FA_X1 and HA_X1 each up about 60 percent, muxes 191 to 216 and MUX2_X1 4718 to 5478, and the new critical path ends inside p_float_adde8m23b_127nih_208_i0, the duplicated adder itself. At weights 0.6 and 0.4 a 22 percent area rise outweighs an 11 percent latency fall. Two of the four duplications are the waste and they are the next step: __float_sube and __float_div went to __ieee754_expf, which runs once during the constant setup and holds no loop, so those two copies, one of them the 458 flip-flop divider, buy no cycles at all; the rule should weigh call points by loop depth rather than count them raw, or refuse a caller whose call points lie outside any loop. The tuned score is 0.559505, from proposal 6, function_proxy true with clock_scale 1.45 at flags/t008, which beats the incumbent bar by 2.95 percent, and it is a flag result that owes nothing to this patch: with the function proxy enabled OPT_function_constraints is never set, so there is no blanket constraint for the new rule to raise and the patch is inert in that trial. It wins by the opposite trade to the patch, collapsing the private copies of the soft-float operators that kernel_deriche and __ieee754_expf each carry into one shared proxied instance each: area 68230.328 to 57749.664, down 15.4 percent, cycles unmoved at 60894, performance conflicts 421 to 0, for a 7.9 percent longer achieved period, 3.605922 ns to 3.889043 ns. function_proxy true alone at the incumbent clock is also better than the bar, 0.566255 at flags/t007, so the gain is the proxy and not the clock. Under this patch the clock_scale optimum moves up and never reaches the bar: 1.267 is 0.632830, 1.30 0.613106, the incumbent 1.3309 0.602112, 1.38 0.594933, 1.45 0.594489. The reference trial is 0.778409.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..988d0326e 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,21 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// How many call points a caller must have to a leaf function before that caller is given a second instance of it.
++///
++/// One call point cannot use two instances, so a second instance would be pure area. Two or more call points in the
++/// same caller are the cheapest evidence that the caller has work the single instance has to serialize.
++static const unsigned int MIN_CALL_POINTS_FOR_SECOND_INSTANCE = 2;
++
++/// The number of instances a hot leaf function gets in its hottest caller.
++///
++/// The blanket constraint this pass installs when the user named no resource count is one instance of every called
++/// function in every caller. That rule ignores how often a caller calls the function, so a caller with four calls of a
++/// multi-cycle operator pays four serialized slots on one instance. It also ignores that the flow is free to duplicate
++/// a function only where the duplication is cheap. Two instances is the smallest step off a flat one: it halves the
++/// resource bound the list scheduler sees for that operator without putting the area of a third copy at risk.
++static const unsigned int HOT_LEAF_INSTANCES = 2;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -149,6 +164,10 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ 
+    // manage function constraints first
+    CustomOrderedSet<unsigned int> functions_constrained;
++   /// The functions a blanket pattern with no resource count matched, the implicit "*" this flow installs for itself
++   /// when function proxies are off. Those counts are this pass's own default and not a number the user asked for, so
++   /// they are the only ones the hot leaf rule below is allowed to raise.
++   CustomOrderedSet<unsigned int> blanket_constrained;
+    if(parameters->isOption(OPT_function_constraints))
+    {
+       auto tmp_string = parameters->getOption<std::string>(OPT_function_constraints);
+@@ -175,6 +194,10 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                                       fu_name.find(splitted.at(0).substr(1)) == 0)))
+             {
+                functions_constrained.insert(funid);
++               if(splitted.size() == 1 && !splitted.at(0).empty() && splitted.at(0).at(0) == '*')
++               {
++                  blanket_constrained.insert(funid);
++               }
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+@@ -387,6 +410,97 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+             }
+          }
+       }
++      /// Give a hot leaf function a second instance, in the one caller that calls it most.
++      ///
++      /// The blanket constraint installed above gives every called function exactly one instance in every caller. That
++      /// count is flat: it is the same for a caller with one call point and for a caller with fourteen, and it is the
++      /// same for a leaf operator and for a function that drags a whole subtree behind it. A caller with several call
++      /// points of a multi-cycle operator therefore has to serialize them all on one instance, and that bound is what
++      /// the list scheduler packs its control steps against.
++      ///
++      /// Only leaves are raised. A leaf calls nothing, so a second instance of it costs one more copy of that module
++      /// and nothing else; duplicating a function with out edges would silently duplicate everything it reaches, which
++      /// is the area blow up this rule has to stay away from. Only the single hottest caller of each leaf is raised,
++      /// so the whole rule can never add more than one copy of each leaf to the design, and it adds it where the
++      /// serialization is worst. Only blanket constrained functions are raised: a resource count the user wrote is the
++      /// user's word, not a default to improve on.
++      {
++         /// leaf function name -> (call points of the best caller so far, that caller)
++         CustomMap<std::string, std::pair<unsigned int, CallGraph::vertex_descriptor>> hottest_caller;
++         for(const auto& current_vertex : topology_sorted_vertex)
++         {
++            if(!subgraph.out_degree(current_vertex))
++            {
++               continue;
++            }
++            for(const auto& eo : subgraph.out_edges(current_vertex))
++            {
++               const auto tgt = subgraph.target(eo);
++               if(subgraph.out_degree(tgt))
++               {
++                  /// not a leaf: a second instance would carry its whole call subtree with it
++                  continue;
++               }
++               const auto called_fu_id = CGM.get_function(tgt);
++               if(blanket_constrained.find(called_fu_id) == blanket_constrained.end())
++               {
++                  continue;
++               }
++               const auto n_call_points =
++                   static_cast<unsigned int>(subgraph.CGetEdgeInfo(eo).direct_call_points.size());
++               if(n_call_points < MIN_CALL_POINTS_FOR_SECOND_INSTANCE)
++               {
++                  continue;
++               }
++               const auto called_fu_name = functions::GetFUName(called_fu_id, HLSMgr);
++               const auto it = hottest_caller.find(called_fu_name);
++               if(it == hottest_caller.end() || it->second.first < n_call_points)
++               {
++                  hottest_caller[called_fu_name] = std::make_pair(n_call_points, current_vertex);
++               }
++            }
++         }
++         for(const auto& [called_fu_name, hottest] : hottest_caller)
++         {
++            const auto& [n_call_points, caller_vertex] = hottest;
++            std::string library;
++            if(HLSMgr->global_resource_constraints.find(std::make_pair(called_fu_name, WORK_LIBRARY)) !=
++               HLSMgr->global_resource_constraints.end())
++            {
++               library = WORK_LIBRARY;
++            }
++            else if(HLSMgr->global_resource_constraints.find(std::make_pair(called_fu_name, INTERFACE_LIBRARY)) !=
++                    HLSMgr->global_resource_constraints.end())
++            {
++               library = INTERFACE_LIBRARY;
++            }
++            else
++            {
++               continue;
++            }
++            if(HLSMgr->global_resource_constraints.at(std::make_pair(called_fu_name, library)).second != 1)
++            {
++               /// a multiplicity other than one belongs to an interface resource: leave its count alone
++               continue;
++            }
++            const auto caller_id = CGM.get_function(caller_vertex);
++            THROW_ASSERT(HLSMgr->get_HLS(caller_id),
++                         "Missing HLS initialization for " +
++                             HLSMgr->CGetFunctionBehavior(caller_id)->CGetBehavioralHelper()->GetFunctionName());
++            const auto HLS_C = HLSMgr->get_HLS(caller_id)->HLS_C;
++            if(HLS_C->get_number_fu(called_fu_name, library) >= HOT_LEAF_INSTANCES)
++            {
++               continue;
++            }
++            HLS_C->set_number_fu(called_fu_name, library, HOT_LEAF_INSTANCES);
++            INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                           "---Hot leaf allocation for " +
++                               HLSMgr->CGetFunctionBehavior(caller_id)->CGetBehavioralHelper()->GetFunctionName() +
++                               ": " + STR(HOT_LEAF_INSTANCES) + " resources of " + called_fu_name + " for its " +
++                               STR(n_call_points) + " call points");
++         }
++      }
++
+       /// compute the number of instances for each function
+       CustomMap<std::string, unsigned int> num_instances;
+       num_instances[functions::GetFUName(top_fid, HLSMgr)] = 1;

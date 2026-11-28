@@ -1,0 +1,262 @@
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..f75c9e934 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,42 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// Factor applied to the scheduling budget of the root of a call graph that has called functions of its own.
++///
++/// Every function of a thread is scheduled against the same clock period, whatever its place in the call graph,
++/// and that one number has to serve two kinds of body. A called function is one characterized operator: its
++/// delay model is a single measured number and the stage it builds out of that budget is what the netlist ends
++/// up reporting as its longest path, because the caller's register, the operand multiplexer and the callee's
++/// first stage of logic all sit inside one cycle. The root is the opposite: a long chain of small operations,
++/// address arithmetic, memory reads and multiplexers, whose reservation is the sum of each module's
++/// independently characterized worst case plus the connection delay of the edge leaving it. No single input
++/// vector drives every module of such a chain through its own worst case and synthesis flattens and optimizes
++/// the chain as a whole, so the sum over-reserves, and it over-reserves more the longer the chain is.
++///
++/// The over-reservation is therefore the root's, while the path that sets the realized period is the callees'.
++/// Scaling the clock cannot separate the two: it is one number for every function, and on this flow it is also
++/// the constraint the backend synthesizes against, so loosening the root that way loosens the callees and the
++/// synthesis target with it. Giving the root alone a larger budget lets it pack more of its chain into each
++/// control step -- fewer control steps, fewer cycles on every iteration -- while the callees keep the tight
++/// budget that their stages, which own the realized period, are cut against.
++///
++/// How much of that extra budget the root is given is not a constant of the flow: it is a property of the
++/// thread. The over-reservation a body suffers grows with how many independently characterized modules one
++/// control step chains, so the yardstick is the root's size against the size of the largest operator it calls
++/// -- the operator whose own stage the netlist reports as its longest path, and the one body in the thread
++/// that is not a chain of small modules. A root that dwarfs that operator is nearly all chain and over-reserves
++/// most, so it takes nearly the whole extra period; a root dominated by the operator it calls has little chain
++/// to pack and takes almost none of it, which is the case where relaxing the root could only lengthen its own
++/// paths for no control step in return. Two bodies of the same size split the extra period in half.
++///
++/// At most one extra device period is ever handed out, so the root's budget stays inside twice the period and
++/// cannot reach the region where a single control step holds more logic than the device can retire in two.
++static const double ROOT_BUDGET_MAX_EXTRA = 1.0;
++
++/// Share used when the operation counts are not available, so the rule falls back on the measured step of a
++/// third more rather than on no relaxation at all.
++static const double ROOT_BUDGET_FALLBACK_SHARE = 1.0 / 3.0;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -273,6 +309,46 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+          continue;
+       }
+ 
++      /// Relax the root's own scheduling budget, and only the root's. The mechanism is the difference between
++      /// the two budgets, so it is applied only to a thread that has called functions to differ from: the
++      /// check above has just established that this one has. How far the root is relaxed is measured from the
++      /// thread itself, as the root's share of the operations it and the largest function it calls hold.
++      /// See ROOT_BUDGET_MAX_EXTRA.
++      const auto top_hls = HLSMgr->get_HLS(top_fid);
++      if(top_hls && top_hls->HLS_C && top_hls->HLS_C->get_clock_period() > 0.0)
++      {
++         const auto operation_count = [&](unsigned int f_id) -> double {
++            return static_cast<double>(HLSMgr->CGetFunctionBehavior(f_id)->get_levels().size());
++         };
++         const auto root_ops = operation_count(top_fid);
++         double largest_callee_ops = 0.0;
++         for(const auto called_f_id : reached_from_top)
++         {
++            if(called_f_id == top_fid)
++            {
++               continue;
++            }
++            const auto called_ops = operation_count(called_f_id);
++            if(called_ops > largest_callee_ops)
++            {
++               largest_callee_ops = called_ops;
++            }
++         }
++         const auto budget_share = (root_ops > 0.0 && largest_callee_ops > 0.0) ?
++                                       root_ops / (root_ops + largest_callee_ops) :
++                                       ROOT_BUDGET_FALLBACK_SHARE;
++         const auto top_budget = top_hls->HLS_C->get_clock_period();
++         const auto relaxed_budget = top_budget * (1.0 + ROOT_BUDGET_MAX_EXTRA * budget_share);
++         top_hls->HLS_C->set_clock_period(relaxed_budget);
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                        "---Relaxed the scheduling budget of the root function " +
++                            HLSMgr->CGetFunctionBehavior(top_fid)->CGetBehavioralHelper()->GetFunctionName() +
++                            ", which keeps its called functions at the device period: " + STR(top_budget) +
++                            " ns to " + STR(relaxed_budget) + " ns, from " + STR(root_ops) +
++                            " root operations against " + STR(largest_callee_ops) +
++                            " in its largest called function");
++      }
++
+       /// we do not need the exit vertex since the post-dominator graph is not used
+       dominance<CallGraph> cg_dominators(subgraph, top_vertex, CallGraph::null_vertex());
+       CustomMap<std::string, CustomOrderedSet<CallGraph::vertex_descriptor>> fun_dom_map;
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..7897abc78 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -569,6 +569,26 @@ double AllocationInformation::get_area(const unsigned int fu_name) const
+    return area_estimation::get_lut_equivalent_area(HLS_D, a_m);
+ }
+ 
++bool AllocationInformation::IsConstantShift(const unsigned int statement_index) const
++{
++   if(statement_index == ENTRY_ID || statement_index == EXIT_ID)
++   {
++      return false;
++   }
++   const auto stmt = IRM->GetIRNode(statement_index);
++   if(stmt->get_kind() != assign_stmt_K)
++   {
++      return false;
++   }
++   const auto ga = GetPointerS<const assign_stmt>(stmt);
++   const auto op1_kind = ga->op1->get_kind();
++   if(op1_kind != shr_node_K && op1_kind != shl_node_K)
++   {
++      return false;
++   }
++   return GetPointerS<const binary_node>(ga->op1)->op1->get_kind() == constant_int_val_node_K;
++}
++
+ double AllocationInformation::GetStatementArea(const unsigned int statement_index) const
+ {
+    if(CanImplementSetNotEmpty(statement_index))
+@@ -1900,6 +1920,20 @@ std::pair<double, double> AllocationInformation::GetTimeLatency(const unsigned i
+       return std::pair<double, double>(ret_value, ret_value);
+    }
+ 
++   /// A shift by a compile time constant amount is a wire permutation: the bits are renamed and
++   /// the vacated positions are tied to a constant, so the backend leaves no logic on that path.
++   /// The branch below that builds a time model for a not yet allocated operation already credits
++   /// such a shift zero time; once the shift is bound to a functional unit the model instead
++   /// charges it a variable barrel shifter's delay, a delay the netlist never pays. Reserving it
++   /// cuts the data path into more control steps than the logic needs, and every extra step is
++   /// paid on every execution of the operation. Credit the constant shift its real cost on both
++   /// paths, so the scheduler fills a control step with logic that is really there.
++   if(num_cycles <= 1 && IsConstantShift(time_operation_index))
++   {
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Time is 0.0,0.0 (shift by a constant amount)");
++      return std::pair<double, double>(0.0, 0.0);
++   }
++
+    if(CanImplementSetNotEmpty(time_operation_index))
+    {
+       unsigned int fu_type;
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..c6f6ef24c 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -474,6 +474,15 @@ class AllocationInformation
+     */
+    double GetStatementArea(const unsigned int statement_index) const;
+ 
++   /**
++    * Return true when the statement is a shift whose shift amount is a compile time constant.
++    * Such a shift is a wire permutation in the netlist: the bits are renamed and the vacated
++    * positions are tied to a constant, so the backend leaves no logic for it.
++    * @param statement_index is the index of the statement
++    * @return true if the statement shifts by a constant amount
++    */
++   bool IsConstantShift(const unsigned int statement_index) const;
++
+    /**
+     * return the precision of the given functional unit
+     * @param fu_name is the id of the functional unit.
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..f9a53deed 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -63,6 +63,8 @@
+ #include "utility.hpp"
+ #include "xml_document.hpp"
+ 
++#include <algorithm>
++#include <limits>
+ #include <utility>
+ 
+ #if !HAVE_UNORDERED
+@@ -2494,6 +2496,45 @@ void parametric_list_based::compute_exec_stage_time(const unsigned int fu_type,
+    {
+       stage_period = 0.0;
+    }
++   /// Credit a call to a fixed-latency function the delay its own scheduling measured.
++   ///
++   /// add_library builds the execution time of a call operation on estimate_call_delay(), which charges the
++   /// callee the whole clock budget. The caller therefore reserves a full control step for the call whatever
++   /// the last stage of the callee really costs, and a call whose body is a fraction of the budget still ends
++   /// its step exactly at the step boundary. That reservation, not any dependence, is what keeps the producer
++   /// and the consumer of a call out of the call's own step: both of them fail the chaining checks on a step
++   /// that is already full.
++   ///
++   /// The real cost is not a guess. The callee was scheduled against its own budget and reported the minimum
++   /// slack it left, so the delay out of its last stage is that budget minus that slack. estimate_call_delay()
++   /// subtracts exactly this quantity already, but only when function proxies are disabled, and nothing in the
++   /// measurement depends on proxies. The credit is therefore given here to every bounded call. A bounded call
++   /// has no waiting state: its result is valid at the end of its last cycle, as a multi-cycle functional
++   /// unit's is, so an operation chained after it reads a settled value and no handshake is involved. The
++   /// floors are the ones estimate_call_delay() puts under the delay it hands back, and the chaining checks
++   /// still have to admit the neighbours on their own timing.
++   if(stage_period == 0.0 && (op_info.node_type & TYPE_EXTERNAL) && !op_info.called.empty() &&
++      HLS->allocation_information->is_operation_bounded(flow_graph, v, fu_type))
++   {
++      const auto called_hls = HLSMgr->get_HLS(*op_info.called.begin());
++      if(called_hls && called_hls->allocation_information)
++      {
++         const auto measured_slack = called_hls->allocation_information->getMinimumSlack();
++         if(measured_slack > 0.0 && measured_slack != std::numeric_limits<double>::max())
++         {
++            const auto call_delay_floor = std::max(HLS->allocation_information->get_setup_hold_time(),
++                                                   HLS->allocation_information->EstimateControllerDelay());
++            const auto credit = std::min(measured_slack, op_execution_time - call_delay_floor);
++            if(credit > 0.0)
++            {
++               op_execution_time -= credit;
++               INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                              "---Credited the bounded call " + op_info.vertex_name + " the " + STR(credit) +
++                                  " its own scheduling left over");
++            }
++         }
++      }
++   }
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Execution time is " + STR(op_execution_time));
+ }
+ 
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..14a20a7f5 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -60,6 +60,23 @@
+ 
+ CONSTREF_FORWARD_DECL(Schedule);
+ 
++/// Weight applied to the accumulated cross-operation delay of a chained path when the SDC timing constraint
++/// decides how many control steps must separate the two ends of that path.
++///
++/// The accumulated term sums, for every operation the path crosses, that module's independently characterized
++/// worst-case delay plus the connection delay of the edge leaving it. Each of those numbers is the worst case of
++/// one module taken alone. Logic synthesis flattens a chained path and optimizes it as a whole, and no single
++/// input vector drives every module on the path through its own worst case, so the realized delay of a chain is
++/// sub-additive: the error grows with the number of operations chained, which is exactly what the accumulated
++/// term counts. Reserving the full sum cuts the data path into more control steps than the logic needs, and
++/// every extra step is paid on every execution.
++///
++/// The weight corrects that growth where it happens. The target operation's own delay and the register setup and
++/// hold time are left at full credit below, because neither accumulates: they are paid once at the end of the
++/// path whatever its length. Scaling the clock period cannot play this role, since the clock period is also the
++/// constraint the backend synthesizes against, while this weight changes only what the scheduler reserves.
++static const double CHAINED_PATH_DELAY_WEIGHT = 0.85;
++
+ SDCScheduling2::SDCScheduling2(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                unsigned int _function_id, const DesignFlowManager& _design_flow_manager,
+                                const HLSFlowStepSpecializationConstRef _hls_flow_step_specialization)
+@@ -316,7 +333,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+          auto del = -v;
+          if(del > 0.0)
+          {
+-            auto localDelay = del + op_timing.at(val_index) + setupDelay;
++            auto localDelay = CHAINED_PATH_DELAY_WEIGHT * del + op_timing.at(val_index) + setupDelay;
+             int w = static_cast<int>(std::ceil((localDelay) / clock_period)) - 1;
+             max_delay = std::max(max_delay, localDelay);
+             solver.add_constraint(op_varindex, val_index, -w);

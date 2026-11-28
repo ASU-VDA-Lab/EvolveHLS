@@ -1,0 +1,116 @@
+# seidel-2d, generation 2
+# commit 67812e9b19514700a68cf2d2bb848ea2427c22f2
+
+experiment: polybench-lane-e__nangate45__seidel-2d
+
+itr-count: 02
+
+summary: unconstrained cheap datapath units get a finite instance cap in functions whose schedule is dominated by multi-cycle work
+
+hypothesis: a tech_constraints entry of INFINITE_UINT leaves a functional unit unconstrained twice over. It lets the scheduler spend as many parallel instances as the schedule happens to want, and it also keeps the two sharing vetoes of module binding armed, because cond1 and cond2 in cdfc_module_binding both require get_number_fu to be INFINITE_UINT, so the instances the schedule spent are never merged back. That default is right where every parallel instance buys a cycle, and wasteful where the dependence bound comes from multi-cycle work instead, because there the resource bound of a cheap single-cycle unit sits below the dependence bound and the slack is area given away for nothing. allocation.cpp now derives a finite cap for such units, one instance per complex operation worth of control steps, gated on a nonzero n_complex_operations so a pure-logic leaf function is never touched, on the unit being single-cycle, non-memory, non-DSP and outside WORK, PROXY and INTERFACE, and on the unit area being at least twice its mux area, the same break-even cdfc_module_binding uses. The cap reaches the netlist three ways: max_number_of_resources bounds the scheduler, get_number_fu disarms both sharing vetoes, and GetConnectionTime starts charging the input multiplexer the merge needs. On seidel-2d this should cut area, the 0.4-weighted metric, by sharing the address and compare units of the kernel, and cost no cycles while the resource bound stays under the dependence bound.
+
+suite fingerprint: 364f892acbac615df15a3573e87481332829878a3c9f7e07e38c2c5342a7d72a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.6991598354213517,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"yes","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.756528314524; best 0.756528314524
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is netlist-inert on this design, so the attribution trial ties the bar instead of beating it, and acceptance needs strictly below. Attribution 0.756528314524 equals best 0.756528314524 to every digit, and the attribution run flags/t001 shares rtl_fingerprint 14f2225d610e505a with the incumbent run, so area 16077.57, cycles 120759 and effective period 1.3532 ns are identical. The guard inside the patch works as designed: the two soft-float leaves log a complex operation count of 0 and are skipped, kernel_seidel_2d logs 19 and is considered. The cap then never fires there, and the filter that stops it is the economic one. On nangate45 a 2-to-1 multiplexer of a given width costs about as much as the single-cycle unit it would share, so the test that get_area be at least twice estimate_mux_area is false for the add, gep, eq, select and compare units of the kernel, and the units that would pass, the barrel shifters, sit in the leaves this patch excludes. That is the same arithmetic that makes cond2 in cdfc_module_binding veto those merges in the first place, so forcing the merge by capping has no area to win on an ASIC PDK. The lesson for later generations is that instance capping is an FPGA-scale lever here, and that the area of seidel-2d is instead in the 205 and 250 spatial modules of the two leaves, which have only 4 states and so cannot share at all, plus 978 DFFs. The run also shows no resource slack left to spend: the kernel schedules at minII=45 with maxII=45, not the minII=46 and maxII=52 gen-01 measured under the earlier incumbent configuration, so the premise that serialization would be free no longer held at this configuration. The flag search found nothing on top either: the winner is the attribution trial itself, tuned 0.756528314524 against reference 0.918886, and no proposal beat it. Three were strictly worse, timing_model SIMPLE 0.798835, registered_inputs auto 0.796329 and bram_high_latency 3 0.834388, and five were exactly inert at 0.756528314524, namely fsm_encoding binary, inline_max_cost 200, distram_threshold 1024, no_async_memories true and constmultdiv_score area, which records that auto already resolves to binary here, that inline_max_cost does not reach the bambu-generated soft-float functions, and that the only division is a float call.
+
+targeted files: src/HLS/module_allocation/allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation.cpp b/src/HLS/module_allocation/allocation.cpp
+index d4464fd7d..32534e647 100644
+--- a/src/HLS/module_allocation/allocation.cpp
++++ b/src/HLS/module_allocation/allocation.cpp
+@@ -2323,6 +2323,75 @@ DesignFlowStep_Status allocation::InternalExec()
+       }
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                      "---Number of complex operations: " + STR(allocation_information->n_complex_operations));
++
++      /// An unconstrained unit is unconstrained twice over. INFINITE_UINT lets the scheduler spend
++      /// as many parallel instances of the unit as the schedule happens to want, and it also keeps
++      /// module binding's two sharing vetoes armed -- cdfc_module_binding's cond1 and cond2 both
++      /// require get_number_fu(fu) == INFINITE_UINT -- so the instances the schedule spent are
++      /// never merged back afterwards. That default is right for a function whose schedule length
++      /// is its own critical path: there every parallel instance is buying a cycle. It gives area
++      /// away for nothing in a function whose schedule is dominated by multi-cycle work, because
++      /// there the dependence bound comes from the complex operations while the resource bound of a
++      /// cheap single-cycle unit sits well below it, and the slack between the two is free to
++      /// spend on serialization. n_complex_operations, just counted above, is exactly that signal:
++      /// it counts this function's operations that are unbounded, multi-cycle, on a DSP or on
++      /// memory, and it is zero for a pure-logic leaf, whose latency must not be touched.
++      ///
++      /// So give each cheap, replicated, worth-sharing unit of such a function a finite cap of one
++      /// instance per complex operation's worth of control steps. The cap reaches the netlist three
++      /// ways: max_number_of_resources() bounds the scheduler, get_number_fu() disarms both of
++      /// module binding's sharing vetoes, and GetConnectionTime() starts charging the input
++      /// multiplexer the merge will need.
++      if(allocation_information->n_complex_operations > 0)
++      {
++         /// Sharing a unit costs one multiplexer per input port, so a unit is worth sharing only
++         /// above roughly two multiplexers. cdfc_module_binding draws the same line with
++         /// small_normalized_resource_area to decide whether a compatibility edge exists at all, so
++         /// capping a unit below it would force a merge that binding itself scores as a loss.
++         constexpr double SHARE_WORTH_IN_MUXES = 2.0;
++         const auto steps_available = allocation_information->n_complex_operations;
++         for(auto fu_unit = 0U; fu_unit < allocation_information->get_number_fu_types(); ++fu_unit)
++         {
++            if(allocation_information->tech_constraints[fu_unit] != INFINITE_UINT)
++            {
++               continue; /// already constrained, by the user's number or by a port count
++            }
++            const auto fu_library = allocation_information->get_fu_name(fu_unit).second;
++            if(fu_library == WORK_LIBRARY || fu_library == PROXY_LIBRARY || fu_library == INTERFACE_LIBRARY)
++            {
++               continue; /// a called function or an interface, not datapath logic
++            }
++            if(allocation_information->is_memory_unit(fu_unit) ||
++               allocation_information->is_proxy_memory_unit(fu_unit) ||
++               allocation_information->is_indirect_access_memory_unit(fu_unit) ||
++               allocation_information->get_number_channels(fu_unit) >= 1 ||
++               allocation_information->get_DSPs(fu_unit) > 0.0 ||
++               allocation_information->get_worst_number_of_cycles(fu_unit) > 1)
++            {
++               continue; /// only single-cycle datapath logic is safe to serialize
++            }
++            const auto n_ops_it = allocation_information->fus_to_node_id.find(fu_unit);
++            if(n_ops_it == allocation_information->fus_to_node_id.end() || n_ops_it->second.size() < 2)
++            {
++               continue; /// nothing to merge
++            }
++            const auto n_ops = static_cast<unsigned int>(n_ops_it->second.size());
++            const auto mux_area = allocation_information->estimate_mux_area(fu_unit);
++            if(mux_area <= 0.0 || allocation_information->get_area(fu_unit) < SHARE_WORTH_IN_MUXES * mux_area)
++            {
++               continue; /// the multiplexers would cost more than the duplicate unit
++            }
++            const auto cap = std::max(1U, (n_ops + steps_available - 1) / steps_available);
++            if(cap >= n_ops)
++            {
++               continue; /// the cap would not constrain anything
++            }
++            allocation_information->tech_constraints[fu_unit] = cap;
++            INDENT_OUT_MEX(OUTPUT_LEVEL_PEDANTIC, output_level,
++                           "---Capped " + allocation_information->get_fu_name(fu_unit).first + " at " + STR(cap) +
++                               " instances for " + STR(n_ops) + " operations");
++         }
++      }
+    }
+    if(!allocation_information->node_id_to_fus.empty() and bb_version == 0)
+    {

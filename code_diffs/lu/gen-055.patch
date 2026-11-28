@@ -1,0 +1,75 @@
+# lu, generation 55
+# commit adb6ebe451c1865b17050f436a83a44b298182e4
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 55
+
+summary: a register whose every storage value is live-in to one state and live-out of one state is built without a write enable, as register_STD instead of register_SE
+
+hypothesis: reg_binding::add_to_SM has compute_is_without_enable() commented out, so is_without_enable is always empty and GetRegisterFUName returns register_SE for every register; the incumbent run bears that out with register_SE 49 and no register_STD. register_STD keeps the wenable port, so no interconnection plumbing changes, but its body ignores it and latches in1 every clock. nangate45 has no enabled flop cell, so each enabled bit is a DFF plus a feedback MUX2, and the incumbent netlist shows MUX2_X1 847 against DFF_X1 631. A register whose values are each live-in to exactly one state and live-out of exactly one state holds its value across a single transition, so latching every cycle leaves the one read untouched and the enable is dead logic; the existing condition counts a dummy state twice, which disqualifies the wait state of an unbounded call, and a value that must survive a self-loop is live-out of that state as well as live-in to it, which makes its live-out count two. The case the upstream comment names, a pipelined component with several values of one variable in flight, is the storage values past stage zero, and this adds a guard that refuses them. The metric to move is area, through sequential area and the feedback muxes; latency should be untouched because binding runs after scheduling.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: 79b2bbf11b07513a6b68e885a8bc35f67634147c
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.62,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":160,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.613261921514; best 0.547438634581
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.613261921514 against an incumbent of 0.547438634581, so the candidate does not beat the bar. Most of that gap belongs to the parent and not to this patch: the attribution run holds 89816 cycles in 25 states and 124 modules, the same schedule gen-02 recorded, against the incumbent 74906 cycles in 23 states, and binding runs after scheduling, so the patch moved no cycles. The mechanism is live and the RTL changed: the attribution run builds 14 registers as register_STD and 35 as register_SE, where the incumbent has 49 register_SE and none without an enable. The hypothesis is refuted on its own metric. Dropping the enable on 14 registers left DFF_X1 at 630 against the incumbent 631 and took MUX2_X1 from 847 up to 932, and sequential area barely moved, 2859.5 against 2864.022, so the feedback multiplexers the enable was supposed to be paying for did not go away and the datapath gained 85 two-input multiplexers instead. Those two netlists come from different compilers and different schedules, so the counts are suggestive rather than exact, but the direction is clear and it has a cause: with register_SE the enable leaves the register input unconstrained in every state that does not write it, and the optimiser already folds that freedom into the input multiplexer, while register_STD must be fed an exact value in all 25 states and the input multiplexer can no longer be simplified. The write enable is not dead logic on this library, it is a degree of freedom the optimiser is already spending, so a later generation should not revisit this lever hoping for cheaper flops. The flag search found a win on top: the tuned score is 0.574651281958 from proposal 1, inline_max_cost=160 with clock_scale=1.62, flags/t003, which holds 89186 cycles and cuts area to 15911.589 with MUX2_X1 646 and 19 of 48 registers without an enable, against a reference trial of 0.999673291584. All eight proposals measured and none failed; registered_inputs=auto was the weakest at 0.713680802945 and 0.676632436756. That win rides on the flags, and acceptance rests on the attribution trial, which did not beat the bar.
+
+targeted files: src/HLS/binding/register/reg_binding.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/reg_binding.cpp b/src/HLS/binding/register/reg_binding.cpp
+index e243fdfe8..e3b64285c 100644
+--- a/src/HLS/binding/register/reg_binding.cpp
++++ b/src/HLS/binding/register/reg_binding.cpp
+@@ -206,6 +206,14 @@ void reg_binding::compute_is_without_enable()
+          const auto& store_vars_set = get_vars(i);
+          for(const auto& sv : store_vars_set)
+          {
++            /// A storage value past the first stage belongs to a pipelined component, which keeps several
++            /// values of the same variable in flight: the single live-out state no longer bounds how long
++            /// the value has to be held, so the write enable is the only thing keeping it. Those registers
++            /// stay enabled whatever the live-in/live-out counts say.
++            if(sv.second != 0)
++            {
++               return false;
++            }
+             if(n_in.find(sv) == n_in.end() || n_in.find(sv)->second != 1 || n_out.find(sv) == n_out.end() ||
+                n_out.find(sv)->second != 1)
+             {
+@@ -253,9 +261,17 @@ void reg_binding::add_to_SM(structural_objectRef clock_port, structural_objectRe
+ 
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug, "reg_binding::add_registers - Start");
+ 
+-   /// TO BE FIX
+-   /// this optimization when pipelined components are used since they may produce multiple values
+-   // compute_is_without_enable();
++   /// A register whose every storage value is live-in to exactly one state and live-out of exactly one
++   /// state holds its value for a single transition: it is read only in the state right after the one that
++   /// writes it, so latching the datapath every cycle leaves the read untouched and the write enable is
++   /// dead logic. compute_is_without_enable() then picks register_STD, whose body ignores wenable, in place
++   /// of register_SE, which costs one feedback multiplexer per bit on a library without an enabled flop.
++   /// The condition already counts a dummy state twice, so an unbounded call's wait state disqualifies the
++   /// values it carries, and a value that must survive a self-loop is live-out of that state as well as
++   /// live-in to it, which makes its live-out count two. What it did not cover, and why this was left off,
++   /// is a pipelined component with several values of one variable in flight; those are the storage values
++   /// past stage zero, and compute_is_without_enable() now refuses them outright.
++   compute_is_without_enable();
+    compute_context_switch_registers();
+ 
+    /// define boolean type for command signals

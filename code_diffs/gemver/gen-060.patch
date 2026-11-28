@@ -1,0 +1,90 @@
+# gemver, generation 60
+# commit 319827873e5ca5115e6ee242d46f2606fbd2d159
+
+experiment: polybench-lane-a__nangate45__gemver
+
+itr-count: 60
+
+summary: give a measured callee back the whole of its measured slack rather than three quarters of it, and cap the residue at half the callee budget rather than a quarter
+
+hypothesis: estimate_call_delay() charges a caller the callee budget less a residue the callee earns out of its own measured slack, and two parameters set that residue: call_slack_earned_share, the share of minimumSlack handed back, and call_slack_max_residue_fraction, the ceiling on the discount as a fraction of the callee clock budget. Both looked lower than the measurement supports. minimumSlack is a minimum over every operation of every control step of the callee, so the callee last step -- the one step a caller is charged for -- ends at least that early, and handing back all of it still claims less residue than that step really leaves; the stock compiler itself hands back the whole minimumSlack on the disabled-proxy path. The quarter-budget ceiling was set before anything on this design had been measured against it, and what has been measured since is a model pessimistic by about a factor of four, the netlist closing an 8.715 ns nominal period at an achieved path of 3.55 ns with 5.164724 ns of slack. The two parameters bound the same quantity from different sides, the callee own measurement and the callee budget, and only one binds on any callee, so both are raised together: the share to 1.00 and the ceiling to 0.50. The path says this direction pays -- gen-33 0.5578, gen-37 0.5560, gen-44 0.5505, gen-49 0.5477, every step widening the residue -- and the metric this should move is latency, the caller chaining its own work into the state a call leaves open and so needing fewer states, with area the thing it spends, that work moving from registers into logic.
+
+suite fingerprint: b89906b735fa86d57ed221f869ccabf2e43efb127dfc9d4b85d512de9facfe6c
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 7cecb044458a486ca2934de48b62d49d6fe43aa9
+
+parent commit: 0ceb874f7c80340ec3c4edd23e5aaeb9414d2db2
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.8,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.560832211885; best 0.547728790502
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, flags/t001, the patch under the incumbent flags, scores 0.560832211885 against the incumbent 0.547728790502, so the wider residue costs 2.4 percent and the generation rejects; the tuned score, flags/t004, is 0.554956035044, the patch at clock_scale 1.8, which is the best this compiler reaches and still above the bar. The digest says exactly what the wider residue bought and what it cost. It bought nothing: 33 control steps, 49 states, 14469 cycles, 68 storage values, 16 registers against a lower bound of 16, 72 muxes, 357 flip-flops, II 2 with iteration latency 6 on BB15 and BB16, 62 of 166 operations taken by easy binding -- every one of those the incumbent number. It cost area and path: 17582.60 against 17317.93, 854 MUX2_X1 against 844, an achieved path of 3.67 ns against 3.55 ns and slack 5.051626 ns against 5.164724 ns. So the extra room behind a call is spent chaining more of the caller own logic into states the schedule already had, lengthening the combinational path without removing a state, and at clock_scale 1.75 the state count is not what the residue is holding up -- the loops run at II 2 against a minimum II of 2 and the registers sit on their lower bound. The one clean reading is that the attribution trial reproduces 0.560832211885 to every digit, the number gen-55 measured for the incumbent netlist at clock_scale 1.8: on this design widening the call residue is the same move as widening the clock by 3 percent, which is why clock_scale 1.8 is where this compiler is least bad and why it cannot beat an incumbent already sitting at the peak of that ladder. The flag trials say the rest. clock_scale 1.7 at flags/t003 is the known cliff, 0.666634, deeper than the 0.628 to 0.641 the incumbent netlist showed there; 1.9 at flags/t005 is 0.566749; 1.8 at flags/t004 is 0.554956 and buys one control step and one state, 32 and 48, cycles 14432, for area 17584.73 and path 3.60. Three knobs are now measured inert on gemver and can be dropped from future proposals: inline_max_cost reproduces 0.560832211885 at 30 (flags/t006) and at 120 (flags/t008), so the inliner is not deciding this design call structure at either end; distram_threshold 2048 at flags/t009 reproduces it too, so the threshold does not reach gemver arrays under ALL_BRAM; and inline_max_cost 30 paired with 1.8 at flags/t007 reproduces plain 1.8 at 0.554956035044. The reference trial, flags/t002, stock low-level values, failed for the third generation running, so there is no reference number.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 41bebdbb1..3b87b4220 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -165,21 +165,40 @@ static const double call_delay_budget_fraction = 0.90;
+ /// scheduled against is widened. The discount is self-limiting for the same
+ /// reason: it cannot grow past what the callee demonstrably does not use.
+ ///
+-/// The share is kept below one so that the residue stays inside the measurement
+-/// rather than at its edge, since the slack is taken from the worst step of the
+-/// callee while the step a call is charged for is its last.
++/// The share is the whole of the measured slack, and that is what the
++/// measurement states rather than a step past it. minimumSlack is a *minimum*
++/// over every operation of every control step of the callee, so the callee's
++/// last step -- the one step a caller is charged for -- ends at least that
++/// early. Giving back all of it therefore still claims less residue than the
++/// last step really leaves, and the earlier three-quarter share was margin on
++/// top of a bound that already points the safe way. The stock compiler agrees:
++/// on the disabled-proxy path above it hands the caller the whole minimumSlack
++/// and always has.
+ ///
+ /// What chains into the residue is the caller's own work, computed in logic
+ /// instead of held in registers, so the achieved path and the area grow with
+-/// it; CALL_SLACK_MAX_RESIDUE_FRACTION caps the discount at a quarter of the
+-/// budget so that a callee holding a lot of slack -- a short helper under a
+-/// wide period -- cannot empty its charge and let the caller chain an unbounded
+-/// amount of its own logic behind the call. No call's cycle count moves
++/// it; call_slack_max_residue_fraction caps the discount so that a callee
++/// holding a lot of slack -- a short helper under a wide period -- cannot empty
++/// its charge and let the caller chain an unbounded amount of its own logic
++/// behind the call. The cap stays, at half the budget rather than a quarter of
++/// it. A quarter was set before anything on this design had been measured
++/// against it; what has been measured since is that the model is pessimistic by
++/// about a factor of four -- the netlist closes an 8.715 ns nominal period with
++/// an achieved path of 3.55 ns and 5.164724 ns of slack -- so even a charge
++/// emptied to half the budget leaves the chain behind a call several times
++/// shorter in the netlist than the scheduler believes. Half still keeps the
++/// call itself the larger half of its own control step, which is what the cap
++/// exists to protect.
++///
++/// The two parameters bound the same quantity from different sides, the
++/// callee's own measurement and the callee's budget, and only one of them binds
++/// on any given callee; both are raised together so that the residue widens
++/// whichever one of them is the active bound here. No call's cycle count moves
+ /// whatever these are set to: add_library passes minCycles to
+ /// set_execution_time separately and GetCycleLatency reads that stored count,
+ /// so the initiation interval the calls bound is untouched.
+-static const double call_slack_earned_share = 0.75;
+-static const double call_slack_max_residue_fraction = 0.25;
++static const double call_slack_earned_share = 1.00;
++static const double call_slack_max_residue_fraction = 0.50;
+ 
+ namespace
+ {

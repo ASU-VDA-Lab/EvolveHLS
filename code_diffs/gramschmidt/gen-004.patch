@@ -1,0 +1,63 @@
+# gramschmidt, generation 4
+# commit 1e9332a22ad45fd9b05284649463af8db5a1d2b9
+
+experiment: polybench-lane-b__nangate45__gramschmidt
+
+itr-count: 04
+
+summary: binding: two storage values of exactly the same width may share a register whatever their scalar class, instead of having to agree on signedness and on integer versus real
+
+hypothesis: are_storage_value_compatible gates every conflict graph edge the register allocators build, and it demands that two values agree on signedness and on integer versus real before it even looks at their widths. A register does not distinguish those classes. reg_binding compute_bitsize sizes it to the widest variable bound to it, specialise_reg resizes its ports, and every read is wired with the precision of the reader, because mux_connection_binding determine_connection passes the variable through data_transfer with that precision and never the register width, which is why two unsigned values of different widths may already share. The class test therefore rejects same width pairs that no register and no connection tells apart, a narrowed signed index against an unsigned address of the same width, or a 32 bit real against a 32 bit integer, and each rejected pair becomes a conflict edge that costs the chordal colouring one more register. Admitting the equal size pairs, and only those, removes those edges without ever putting a narrow value into a wider register. Area at weight 0.4 should fall with the register count and the flip flops, and the cycles should not move at all, because register binding runs after scheduling.
+
+suite fingerprint: 3ed2b2c7388755f46811ae7006b2fceb36381514623ef2c66807ca2284937b37
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 80e8e6b44eba2bc6102970e6aa7a0ca7e6e1b912
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.84807182414547,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.785642052928; best 0.697778426487
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the merge happened and it bought the registers it promised, but it paid for them in the clock period, which the hypothesis had assumed could not move. The attribution trial, flags/t001, the candidate under the incumbent flags, scores 0.785642052928 against the bar of 0.697778426487. The honest comparison is not that bar but the same parent carrying an inert patch, the gen-03 attribution trial at 0.751640101579, whose RTL is the stock compiler under exactly this configuration. This patch is 0.034 worse than doing nothing. It is not inert. Registers fall 18 to 17 and flip flops 429 to 397, with storage values 65 in both, so the relaxed predicate changed the colouring and nothing else, exactly as designed, and simulation passes. Cycles are also exactly as predicted, 32105 in both, with 32 control steps and 37 states, because register binding runs after scheduling. The regression is almost all period. The effective period rises 3.316251 to 3.531053 ns, so latency rises 106468.25 to 113364.44 ns and its term rises 0.460684 to 0.490522, while area rises only 24353.631 to 24702.09 and its term 0.290989 to 0.295072. Of the 0.034, some 0.0298 is the clock and 0.0041 the area. The mechanism is visible in the critical path. All ten reported paths end inside the merged register reg_0 and start at the controller present state, slack falls 5.924 to 5.709, and muxes rise 70 to 72. reg_0 is 32 bits, the width of this float kernel real, so the pair admitted is a 32 bit real against a 32 bit integer. One register now serves the readers and writers of both classes, and the input mux with the controller select feeding it became the critical path. Sequential area is flat, 3379.53 to 3375.008, so the 32 saved flip flops never paid for that mux. The tuned score is 0.754206438734, the flag search recovering almost exactly the inert baseline and no more. registered_inputs no won at 0.754206438734, in a near tie with clock_scale 1.95 at 0.754206516604, then clock_scale 2.0 at 0.761931678627, enable_fsmx at 0.766223128269, inline_max_cost 120 with clock_scale 2.0 at 0.780759668638, inline_max_cost 200 with clock_scale 2.0 at 0.782786624688, inline_max_cost 200 alone at 0.798313558735, and fsm_encoding binary inert at the attribution score, against the stock low level reference at 0.934632453434. The inline proposals were meant to enlarge the storage value pool and so the number of mergeable pairs. They cost cycles faster than the extra merges returned area, the same verdict gen-01 and gen-03 reached on that knob. The next step in this component should not widen the predicate further but gate it on the fan in a merge creates. Refuse a cross class merge whose two values have disjoint writer sets, since that is what grows the shared register input mux, or take the saving only where it is free, between values that already share a writer or a functional unit, which is the affinity get_compatibility_weight already computes and the chordal colouring throws away.
+
+targeted files: src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+index 9b5e76b16..82533c595 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+@@ -373,9 +373,20 @@ bool StorageValueInformation::are_storage_value_compatible(unsigned int storage_
+    const auto isReal2 = varInfo2.isReal;
+    const auto size1 = varInfo1.size;
+    const auto size2 = varInfo2.size;
++   /// Two storage values of exactly the same width are bit-for-bit interchangeable in a register, whatever
++   /// scalar class they belong to: reg_binding::compute_bitsize sizes a register to the widest variable bound
++   /// to it and reg_binding::specialise_reg resizes its ports accordingly, while every read of that register is
++   /// wired with the reader's own precision (mux_connection_binding::determine_connection passes the variable
++   /// through data_transfer(ir_var, precision, ...)), never with the register's width. Requiring the two values
++   /// to agree on signedness and on integer-versus-real therefore rejects same-width pairs -- a narrowed signed
++   /// index against an unsigned address of the same width, or a 64 bit real against a 64 bit integer -- that no
++   /// register or connection distinguishes, and each rejected pair becomes a conflict edge that costs the
++   /// colouring an extra register. Admit the equal-size pairs and keep the class-matched rules, which also cover
++   /// the unsigned values whose widths differ, as they were.
+    const auto are_value_bitsize_compatible =
+-       isInt1 == isInt2 && isReal1 == isReal2 &&
+-       (((isInt1 && isInt2) || (isReal1 && isReal2)) ? size1 == size2 : ceil_pow2(size1) == ceil_pow2(size2));
++       size1 == size2 ||
++       (isInt1 == isInt2 && isReal1 == isReal2 &&
++        (((isInt1 && isInt2) || (isReal1 && isReal2)) ? size1 == size2 : ceil_pow2(size1) == ceil_pow2(size2)));
+ 
+    if(!are_value_bitsize_compatible)
+    {

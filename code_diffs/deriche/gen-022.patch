@@ -1,0 +1,114 @@
+# deriche, generation 22
+# commit 80f1ee21dc447271fad445ccc5e0eebb1911384b
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 22
+
+summary: the list scheduler refuses to chain across an edge whose producer has more than one data consumer, so a chained wire is admitted only where it replaces the storage the value would otherwise need
+
+hypothesis: the parent gen-21 bought its cycles with interconnect. Against the stock-model rows it took cycles 60880 to 57605, 5.4 percent, but muxes went 196 to 239 and MUX2_X1 3823 to 5280 and area 57500-58500 to 63811.801, so the 0.6-weighted latency gain was eaten by the 0.4-weighted area and the node scored 0.579924. The parent gives every operation a chaining credit in the delay model; the list scheduler then spends that credit on whatever edge fits the remaining budget of the step it is filling. The claim tested here is that those edges are not alike. When the producer has one data consumer and that consumer is pulled into the producer own step, the value never leaves the datapath: no storage value, no register, and the direct wire is the whole life of the value. When the producer has several data consumers, the others sit in later steps or across a feedback edge, so the value is registered whatever the scheduler does, the chained wire is a second source on the same operand port, and interconnection binding must select between them. Gate chaining on producer fan-out at one and only the first kind survives. Cycles should hold, because the critical chains the schedule length comes from are mostly private, while the muxes the parent pays for should come back, which is the half of the cost the branch is losing on.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: bd1890c34db05e9673d42de4e4ff4da8b16e5856
+
+parent commit: 12e0bbd1adc6da82dbeec445a40532ccb8f3cdb8
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.62,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 2.42785052187; best 0.539762466244
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial scores 2.427851 against a bar of 0.539762, 4.5 times the incumbent, so the node rejects outright. Both halves of the hypothesis are refuted and the second refutation is worth more than the first. Fan-out one is not a narrow gate, it is nearly a global one: cycles go 57605 to 679418, 11.8 times the parent, csteps 80 to 87 and states 120 to 227, and the achieved period collapses 4.069094 ns to 2.204096 ns, which is the no_chaining signature (gen-19 t007, 1068329 cycles at 2.27 ns, cost 3.775) and not a trimmed version of the parent. The clock ladder proves the budget stopped binding anything: 1.30 2.4278506, 1.38 2.4278506, 1.45 2.4278506, 1.52 2.4278505, 1.62 2.4278505, equal to seven figures, with t001 and t006 reporting the identical 679418 cycles and 82614.016 area, where the parent ladder spread 0.553 to 0.589 over the same range. The scheduler now reports a positive slack of 1.118529 ns instead of the parent clamped zero. So on this kernel almost every chained edge has a multiply-consumed producer, and the private edge the mechanism was built around is rare. The area claim is refuted in the opposite direction, which is the useful part. Breaking those edges did not return the muxes: muxes rise 239 to 311, MUX2_X1 5280 to 7453, storage values stand at 560, flip-flops at 1059 with DFF_X1 3315, and area goes 63811.801 to 82614.016, up 29.5 percent, at an unchanged 272 modules and 36 registers against 35. A chained wire is cheaper than the storage value it replaces, so removing it adds a register write and widens the register-file input muxes instead of narrowing the operand muxes. The parent mux growth is therefore the price of the parallelism a shorter schedule needs, not the price of the chained wires, and any node trying to recover gen-21 area must attack where the parallel work goes, not whether it chains. The recurrence loops are the one thing that moved the right way, ii 13 to 12 from min_ii 8 on BB2 and BB9, which is swamped by the state count. The flag search found nothing: the winner is proposal 4, clock_scale 1.62 at flags/t006, 2.427850 against the attribution 2.427851, a 2e-7 difference that is the period report and not the netlist. inline_max_cost 120 is clearly worse at 2.552910 on both rungs, reversing the 1.0 percent gain it had on the parent. constmultdiv_score atp was measured for the first time on this pair and returned 2.4278505218675415, bit identical to the attribution trial, so it has no effect here. The reference trial is 2.187277. The next move on this node is the parameter: raise CHAINING_MAX_PRODUCER_FANOUT well above one, or invert the gate from a refusal into a preference, because at one it is a rename of no_chaining.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..e1885c049 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -520,6 +520,30 @@ void parametric_list_based::CheckSchedulabilityConditions(
+ 
+ const double parametric_list_based::EPSILON = 0.000000001;
+ 
++/// Largest number of data consumers a producer may have before the scheduler refuses to chain across one of
++/// its edges.
++///
++/// Chaining is not one thing. When a producer's value has a single data consumer and that consumer is pulled
++/// into the producer's own control step, the value never leaves the datapath: no storage value is created for
++/// it, no register is written, and the direct wire from the producer's output to the consumer's input is the
++/// only path that value ever takes. That chained edge is free, and it is the edge the chained delay model was
++/// relaxed to buy.
++///
++/// When the producer's value has several data consumers, the picture is different. The other consumers sit in
++/// later control steps, or across a feedback edge, so the value is written to a register whatever this
++/// scheduler decides. Chaining one of its consumers does not remove that register; it adds a second path, from
++/// the producer's output straight into the consumer's input port, on top of the register path the same port
++/// uses in every other state. Interconnection binding has to select between them, so the edge is paid for in
++/// operand steering, and it shortens the schedule only when that particular consumer is what the schedule is
++/// waiting on. The list scheduler does not ask: it chains whatever fits the remaining budget of the step it is
++/// filling, which spends the relaxation on off-path work and buys its mux anyway.
++///
++/// At one, chaining is admitted only along a private producer-to-consumer edge, the case where the direct wire
++/// replaces the register instead of competing with it. Control, anti-dependence and aggregate edges are not
++/// gated at all: nothing is steered across them. This is the parameter of the mechanism; raising it readmits
++/// the shared producers in order of how many consumers they feed.
++static const size_t CHAINING_MAX_PRODUCER_FANOUT = 1;
++
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
+ enum ResourceAttribute
+@@ -2325,6 +2349,21 @@ void parametric_list_based::compute_starting_ending_time_asap(
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level,
+                  "                  Initial value of cannot_be_chained=" +
+                      (cannot_be_chained ? std::string("T") : std::string("F")));
++   /// The number of data consumers of one producer, counted on the graph with the feedback edges so that a
++   /// consumer reached only around a loop counts too: such a consumer reads the value in a later iteration and
++   /// forces it into a register exactly as a consumer in a later control step does. Scalar data edges are the
++   /// only ones counted, because they are the only ones that carry a value into an operand port.
++   const auto data_fanout = [&](OpGraph::vertex_descriptor producer) -> size_t {
++      size_t fanout = 0;
++      for(const auto oe : flow_graph_with_feedbacks.out_edges(producer))
++      {
++         if(flow_graph_with_feedbacks.GetSelector(oe) & (DFG_SCA_SELECTOR | FB_DFG_SCA_SELECTOR))
++         {
++            ++fanout;
++         }
++      }
++      return fanout;
++   };
+    for(const auto ei : flow_graph.in_edges(v))
+    {
+       auto from_vertex = flow_graph.source(ei);
+@@ -2396,6 +2435,20 @@ void parametric_list_based::compute_starting_ending_time_asap(
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---cannot_be_chained " + from_info.vertex_name);
+             cannot_be_chained = true;
+          }
++         /// Fan-out gate on chaining, see CHAINING_MAX_PRODUCER_FANOUT. This edge would carry the producer's
++         /// value straight into an operand port of v inside the step the producer ends in. That is free only
++         /// while v is the producer's one data consumer, because then the direct wire is the whole life of the
++         /// value. A producer read by several consumers is registered whatever is decided here, so the direct
++         /// wire is a second source on the same port and costs a selector. Refusing it leaves v for a later
++         /// control step, where it reads the register the other consumers already pay for; the refusal cannot
++         /// repeat there, because the producer's step is then behind v's.
++         if(isDfgEdge && data_fanout(from_vertex) > CHAINING_MAX_PRODUCER_FANOUT)
++         {
++            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                           "---cannot_be_chained: producer " + from_info.vertex_name + " has " +
++                               STR(data_fanout(from_vertex)) + " data consumers");
++            cannot_be_chained = true;
++         }
+       }
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--");
+    }

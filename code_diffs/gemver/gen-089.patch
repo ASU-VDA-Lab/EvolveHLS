@@ -1,0 +1,87 @@
+# gemver, generation 89
+# commit 221f15b5c16d988203269a9be2287152cec481ca
+
+experiment: polybench-lane-a__nangate45__gemver
+
+itr-count: 89
+
+summary: serve the most oversubscribed functional unit type first inside a control step, instead of serving the unit types in the allocation table's static rank of memory kind, speed and area
+
+hypothesis: inside one control step the list scheduler drains the ready unit types one at a time, and resource_ordering_functor fixes that order statically off the allocation table: indirect-access memory units, then shortest worst execution time, then smallest area, then name. That rank never asks how many operations wait on a type nor how many instances of it are still free this step, yet the order decides what the step holds, because a direct BRAM access and a memory-controller access cannot share a step (cstep_vuses_ARRAYs against cstep_vuses_others) and whichever type is served first sets the step's access mode and blacklists the other to the next cycle. Under ALL_BRAM with MEM_ACC_NN:2 gemver's loads and stores are exactly the operations contending for those two channels. The patch scores each ready type by pressure, its ready operations over the instances of it still free in this step, serves the strict maximum first, and leaves the stock rank as the tie-break, so an unconstrained type scores zero and waits and an all-equal step picks what it picked before. Expected: the bottleneck memory type fills the step, the same work needs fewer control steps and so fewer FSM states, and since the incumbent's critical path is reported present_state to reg_out1, the FSM decode into the register input muxes, a smaller state register was expected to shorten that path, moving latency and area together.
+
+suite fingerprint: b89906b735fa86d57ed221f869ccabf2e43efb127dfc9d4b85d512de9facfe6c
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 976dd71d722e7114cb88065cd07818b299960796
+
+parent commit: 60ae1f162a01fd5bf6ae82fca46fb32925c5e6a4
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.8,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.622198016237; best 0.476877683603
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, flags/t001, the patch under the incumbent flags, scores 0.622198016237 against the incumbent 0.476877683603, a loss of 0.1453, or 30 percent. The mechanism fired and ran the schedule backwards. The candidate needs 36 control steps, 52 states and 17244 cycles, while the trace rows at this clock_scale on the incumbent-class compiler sit at 26 control steps and 8882 cycles: the patch gave back the whole step-packing that gens 62, 78 and 84 had won and landed on the origin control structure. The rest of the digest says why the trade is still interesting and why it loses anyway. Per cycle the design got cheaper and faster: area 17405.977 against the roughly 20000 of the recent attribution rows at these flags, MUX2_X1 973, instances 11672, effective period 3.7646 ns with 6.235 ns slack, against a 4.2 to 4.4 ns path class. So pressure ordering buys area and period and pays for them in cycles, and at latency 0.6 against area 0.4 nearly doubling the cycle count cannot be bought back by a 13 percent area cut. The generalizable finding is that most-constrained-resource-first is the wrong rule for this scheduler. It is correct when the scarce good in a step is instance count, but this is a chaining list scheduler and the scarce good is combinational delay. The stock rank serves the fastest unit first precisely so that a short operation leaves time behind it for a second to chain into the same step; serving a slow oversubscribed unit first spends the delay budget up front and blocks the chain, which is how 26 steps became 36. A later scheduling step should order the ready types by how much of the step delay each one leaves behind, not by how many instances each has left. The tuned score is 0.610967369978, from proposal 7, flags/t009, clock_scale 1.8, the only proposal to improve on the attribution trial by more than noise: it does not touch the schedule at all, 36 control steps and 17244 cycles unchanged, and buys only period, 3.6274 ns against 3.7646, for 138 um2 more area. The flag probes also settled three questions against the incumbent evidence. enable_fsmx=False, flags/t003, scored 0.649210 here, rel 1.043, where gen-88 measured rel 0.947; FSMX pays on a 26-state controller and costs on this 52-state one, so that knob tracks the state count, not the design. fsm_encoding=one-hot, flags/t004, scored 0.675326, rel 1.085, and with enable_fsmx=False, flags/t005, 0.678565, rel 1.091, so one-hot is a loss on its own and the two do not rescue each other. registered_inputs=yes, flags/t010, scored 0.837260, rel 1.346, by far the worst trial; with no already measured at rel 0.918 in gen-14 and 1.084 inside gen-85, auto is confirmed best and that knob is now fully explored. The clock_scale sweep was monotonic downward here, 1.95 at 0.637686, 1.9 at 0.618491, 1.8 at 0.610967, unlike the sharp non-monotonic response it showed in gens 86 to 88. The reference trial, flags/t002, stock low-level values, scores 0.888788409984.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..abcc0c4b4 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -1200,8 +1200,44 @@ bool parametric_list_based::exec(
+          do_again = false;
+          while(ready_resources.size())
+          {
+-            const auto fu_type = *ready_resources.begin();
+-            ready_resources.erase(ready_resources.begin());
++            /// Serve the most oversubscribed unit type first.
++            /// ready_resources is ordered by resource_ordering_functor, a static rank read off
++            /// the allocation table: indirect-access memory units, then shortest worst execution
++            /// time, then smallest area, then name. That rank never asks how many operations are
++            /// waiting on a type, nor how many instances of it are still free in this control
++            /// step, yet the order between types decides what the step holds: a direct memory
++            /// access and a memory-controller access cannot share a step, so whichever type is
++            /// served first fixes the step's access mode and blacklists the other type to the
++            /// next cycle. Serving a type that has one ready operation and spare instances ahead
++            /// of a type that has many operations and few channels therefore spends the step on
++            /// work that was never the bottleneck.
++            /// Pressure is the ready operations of a type over the instances of it still free in
++            /// this step. An unconstrained type never blocks, so it scores zero and is served
++            /// last. The scan walks ready_resources in its own order and keeps a strict maximum,
++            /// so a tie - every type equally pressured, as when all are unconstrained - selects
++            /// the same type the static rank would have.
++            auto selected = ready_resources.begin();
++            double best_pressure = -1.0;
++            for(auto candidate_it = ready_resources.begin(); candidate_it != ready_resources.end(); ++candidate_it)
++            {
++               const auto candidate = *candidate_it;
++               const auto capacity = HLS->allocation_information->get_number_fu(candidate);
++               const auto already_used =
++                   used_resources.hasResource(candidate) ? used_resources.getRefResource(candidate) : 0u;
++               const auto free_instances = capacity > already_used ? capacity - already_used : 0u;
++               /// a type with no instance left, and one that can never run out, both wait
++               const auto pressure = (capacity == INFINITE_UINT || free_instances == 0u) ?
++                                         0.0 :
++                                         static_cast<double>(priority_queues[candidate].size()) /
++                                             static_cast<double>(free_instances);
++               if(pressure > best_pressure)
++               {
++                  best_pressure = pressure;
++                  selected = candidate_it;
++               }
++            }
++            const auto fu_type = *selected;
++            ready_resources.erase(selected);
+             THROW_ASSERT(fu_type != static_cast<unsigned>(-1), "");
+ 
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,

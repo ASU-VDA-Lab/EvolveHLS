@@ -1,0 +1,154 @@
+# adi, generation 1
+# commit 29d1fc2653ea9db3b747c393745fc87a4dbb0a37
+
+experiment: polybench-lane-b__nangate45__adi
+
+itr-count: 01
+
+summary: function_allocation: size the wildcard function constraint from call points and body size instead of one instance each
+
+hypothesis: bambu's BAMBU-BALANCED-MP default sets the wildcard function constraint, and that branch of fun_dominator_allocation gives every called function exactly one instance regardless of how hard it is used or how large it is. On adi that caps the two hot inner loops at one 3-cycle float multiplier serving 5 call points each, which is their binding resource bound: the origin schedules BB12 and BB14 at II=30 and II=31 against minII=9. Deriving the count from the function's static direct call points, capped at 2 and gated by a body-size area proxy so the large units stay single, should cut cycles by more than the extra instances cost in area, and so move latency (weight 0.6) more than it moves area (0.4).
+
+suite fingerprint: ecfebf112a6d6d694b7c5493d468eda41e2d0ff22ebcd686d734ff5cbb12220a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.8465316855270939,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"yes","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.874854753069; best 0.730961875297
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The mechanism fired as designed and still lost. Against the origin the patch cut the hot loops II from 30 and 31 to 24 and 24, states from 232 to 193, cycles from 149742 to 136276 and area from 54664 to 49725, for an attribution score of 0.875; the flag search then added registered_inputs=yes (t005, the winning proposal), which took BB12 and BB14 out of the pipelined-loop list altogether and reached a tuned score of 0.808. Both sit well above the incumbent 0.731, so this rejects. The attribution trial hls.log shows why: the heuristic gave 2 instances to the float multiplier as intended, but also 2 to the SRT4 float divider, the 487-flip-flop unit the body-size gate existed to protect, and only 1 to the float subtractor, which carries the most occupancy in those loops at 3 calls of 4 cycles. Both cost proxies are wrong for bambu-provided soft-float units: their CFG bodies are small, similar wrappers, so operation count does not separate a 101-flip-flop multiplier from a 487-flip-flop divider, and raw call points do not track occupancy, so the cheap useful replication was skipped while the expensive one was paid for. The direction is worth another node with better proxies: rank by call points times cycles per call, and gate on the technology library area model rather than body size.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..521d62e90 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,52 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++namespace
++{
++   /// A wildcard function constraint asks for a resource count without naming one. These
++   /// decide what that count is: a function earns one more instance per this many static
++   /// call points, never more than MAX_WILDCARD_INSTANCES of them, and only while its body
++   /// stays within BODY_SIZE_SLACK times the smallest candidate body in the same design.
++   /// The call points say how much work the default single instance has to carry one at a
++   /// time; the body size stands in for what a second copy of it costs in area.
++   const size_t CALL_POINTS_PER_INSTANCE = 4;
++   const unsigned MAX_WILDCARD_INSTANCES = 2;
++   const double BODY_SIZE_SLACK = 2.0;
++
++   /// Static direct call points of a function over the whole call graph. 0 when the
++   /// function is also reached indirectly or has its address taken: those call sites are
++   /// not in the counted edges, so the number would understate the real pressure and the
++   /// function is left alone.
++   size_t DirectCallPoints(const CallGraphManager& CGM, unsigned int funid)
++   {
++      const auto& CG = CGM.GetCallGraph();
++      size_t calls = 0;
++      for(const auto& ie : CG.in_edges(CGM.GetVertex(funid)))
++      {
++         const auto& info = CG.CGetEdgeInfo(ie);
++         if(info.indirect_call_points.size() || info.function_addresses.size())
++         {
++            return 0;
++         }
++         calls += info.direct_call_points.size();
++      }
++      return calls;
++   }
++
++   /// Operations in a function's control flow graph: the stand-in for the area of the
++   /// module that will implement it, available this early. 0 when there is no body to
++   /// measure, which bars the function from replication.
++   size_t BodyOperations(const HLS_managerRef& HLSMgr, unsigned int funid)
++   {
++      const auto FB = HLSMgr->CGetFunctionBehavior(funid);
++      if(!FB->CGetBehavioralHelper()->has_implementation())
++      {
++         return 0;
++      }
++      return FB->GetOpGraph(FunctionBehavior::CFG).num_vertices();
++   }
++} // namespace
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -153,6 +199,50 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+    {
+       auto tmp_string = parameters->getOption<std::string>(OPT_function_constraints);
+       const auto funcs_values = string_to_container<std::vector<std::string>>(tmp_string, ",");
++
++      /// Measure every function a wildcard constraint could reach, once, so that the body
++      /// size limit is a property of this design and not an absolute number of operations.
++      CustomMap<unsigned int, std::pair<size_t, size_t>> wildcard_profile;
++      size_t smallest_body = 0;
++      {
++         auto TM = HLSMgr->get_ir_manager();
++         for(const auto funid : reached_from_all)
++         {
++            const auto fu_name = functions::GetFUName(funid, HLSMgr);
++            auto* decl_node = GetPointer<function_val_node>(TM->GetIRNode(funid));
++            if(fu_name.find(STR_CST_interface_parameter_keyword) != std::string::npos || TM->is_top_function(decl_node))
++            {
++               continue;
++            }
++            const auto calls = DirectCallPoints(CGM, funid);
++            const auto body = BodyOperations(HLSMgr, funid);
++            if(!calls || !body)
++            {
++               continue;
++            }
++            wildcard_profile[funid] = std::make_pair(calls, body);
++            if(!smallest_body || body < smallest_body)
++            {
++               smallest_body = body;
++            }
++         }
++      }
++      const auto wildcard_resources = [&](unsigned int funid) -> unsigned {
++         const auto profile = wildcard_profile.find(funid);
++         if(profile == wildcard_profile.end())
++         {
++            return 1;
++         }
++         const auto& [calls, body] = profile->second;
++         if(static_cast<double>(body) > BODY_SIZE_SLACK * static_cast<double>(smallest_body))
++         {
++            /// Too big to be worth a second copy of, however often it is called.
++            return 1;
++         }
++         const auto earned = static_cast<unsigned>(calls / CALL_POINTS_PER_INSTANCE);
++         return std::min(std::max(earned, 1u), MAX_WILDCARD_INSTANCES);
++      };
++
+       for(auto fun_resources : funcs_values)
+       {
+          if(!fun_resources.empty() && fun_resources.at(0) == '=')
+@@ -178,7 +268,9 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = 1;
++                  /// The constraint names no count: spend instances where the call points
++                  /// are, instead of giving every function the same single one.
++                  num_resources = wildcard_resources(funid);
+                }
+                else if(splitted.size() == 2)
+                {

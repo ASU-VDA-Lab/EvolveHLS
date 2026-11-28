@@ -1,0 +1,171 @@
+# gemm, generation 4
+# commit 8626cabd57122e3048984a30c18b3e14a24819e2
+
+experiment: polybench-lane-b__nangate45__gemm
+
+itr-count: 04
+
+summary: binding: choose each storage value its register by writer affinity instead of by lowest colour index
+
+hypothesis: Every one of the ten worst paths in the incumbent starts at Controller_i.present_state bit 4 and ends at Datapath_i.reg_0.reg_out1, 3.29 ns of the 3.3213 ns achieved period, and the netlist carries 805 MUX2_X1 cells with estimated_mux_area 16587 of 168315, so a selector sits at the head of the chain that sets the period. A register input mux tree has one leaf per distinct producer of the storage values bound to that register, mux_connection_binding building it in input_logic with a depth logarithmic in the number of leaves, yet chordal_coloring_register picks the register by maximum cardinality search order and then by boost sequential_vertex_coloring, which takes the lowest free colour index: optimal for the register count and blind to who writes the value. StorageValueInformation::get_compatibility_weight is the measure the weighted clique register algorithms already use and chordal coloring ignores, returning 5 when two values are written by the same functional unit instance and, with shared_input_registers on, 6, 7 or 8 when they drive the same port of the same mul_node or ternary_add_node. RegisterBinding now runs the stock greedy first to fix the register count K, then re-colours in the same chordal order taking, among the registers not blocked by an already coloured neighbour, the occupied one of highest compatibility weight, falling back to the stock lowest free index when no occupied register scores above 1, compacting the used colours so that none stays empty, and keeping the stock colouring whole should the order ever leave no colour below K. Nothing before scheduling moves, so the cycle count is fixed and the patch is a pure period and area play: fewer producers per register should cut mux cells and shorten the select path into reg_0.
+
+suite fingerprint: 2a76a06cad7df436a6fa3213486fc9b0052c4a42c8a2411cafbcad58547e4a7a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.65,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":150,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.693804484398; best 0.659818929098
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The mechanism did exactly what it was built to do and the design got worse for it, which is the finding. The attribution trial reaches the netlist, rtl.diff beside flags/t001, and holds the register count at 31 against a lower bound of 29 over the same 42 storage values, as designed, while cutting MUX2_X1 from 805 to 671, 16.6 percent of the mux cells gone. The period went the other way, 3.3213 to 3.5459 ns, 6.8 percent, and the area 12858.97 to 13290.42, 3.4 percent, so with cycles fixed at 64562 and 19 control steps the attribution score is 0.693804 against the bar of 0.659819, 5.2 percent worse. The cells say where the mux went: instances 7747 to 8230, INV_X1 933 to 990, NAND2_X1 614 to 676, XNOR2_X1 391 to 458, XOR2_X1 140 to 186, HA_X1 525 to 556. Merging two values written by one unit into one register does not remove a control condition, it only re-expresses it, and yosys maps the result into wider random logic instead of a mux tree. The path still starts at present_state and still ends at reg_0, now 3.51 ns, so the re-colouring handed reg_0 a worse member set: on this design the mux cell count is not the period, the arithmetic behind the reg_0 selection is, and weight 5, the same writing unit, is the wrong half of the ladder to optimise. The winner was proposal 1, shared_input_registers true, tuned 0.669158 in flags/t003, which reads the other half: weights 6, 7 and 8 fire for two values driving the same port of the same mul_node or ternary_add_node, so there the heuristic collapsed the input muxes of the two single instance units instead, deleting 2 of 20 MUX2_GATE units, 2 of 11 ui_add_node_FU and 4 of 70 ui_shl_node_FU, cutting modules 315 to 309 and bambu own estimated_mux_area 16587 to 14744, and landing area at 12858.972, the incumbent number, with the period at 3.4105 ns. That recovers three fifths of the loss and still pays 2.7 percent of period, 1.4 percent short of the bar. The rest of the search found no leverage: constmultdiv_score delay and atp both scored 0.691393 and area scored 0.693804, the attribution number exactly, and constmul_kcm_enable false also 0.693804, so the constant multiplier lowering of the index arithmetic is settled; fsm_encoding one-hot scored 0.697705 alone and 0.678655 on top of shared_input_registers, confirming the gen-01 measurement of rel 1.064 against the binary decode. clock_scale was not proposed and stays at its measured optimum. reference 0.916474. The next step in this component is to stop counting mux leaves and start reading the schedule: weight the affinity by the slack of the writing operation so that the value on the chain into reg_0 keeps a register to itself.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..3fd3c3a8f 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -41,6 +41,7 @@
+ 
+ #include <boost/graph/sequential_vertex_coloring.hpp>
+ 
++#include <algorithm>
+ #include <vector>
+ 
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+@@ -172,6 +173,113 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                                          boost::graph_traits<conflict_graph>::null_vertex()),
+        color);
+ 
++   /// The greedy colouring above is optimal for the register count and blind to
++   /// the interconnect: the colour index says nothing about which functional
++   /// unit writes the storage value, so two values written by two different
++   /// units land in one register as readily as two written by the same one, and
++   /// every extra writer of a register adds a leaf to its input multiplexer
++   /// tree, whose depth is the logarithm of the number of writers and whose
++   /// selectors are driven by the controller state.
++   /// Re-colour in the same chordal order at the same register count, taking
++   /// for each value the occupied register it is most compatible with by
++   /// get_compatibility_weight: a weight of 5 means the same functional unit
++   /// instance already writes that register, so sharing it costs no new
++   /// multiplexer leaf. Fall back to the stock lowest free index whenever no
++   /// occupied register is compatible, and to the stock colouring as a whole
++   /// should the order ever leave no colour below the count.
++   const auto num_regs = static_cast<unsigned int>(num_colors);
++   unsigned int affinity_bound = 0;
++   if(num_regs > 1 && cg_num_vertices > 0)
++   {
++      std::vector<std::vector<unsigned int>> members(num_regs);
++      std::vector<unsigned int> aware(cg_num_vertices, NO_ORDER);
++      std::vector<bool> blocked(num_regs, false);
++      bool aware_ok = true;
++      for(unsigned int i = 0; i < cg_num_vertices && aware_ok; ++i)
++      {
++         const auto vx = vertex_order[i];
++         const auto vx_index = static_cast<unsigned int>(get(boost::vertex_index, cg, vx));
++         std::fill(blocked.begin(), blocked.end(), false);
++         for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++         {
++            const auto adj_index = static_cast<unsigned int>(get(boost::vertex_index, cg, adj));
++            if(aware[adj_index] != NO_ORDER)
++            {
++               blocked[aware[adj_index]] = true;
++            }
++         }
++         /// the most compatible occupied register, and the stock fallback
++         unsigned int chosen = NO_ORDER;
++         unsigned int lowest_free = NO_ORDER;
++         int best_weight = 1;
++         for(unsigned int c = 0; c < num_regs; ++c)
++         {
++            if(blocked[c])
++            {
++               continue;
++            }
++            if(lowest_free == NO_ORDER)
++            {
++               lowest_free = c;
++            }
++            if(members[c].empty())
++            {
++               continue;
++            }
++            int weight = 1;
++            for(const auto member : members[c])
++            {
++               weight = std::max(weight, HLS->storage_value_information->get_compatibility_weight(vx_index, member));
++            }
++            if(weight > best_weight)
++            {
++               best_weight = weight;
++               chosen = c;
++            }
++         }
++         if(chosen == NO_ORDER)
++         {
++            chosen = lowest_free;
++         }
++         else
++         {
++            ++affinity_bound;
++         }
++         if(chosen == NO_ORDER)
++         {
++            /// the conflict graph is not chordal here: keep the stock colouring
++            aware_ok = false;
++            break;
++         }
++         aware[vx_index] = chosen;
++         members[chosen].push_back(vx_index);
++      }
++      if(aware_ok)
++      {
++         /// compact the used registers so that none of them stays empty
++         std::vector<unsigned int> compacted(num_regs, NO_ORDER);
++         unsigned int used = 0;
++         for(unsigned int c = 0; c < num_regs; ++c)
++         {
++            if(!members[c].empty())
++            {
++               compacted[c] = used++;
++            }
++         }
++         THROW_ASSERT(used <= num_regs, "the interconnect aware colouring cannot add registers");
++         for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
++         {
++            THROW_ASSERT(aware[vindex] != NO_ORDER, "an unbound storage value");
++            color[boost::vertex(vindex, cg)] = compacted[aware[vindex]];
++         }
++         num_colors = used;
++      }
++      else
++      {
++         affinity_bound = 0;
++      }
++   }
++
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));
+    const auto states = HLS->fsm_info->vertices();
+@@ -203,6 +311,9 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                       (num_colors == register_lower_bound ? "an optimal" : "a sub-optimal") +
+                       " result: " + STR(num_colors) + " registers" +
+                       (num_colors == register_lower_bound ? "" : ("(LB:" + STR(register_lower_bound) + ")")));
++   INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                  "---Storage values placed by writer affinity: " + STR(affinity_bound) + " of " +
++                      STR(cg_num_vertices));
+    if(output_level >= OUTPUT_LEVEL_VERY_PEDANTIC)
+    {
+       HLS->Rreg->print();

@@ -1,0 +1,109 @@
+# gemver, generation 69
+# commit cdd66d65512d9f4667ebf1d8289c3e04ea5bd5fb
+
+experiment: polybench-lane-a__nangate45__gemver
+
+itr-count: 69
+
+summary: let the work that follows a store into the control step the store already owns, refusing only a second load, a second store or an unbounded operation, instead of ending the step for everything behind a store
+
+hypothesis: CanBeChained() refused to put any operation in the same control step as a store. What a store really occupies is the memory port and the memory ordering, and neither is this predicate to enforce: the dependence graph orders every access that may alias, and the channel count bounds how many accesses are in flight in one step. What was left over -- the address arithmetic, the index updates and the exit tests that follow a store and touch no memory -- was pushed into the next step for nothing. Admitting it should cost no delay, because it does not read the store result and so starts when the store starts, and a control step holds the maximum over the work in it rather than the sum. That property is what this component needs here, because its three delay levers are measured out: clock_scale sits at its cap of 2.0 and gen-65 measured 1.95 and 1.9 as the same netlist, so the schedule is saturated; gen-66 released the call clamp and the achieved path went 4.106 to 6.385 ns against a 5.0 ns nominal clock, because caller logic chaining behind a call stacks on top of the called module combinational block; and the caller worst modelled step is 10.465 ns against a 4.106 ns netlist, so what room the model has is already spent. This lever puts nothing new on the end of an existing chain, so it was the one way left to take control steps without paying path. The metric it should move is control steps and cycles in BB2 and BB9, the two inner loops reported as Loop pipelining not possible at minII 3 and 2, each ending in a store, with the achieved path held where it is.
+
+suite fingerprint: b89906b735fa86d57ed221f869ccabf2e43efb127dfc9d4b85d512de9facfe6c
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: b39b145f34f79b4f18ae9ce97bc4bf520fc368c8
+
+parent commit: 74f6567c815f750d3a6af14895623e2479d289f0
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.535872062849; best 0.535872062849
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, flags/t001, the patch under the incumbent flags, scores 0.535872062849 against the incumbent 0.535872062849, and the tuned score is that same trial, so no proposal beat it. The patch is inert in the strongest sense available: t001 carries rtl_fingerprint db7992eb2c7341af, byte for byte the incumbent one, and the digest matches cell for cell -- 28 control steps, 46 states, 10288 cycles, 57 storage values, 16 registers against a lower bound of 15, 55 muxes, 357 flip-flops, 855 MUX2_X1, FA_X1 1055, HA_X1 956, area 20164.928, path 4.105622 ns, slack 5.894378 ns, scheduler minimum slack 1.1499999980, II 1 with iteration latency 4 on BB15 and BB16. The relaxation never changed a decision, and the reading that fits the loop table is that it had nothing to admit: in BB2 and BB9 the store is the sink of the body dependence chain and every other operation is its ancestor, so none is ready in the step the store occupies, while BB15 and BB16 already run at II 1, where the step is full by construction. The finding to carry is that a store ending the control step is not what binds this design, so the cycles that remain are not held by chaining and the next generation here should not look for them there. The ladder moved three knobs never measured before. The cliff below the cap is now located and is sharper than it looked: clock_scale 1.9, flags/t003, reproduces the netlist at 0.535872066053, the ninth digit being backend slack, while 1.85, flags/t004, collapses to 0.636210847155 and 1.8, flags/t005, to 0.642220564870, both at 15875 cycles, 54 percent above the incumbent, against areas of 17248.238 and 17422.734, only 14 percent below it; the gen-62 fold comes undone between 1.90 and 1.85 and buys far too little area for the cycles it costs. That also retires the 1.8 rung inherited from gen-66, where the same rung on a different compiler gave 14469 cycles and 17135.455 of area: it was that compiler, not the rung, that held the cycles. enable_fsmx false, flags/t006, costs 0.557150982912, 3.98 percent worse, at the same 10288 cycles and 20238.344 of area but a 4.455463 ns path, 8.5 percent longer, the first direct measurement that the FSMX controller is worth 0.35 ns of critical path here, and consistent with all ten reported paths starting at the controller present_state register. constmultdiv_score delay, flags/t007, reproduces the attribution score to every digit, which with area inert in gen-65 and gen-67 spends that knob. timing_model SIMPLE at 1.9, flags/t008, reproduces flags/t003 to every digit, so the two delay models give the same netlist here. The reference trial, flags/t002, stock low-level values, scores 0.958924105733.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..21205a0f3 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3328,10 +3328,34 @@ bool AllocationInformation::CanBeChained(const unsigned int first_statement_inde
+       return true;
+    }
+ 
+-   auto first_store = behavioral_helper->IsStore(first_statement_index);
+-   if(first_store)
++   const auto first_store = behavioral_helper->IsStore(first_statement_index);
++   const auto second_load = behavioral_helper->IsLoad(second_statement_index);
++   const auto second_store = behavioral_helper->IsStore(second_statement_index);
++   /// A store used to end the control step for everything that came after it.
++   /// What a store actually occupies is the memory port and the memory
++   /// ordering, and neither of those is this predicate's to enforce: the
++   /// dependence graph orders every access that may alias, and the channel
++   /// count bounds how many accesses may be in flight in one step. What was
++   /// left over -- the address arithmetic, the index updates and the exit
++   /// tests that follow a store and touch no memory at all -- was being
++   /// pushed into the next step for nothing.
++   ///
++   /// Admitting that work costs no delay. It does not read the store's result,
++   /// so it starts when the store starts rather than after it, and a control
++   /// step holds the maximum over the work in it, not the sum: the step the
++   /// store already owns is as long as the store already made it. This is the
++   /// one lever left in this component that buys control steps without putting
++   /// anything new on the end of an existing chain, which is what the measured
++   /// alternative -- residue behind a call -- was refuted for, the caller's
++   /// logic there stacking on top of the called module's combinational block.
++   ///
++   /// The refusal is kept exactly where the port and the ordering are at
++   /// stake: a second load, a second store, or an unbounded second operation,
++   /// whose completion the step cannot bound. Everything else chains.
++   if(first_store && (second_load || second_store || !is_operation_bounded(second_statement_index)))
+    {
+-      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--No because first is a store");
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "<--No because first is a store and second takes the memory port or is unbounded");
+       return false;
+    }
+    if(not is_operation_bounded(first_statement_index))
+@@ -3339,7 +3363,6 @@ bool AllocationInformation::CanBeChained(const unsigned int first_statement_inde
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--No because first is unbounded");
+       return false;
+    }
+-   auto second_load = behavioral_helper->IsLoad(second_statement_index);
+    /// Load/Store from distributed memory cannot be chained with non-zero delay operations
+    if(second_load &&
+       GetTimeLatency(
+@@ -3357,12 +3380,17 @@ bool AllocationInformation::CanBeChained(const unsigned int first_statement_inde
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--No because second is a load from distributed memory");
+       return false;
+    }
+-   auto second_store = behavioral_helper->IsStore(second_statement_index);
+-
+-   if(first_store && !(!is_operation_bounded(second_statement_index)) &&
+-      is_operation_PI_registered(second_statement_index, GetFuType(second_statement_index)))
++   /// Unreachable while a store ended the step for everything; reachable now,
++   /// and it is the one case the relaxation above must still give up. An
++   /// operation whose primary inputs are registered latches them at the start
++   /// of the step, so it cannot share the step the store is driving. The
++   /// guarded one-argument form is used because the second operation need not
++   /// have a functional unit allocated.
++   if(first_store && is_operation_bounded(second_statement_index) &&
++      is_operation_PI_registered(second_statement_index))
+    {
+-      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--");
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "<--No because first is a store and second registers its primary inputs");
+       return false;
+    }
+    /// Load and store from bus cannot be chained (if param is enabled)

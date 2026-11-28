@@ -1,0 +1,56 @@
+# durbin, generation 6
+# commit 95de952c53ff45e4547613d3316eb625e4158723
+
+experiment: polybench-lane-c__nangate45__durbin
+
+itr-count: 06
+
+summary: in a pipelined loop the list scheduler no longer postpones the loop-exit multi-way-if because a bounded multi-cycle operation is still in flight
+
+hypothesis: durbin spends 4446 of its 5443 cycles in the initiation intervals of three pipelined inner loops, all three at II=2, and the log says BB7, the copy loop, has minII=1 and maxII=3 and still settles for II=2. The guard at parametric_list_based.cpp:1390 postpones the loop-exit multi_way_if out of any control step where check_if_is_live_in_next_cycle reports work crossing the cycle boundary. An unbounded operation has its ending time clamped inside its own control step at lines 1860-1866, so that predicate can only ever be true for a bounded multi-cycle operation, which is exactly the work a loop pipeline drains in its epilogue. Two other rules, lines 1415 and 2043, separately force the exit test into the last control step of the first LP_II window, and for LP_II=1 that is the first step of the body, where durbin BB7 starts its 2-cycle BRAM read. Narrowing the guard to the non-pipelined case leaves every non-pipelined basic block bit-identical and should let the II search judge BB7 on its real recurrence and resource bounds. BB7 at II=1 drops one cycle per inner iteration, 741 of 5443, a 13.6 percent cut in the 0.6-weighted latency, and fewer control steps should not cost area.
+
+suite fingerprint: e6db299bd98b6775f8756a094385c2d1f6df0c64fd64ee84b2863713a08d8962
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 6a90ad64f73452d481061492f4a2fec7378c61fb
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.4,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.8,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.820987860301; best 0.801064535409
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert on this design. The attribution trial flags/t001, the candidate under the incumbent flags, scored 0.8209878603013723 against the incumbent bar of 0.801065, which is the parent 6a90ad64f number to all thirteen printed digits: 5443 cycles, 31 control steps, 48 states, 67 storage values, 63 muxes, 2182 DFF_X1, 4600 MUX2_X1, area 34494.082, achieved period 3.6826 ns. BB7 is still ii 2 with min_ii 1 and max_ii 3, so the II search did not move. Four more trials reproduce earlier rows exactly, which is the proof rather than a coincidence: the reference trial 0.9635013367361143 equals the gen-04 reference, clock_scale 1.4 at flags/t003 gives 0.7952836160816446 equals gen-04 flags/t006, clock_scale 1.65 at flags/t006 gives 0.7997250312849389 equals gen-04 flags/t007, and clock_scale 1.6 at flags/t005 gives 0.8135421406080645 equals gen-05 flags/t003. The guard was not the binding constraint. The real gate is parametric_list_based.cpp:1126, which runs over every live vertex at the top of each control step and returns false when a live operation is bounded, not pipelined and has GetCycleLatency greater than LP_II. BB7 reads a BRAM through one ARRAY_1D_STD_BRAM_NN_SDS_BUS and one BMEMORY_CTRLN, that read is bounded with initiation time 0 and 2 cycles, so at LP_II=1 the schedule is refused the moment the read becomes live, before any exit-test decision is reached. That bound is resource-blind, like minIIBC at line 2684, but durbin has exactly one memory module, so even the resource-aware form ceil(latency / number of units) is still 2: II=1 for a memory-reading loop on this design needs the four MEM_ACC_NN channels modelled as separate schedulable copies, which lives in module_allocation get_number_fu, not in scheduling. The flag search again beat the patch: the winner was proposal 1, clock_scale 1.4 at flags/t003, tuned 0.795284 with 5591 cycles, 34 control steps and area 35740.027, below the bar but owed to the flags, not the compiler. The eight proposals add three new readings. clock_scale 1.7 at flags/t007 scored 0.7997250277474784, the same schedule as 1.65, so the good basin above the incumbent is a plateau from 1.65 to 1.7 rather than a point; clock_scale 1.5 at flags/t004 scored 0.807202 and fills the gap between the 1.4 basin and that plateau, confirming the curve is bimodal; and enable_fsmx true at flags/t008 scored 0.8039439561610622, a 2.1 percent gain on the incumbent clock_scale and the first untried FSM knob that did not lose, though still above the bar. inline_max_cost 30 at flags/t009 and registered_inputs auto at flags/t010 both returned 0.8209878603013723, bit-identical to the attribution trial, so neither changes any RTL here. Acceptance needs the attribution score strictly below the incumbent bar, so this rejects.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..a4837d436 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -1387,7 +1387,14 @@ bool parametric_list_based::exec(
+                                     " postponed to the next cycle(1)");
+                   continue;
+                }
+-               else if((curr_vertex_type & TYPE_MULTIIF) && is_live)
++               /// An unbounded operation has its ending time clamped inside its own control step, so a
++               /// live vertex is always a bounded multi-cycle one. Outside a pipelined loop such an
++               /// operation must complete before the FSM may branch, and the exit test is postponed.
++               /// Inside a pipelined loop the stages overlap by construction and the epilogue drains
++               /// whatever is still in flight, so in-flight bounded work is not a reason to postpone:
++               /// counting it here is what keeps every loop reading memory from ever reaching II=1,
++               /// because the exit test is separately forced into the first LP_II control steps.
++               else if((curr_vertex_type & TYPE_MULTIIF) && is_live && !LPBB_predicate)
+                {
+                   if(black_list.find(fu_type) == black_list.end())
+                   {

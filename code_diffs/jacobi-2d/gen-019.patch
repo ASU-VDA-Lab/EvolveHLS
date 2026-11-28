@@ -1,0 +1,175 @@
+# jacobi-2d, generation 19
+# commit 2a3bafdac3fa4f84d379b0996ac4f42c3bde7566
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 19
+
+summary: inside a pipelined loop body a functional unit type may start at most as many operations per control step as its own demand spread over the initiation interval, not as many as the allocation granted
+
+hypothesis: the initiation interval of a pipelined loop is pinned by one functional unit type, the one whose demand fills its units first; on jacobi-2d that is the memory unit, at min_ii 2 against six accesses on four channels, and the scheduler settles at ii 4. Once the interval is fixed every other type has a whole window of LP_II control steps in which to issue the operations the body asks of it, and starting more of them per step than that window needs buys no cycle at all, since the loop still begins one iteration every LP_II steps, while it costs area, because module binding has to build one instance for every operation of a type that is in flight at the same modulo step. This is gen-08 reference f0d60008d carried out of function_allocation and into scheduling: gen-08 sized the instances of a called function from the demand one basic block puts on it rather than granting a flat one each, and here the per-step issue width of a type is sized from the same per-block demand, measured against the interval instead of against a square-root knee. The demand is counted in modulo slots, the initiation time of a pipelined unit or the whole cycle latency of one that is not, which is exactly what the modulo reservation charges an operation; a type asked for n slots then gets ceil(n / LP_II) starts per step, so the window still holds LP_II times that many slots, at least n of them, and only the peak is removed, never an operation. The type that pins the interval comes out with ceil(n / LP_II) equal to its allocation and is untouched. Operations that close a loop-carried dependence keep the full allocation, since holding one back moves the end of the recurrence and can make the interval itself infeasible, and after one full turn of the window the width gives way, so the levelling can never wedge the interval. Cycles should not move and the float adder count should fall by one, taking the 0.4 area term without touching the 0.6 latency term.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 0fc32913b823678c93112f42b66a65d2a2fdbfd4
+
+parent commit: e19e5358abe53e2b2b11fb6a343f219d237691d0
+
+operator: e2 f0d60008d9710348547f78affe1bbcf5d0ddf227
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.25,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.25,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.5318520958; best 0.471418935208
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the free half of the trade was real and the priced half was much dearer than the model said. The attribution trial, the candidate under the incumbent flags, costs 0.531852 against a bar of 0.471419, and it is 6.7 percent worse than the parent at 0.498576, so the compiler change loses on its own terms. The latency prediction held exactly: cycles are 24982, identical to the parent, ii stays 4 on both BB2 and BB9 with min_ii 2 and max_ii 13, states stay 104 and control steps 40, so levelling the issue width cost not one cycle, as designed. The unit saving also arrived, and it is tiny: modules fall 122 to 121, one single module. The interconnect paid for it many times over. Spreading a type over the interval puts its operations in different modulo steps, so each unit reads from more sources and each value lives longer: muxes rise 78 to 100, estimated multiplexer area 49761 to 58976, MUX2_X1 cells 1887 to 2377, storage values to 178, and registers 23 to 24 with the lower bound itself moving to 24, so the extra register is forced by lifetimes rather than by binding. Instances go 14429 to 15907 and nets 16259 to 17770; area ends 24239.8 against the parent 22370.6, 1869 um2 worse, and the path lengthens 3.30 to 3.42 ns at 2.15 ns of slack. This is the same wall gen-10 hit from the other side, where unit area fell 5484 while multiplexer area rose 11058: on this design one functional unit is worth far less than the interconnect that sharing or spreading it costs, and the levelling buys the unit at an even worse exchange rate than binding did. The flag search found nothing to rescue it and flattened in the process: every one of the eight proposals lands between 0.518 and 0.529, against a spread of 0.477 to 0.553 at the parent, and the winner, proposal 7 flags/t009 with enable_fsmx=true, mux_margins=0.25 and clock_scale=1.25, reaches only 0.518451, worse than the parent tuned 0.481001; clock_scale 1.25 alone is 0.522870 and 1.4 is 0.523622, so the clock lever that paid 3 to 4 percent on every earlier node of this branch pays 1.7 percent here. The reference trial is 0.752362, so none of this is a flag-baseline artifact. The lesson for the next node in this component: the schedule on jacobi-2d holds no free area in the number of units, because the mux and register cost of moving operations apart or together dominates the unit saved either way; a scheduling patch here has to cut cycles, which means making an ii below 4 feasible, not trading cycles-neutral concurrency for instances.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..ee03976bf 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -63,6 +63,7 @@
+ #include "utility.hpp"
+ #include "xml_document.hpp"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #if !HAVE_UNORDERED
+@@ -1058,6 +1059,98 @@ bool parametric_list_based::exec(
+    CustomUnorderedSet<OpGraph::vertex_descriptor> RW_stmts;
+    compute_RW_stmts(RW_stmts, flow_graph, HLSMgr, funId);
+ 
++   /// --- Levelling the issue width of a pipelined loop body ------------------
++   /// The initiation interval of a pipelined loop is set by one functional unit
++   /// type: the one whose demand fills its units first. Once that interval is
++   /// fixed, every other type has a whole window of LP_II control steps in which
++   /// to issue the operations this basic block asks of it, and issuing more of
++   /// them per step than that window needs buys nothing -- the loop still starts
++   /// one iteration every LP_II steps -- while it costs area, because module
++   /// binding has to build one instance for every operation of a type that is in
++   /// flight at the same modulo step.
++   ///
++   /// So size the per-step issue width of a type from the demand this basic
++   /// block puts on it, spread over the window the interval already gives,
++   /// rather than from the number of units allocation happened to grant. The
++   /// demand is counted in modulo slots: an operation holds its unit for its
++   /// initiation time if the unit is pipelined and for its whole cycle latency
++   /// if it is not, which is what the modulo reservation below charges it. A
++   /// type the block asks for n slots then gets ceil(n / LP_II) starts per
++   /// control step, so the window still holds ceil(n / LP_II) * LP_II >= n
++   /// slots and no operation is squeezed out of it; only the peak is. The type
++   /// that pins the interval has ceil(n / LP_II) equal to the units it was
++   /// allocated and is left exactly as it is.
++   CustomMap<unsigned int, unsigned int> bb_modulo_demand;
++   if(LPBB_predicate && LP_II)
++   {
++      const auto add_demand = [&](unsigned int fu, OpGraph::vertex_descriptor operation) {
++         if(HLS->allocation_information->get_number_fu(fu) == INFINITE_UINT)
++         {
++            return;
++         }
++         const auto unit_ii = HLS->allocation_information->get_initiation_time(fu, operation);
++         auto slots = unit_ii == 0 ? HLS->allocation_information->get_cycles(fu, operation, flow_graph) : unit_ii;
++         if(slots == 0)
++         {
++            slots = 1;
++         }
++         bb_modulo_demand[fu] += slots;
++      };
++      for(const auto operation : Operations)
++      {
++         unsigned int bound_fu;
++         if(HLS->allocation_information->is_vertex_bounded_with(operation, bound_fu))
++         {
++            add_demand(bound_fu, operation);
++         }
++         else
++         {
++            /// an operation several types could carry is charged to each of
++            /// them: the width must never be tighter than the demand that may
++            /// actually land on the type.
++            for(const auto fu : HLS->allocation_information->can_implement_set(operation))
++            {
++               add_demand(fu, operation);
++            }
++         }
++      }
++   }
++   /// Operations that close a loop-carried dependence. Holding one of these back
++   /// moves the end of the recurrence and can make the interval itself
++   /// infeasible, so they always keep the full allocation.
++   CustomUnorderedSet<OpGraph::vertex_descriptor> levelling_exempt;
++   if(LPBB_predicate)
++   {
++      for(const auto& [last_vertex, first_vertex] : toBeScheduled)
++      {
++         if(last_vertex != OpGraph::null_vertex() && first_vertex != OpGraph::null_vertex())
++         {
++            levelling_exempt.insert(last_vertex);
++         }
++      }
++   }
++   /// The levelled issue width of a type, or the plain allocation where there is
++   /// no window to spread over.
++   const auto levelled_issue_width = [&](unsigned int fu) -> unsigned int {
++      const auto allocated = HLS->allocation_information->get_number_fu(fu);
++      if(!LPBB_predicate || !LP_II || allocated == INFINITE_UINT)
++      {
++         return allocated;
++      }
++      const auto demand = bb_modulo_demand.find(fu);
++      if(demand == bb_modulo_demand.end())
++      {
++         return allocated;
++      }
++      const auto levelled = (demand->second + LP_II - 1) / LP_II;
++      return std::max(1u, std::min(allocated, levelled));
++   };
++   /// How often the width has already held an operation back. After one full
++   /// turn of the window the operation has seen every modulo step, so the window
++   /// really is full and the width gives way: the levelling is a preference, and
++   /// it never becomes a constraint that could wedge the interval.
++   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> levelling_postponed;
++
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "   Starting scheduling...");
+    resource_table<LPBB_predicate> used_resources;
+    bool LPBB_satisfied = !LPBB_predicate;
+@@ -1302,6 +1395,27 @@ bool parametric_list_based::exec(
+                   black_list.at(fu_type).insert(current_vertex);
+                   continue;
+                }
++               /// This type has already started, in this modulo step, as many
++               /// operations as the window the initiation interval gives it
++               /// needs. Hold this one back: the step it lands in instead costs
++               /// no cycle, because the interval is pinned by another type, and
++               /// one fewer operation of this type is in flight at once.
++               if(LPBB_predicate && !levelling_exempt.count(current_vertex) &&
++                  used_resources.getRefResource(fu_type) >= levelled_issue_width(fu_type) &&
++                  levelling_postponed[current_vertex] < LP_II)
++               {
++                  ++levelling_postponed[current_vertex];
++                  INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                 "---Levelling " + HLS->allocation_information->get_fu_name(fu_type).first +
++                                     " over the initiation interval: " + current_info.vertex_name +
++                                     " postponed to the next cycle");
++                  if(black_list.find(fu_type) == black_list.end())
++                  {
++                     black_list.emplace(fu_type, OpVertexSet(&FB->GetOpGraphsCollection()));
++                  }
++                  black_list.at(fu_type).insert(current_vertex);
++                  continue;
++               }
+                /// check compatibility
+                bool postponed = false;
+                auto curr_vertex_type = current_info.node_type;

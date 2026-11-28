@@ -1,0 +1,92 @@
+# mvt, generation 16
+# commit 712df238e244cdc35e0760b0b5dbdb7bd350d9f4
+
+experiment: polybench-lane-e__nangate45__mvt
+
+itr-count: 16
+
+summary: a cheap operation is chained one of its own execution times past the end of the control step, instead of being pushed into the next step behind a register
+
+hypothesis: the chaining tests in CheckSchedulabilityConditions refuse an operation chained after a predecessor of the same control step as soon as the chain would pass the end of the step, and the refused operation then lands in the next step behind a register, which is charged together with the steering into it. The parent of this node pushed that bound the other way, capping the chain at 0.75 of the step: it cut the period 6.8 percent and paid 4 registers, 128 flip-flops and 352 multiplexers, 6.9 percent of area, and was rejected for it. At this operating point the weights pay about 0.0037 of score for a percent of area against 0.0017 for a percent of period, so the direction the path rewards is the opposite one, and the cheapest version of it is to stop refusing the operations that carry no path. An operation whose own execution time stays under a tenth of the period, a select or a bit-wise gate or a truncation, is admitted whenever its predecessor ended inside the step, even where its own end passes the end of the step, so the step overflows by at most one cheap operation and that operation keeps its result out of a register. The operations that carry real path are above the fraction by construction, every multi-cycle and every pipelined unit among them, and keep the whole step and nothing more, and no operation may start after the step ends whatever it costs. It should cut the registers and the steering into them at an unchanged cycle count and lengthen the path by at most one cheap operation, which the 1.80 ns between the 3.20 ns path and the 5 ns nominal clock covers.
+
+suite fingerprint: bbf7feed0ac431bb5b2ec3ecb833a4dee872c72c0874bba82e715a16205d14a3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 56a7d5b8b7050767c70cef8dfdb895d2bccac400
+
+parent commit: 7cdd15ed691a648a7f233cbb739317fd9ee2d236
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"WEIGHTED_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.490722567322; best 0.531376347702
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: the mechanism fired, and it earned in the metric the hypothesis had it paying. The attribution trial scores 0.490722567322 against the bar 0.531376347702, better by 0.040654, so accept. Every structural prediction held and understated the move: control steps fall 12 to 10, states 19 to 11, the iteration latency of BB6 6 to 4 at an unchanged II of 2, cycles 2999 to 2925, storage values 67 to 52, registers 50 to 42, flip-flops 822 to 707, DFF_X1 647 to 627 and sequential area 2931.054 to 2840.614. What was predicted wrongly is the path: instead of lengthening by one cheap operation it falls 3.2035404125 to 2.3523386127 ns, 26.6 percent, the worst path now 2.32 ns from reg_16 to reg_8 inside the datapath, slack 7.6477 ns of the scheduled 10 ns clock and 2.65 ns inside the 5 ns nominal one. The combinational side is what paid: MUX2_X1 663 to 674, performance conflicts 254 to 812, area 15683.094 to 15951.488, up 1.71 percent. Weighted, the latency term falls about 0.1653 to 0.1184 and the area term rises about 0.3661 to 0.3723, so 0.6 of a 28.4 percent shorter latency bought the 0.4 of 1.7 percent more area seven times over. Simulation passed and rtl_fingerprint is 2f3353d4bf085ee3. No proposal beat the attribution trial, so the winner is the attribution trial and the incumbent configuration is unchanged, but four of the six pin this axis and one knob the pair had never moved. cprf=0.8 costs 0.686111733668, no_chain_memories=true 0.624581995879 and no_chaining=true 2.370726832406: every step taken away from chaining on this design costs far more than it returns, which is the same gradient read from the other side of 1.0. inline_max_cost=60 under the adopted timing_model=SIMPLE, a combination no trial had measured since the flip, costs 0.580891096258, so the non-inlined design is now well behind the inlined one, and registered_inputs=no recovers much of it at 0.520438593788, the PI registration its external multi-cycle calls need and which was inert on the inlined design. fsm_encoding=one-hot is just behind the winner at 0.493334407598. The reference trial is 0.841622770876. What is left here is the same pessimism: the modelled slack is 0.787 ns of the 10 ns step while the real path is 2.35 ns, so the scheduling model is about four times pessimistic against the netlist and a successor can carry the cheap-tail fraction above a tenth, or admit by the real end of the chain rather than by the operation that closes it.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index 43b6d3291..fbaeac5a4 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -364,13 +364,22 @@ static bool has_element_in_common(const std::set<std::string>& set1, const std::
+    return false;
+ }
+ 
+-/// Fraction of the control step a chain of operations may occupy. An operation that is chained
+-/// after a predecessor ending inside the current control step is admitted only while the chain
+-/// stays below this fraction of the period; an operation starting at the beginning of the step is
+-/// always admitted, whatever it costs. Set to 1.0 the admission test fills every step up to the
+-/// period and leaves the next one nearly empty, so the one longest chain alone fixes the frequency
+-/// the netlist achieves, while the steps after it are idle for most of their period.
+-#define CHAINING_BUDGET_FRACTION 0.75
++/// Execution time, as a fraction of the control step, under which an operation counts as a cheap
++/// tail of the chain it is chained onto. An operation chained after a predecessor that ends inside
++/// the current control step is refused as soon as the chain would pass the end of the step; it then
++/// lands in the next step behind a register, and that register and the steering into it are charged
++/// for every value pushed across the boundary. The period the netlist achieves is fixed by one step
++/// only, so refusing the cheap operations buys nothing there and pays for them in every step: the
++/// parent of this node capped the chain at 0.75 of the step and bought 6.8 percent of period for 4
++/// registers, 128 flip-flops and 352 multiplexers, 6.9 percent of area, and was rejected for it.
++/// The direction the scores reward is therefore the other one. An operation whose own execution time
++/// stays below this fraction of the period is admitted whenever its predecessor ended inside the
++/// step, even where its own end passes the end of the step, so the step overflows by at most one
++/// cheap operation -- a select, a bit-wise gate, a truncation -- and buys back the register that
++/// operation would otherwise sit behind. The operations that carry real path, the adders, the
++/// multipliers, the multi-cycle and the pipelined units, are above the fraction and keep the whole
++/// step and nothing more, and no operation may start after the step ends whatever it costs.
++static constexpr double CHEAP_TAIL_EXECUTION_FRACTION = 0.1;
+ 
+ void parametric_list_based::CheckSchedulabilityConditions(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor& current_vertex,
+@@ -395,13 +404,19 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    compute_starting_ending_time_asap(operations, current_vertex, fu_type, current_cycle, current_starting_time,
+                                      current_ending_time, current_stage_period, cannotBeChained1, res_binding, schedule,
+                                      phi_extra_time, setup_hold_time);
+-   const auto complex_op = (current_ending_time - current_starting_time) > setup_hold_time;
++   const auto own_execution_time = current_ending_time - current_starting_time;
++   const auto complex_op = own_execution_time > setup_hold_time;
+    /// The end of the budget a chained operation is admitted against. Only the tests guarded by
+    /// current_starting_time > ccst, the ones deciding whether this operation may be chained after a
+    /// predecessor of the same control step, use it; the tests bounding the step itself keep the
+-   /// whole period, so an operation that is alone in its step still fits whatever it costs.
++   /// whole period, so an operation that is alone in its step still fits whatever it costs. A cheap
++   /// operation is admitted one of its own execution times past the end of the step, which is to say
++   /// whenever its predecessor ended inside the step, because the register it would otherwise be
++   /// pushed behind costs more than its path does. A multi-cycle or pipelined operation spends more
++   /// than the fraction by construction, so it keeps the end of the step exactly.
+    const auto chaining_cycle_ending_time =
+-       current_cycle_starting_time + (CHAINING_BUDGET_FRACTION * clock_cycle);
++       current_cycle_ending_time +
++       ((own_execution_time < (CHEAP_TAIL_EXECUTION_FRACTION * clock_cycle)) ? own_execution_time : 0.0);
+    const auto is_pipelined = HLS->allocation_information->get_initiation_time(fu_type, current_vertex) != 0;
+    const auto n_cycles = HLS->allocation_information->get_cycles(fu_type, current_vertex, flow_graph);
+    pipeliningCond = is_pipelined && (current_starting_time > ccst) &&

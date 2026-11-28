@@ -1,0 +1,233 @@
+# doitgen, generation 81
+# commit 690a98dc584b9ba315ee635da74faacdb68be5d2
+
+experiment: polybench-lane-f__nangate45__doitgen
+
+itr-count: 81
+
+summary: a leaf callee's extra scheduling budget is priced in the register bits a control step boundary inside it would hold and divided by the call points its inputs sit behind
+
+hypothesis: the three references say three things and this is their merge. gen-01 reads the direct call points off the call graph as the demand a callee states, instead of granting it a flat number. gen-62 says the caller clock period is the right ceiling for the caller own control steps, because every one of them drives the whole datapath through the multiplexers that feed it, and the wrong one for a leaf callee whose inputs are driven by a single call point and so have no multiplexer in front of them; it hands such a leaf 1.5 of that step, which cuts its body into fewer states and so costs its caller loop fewer cycles, and it measured that the one-state adder this buys is worth 6300 cycles on this pair. gen-36, the incumbent, prices a decision in the flip-flops it really adds, so the choice follows the register widths instead of being blind to them. Carry that principle into the budget: what the extra budget buys is removing a control step boundary inside the leaf, and what a boundary costs is flip-flops, so the grant is priced in the register bits the leaf body carries -- the total width of the values its own statements define, read off the values and never assumed. A leaf wide enough that a cut would register two machine words earns a whole extra caller step, a narrower one earns the matching fraction of one, a leaf that defines nothing earns nothing; and the grant is divided by the countable direct call points, because the inputs of a callee reached from several of them do sit behind the multiplexer those call points build and the caller step, sized for driving multiplexers, is that much more nearly the right ceiling for it. The grant is one-directional and capped at one extra step, so the call graph walk order cannot change the result and a leaf whose body already fits one step keeps it. On doitgen both soft-float leaves have one call point and bodies of machine words, so both saturate the price and are handed 2.0 of the caller step, 18.5 ns, where gen-62 pinned 1.5 and 13.875 ns. The metric it should move is latency through cycles, by holding both leaves at one state, and the clock_scale frontier with it: at a 1.5 factor the adder 11.068 ns body needs about 1.2 of clock_scale to fit one state, at a 2.0 factor about 0.9, so the tight-clock rows should keep the one-state leaf they used to lose.
+
+suite fingerprint: 1885dba8ecddb1abf15ae28ad9bbfc5cf9e1bc0879ae88b3d015d2f8d66532ea
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 37243dec84146c8e9f9af5e7541f1d496430dfed
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: e1 37243dec84146c8e9f9af5e7541f1d496430dfed 50091678da26181ef252585a954cb658db3c4e6b bda27b251c471967407832bf757d4d6d4dcc0550
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.85,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"UNIQUE","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: FAIL
+
+verification: FAIL doitgen, nangate45: bambu aborted in function_allocation on every trial with "error -> Out of range index index (4294967295) (i < last_node_id)", so no trial produced a result.json and the generation has no score
+
+decision: reject
+
+reason: the FAIL route, not a measured loss. All ten trials, the attribution trial flags/t001 included, died in HLS immediately after the two "Upgraded function constraints for kernel_doitgen" lines, which is the first leaf the new loop reaches, and every hls.log ends with the same "Out of range index index (4294967295) (i < last_node_id)". The cause is in boundary_register_bits and it is one guard: it walks the callee CFG op graph and asks the IR manager for the node of every vertex, guarding only against a zero id, but the entry and the exit vertices of that graph carry 4294967295, not 0, and GetIRNode refuses it. The pricing itself never ran, so nothing is known about whether a boundary priced in register bits is a better grant than gen-62 flat 1.5 or gen-78 whole steps; the patch is committed as it ran. For a successor the mechanism is worth one more try with the entry and exit vertices excluded -- test the id against the graph entry and exit vertices themselves, or take the widths from the callee statement list instead of its op graph, which needs no id lookup at all -- and the flag side of this generation is worth repeating with it, because the five tight clock_scale rows 1.7, 1.6, 1.5, 1.3 and 1.1 and the three fsm_encoding binary rows were proposed on exactly the question a 2.0 factor opens and all eight died with the compiler. One fact survives: bambu constrains both soft-float leaves to one resource before this pass runs, as those two log lines show, so the demand half of the merge, the call point count, is 1 on this design and divides nothing.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..e57711a4f 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -55,6 +55,7 @@
+ #include "technology_manager.hpp"
+ #include "technology_node.hpp"
+ #include "utility.hpp"
++#include <algorithm>
+ #include <boost/range/adaptor/reversed.hpp>
+ 
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+@@ -112,6 +113,120 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// The register bits that buy a leaf callee one whole extra caller control step of scheduling
++/// budget. A control step boundary inside a callee holds the values that are still needed after it,
++/// so what a boundary costs is flip-flops, and what the budget buys is removing boundaries. Two
++/// machine words of state, 128 bits, is the point where a boundary costs more than a wider cycle:
++/// below it the whole saving is a handful of flip-flops and the leaf keeps its boundary, above it
++/// the saving is a register file and the leaf is handed the step.
++static constexpr unsigned long long LEAF_BOUNDARY_BITS_REF = 128;
++
++/// The direct call points of a function, counted over the whole call graph, or zero when the count
++/// cannot be trusted. The call points are the demand the call graph states: one call point means one
++/// source drives the callee's inputs and no multiplexer stands in front of its logic, several mean
++/// its inputs sit behind a multiplexer those call points build. A callee reached indirectly or
++/// through its address has no countable demand at all, and returns zero.
++static unsigned int countable_call_points(const CallGraphManager& CGM, unsigned int fun_id)
++{
++   const auto& reached = CGM.GetReachedBodyFunctions();
++   if(!reached.count(fun_id))
++   {
++      return 0;
++   }
++   const auto& CG = CGM.GetCallGraph();
++   unsigned int points = 0;
++   for(const auto& ie : CG.in_edges(CGM.GetVertex(fun_id)))
++   {
++      if(!reached.count(CGM.get_function(CG.source(ie))))
++      {
++         continue;
++      }
++      const auto& info = CG.CGetEdgeInfo(ie);
++      if(info.indirect_call_points.size() || info.function_addresses.size())
++      {
++         /// reached in a way the call graph cannot count: no demand to read
++         return 0;
++      }
++      points += static_cast<unsigned int>(info.direct_call_points.size());
++   }
++   return points;
++}
++
++/// The register bits a control step boundary inside this function could have to hold: the total
++/// width of the values its own body defines. It is an upper bound on the flip-flops a boundary
++/// costs, and it is what a boundary's price is proportional to, because a cut has to register every
++/// value that crosses it and the width of those values is the width of the registers it adds. The
++/// widths are read off the values, never assumed, so a body of narrow values prices low however many
++/// of them there are and a body of machine words prices high.
++static unsigned long long boundary_register_bits(const HLS_managerRef& HLSMgr, unsigned int fun_id)
++{
++   const auto FB = HLSMgr->CGetFunctionBehavior(fun_id);
++   if(!FB || !FB->CGetBehavioralHelper()->has_implementation())
++   {
++      return 0;
++   }
++   const auto IRM = HLSMgr->get_ir_manager();
++   const auto cfg = FB->GetOpGraph(FunctionBehavior::CFG);
++   unsigned long long bits = 0;
++   for(const auto v : cfg.vertices())
++   {
++      const auto stmt_id = cfg.CGetNodeInfo(v).GetNodeId();
++      if(!stmt_id)
++      {
++         /// the entry and the exit of the graph define nothing
++         continue;
++      }
++      const auto tn = IRM->GetIRNode(stmt_id);
++      if(!tn || tn->get_kind() != assign_stmt_K)
++      {
++         continue;
++      }
++      const auto ga = GetPointerS<const assign_stmt>(tn);
++      if(!ga->op0 || ga->op0->get_kind() != ssa_node_K)
++      {
++         continue;
++      }
++      bits += ir_helper::Size(ga->op0);
++   }
++   return bits;
++}
++
++/// How much wider than its caller's control step a leaf callee's scheduling budget may be.
++///
++/// The budget a callee is handed decides how many control steps its body is cut into, and that count
++/// is what its callers are charged: the callee's module is published as an operation of as many
++/// cycles as its own schedule reached, so a callee cut into three states is a three-cycle operation
++/// and bounds the initiation interval of every loop that holds a call to it. The budget it gets is a
++/// flat copy of its caller's clock period. That period is the right ceiling for the caller's own
++/// steps, because each of them drives the whole datapath through the multiplexers that feed it, and
++/// it is the wrong one for a leaf whose inputs are driven by a single call point and so have no
++/// multiplexer in front of them: the whole of such a cycle is the leaf's own logic.
++///
++/// What the extra budget is worth is what a boundary inside the leaf costs, and a boundary costs
++/// flip-flops, so the grant is priced in the register bits the leaf's body carries: a leaf wide
++/// enough that a cut registers two machine words earns a whole extra caller step, a leaf narrower
++/// than that earns the same fraction of one, and a leaf that defines no value at all earns nothing
++/// and is left exactly as it was. What the grant is divided by is the demand the call graph states,
++/// because the inputs of a callee reached from several call points do sit behind the multiplexer
++/// those call points build and its caller's step, sized for driving multiplexers, is that much more
++/// nearly the right ceiling for it.
++///
++/// The grant is one-directional and bounded: at most one extra caller step, never a narrower budget
++/// than the callee already had, so the order the call graph is walked in cannot change the result
++/// and a leaf whose body already fits one step keeps it -- a budget above the body only raises the
++/// slack the callee reports, which its caller does not see, so where there is no boundary to remove
++/// the mechanism is inert rather than harmful.
++static double leaf_budget_factor(unsigned long long boundary_bits, unsigned int call_points)
++{
++   if(!call_points || !boundary_bits)
++   {
++      return 1.0;
++   }
++   const auto priced =
++       std::min(1.0, static_cast<double>(boundary_bits) / static_cast<double>(LEAF_BOUNDARY_BITS_REF));
++   return 1.0 + priced / static_cast<double>(call_points);
++}
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -385,6 +500,63 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                                       ->GetFunctionName() +
+                                   " => " + called_fu_name);
+             }
++
++            /// Hand a leaf callee the part of a further caller control step that the flip-flops of a
++            /// boundary inside it pay for.
++            ///
++            /// The budget a callee is handed is what cuts its body into control steps, and the count
++            /// of those steps is the cycle count its callers pay for every call, so the budget is
++            /// what decides how many cycles per iteration a loop spends on a call in its body. The
++            /// budget the callee gets is its caller's step, sized for a step that drives the whole
++            /// datapath through its multiplexers, and a leaf driven by a single call point drives
++            /// none of that. Price the relief in the register bits a boundary in that leaf would
++            /// hold and divide it by the call points its inputs sit behind, so a wide private leaf
++            /// is handed a whole extra step, a narrow one is handed the matching fraction, and a
++            /// leaf with nothing to register is handed nothing.
++            ///
++            /// Nothing else is touched: the caller keeps the period it was given and still has to
++            /// close it, the grant is never a narrowing, and a callee that is not a leaf, that is
++            /// the design's own root, or that is reached in a way the call graph cannot count is
++            /// left exactly as it was.
++            const auto caller_step = HLS_C->get_clock_period_resource_fraction() * HLS_C->get_clock_period();
++            for(const auto& eo : subgraph.out_edges(current_vertex))
++            {
++               const auto called_vertex = subgraph.target(eo);
++               const auto called_fu_id = CGM.get_function(called_vertex);
++               if(subgraph.out_degree(called_vertex) || called_fu_id == current_id ||
++                  root_functions.count(called_fu_id))
++               {
++                  /// not a leaf, or a function whose budget is the design's own
++                  continue;
++               }
++               const auto called_HLS = HLSMgr->get_HLS(called_fu_id);
++               if(!called_HLS || !called_HLS->HLS_C)
++               {
++                  continue;
++               }
++               const auto call_points = countable_call_points(CGM, called_fu_id);
++               const auto boundary_bits = boundary_register_bits(HLSMgr, called_fu_id);
++               const auto factor = leaf_budget_factor(boundary_bits, call_points);
++               const auto called_cprf = called_HLS->HLS_C->get_clock_period_resource_fraction();
++               if(factor <= 1.0 || caller_step <= 0.0 || called_cprf <= 0.0)
++               {
++                  continue;
++               }
++               /// the budget is the resource fraction of the period, so divide the widened budget
++               /// back out by the fraction the callee applies to the period it is given
++               const auto period = caller_step * factor / called_cprf;
++               if(period > called_HLS->HLS_C->get_clock_period())
++               {
++                  called_HLS->HLS_C->set_clock_period(period);
++                  INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                                 "---Scheduling budget of leaf function " +
++                                     functions::GetFUName(called_fu_id, HLSMgr) + " widened to " +
++                                     STR(caller_step * factor) + " ns, " + STR(factor) +
++                                     " of its caller's control step of " + STR(caller_step) + " ns, priced on " +
++                                     STR(boundary_bits) + " register bits of boundary behind " + STR(call_points) +
++                                     " call points");
++               }
++            }
+          }
+       }
+       /// compute the number of instances for each function

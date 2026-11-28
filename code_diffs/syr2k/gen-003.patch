@@ -1,0 +1,169 @@
+# syr2k, generation 3
+# commit 321aee7a4869013f0d59c59c7e8db7a87879e456
+
+experiment: polybench-lane-e__nangate45__syr2k
+
+itr-count: 03
+
+summary: scheduling gives the earliest slot of a shared functional unit to the operation with the longest dependence chain leaving it, instead of to the first one in program order
+
+hypothesis: in sdc_scheduling2 the resource constraints come from one FIFO per functional unit, walked in the order SDCSorter produces: when the FIFO already holds as many operations as the unit has instances, the front one is constrained so that its step plus its cycle latency is at most the current operation step. SDCSorter orders two operations of the same basic block by FunctionBehavior::CheckReachability, which inside one basic block compares map_levels, the topological sort index from OpOrderComputation, so it is a total order and the FIFO order is exactly program order, with no notion of which operation is urgent. syr2k runs on MEM_ACC_NN:2, so the BRAM controller is the one unit with a finite tech_constraints, 2 against the six memory accesses of the inner body, and program order alone decides which load is pushed two slots down the chain. This patch computes, once per loop subgraph, the number of operations on the longest dependence chain leaving each operation (op_height, a cycle-safe reverse depth first walk of the FLSAODG subgraph, which carries no feedback edge) and compares that height, largest first, before the reachability keys. It is dependence-safe: a path from x to y forces the height of x to exceed the height of y, so descending height never inverts a real dependence and the SDC system cannot become infeasible; operations of equal height are provably unordered and keep the stock tie-break. The expectation was that giving the early channel to the load whose value still has to feed two multiplies, two adds and the store would shorten the inner body by a control step and cut cycles, with area untouched since no functional unit is added or removed.
+
+suite fingerprint: a53491eb0e96632d251d63f41ce99dd5978b53659b3a46724ea13aac2f21e66f
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9ccff91323fba137d66b77d6cdb0e5ed415bba1f
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.632812761161; best 0.591199390968
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert on this design, and the gap to the bar is the parent it was cut from, not a regression it caused. The attribution score is 0.632812761161 against the incumbent bar of 0.591199390968, and that attribution number is bit-identical to the score the stock compiler reached under this same configuration, the bar gen-02 had to beat: same 71724 cycles, same 22 control steps, same 20 states, same 35 storage values, same 14386.876 area, same 3.696 ns effective period, same 8798 instances. The SDC solution did not move, so the new ordering key never changed a constraint. Candidate i1 was cut from the origin, so it also lacks the add_library change gen-02 accepted, which is where the whole 0.0416 gap comes from. Why the mechanism did not fire: SDCSorter only reaches the new height key for operations its earlier keys leave unordered, and both earlier keys are near total here, basic block reachability across the body and map_levels inside it, so either the constrained memory accesses sit in different basic blocks or their heights already decrease in program order, which is the common case when the first load of an expression feeds the deepest chain. The flag search added 0.015 on top but stayed far short of the bar: the winner was proposal 3, cprf 0.9, at tuned 0.617864, which tightens the per step budget to 0.9 of the scaled clock and bought a smaller netlist, 14303.1 against 14386.9 area and 3.551 against 3.696 ns, at the same 71724 cycles, so it is a pure area and path win worth retrying on a live compiler change. The rest confirmed the trace: fsm_encoding binary, alone and paired with constmultdiv_score area, was bit-identical to the attribution trial, exactly as in gen-02; mux_margins 0.2 cost 0.919639, since charging the controller delay to every operation unpacks the chained steps; no_chain_memories True cost 0.711000; inline_max_cost 200 failed to produce a result; reference 0.908257. The lesson for this direction is that the resource order is not the live lever in this component on syr2k, the per operation timing charges are, and further work on SDCSorter needs a priority that carries slack, ALAP or mobility, since height alone only reorders operations that the stock keys already leave unordered.
+
+targeted files: src/HLS/scheduling/sdc_scheduling_base.cpp, src/HLS/scheduling/sdc_scheduling_base.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling_base.cpp b/src/HLS/scheduling/sdc_scheduling_base.cpp
+index 0cbff35ea..1b728d737 100644
+--- a/src/HLS/scheduling/sdc_scheduling_base.cpp
++++ b/src/HLS/scheduling/sdc_scheduling_base.cpp
+@@ -31,6 +31,9 @@
+ #include "function_behavior.hpp"
+ #include "op_graph.hpp"
+ 
++#include <algorithm>
++#include <vector>
++
+ SDCScheduling_base::SDCScheduling_base(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                        unsigned int _funId, const DesignFlowManager& _design_flow_manager,
+                                        const HLSFlowStep_Type _hls_flow_step_type,
+@@ -45,6 +48,72 @@ SDCSorter::SDCSorter(const FunctionBehaviorConstRef _function_behavior, const Op
+       op_graph(_op_graph),
+       bb_index_map(_function_behavior->GetBBGraph(FunctionBehavior::BB).GetGraphInfo().bb_index_map)
+ {
++   ComputeHeights();
++}
++
++void SDCSorter::ComputeHeights()
++{
++   /// Depth first traversal of op_graph: state 1 means on the stack, state 2 means height already computed.
++   /// A successor still on the stack closes a cycle and is ignored, so the traversal also terminates on a graph
++   /// whose selector keeps the feedback edges.
++   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> state;
++   std::vector<OpGraph::vertex_descriptor> stack;
++   for(const auto root : op_graph.vertices())
++   {
++      if(state.find(root) != state.end())
++      {
++         continue;
++      }
++      state[root] = 1u;
++      stack.push_back(root);
++      while(!stack.empty())
++      {
++         const auto current = stack.back();
++         bool wait_successors = false;
++         for(const auto& oe : op_graph.out_edges(current))
++         {
++            const auto tgt = op_graph.target(oe);
++            if(tgt == current)
++            {
++               continue;
++            }
++            if(state.find(tgt) == state.end())
++            {
++               state[tgt] = 1u;
++               stack.push_back(tgt);
++               wait_successors = true;
++            }
++         }
++         if(wait_successors)
++         {
++            continue;
++         }
++         unsigned int height = 0u;
++         for(const auto& oe : op_graph.out_edges(current))
++         {
++            const auto tgt = op_graph.target(oe);
++            if(tgt == current)
++            {
++               continue;
++            }
++            const auto tgt_state = state.find(tgt);
++            if(tgt_state == state.end() || tgt_state->second != 2u)
++            {
++               continue;
++            }
++            height = std::max(height, op_height.at(tgt) + 1u);
++         }
++         op_height[current] = height;
++         state[current] = 2u;
++         stack.pop_back();
++      }
++   }
++}
++
++unsigned int SDCSorter::GetHeight(OpGraph::vertex_descriptor v) const
++{
++   const auto found = op_height.find(v);
++   return found != op_height.end() ? found->second : 0u;
+ }
+ 
+ bool SDCSorter::operator()(OpGraph::vertex_descriptor x, OpGraph::vertex_descriptor y) const
+@@ -74,6 +143,20 @@ bool SDCSorter::operator()(OpGraph::vertex_descriptor x, OpGraph::vertex_descrip
+          return result;
+       }
+    }
++   /// No dependence orders two operations of the same height, since a path from one to the other would make the
++   /// source strictly higher. Descending height therefore never inverts a dependence, and it gives the earliest
++   /// slot of a shared resource to the operation whose result still has the longest chain to feed.
++   if(x != y)
++   {
++      const auto x_height = GetHeight(x);
++      const auto y_height = GetHeight(y);
++      if(x_height != y_height)
++      {
++         result = x_height > y_height;
++         comparison_cache.emplace(key, result);
++         return result;
++      }
++   }
+    if(x != y)
+    {
+       if(function_behavior->CheckReachability(x, y))
+diff --git a/src/HLS/scheduling/sdc_scheduling_base.hpp b/src/HLS/scheduling/sdc_scheduling_base.hpp
+index 5440c33f0..a06db0b40 100644
+--- a/src/HLS/scheduling/sdc_scheduling_base.hpp
++++ b/src/HLS/scheduling/sdc_scheduling_base.hpp
+@@ -71,6 +71,21 @@ struct SDCSorter
+    using ComparisonKey = std::pair<OpGraph::vertex_descriptor, OpGraph::vertex_descriptor>;
+    mutable CustomUnorderedMapUnstable<ComparisonKey, bool> comparison_cache;
+ 
++   /// For each operation, the number of operations on the longest dependence chain leaving it in op_graph
++   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> op_height;
++
++   /**
++    * Fill op_height for every vertex of op_graph
++    */
++   void ComputeHeights();
++
++   /**
++    * Return the length of the longest dependence chain leaving a vertex
++    * @param v is the vertex
++    * @return the number of operations below v on its longest dependence chain
++    */
++   unsigned int GetHeight(OpGraph::vertex_descriptor v) const;
++
+  public:
+    /**
+     * Constructor

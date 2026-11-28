@@ -1,0 +1,106 @@
+# syr2k, generation 1
+# commit d91a784c155eb950edc0a197ef4125d38c308041
+
+experiment: polybench-lane-e__nangate45__syr2k
+
+itr-count: 01
+
+summary: function_allocation gives a wildcard-constrained callee an instance budget from its direct call-point count instead of a flat single instance
+
+hypothesis: the default experimental setup pairs disable-function-proxy with a wildcard function-constraints pattern, and fun_dominator_allocation turns that countless pattern into exactly one instance of every synthesized callee, whatever the schedule pays for it. That budget is blind to demand. On syr2k the inner loop body BB8 issues four __float_mule8m23b_127nih calls and two __float_adde8m23b_127nih calls, so the single 3-cycle multiplier instance serialises four operations and sets BB8 resource bound. Letting direct call points buy instances, one more per 2 call points and capped at 2, gives the multiplier 2 instances and leaves the adder at 1, which should cut cycles; area should rise by one soft-float multiplier module and its input muxing. Latency carries weight 0.6 against area 0.4, so the move scores only if the extra module is cheaper than the cycles it saves.
+
+suite fingerprint: a53491eb0e96632d251d63f41ce99dd5978b53659b3a46724ea13aac2f21e66f
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.671937872328; best 0.632812770456
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired as designed. The candidate hls.log reports 2 resources of __float_mule8m23b_127nih and 1 of __float_adde8m23b_127nih, the multiplier minimum-II rows for BB8 disappear, states fall from 20 to 19 and cycles fall from 71724 to 64822, a 9.6 percent cut, so the replicated multiplier is no longer the loop binding resource. It is still a reject: area goes from 14387 to 18314, a 27.3 percent rise, for that 9.6 percent cycle cut, and under latency 0.6 and area 0.4 the attribution score is 0.671938 against the incumbent bar of 0.632813. Decomposed against the origin, the latency ratio improves from 0.5613 to 0.4918, worth 0.042 off the score, while the area ratio worsens from 0.7400 to 0.9420, worth 0.081 on. A whole soft-float multiplier module plus its wider input mux costs about 3900 cells, where the latency it buys pays for at most 2000. The flag search did not rescue it: the winner was proposal 7, clock_scale 2.0, at tuned 0.669014, recovering 0.003 by spending the slack the shorter schedule freed, 6.14 ns to 6.42 ns, and still above the bar. fsm_encoding binary tied it at 0.669014, registered_inputs no was identical to the attribution trial, and registered_inputs yes at 0.793450 and the lower clock_scale rows, 1.5 at 0.739762 and 1.75 at 0.755634, were all worse; reference 0.901766. The direction is sound but the cap is too generous: a follow-up should make the budget area-aware, or raise the call points per instance so that only a callee far hotter than a four-call multiplier earns a second module.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..94b0bb284 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -55,6 +55,7 @@
+ #include "technology_manager.hpp"
+ #include "technology_node.hpp"
+ #include "utility.hpp"
++#include <algorithm>
+ #include <boost/range/adaptor/reversed.hpp>
+ 
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+@@ -112,6 +113,49 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++namespace
++{
++   /// A function constraint pattern that carries no explicit resource count means "one instance", whatever the
++   /// callee costs the schedule. That flat budget is blind to demand: a callee invoked once per loop body and a
++   /// callee invoked four times per loop body both get a single instance, and the heavily called one serialises
++   /// its callers. Instead, let the number of direct call points buy instances: every CALL_POINTS_PER_INSTANCE
++   /// call points earn one more instance, up to MAX_IMPLICIT_INSTANCES, so a hot callee is replicated and a cold
++   /// one still costs exactly one module.
++   constexpr unsigned CALL_POINTS_PER_INSTANCE = 2U;
++   constexpr unsigned MAX_IMPLICIT_INSTANCES = 2U;
++
++   /// Number of direct call points of funid, over every reachable caller other than itself.
++   unsigned DirectCallPoints(const CallGraphManager& CGM, unsigned int funid,
++                             const CustomOrderedSet<unsigned int>& reachable)
++   {
++      const auto& CG = CGM.GetCallGraph();
++      unsigned call_points = 0;
++      for(const auto& ie : CG.in_edges(CGM.GetVertex(funid)))
++      {
++         const auto caller_id = CGM.get_function(CG.source(ie));
++         if(caller_id == funid || reachable.find(caller_id) == reachable.end())
++         {
++            continue;
++         }
++         call_points += static_cast<unsigned>(CG.CGetEdgeInfo(ie).direct_call_points.size());
++      }
++      return call_points;
++   }
++
++   /// Instance budget for a callee whose constraint pattern gave no resource count.
++   unsigned ImplicitInstanceBudget(const CallGraphManager& CGM, unsigned int funid,
++                                   const CustomOrderedSet<unsigned int>& reachable)
++   {
++      const auto call_points = DirectCallPoints(CGM, funid, reachable);
++      if(call_points <= CALL_POINTS_PER_INSTANCE)
++      {
++         return 1U;
++      }
++      const auto budget = (call_points + CALL_POINTS_PER_INSTANCE - 1U) / CALL_POINTS_PER_INSTANCE;
++      return std::min(budget, MAX_IMPLICIT_INSTANCES);
++   }
++} // namespace
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -178,7 +222,7 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = 1;
++                  num_resources = ImplicitInstanceBudget(CGM, funid, reached_from_all);
+                }
+                else if(splitted.size() == 2)
+                {

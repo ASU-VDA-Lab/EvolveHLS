@@ -1,0 +1,82 @@
+# covariance, generation 15
+# commit 4ac20fc1bbdd85db56f1e005e4404dcf21c4bf64
+
+experiment: polybench-lane-c__nangate45__covariance
+
+itr-count: 15
+
+summary: module_allocation prices the one multiplexer level that the arrival-ordered sharing tree still puts in front of a late-arriving source feeding a shared functional unit
+
+hypothesis: the reference node gen-07 made interconnection binding order every multiplexer tree by arrival inside the control step, so the latest arrival is combined last and gets the fewest levels in front of it -- one, never zero. The delay model in this component never followed. GetConnectionTime prices the sharing tree of the producers unit on each chained edge, as computeMuxTreeLevels(max_number_of_operations/n_resources) levels, and prices the tree of the consumers unit at zero for everything but a load or a store. So the last operation of every chain reaches its shared unit through a multiplexer the list scheduler believes is free, and on covariance that shared unit is the soft-float adder the ten worst paths end in. Charge one multiplexer level on a chained edge whose consumer is a constrained unit several operations contend for, and only when the producer is the late arrival -- a single-cycle operation with its own combinational delay, since a register, a port or a multi-cycle unit driving its output from an internal register starts the step and keeps the stock treatment. Expected: the scheduler cuts the chain one operation before the adder call, the achieved period falls, and the same 29 control steps and 39241 cycles are kept, so latency falls at no area cost.
+
+suite fingerprint: 4788c5c85abead32be066eefdf253cacc9a3029ab62c95face76788733db8808
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: d06edb3cecc85f5f3c2ac01675f7c768a1e384b9
+
+parent commit: af7637f43f4a353200a55e1406f897f9b5025c8b
+
+operator: e2 d06edb3cecc85f5f3c2ac01675f7c768a1e384b9
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.88,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"SRT4","inline_max_cost":100,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.674458962706; best 0.657936180141
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the charge is inert on this design, and that is the result worth keeping. The attribution trial scores 0.674458962706 against the incumbent bar 0.657936180141, so it loses by 0.0165, and the tuned score is 0.666082262471, won by proposal 3, enable_fsmx false at flags/t005, which beats the attribution trial by 0.0084 and still sits 0.0082 behind the bar. Inert is not a reading of the cost but of the netlist: flags/t001 rtl.sha is 26341313fa77102e, bit-identical to gen-13 flags/t001 and gen-14 flags/t001, and the tree already records gen-13 as having the same RTL as its parent af7637f43. So three patches in three different components -- binding in gen-13, function_allocation in gen-14, module_allocation here -- all reproduce the parent compilers netlist under the incumbent flags, and 0.674458962706 is the parents own score at clock_scale 1.88, not a number this patch produced. The digest says the same thing from the other side: 39241 cycles, 29 control steps, 33 states, 500 modules, 52 muxes, 27 registers and identical fu_counts, with II 2 and iteration latency 4 on both BB16 and BB18. Not one scheduling decision moved, so the new charge never bound. The reason is the hole gen-07 named in its own next-step note: the arrival model charges zero to every multi-cycle unit and to every conversion and assign object, and on covariance the operands of the soft-float adder arrive through loads, which are multi-cycle, and through the 131 UUdata_converter and 13 UIdata_converter instances, whose modelled latency is exactly (0,0). The late-arrival test first_delay.first > epsilon therefore fails on precisely the edges that feed the limiter, which still runs from Controller_i.present_state bit 5 into p_float_adde8m23b_127nih_265_i0 registers at 3.69 to 3.83 ns with 5.53 ns of slack. The flag search is the only place that moved: enable_fsmx false reproduces its usual rel 0.988 at 0.666082262471, with area 19818.330 against 19913.561 and an achieved path of 3.77 against 3.83; the same flip with clock_scale 1.9 is slightly worse at 0.666528662670; clock_scale alone is worse in both steps up, 0.686119869812 at 1.9 and 0.801640800072 at 1.92, so 1.88 is still the better operating point under this compiler; registered_inputs yes costs 0.757550473293, so registering the called units inputs is far too expensive to be the way at this limiter; and distram_threshold 1024 is exactly inert at 0.674458962706. For the next node in this component: do not charge a multiplexer level behind a zero-arrival test until the arrival model has something to say about converters and loads, because every edge into the shared adder goes through one of them. The lever with a verified path is GetTimeLatency, where connection_contribute is declared 0 and never assigned, so the consumer-side input multiplexer is structurally unpriced rather than conditionally unpriced.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..9b63af7af 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3022,6 +3022,41 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+                         "<--Computed connection time for load and store " + STR(first_operation) + "-->" +
+                             STR(second_operation) + ": 0.0");
+       }
++      /// The sharing multiplexer in front of a shared consumer, priced by arrival.
++      ///
++      /// A functional unit that several operations contend for is read through a multiplexer tree
++      /// on its inputs, and interconnection binding now shapes that tree by when each source
++      /// becomes stable inside the control step: the latest arrival is combined last, so it gets
++      /// the fewest levels in front of it -- one, never zero. The model below prices the tree of
++      /// the *producer's* unit on every chained edge, and prices the tree of the *consumer's* unit
++      /// at zero for everything but a load or a store, so the last operation of a chain reaches
++      /// its shared unit through a multiplexer the scheduler believes is free. It is not free: it
++      /// is exactly the one level the arrival-ordered tree puts in front of a late source, and it
++      /// is paid on the achieved path. Charge it, so a chain is cut before a shared consumer
++      /// rather than after it. A producer that starts the step -- a register, a port, a
++      /// multi-cycle unit driving its output from an internal register -- is not the late arrival
++      /// and keeps the stock treatment, since the tree's levels sit in front of it either way and
++      /// the step it starts has them in its budget already.
++      if(!is_load_store && first_operation != ENTRY_ID && first_operation != EXIT_ID &&
++         second_operation != ENTRY_ID && second_operation != EXIT_ID && CanImplementSetNotEmpty(second_operation))
++      {
++         const auto second_fu_type = GetFuType(second_operation);
++         const auto second_n_resources = get_number_fu(second_fu_type);
++         if(second_n_resources != INFINITE_UINT && second_n_resources > 0 &&
++            max_number_of_operations(second_fu_type) > second_n_resources)
++         {
++            const auto first_delay = GetTimeLatency(first_operation, fu_binding::UNKNOWN);
++            if(GetCycleLatency(first_operation) <= 1 && first_delay.first > epsilon)
++            {
++               const auto shared_input_mux_delay = mux_time_unit(get_prec(second_fu_type));
++               connection_time += shared_input_mux_delay;
++               INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                              "---Connection time due to the sharing multiplexer of " +
++                                  get_fu_name(second_fu_type).first + " in front of a late arrival: " +
++                                  STR(shared_input_mux_delay));
++            }
++         }
++      }
+       if(first_operation != ENTRY_ID)
+       {
+          const auto first_operation_tn = IRM->GetIRNode(first_operation);

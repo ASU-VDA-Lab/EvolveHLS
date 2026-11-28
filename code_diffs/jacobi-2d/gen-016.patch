@@ -1,0 +1,131 @@
+# jacobi-2d, generation 16
+# commit b280490ab1012715fdd591cfd4791f45417f77eb
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 16
+
+summary: retry an initiation interval after a feedback-edge conflict, holding the blocking operation back, instead of abandoning the interval on its first conflict
+
+hypothesis: the path rewards one metric and only one. The single accepted node, gen-01, won by cutting the loop initiation interval from 8 to 4 and cycles from 43862 to 24982; every node since traded structure for interconnect and lost at identical cycles, gen-04 reshuffling register colours and gen-08 withdrawing a multiplier, both raising area and the critical path. The parent concluded the interval cannot fall because min_ii is 2 and the schedule sits at 4, but that is the bound, not a proof. parametric_list_based.cpp searches the interval upwards and keeps the first value a single greedy modulo pass satisfies; every feedback-edge check that fails calls tabu_table.clear(), which empties the table and so ends the retry loop around that interval, and the one exception pushes a PHI one step and gives up the moment the same vertex blocks twice. So 2 and 3 are abandoned on their first conflict, not shown infeasible. This records the control step the blocking operation must not precede and schedules the block again under that bound, raising the bound strictly each time and capping it at the non-pipelined schedule length so the retry count stays finite. An interval of 3 instead of 4 cuts cycles by a quarter at the same resources, moving the 0.6 latency term without touching the 0.4 area term.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 0fc32913b823678c93112f42b66a65d2a2fdbfd4
+
+parent commit: f0d60008d9710348547f78affe1bbcf5d0ddf227
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.25,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.25,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.500119788328; best 0.471418935208
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert on this design. The attribution trial, the candidate under the incumbent flags, costs 0.500120 against a bar of 0.471419, and that is the parent score to every digit: area 22251.434, cycles 24982, states 104, control steps 40, muxes 76, nets 16158, instances 14363, storage values 170 and effective period 3.3857969278 all equal the parent attribution trial field for field, so the generated RTL is the parent one and the retry never changed an outcome. The digest says why the mechanism had no room: BB2 and BB9 report min_ii 2, max_ii 13 and ii 4, so intervals 2 and 3 are still refused, but through a clearing path this patch did not touch, the per-control-step resource check or the last-stage check rather than the two feedback-edge checks it rewrote. Interval 4 is also stubborn across the clock: the tuned trial reaches it at clock_scale 1.25 with iteration latency 12 instead of 14. The flag search took the generation to 0.478440 with flags/t009, mux_margins=0.25 with clock_scale=1.25, the best tuned score this pair has recorded and still above the bar; it is the only proposal that beat the attribution trial by a real margin, cutting area 22251.4 to 21323.6, mux2 cells 2012 to 1741, storage values 170 to 152, states 104 to 66 and control steps 40 to 34 while raising slack 2.23 to 2.89, which confirms the path reading that the interconnect around the shared float units carries the area. fsm_encoding=binary with clock_scale=1.4 came second at 0.487497 and plain clock_scale=1.4 third at 0.488909. The two probes that tested this patch own idea, that a shorter clock would give the interval search more room, were the two worst of the eight: clock_scale 0.9 cost 0.584430 and 0.75 cost 0.531150, so a shorter clock buys nothing here. The reference trial sits at 0.729790. The next node in this component should leave the feedback-edge checks alone and find which clearing path refuses interval 3, or accept that the interval is fixed and spend the component on what mux_margins reached by hand, the timing budget reserved for the multiplexers around the shared units.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..d229c83fc 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2095,6 +2095,54 @@ bool parametric_list_based::exec(
+          }
+       };
+ 
++      /// Record that an operation must not start before a given control step, and ask for
++      /// another modulo scheduling attempt of this basic block under that constraint.
++      ///
++      /// The initiation interval is searched upwards, one value at a time, and the first
++      /// value for which a modulo schedule is found is the one kept. The attempt itself is
++      /// a single greedy pass: the list scheduler places the operations of the loop body,
++      /// and only afterwards is every feedback edge checked against the interval. When one
++      /// of those checks fails it means the greedy pass started the edge's first operation
++      /// too early, not that the interval is infeasible -- the same body can usually meet
++      /// the same interval once that one operation is held back. Clearing the tabu table
++      /// and returning, which is what every one of these checks did, empties the table and
++      /// so ends the retry loop around this interval: the interval is abandoned on its
++      /// first conflict and the search moves to the next one. A loop body therefore settles
++      /// at an interval well above the resource and recurrence bound the search starts
++      /// from, and every extra step is paid once per iteration of the loop.
++      ///
++      /// The constraint is a lower bound on a start step, never a move: the next attempt
++      /// re-runs the whole list scheduler with it, so data dependences and resource limits
++      /// are satisfied by construction and the operation is still placed as early as the
++      /// bound allows.
++      ///
++      /// Progress and termination. Each call raises this operation's bound strictly, by at
++      /// least one interval, so no attempt repeats; and the bound is capped by the length
++      /// of the non-pipelined schedule of the same body, since an iteration whose operation
++      /// cannot start before that length has nothing left to win from pipelining. Reaching
++      /// the cap clears the table, which abandons the interval exactly as before. The
++      /// number of retries at one interval is therefore bounded by the operations of the
++      /// body times the flat schedule's length over the interval.
++      const auto postpone_and_retry = [&](OpGraph::vertex_descriptor blocking, unsigned int required) {
++         const auto previous = tabu_table.find(blocking);
++         if(previous != tabu_table.end() && required <= previous->second)
++         {
++            required = previous->second + LP_II;
++         }
++         if(required >= initialCycle + max_iteration_latency)
++         {
++            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                           "---no room left to postpone " + flow_graph.CGetNodeInfo(blocking).vertex_name +
++                               ", giving up on II=" + STR(LP_II));
++            tabu_table.clear();
++            return;
++         }
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---postponing " + flow_graph.CGetNodeInfo(blocking).vertex_name + " to " + STR(required) +
++                            " and retrying II=" + STR(LP_II));
++         tabu_table[blocking] = required;
++      };
++
+       bool restart_fb_check = false;
+       do
+       {
+@@ -2124,7 +2172,12 @@ bool parametric_list_based::exec(
+                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                     "operation pair " + first_info.vertex_name + " <- " + last_info.vertex_name +
+                                         " not satisfying the loop pipelining constraints-1");
+-                     tabu_table.clear();
++                     /// The first operation of the pair is not a PHI, so it cannot be moved where it
++                     /// stands. It can be held back in the next attempt instead: the pair is satisfied
++                     /// as soon as the first operation starts at cs_last_vertex + last_vertex_n_cycles
++                     /// - LP_II, which the branch condition makes strictly later than where the greedy
++                     /// pass put it.
++                     postpone_and_retry(first_vertex, cs_last_vertex + last_vertex_n_cycles - LP_II);
+                      return false;
+                   }
+                   /// first vertex is a PHI vertex so we may move as we wish
+@@ -2189,16 +2242,11 @@ bool parametric_list_based::exec(
+                   else if(origlatest_cs + LP_II >= cs_last_vertex + last_vertex_n_cycles)
+                   {
+                      latest_cs = (cs_ratio + 1) * LP_II + initialCycle;
+-                     if(tabu_table.count(first_vertex))
+-                     {
+-                        tabu_table.clear();
+-                     }
+-                     else
+-                     {
+-                        INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+-                                       "tabu added " + first_info.vertex_name + " " + STR(latest_cs));
+-                        tabu_table[first_vertex] = latest_cs;
+-                     }
++                     /// A PHI that has to be held back once may have to be held back again, once the
++                     /// operations that follow it have been placed around its new step. Raising its
++                     /// bound is the same move as setting it the first time; stopping at the second
++                     /// conflict only abandoned an interval that one more step would have met.
++                     postpone_and_retry(first_vertex, latest_cs);
+                      return false;
+                   }
+                   else

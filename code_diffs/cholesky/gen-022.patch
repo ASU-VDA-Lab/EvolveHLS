@@ -1,0 +1,87 @@
+# cholesky, generation 22
+# commit f9b085841d32377f16d5187c224c7b112e1f2e5b
+
+experiment: polybench-lane-c__nangate45__cholesky
+
+itr-count: 22
+
+summary: a loop-carried consumer that starts too early for the trial II is delayed by the list scheduler instead of refusing the II, whatever node kind it is
+
+hypothesis: kernel_cholesky reports minII=4, maxII=5 and "Loop pipelining not possible" for BB2 and BB9, the two inner loops whose five-step bodies spend every one of the 51812 cycles. The II search therefore has exactly one candidate, II=4, and exec<true> refuses it. The refusal this patch targets is the stage constraint cs_first + II >= cs_last + last_vertex_n_cycles: the value the previous iteration finishes writing at cs_last + last_vertex_n_cycles has to be there when the next iteration consumes it one II later. What breaks that inequality is where the consumer sits, not how long the recurrence is, and delaying the consumer to cs_last + last_vertex_n_cycles - II satisfies it exactly, leaving the recurrence as the only real bound. Upstream already does exactly that, but only when the consumer is a PHI; for every other node kind it gives up at once, so a loop whose only early loop-carried consumer is an ordinary operation -- a memory read of an accumulator, say -- is refused even when minII is strictly below maxII and one stage of overlap is available. Delaying an ordinary operation is as legal as delaying a PHI on one condition: the list scheduler has to place it, not a post-hoc resched, because the scheduler owns the dependences and the modulo reservation table while moving an operation by hand respects neither. The tabu table is that lever and it is already wired up -- a per-vertex lower bound on the control step, read inside the scheduling loop, with the caller re-running exec<true> while the table is not empty. So the mechanism records the step the consumer must reach and lets the scheduler try again, under two bounds: the consumer must move forward, and it must stay inside the first stage, since one that would have to start at or past the second stage boundary meets the same requirement again a stage later. One attempt per vertex, as in the PHI branch, so the search still terminates. It should move cycles and nothing else: pipelining BB2 and BB9 at II=4 is a 20 percent cycle cut that does not change the chaining depth of any control step, so it is off the latency-area curve that gen-06 and gen-09 showed this pair slides along.
+
+suite fingerprint: 260acf2d92ac68bf3667aff87dc9c14d6d01b9cfc753a51ffbd2dc0a6ed9e964
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: a1ebe08ede8e1c8d7ff654421be66d5ed3bae4e8
+
+parent commit: fc2bde84894b34fed30f6c4788d7f96a0c6d461c
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.1,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":32,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.672698738478; best 0.640655460104
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism did not change the verdict of the II search, and the netlist it did change moved the wrong way on both metrics. At the incumbent flags BB2 and BB9 still print minII=4, maxII=5 and "Loop pipelining not possible", cycles stayed at exactly 51812 and the FSM at 28 states, so the intended 20 percent is not in this number at all; what moved is area 24486.363 to 25123.701, up 2.6 percent, and the synthesized critical path 2.512976 to 2.703628 ns, up 7.6 percent, with slack 2.546 ns of the 5.0 ns nominal, while registers fell 33 to 32 and muxes 89 to 77. The arithmetic of the loss is exact: 7.6 percent of period costs 0.6 of 0.076 of 0.5139, or 0.0234, and 2.6 percent of area costs 0.4 of 0.026 of 0.8307, or 0.0086, together the 0.0320 between the attribution 0.672699 and the bar 0.640655, 5.0 percent worse. The honest reading is that the extra exec<true> attempt the tabu entry buys perturbed the final unpipelined schedule without ever producing a pipelined one: ending_time and the parent chained_connection_charge are cleared in Initialize and not between attempts, so a failed pipelined pass leaves residue the following exec<false> reads. That is the one lesson to carry, that any future retry in this loop has to reset the scheduler state per attempt or it pays for the attempt in the schedule it falls back to. The flag search added nothing, 3.4e-9: proposal 1, clock_scale 1.10, won at 0.672699 with RTL identical to the attribution trial, so 1.05 and 1.10 are one plateau point. But the search answered the structural question the patch asked, and the answer is no. Raising the budget does not widen the II window, it closes it: clock_scale 1.15, 1.25 and 1.35 all collapse the body to four steps and print an estimated maxII of 4 against minII=4, so pipelining becomes not interesting, and the 25 control steps and 44042 cycles they buy, a 15 percent cycle cut, lose anyway because the period grows more -- 1.15 at 3.236518 ns and 0.703980, 1.25 at 0.729933, 1.35 at 0.728913. The only trial in which the pipeliner found a solution is proposal 7, no_chain_memories, which registers memory outputs and stretches the body to seven steps: II=6 found for both BB2 and BB9, 45 states, 32 control steps, 60878 cycles, period 3.463484 and area 30205.363, scoring 0.909264. So the one place this pair pipelines, it pipelines at an II above its own unpipelined body length, which is worse than not pipelining -- one stage of overlap on a body the flag paid to lengthen. Two smaller facts worth keeping: constmultdiv_score=area is bit-identical to weighted here, proposals 3 and 8 scoring the same 0.7299325380392014 at clock_scale 1.25, which confirms gen-20 and retires the knob on this pair; and enable_fsmx, the one knob gen-09 measured as very slightly positive, is clearly negative at this node, 0.702165 against 0.672699, so that reading does not survive the incumbent change. The reference trial, stock low-level values, scored 0.841163. The II window on this pair is one value wide at every budget that keeps the body at five steps and zero wide above it, so loop pipelining is not the lever gen-09 hoped for here; the scheduling moves left are the ones that change where a control step boundary has to fall, the way gen-02 and gen-05 did through credited unit latency.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index 4bd66e5f9..c0a446ee3 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2122,6 +2122,46 @@ bool parametric_list_based::exec(
+                {
+                   if((first_info.node_type & (TYPE_PHI | TYPE_VPHI)) == 0)
+                   {
++                     /// A loop-carried consumer that starts too early for this II. The stage
++                     /// constraint is cs_first + LP_II >= cs_last + last_vertex_n_cycles: the value
++                     /// the previous iteration finishes writing at cs_last + last_vertex_n_cycles
++                     /// has to be there when the next iteration's consumer starts, one II later.
++                     /// The constraint is broken by *where the consumer sits*, not by the length of
++                     /// the recurrence: delaying the consumer to cs_last + last_vertex_n_cycles -
++                     /// LP_II satisfies it exactly, and leaves the recurrence as the only real bound.
++                     ///
++                     /// The code below already does precisely that when the consumer is a PHI. For
++                     /// every other node kind it gives up, which is why a loop whose only early
++                     /// loop-carried consumer is an ordinary operation -- a memory read of an
++                     /// accumulator, say -- is reported "Loop pipelining not possible" even when its
++                     /// minII is strictly below its maxII and one stage of overlap is available.
++                     ///
++                     /// Delaying an ordinary operation is as legal as delaying a PHI, on one
++                     /// condition: the list scheduler has to place it, not a post-hoc resched. The
++                     /// scheduler owns the dependences and the modulo reservation table, so a step
++                     /// it chooses cannot put the operation before a producer or on an over-booked
++                     /// functional unit, while moving it by hand could do both. The tabu table is
++                     /// that lever and it is already wired up: it is a per-vertex lower bound on the
++                     /// control step, read in the scheduling loop, and the caller re-runs exec<true>
++                     /// for as long as the table is not empty.
++                     ///
++                     /// So record the step the consumer must reach and let the scheduler try again.
++                     const auto needed_cs = cs_last_vertex + last_vertex_n_cycles - LP_II;
++                     /// Two bounds on when this is worth trying. The consumer has to actually move
++                     /// forward, and it has to stay inside the first stage: one that would have to
++                     /// start at or past the second stage boundary cannot be legalized by delay,
++                     /// because the same requirement reappears a stage later. One attempt per
++                     /// vertex, as in the PHI branch -- if the retry breaks on the same vertex the
++                     /// fall-through below refuses the II, so the search always terminates.
++                     if(needed_cs > cs_first_vertex && (needed_cs - initialCycle) < LP_II &&
++                        tabu_table.find(first_vertex) == tabu_table.end())
++                     {
++                        INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                       "tabu added for the loop-carried consumer " + first_info.vertex_name + " " +
++                                           STR(needed_cs));
++                        tabu_table[first_vertex] = needed_cs;
++                        return false;
++                     }
+                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                     "operation pair " + first_info.vertex_name + " <- " + last_info.vertex_name +
+                                         " not satisfying the loop pipelining constraints-1");

@@ -1,0 +1,119 @@
+# nussinov, generation 3
+# commit ffaf5d951e18eb43c98a8023a244123b86fa8633
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 03
+
+summary: order a basic blocks operations for shared-unit serialization by decreasing dependence height instead of by raw vertex descriptor
+
+hypothesis: SDCSorter fixes the order in which the SDC scheduler serializes a basic blocks operations onto a port-limited functional unit, and its documented ALAP-then-ASAP intent is not implemented: once dependence reachability is exhausted it falls back to the raw vertex descriptor, an arbitrary tie-break between independent competitors for the same scarce unit. Measure each operations dependence height, the longest path from it to a sink of the same filtered op graph that supplies the SDC dependence constraints, and give the unit to the higher one first. A dependence never contradicts this key, since x reaching y makes x strictly higher, so the new order stays consistent with the constraints already added. This should cut control steps and so cycles, and leaves allocation untouched, so area should not move.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.7253384539244017,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.788916784081; best 0.788916784081
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial reproduced the incumbent exactly: score 0.788916784081 against best 0.788916784081, with the same 138765 cycles, 35 control steps and 13926.696 area. The new tie-break therefore never changed a resource constraint on this kernel, and the code says why: sdc_scheduling2.cpp line 424 skips every functional unit type that is unconstrained or vertex-bounded, and allocation.cpp line 1691 allocates nussinovs units one per operation and marks them vertex-bounded, which the digest confirms with 53 ui_shl, 51 ui_shr and 51 ui_and units. With no unit shared under a port limit inside a basic block, the sorted order yields no constraint and the comparator is dead code on this pair. The flag search added 0.0004 on top: tuned 0.788508703418 from enable_fsmx=true, proposal 6 in flags/t008, which bought a 1.36 to 1.35 ns critical path for 118 more area; reference 0.857562091840. The other seven proposals lost or tied: cprf 0.9 and cprf 0.75 cost 1.100645859666 and 1.080451602036, no_chain_memories 1.042029405564 and registered_inputs=auto 0.851618404212, while constmultdiv_score=delay, inline_max_cost=30 and clock_scale=0.76 reproduced the attribution score. Reject: the compiler change moved nothing, and the tuned gain belongs to a flag, not to the patch. For later scheduling generations on this pair, any heuristic reached through SDCSorter or shared-unit serialization is inert here; the live levers are chaining, the timing constraints and the ASAP and ALAP bounds.
+
+targeted files: src/HLS/scheduling/sdc_scheduling_base.cpp, src/HLS/scheduling/sdc_scheduling_base.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling_base.cpp b/src/HLS/scheduling/sdc_scheduling_base.cpp
+index 0cbff35ea..7340b5d80 100644
+--- a/src/HLS/scheduling/sdc_scheduling_base.cpp
++++ b/src/HLS/scheduling/sdc_scheduling_base.cpp
+@@ -31,6 +31,9 @@
+ #include "function_behavior.hpp"
+ #include "op_graph.hpp"
+ 
++#include <algorithm>
++#include <vector>
++
+ SDCScheduling_base::SDCScheduling_base(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                        unsigned int _funId, const DesignFlowManager& _design_flow_manager,
+                                        const HLSFlowStep_Type _hls_flow_step_type,
+@@ -45,6 +48,26 @@ SDCSorter::SDCSorter(const FunctionBehaviorConstRef _function_behavior, const Op
+       op_graph(_op_graph),
+       bb_index_map(_function_behavior->GetBBGraph(FunctionBehavior::BB).GetGraphInfo().bb_index_map)
+ {
++   /// Compute the dependence height of every operation. op_graph holds no feedback edge, so it is a directed
++   /// acyclic graph and one pass in reverse topological order is enough: every successor of a vertex is already
++   /// measured when the vertex is reached.
++   std::vector<OpGraph::vertex_descriptor> reverse_sorted_vertices;
++   op_graph.ReverseTopologicalSort(reverse_sorted_vertices);
++   for(const auto vertex : reverse_sorted_vertices)
++   {
++      unsigned int height = 0;
++      for(const auto& oe : op_graph.out_edges(vertex))
++      {
++         height = std::max(height, GetDependenceHeight(op_graph.target(oe)) + 1u);
++      }
++      dependence_height[vertex] = height;
++   }
++}
++
++unsigned int SDCSorter::GetDependenceHeight(OpGraph::vertex_descriptor v) const
++{
++   const auto height = dependence_height.find(v);
++   return height != dependence_height.end() ? height->second : 0u;
+ }
+ 
+ bool SDCSorter::operator()(OpGraph::vertex_descriptor x, OpGraph::vertex_descriptor y) const
+@@ -88,6 +111,18 @@ bool SDCSorter::operator()(OpGraph::vertex_descriptor x, OpGraph::vertex_descrip
+          return result;
+       }
+    }
++   /// No dependence orders the two operations, so this pair is free to go either way. The order decides which of
++   /// them takes a port-limited functional unit first. Give it to the operation with the longer dependence path
++   /// still ahead of it, so the chain the rest of the schedule waits on does not queue behind a slack-rich one.
++   /// A dependence never contradicts this key: if x reaches y then x is strictly higher than y.
++   const auto x_height = GetDependenceHeight(x);
++   const auto y_height = GetDependenceHeight(y);
++   if(x_height != y_height)
++   {
++      result = x_height > y_height;
++      comparison_cache.emplace(key, result);
++      return result;
++   }
+    result = x < y;
+    comparison_cache.emplace(key, result);
+    return result;
+diff --git a/src/HLS/scheduling/sdc_scheduling_base.hpp b/src/HLS/scheduling/sdc_scheduling_base.hpp
+index 5440c33f0..70febcb2e 100644
+--- a/src/HLS/scheduling/sdc_scheduling_base.hpp
++++ b/src/HLS/scheduling/sdc_scheduling_base.hpp
+@@ -71,6 +71,19 @@ struct SDCSorter
+    using ComparisonKey = std::pair<OpGraph::vertex_descriptor, OpGraph::vertex_descriptor>;
+    mutable CustomUnorderedMapUnstable<ComparisonKey, bool> comparison_cache;
+ 
++   /// For each operation, the length of the longest dependence path from it to a sink of op_graph, counted in
++   /// operations. op_graph carries the same edges the SDC formulation turns into dependence constraints, so this
++   /// is how much of the schedule still waits on the operation. It is the criticality key used to break ties
++   /// between two operations that no dependence orders.
++   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> dependence_height;
++
++   /**
++    * Return the dependence height of a vertex
++    * @param v is the vertex
++    * @return the longest dependence path from v to a sink, 0 if v is not a vertex of op_graph
++    */
++   unsigned int GetDependenceHeight(OpGraph::vertex_descriptor v) const;
++
+  public:
+    /**
+     * Constructor

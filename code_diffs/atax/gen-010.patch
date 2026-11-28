@@ -1,0 +1,91 @@
+# atax, generation 10
+# commit a41f33adc4d7dd2a33cd23400c84e09902b4698e
+
+experiment: polybench-lane-a__nangate45__atax
+
+itr-count: 10
+
+summary: raise the affinity offset of the interconnect aware chordal coloring so a value that shares no driver with the one being bound repels instead of counting zero
+
+hypothesis: the interconnect aware coloring scores each admissible register by the sum over its members of weight minus one, and get_compatibility_weight returns 1 for no valuable sharing, so an unrelated member counts zero: it neither attracts nor repels. With 24 storage values in 9 registers, and that weight returning 5 only for a same instance or phi pair and 1 otherwise, most candidate registers score exactly zero and the lowest index one wins, so the low index registers collect the most unrelated values. A register data input takes one multiplexer input per distinct driving port, so the register that collected the most unrelated values carries the deepest multiplexer tree, and the parent's ten worst paths all start at Controller present state bit 4 and end on Datapath reg 0 and reg 1 at 3.24 ns, the two lowest index registers. Raising the offset to 2 makes an unrelated member score minus one, so among registers that share nothing with this value the least loaded one wins, while a same instance mate still scores 3 and outweighs three unrelated ones. The register count was expected not to move, because a new register still opens only when every open one is blocked and on a perfect elimination order the coloured neighbours of a vertex form a clique. Only the achieved period should move, by about one multiplexer level: latency is cycles times the achieved path, so at 9887 cycles the 0.0097 gap to the bar is 0.112 ns of path.
+
+suite fingerprint: b89861fda1fe7a265da7f36131822464979570b30b991000e8ea35ae272642eb
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 5e49cc1e1ae080c8e4985885be508f4b0ebc574a
+
+parent commit: a97a3793797324a27a1413a8e253f27abbb27fe3
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.988318925885177,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.75,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.600006998555; best 0.581947126379
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial scores 0.600006998555 against the incumbent bar of 0.581947126379 and against the parent attribution of 0.591633266665, so the tune rejects and is worse than the parent by 0.0084. It is not inert, and it falsifies the invariant gen-04 built on. Registers come out at 10 against a lower bound of 9, where every node on this path held 9: that is 32 more flip flops, flip_flops 258 against 226 and DFF_X1 310 against 278, and one more register_SE, 26 against 25. The claim that the register count is the same for every admissible choice holds only on a perfect elimination order, and conflict_based_register.cpp adds an edge between every pair of values of incompatible type or size on top of the liveness edges, so the graph is not chordal, the maximum cardinality search order is not a perfect elimination order, the coloured neighbours of a vertex need not form a clique, and the count is choice dependent; register_lower_bound counts only the largest live set and never sees those type edges. The interconnect went the wrong way too: MUX2_X1 rises to 553 from 333 while MUX2_GATE falls only to 25 from 26, because a penalty of one per unrelated member outweighs the bonus of three for a mate once a register holds four strangers, so mates were separated and the total number of distinct drivers grew. Area is 12301.17 against 12247.70, nearly flat, and the whole loss is the period, 3.3594 against 3.2785, with cycles unchanged at 9887 as predicted. The path also moved: the ten worst now start at present state bit 0 and end inside p_float_adde8m23b_127nih_59, on its reg 8, so the top level register write path did get shorter and the float adder submodule, which the same allocator binds, became the limit. The flag search won with enable_fsmx=false, flags/t004, tuned 0.590975, the first measurement of that knob on this pair and worth 0.0090 here: it takes the period back to 3.2637 at area 12272.71 by shortening the controller decode at the head of the path, and it is what the tuned configuration carries; the reference trial is 0.943128. Four negatives for the trace. constmultdiv_score=atp, worth 0.0042 on gen-04, gen-06 and gen-09, is worth 0.0003 here, flags/t003 at 0.599682, and crossed with enable_fsmx=false at flags/t005 it is a loss, 0.602274, worse than either alone, so atp pays only while the register binding keeps 9 registers. constmul_enable=false costs 0.615364 at flags/t006 and makes atp exactly inert, flags/t007 matching it to every digit. inline_max_cost=120 at flags/t008 is bit for bit flags/t003, so 120 joins 30 as inert on this pair and only 400 ever moved it. What to carry forward is that the choice this rule calls free is not free: a later step in binding must either bound the register count explicitly or score a candidate register by its distinct driver count rather than by a sum over its members, before any further tuning of this offset is worth a generation.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 2524c68af..65ec63952 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -39,6 +39,7 @@
+ #include "storage_value_information.hpp"
+ #include "utility.hpp"
+ 
++#include <limits>
+ #include <vector>
+ 
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+@@ -172,9 +173,17 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    /// with this value. Values written by the same functional unit instance then land in the same
+    /// register and its data input needs fewer and narrower multiplexers.
+    /// The weight is the one the weighted clique allocator uses, and a weight of 1 means "no valuable
+-   /// sharing" there, so the score counts weight - 1. A register holding only unrelated values scores 0
+-   /// and does not attract, however many values it holds; with no valuable sharing anywhere the lowest
+-   /// admissible register wins and the binding is the left edge one.
++   /// sharing" there, so the score counts weight - AFFINITY_OFFSET.
++   /// AFFINITY_OFFSET is the weight at which a member stops counting. At 1, an unrelated member scored
++   /// 0: it neither attracted nor repelled, so every register that shares no driver with this value
++   /// scored the same 0 and the lowest admissible one won, which is why the low index registers collect
++   /// the most values. A register data input needs one multiplexer input per distinct driving port, so
++   /// the register that collected the most unrelated values carries the deepest multiplexer tree and the
++   /// longest write path. At 2 an unrelated member scores -1, so among registers that share nothing with
++   /// this value the least loaded one wins and the deep trees are shared out, while a member written by
++   /// the same functional unit instance still scores 3 and outweighs three unrelated ones. The ordering
++   /// among the sharing classes is unchanged; only the baseline moved.
++   static const long long AFFINITY_OFFSET = 2;
+    const auto UNCOLORED = static_cast<cg_vertices_size_type>(cg_num_vertices);
+    for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
+    {
+@@ -197,7 +206,10 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+          }
+       }
+       auto best_color = num_colors;
+-      long long best_affinity = -1;
++      /// The comparison base is the lowest score there is, not -1: with AFFINITY_OFFSET above 1 a score
++      /// is negative and must still beat opening a register, or the register count would leave its lower
++      /// bound. A new register is opened only when every open one is blocked, as before.
++      long long best_affinity = std::numeric_limits<long long>::min();
+       for(cg_vertices_size_type c = 0; c < num_colors; ++c)
+       {
+          if(blocked[static_cast<size_t>(c)])
+@@ -207,7 +219,8 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+          long long affinity = 0;
+          for(const auto member : color_class[static_cast<size_t>(c)])
+          {
+-            affinity += HLS->storage_value_information->get_compatibility_weight(vx_index, member) - 1;
++            affinity +=
++                HLS->storage_value_information->get_compatibility_weight(vx_index, member) - AFFINITY_OFFSET;
+          }
+          if(affinity > best_affinity)
+          {

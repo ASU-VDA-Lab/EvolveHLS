@@ -1,0 +1,94 @@
+# floyd-warshall, generation 33
+# commit baea4777667f799885277b276f4e2b4ca5013b14
+
+experiment: polybench-lane-b__nangate45__floyd-warshall
+
+itr-count: 33
+
+summary: exempt a callee with a single call site from the blanket wildcard function constraint
+
+hypothesis: the blanket wildcard function constraint that the BAMBU-BALANCED-MP setup hands this pass is a replication guard: it caps every non-top reached function at one instance so that a callee is not copied once per call site. A callee reached from one statement of one caller, whose address is never taken, cannot be replicated by anybody, so the cap prevents nothing there and only makes the caller carry the call as a constrained shared resource, and marks the callee constrained for the registered-input analysis in the FSM builder. The new mechanism counts call sites over the reachable call graph and leaves such a callee unconstrained; an explicitly named function, or an explicit count, stays the word of the user. Expected to hold cycles and shave area, because nothing in the schedule can replicate a single call.
+
+suite fingerprint: 9ddfca34be52c259dd3b8e697a568854536d20e18c8bf49638956a8504bbaf2b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: de7dd3738542202845c950c9bb1ee1fadce6072d
+
+parent commit: 07022c1f7c997f1cf91d0b3f27cd554448dfc4bf
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"binary","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":10,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.51168874762; best 0.447575786975
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.51168874762, which matches the parent gen-29 to ten digits and stays well above the incumbent bar of 0.447575786975, so this rejects. The rule is inert under the incumbent flags: inline_max_cost 1000 inlines both soft-float helpers, so the call graph this pass sees holds only kernel_floyd_warshall, no function is constrained, and there is nothing to exempt. It does fire wherever a callee survives inlining: trial t005 at inline_max_cost 10 logs both __float_adde8m23b_127nih and __float_lte8m23b_127nih left unconstrained on one call site each, and that trial won the flag search at 0.511528521853 with cycles unchanged at 82862 and area 7096.6 against the attribution area 7128.3. That 0.03 percent is not attributable to the patch alone, because no trial measured the parent compiler at inline_max_cost 10. Of the other proposals, registered_inputs yes scored 0.528042641899, its first measurement on this pair, and fsm_encoding one-hot with enable_fsmx off scored 0.526440351212, both paying area; constmultdiv_score area and clock_scale 1.8 left the score unchanged; the stock-low-level reference trial scored 1.07873480443.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..d7a42ae5d 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -147,6 +147,34 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       }
+    }
+ 
++   /// The reachable part of the call graph, used to count the call sites of a callee.
++   const auto reached_subgraph = [&]() {
++      CustomUnorderedSet<CallGraph::vertex_descriptor> subset;
++      std::transform(reached_from_all.begin(), reached_from_all.end(), std::inserter(subset, subset.end()),
++                     [&](unsigned int fid) { return CGM.GetVertex(fid); });
++      return CGM.CGetCallSubGraph(subset);
++   }();
++
++   /// True when the function is called from exactly one statement of exactly one
++   /// caller, and its address is never taken. Such a callee is private to that one
++   /// call: nobody can replicate it, whatever its instance count says.
++   const auto has_single_call_site = [&](unsigned int fun_id) {
++      const auto fun_vertex = CGM.GetVertex(fun_id);
++      size_t n_callers = 0;
++      size_t n_direct_call_points = 0;
++      for(const auto& ie : reached_subgraph.in_edges(fun_vertex))
++      {
++         const auto& info = reached_subgraph.CGetEdgeInfo(ie);
++         if(info.indirect_call_points.size() || info.function_addresses.size())
++         {
++            return false;
++         }
++         n_direct_call_points += info.direct_call_points.size();
++         ++n_callers;
++      }
++      return n_callers == 1 && n_direct_call_points == 1;
++   };
++
+    // manage function constraints first
+    CustomOrderedSet<unsigned int> functions_constrained;
+    if(parameters->isOption(OPT_function_constraints))
+@@ -174,6 +202,19 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                                      (splitted.at(0).size() > 1 && splitted.at(0).at(0) == '*' &&
+                                       fu_name.find(splitted.at(0).substr(1)) == 0)))
+             {
++               /// A wildcard pattern with no resource count is the blanket default: it exists
++               /// to stop a callee from being replicated once per call site. A callee with a
++               /// single call site has nothing to replicate, so the guard prevents nothing
++               /// there and only makes its caller carry the call as a constrained shared
++               /// resource. Leave such a callee unconstrained. An explicitly named function,
++               /// or an explicit count, is the user's word and is always honoured.
++               if(splitted.size() == 1 && !splitted.at(0).empty() && splitted.at(0).at(0) == '*' &&
++                  has_single_call_site(funid))
++               {
++                  INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                                 "Not constraining function " + fu_name + ": it has a single call site");
++                  continue;
++               }
+                functions_constrained.insert(funid);
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)

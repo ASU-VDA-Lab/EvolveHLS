@@ -1,0 +1,126 @@
+# lu, generation 37
+# commit 129ec81bba01f971fe721bd3f4f93f4715a5eac4
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 37
+
+summary: a bounded multi-cycle callee charges the caller only the logic that reaches its return port, measured from the operation that defines the returned value, instead of its worst state path
+
+hypothesis: the parent charges a call the callee measured worst state path, clock period minus minimum slack, which for __float_sube8m23b_127nih is 8.221 ns of an 8.295 ns budget and is clamped straight back to the whole budget, so nothing can be chained behind a call and this branch sits at 89186 cycles and 25 states. That worst state is not the state the caller sees. Every measured critical path of this design runs from kernel_lu reg_1 into the callee own internal reg_8, so the long path sits in front of an internal register of the callee and the caller never carries it; what the caller does carry in the cycle the result appears is only what the callee last internal register still drives, the logic that reaches the return port. Measure that from the callee own model instead: find the return statement among the operations this function allocated, take the latency of the operation that defines the returned value plus the connection time from it to the return, and charge that plus the controller delay. A callee that runs in a single cycle has no internal register and the caller really is exposed to its whole path, so it keeps the parent measured bound exactly, and so do a void callee and an unbounded one, where there is no result cycle to measure. The metric to move is latency through the cycle count: the subtract would be priced at well under a nanosecond instead of a whole 8.295 ns budget, leaving the store that writes the element back, and the inner loop counter behind it, free to chain into the state the result lands in. The risk is the achieved critical path, 2.948 ns with 5.347 ns of slack against the 8.295 ns constraint, growing with the newly chained logic; CanBeChained refuses to chain anything behind a store, so the chain cannot run past the store, and a longer path costs score but should not miss the 5.0 ns nominal clock.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: f670c3af0436b87b879707df1cc8ed76ad207735
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.62,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":160,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.547438634581; best 0.547438634581
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.547438634581 against an incumbent of 0.547438634581, equal to the last digit, so the compiler change does not clear the bar and the generation rejects. The equality is not a near miss: the mechanism fired, it recovered everything the parent whole-budget charge had lost, and it landed exactly on the incumbent netlist. The branch moves from 89186 cycles and 25 states to 74906 cycles, 23 control steps and 23 states, 16.0 percent, with area 16454.229, 13 registers, 32 multiplexers, 31 storage values, 124 modules and a 2.751 ns achieved path at 5.544 ns of slack, every one of them the number the incumbent compiler emits under these flags; rtl.diff against the incumbent holds nothing but two swapped start-signal suffixes on the proxy instances. So the output path of the callee and the measured path divided by the callee stage count, which gen-05 charges, price this call to the same schedule, and the cheaper of the two does not buy a cycle more: the chain behind the float subtract stops at the store that writes the element back, which CanBeChained refuses to chain behind, so room past that point is room nothing can use. The second finding is about the parent. With the call tail priced from the output port the wildcard budget is inert: the log still reads Constraining function __float_sube8m23b_127nih with 2 resources, and the spare instance leaves no trace at all, not one multiplexer and not one module, where on the parent it was worth 3.3 percent of path and 20 percent of cycles. Those gen-08 numbers were therefore an artefact of the whole-budget charge and not an effect of the instance budget. The flag search found the pair known win and nothing new: the winner is flags/t003, inline_max_cost=160 with clock_scale=1.62, at 0.530709203208 with 74276 cycles, 15936.857 area and a 2.693 ns path, the same configuration gen-28 t003 and gen-34 t003 measured on the incumbent compiler; inline_max_cost=160 alone is 0.560330758973, inline_max_cost=100 with the same clock 0.568331320142, clock_scale=1.75 0.656676960821, the SIMPLE timing model with inline_max_cost=160 0.645407011529, and fsm_encoding=binary returns the attribution score to the last digit, so the automatic encoding is already binary. The two clock_scale=1.55 trials, t004 and t007, are the one place this patch is visibly more aggressive than the incumbent: both synthesized and both closed their own 7.75 ns constraint, at 5.765 ns and 6.113 ns, but that achieved path misses the 5.0 ns nominal clock, so neither produced a result and the search counts them failed, where gen-34 t006 measured clock_scale=1.55 on the incumbent compiler at a 2.74 ns path. The reference trial, the incumbent high-level values with stock low-level values, is 0.737472235039. Co-simulation passes and the scored run closes its 5.0 ns nominal clock with 2.25 ns to spare. The lesson for this component is that the call tail is now provably exhausted on this design: two different measurements of it, one from the callee stage count and one from its return port, give the same 74906-cycle schedule, and the store is the wall. The next move in module_allocation has to be area, which at 16454.229 against the origin 23336.713 is 0.282 of the 0.547 cost, more than the latency half.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index dad27642a..228bc5c70 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2759,8 +2759,74 @@ double AllocationInformation::estimate_call_delay() const
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                   "---Minimum slack " + STR(measured_slack ? minimumSlack : 0));
+    auto ctrl_delay = EstimateControllerDelay();
++   /// The operation this module is being published as: add_library has already decided whether it is bounded and in
++   /// how many cycles it runs, so both are readable here.
++   std::string function_name = behavioral_helper->GetFunctionName();
++   auto module_name = hls->top->get_circ()->get_typeRef()->id_type;
++   auto* fu = GetPointerS<functional_unit>(HLS_D->get_technology_manager()->get_fu(module_name, WORK_LIBRARY));
++   auto* op = GetPointerS<operation>(fu->get_operation(function_name));
++   /// The measured bound above is the longest path of the *worst* state of this module, and the caller is charged it
++   /// as the path it has to absorb in the cycle the result appears. On a module that runs in more than one cycle
++   /// that worst state is not the state the caller sees. The long path of a soft float module sits in front of one
++   /// of its internal registers, not behind the last one: the measured critical path of this design runs from the
++   /// caller's own register into the callee's internal register, so it is already cut by that register and the
++   /// caller never sees it. What the caller does see in the result cycle is only what the callee's last internal
++   /// register still drives, that is the logic reaching the return port. Measure that instead, from the callee's own
++   /// model: the latency of the operation that defines the returned value, plus the connection time from it to the
++   /// return. A callee that runs in a single cycle has no internal register at all, so the caller really is exposed
++   /// to its whole path and keeps the measured worst-state bound exactly; so does a callee with no returned value
++   /// and an unbounded one, where there is no result cycle to measure.
++   const auto output_path = [&]() -> double {
++      if(!op->bounded || !hls->fsm_info || hls->fsm_info->minCycles <= 1)
++      {
++         return -1.0;
++      }
++      double ret = -1.0;
++      for(const auto& fu_operations : fus_to_node_id)
++      {
++         for(const auto op_id : fu_operations.second)
++         {
++            if(op_id == ENTRY_ID || op_id == EXIT_ID)
++            {
++               continue;
++            }
++            const auto rs = GetPointer<const return_stmt>(IRM->GetIRNode(op_id));
++            if(!rs || !rs->op)
++            {
++               continue;
++            }
++            const auto returned_sn = GetPointer<const ssa_node>(rs->op);
++            if(!returned_sn)
++            {
++               continue;
++            }
++            const auto def_stmt = returned_sn->GetDefStmt();
++            if(!def_stmt || !GetPointer<const node_stmt>(def_stmt))
++            {
++               continue;
++            }
++            const auto def_index = def_stmt->index;
++            /// an unallocated definition is a wire, a constant, a phi or a constant shift, all of which this model
++            /// already prices at zero; asking for its functional unit is what would throw, so do not ask
++            const auto def_latency = CanImplementSetNotEmpty(def_index) ?
++                                         GetTimeLatency(def_index, GetFuType(def_index)).first :
++                                         0.0;
++            const auto to_return = GetConnectionTime(def_index, op_id);
++            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                           "---Output path through " + STR(def_index) + ": " + STR(def_latency) + " + " +
++                               STR(to_return));
++            ret = std::max(ret, def_latency + to_return);
++         }
++      }
++      return ret;
++   }();
+    double call_delay;
+-   if(measured_slack)
++   if(output_path >= 0.0)
++   {
++      /// the done/start handshake is decoded in the same cycle as the module's output path
++      call_delay = output_path + ctrl_delay;
++   }
++   else if(measured_slack)
+    {
+       /// the done/start handshake is decoded in the same cycle as the module's output path
+       call_delay = HLS_C->get_clock_period() - minimumSlack + ctrl_delay;
+@@ -2780,10 +2846,6 @@ double AllocationInformation::estimate_call_delay() const
+       call_delay = ctrl_delay;
+    }
+    /// Check if the operation mapped on this fu is bounded
+-   std::string function_name = behavioral_helper->GetFunctionName();
+-   auto module_name = hls->top->get_circ()->get_typeRef()->id_type;
+-   auto* fu = GetPointerS<functional_unit>(HLS_D->get_technology_manager()->get_fu(module_name, WORK_LIBRARY));
+-   auto* op = GetPointerS<operation>(fu->get_operation(function_name));
+    if(not op->bounded)
+    {
+       /// Add delay due to multiplexer in front of the input; the multiplexer has as input the actual input used in

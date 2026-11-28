@@ -1,0 +1,74 @@
+# syrk, generation 18
+# commit cbd502c9a9223d6f49582ea3adae3023ed35acd4
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 18
+
+summary: estimate_call_delay backs the flat datapath credit out of a called function's reported delay only as far as the geometric mean of the credited and the characterized path, instead of all the way to the characterized path
+
+hypothesis: one number sets the whole of kernel_syrk's schedule. The parent's hls.log reports minimum slack 0.58773 ns and estimated max frequency 106.24430 MHz, a believed critical state of 9.412270 ns out of the 10 ns budget, and that is exactly 10 minus 5.293865 over 0.5: the __float_adde call charge estimate_call_delay produces by dividing the callee's credited path by the gen-02 credit share, which add_library.cpp then makes the callee's execution time in the caller. Synthesis closes the whole design in 3.18 ns, the critical path being the FSM state, a mux, the __float_mule cone for 1.47 ns and 1.18 ns of trailing logic, so that charge is about three times pessimistic, and no flag reaches it: clock_scale 1.75, 1.90, 1.95 and 2.0 have been bit-identical on every compiler this pair has measured, because below 10 ns the charge clamps to the whole budget. The full back-out is a worst case, right only for a caller that gives the call a state of its own; the caller that shares the state puts the module cone among others inside one state that synthesis flattens, which is the case the credit was measured for. estimate_call_delay runs before the scheduler settles which it will be, and settles it out of this very number, so neither end of that range is the honest charge. Charge the geometric mean, dividing by the square root of 0.5 rather than by 0.5, so the caller is charged the same factor above the credited path that the characterized path stands above the charge. That takes the adde charge to 6.655 ns and the mule charge to 3.838 ns and frees about 2.76 ns in the caller's fullest state, which should pay in cycles as control steps merge, against a real path that holds 1.55 times of headroom to the 5.0 ns nominal clock.
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 173c1594def084164bdd878477242d49779432d4
+
+parent commit: bf3e3538164b35af1e5696091f9b1c4a8647aac1
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.574620490868; best 0.558222467338
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the parameter reached the scheduler exactly as predicted and changed no RTL at all. The caller's believed critical state fell from 9.412270 to 6.655476 ns, minimum slack 0.58773 to 3.34452 and estimated max frequency 106.2443 to 150.2521 MHz, which is 4.706135 times the square root of 2 to the sixth decimal, so the charge is the number the list scheduler saw. The schedule did not move: 15 control steps, 13 states, 23410 cycles, 452 flip-flops, 18 muxes, area 13263.823, effective period 3.401906 ns, and rtl.sha 9376b520f06e0913, bit-identical to the parent's own run under these flags at gen-09 flags/t005. Attribution 0.574620 against the bar 0.558222 rejects, and it is the parent's score to every digit. So 2.76 ns of fresh modelled room in the caller's fullest state bought nothing: this schedule is bound by data dependence and by the one-call-per-state rule, not by the clock budget. The flag search says the same from the other side and corrects the standing explanation of why clock_scale is inert here: 1.75 at flags/t003 and 1.50 at flags/t004 are again the same RTL as 2.0, 0.5746205 against 0.5746205, differing only in the eighth decimal through the STA clock, and the clock-budget clamp cannot be the cause any more now that the charge is 6.66 ns. The budget simply does not bind anywhere from 7.5 to 10 ns. Four knobs close. bram_high_latency 3 costs 0.652859 and 4 costs 0.831465, both clear losses: the 3-cycle and 4-cycle BRAM variants buy a shorter load stage that this schedule cannot spend and pay whole cycles for it. distram_threshold 2048 at flags/t007 and fsm_encoding binary at flags/t008 are bit-identical to the attribution trial, so that threshold never reaches syrk's two float arrays and the third encoding stays inert. No proposal beat the attribution trial, so tuned 0.574620 is the attribution trial; reference 0.740958. The lesson for later nodes: do not spend another node lowering the call charge or raising the budget, in this component or in scheduling, because the caller now holds 3.34 ns of believed slack it cannot use. The next cycle has to come from letting the two calls share one state, and the next gain from area, which at 13263.823 against the origin 16626.064 is 0.3161 of the 0.5582 cost while latency is only 0.2422 of it.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 51e52beff..26d254c8d 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -112,6 +112,19 @@ static const double epsilon = 0.000000001;
+ /// survives that flattening.
+ static const double flat_datapath_delay_share = 0.5;
+ 
++/// Share of the credit above that AllocationInformation::estimate_call_delay keeps when it reports a flat datapath
++/// function's delay to its caller: the reported delay is the credited path divided by this share, so 1.0 reports the
++/// credited path itself and flat_datapath_delay_share reports the whole characterized path.
++///
++/// The two ends of that range answer two different questions. The caller that gives the call a state of its own sees
++/// the module standing between its own registers and must be charged the whole characterized path. The caller that
++/// shares that state with its own logic puts the module's cone among others inside one state, which synthesis
++/// flattens, and is the case the credit was measured for: the credited path. estimate_call_delay runs before either
++/// question is settled -- the scheduler decides it later, out of this very number -- so neither end is the honest
++/// charge. Take the geometric mean of the two: the caller is charged the same factor above the credited path that the
++/// characterized path stands above the charge.
++static const double call_delay_back_out_share = 0.70710678118654752; /// sqrt(flat_datapath_delay_share)
++
+ namespace
+ {
+    unsigned int computeMuxTreeLevels(unsigned int mux_ins)
+@@ -2790,11 +2803,11 @@ double AllocationInformation::estimate_call_delay() const
+       call_delay -= minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0;
+       /// The slack above was measured with this function's operations credited only their flat-datapath share, which is
+       /// a claim about this function's own cone. The caller chains its own logic after the call, a different cone, and
+-      /// must not inherit the claim: report the undiscounted estimate of the internal path. A module whose state count
+-      /// did not change is reported exactly as before; one whose states merged is charged a whole state.
++      /// must not inherit the whole claim: take part of the credit back out before reporting the internal path. See
++      /// call_delay_back_out_share for how much, and why it is not the whole of it.
+       if(flat_datapath_discount < 1.0 && call_delay > 0.0)
+       {
+-         call_delay = std::min(clock_budget, call_delay / flat_datapath_discount);
++         call_delay = std::min(clock_budget, call_delay / call_delay_back_out_share);
+       }
+    }
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Call delay without slack " + STR(call_delay));

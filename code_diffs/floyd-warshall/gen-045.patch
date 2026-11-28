@@ -1,0 +1,76 @@
+# floyd-warshall, generation 45
+# commit a4fe8f0c9ebec2bc2bdea3554aca132861e39430
+
+experiment: polybench-lane-b__nangate45__floyd-warshall
+
+itr-count: 45
+
+summary: keep the compatibility edge of a small resource pair when both its operations hold the multiplexer delay twice over
+
+hypothesis: the second veto in weight_computation deletes the compatibility edge of every pair on a resource cond2 calls small, meaning a precision of 8 bits or less or a normalized area under two multiplexers, whenever the sharing would add a multiplexer. It reads precision and area only and never the slack. The clique filter that would judge the clique that edge joins asks the opposite question: it keeps a sharing whose multiplexers cost less area than the units they save, which for a 32 bit adder against a 32 bit two to one multiplexer is the common case, so the veto drops candidates ahead of the only judgement that prices them. This path pays for exactly that room: gen-03 through gen-38 bought area by ending each control step early, and the parent 0.35 share leaves the busiest step credited 3.249ns of the 10ns period with 6.750679ns of scheduler slack, so every step has room to pay for a multiplexer. So release the veto when both operations hold twice the multiplexer delay in slack, and let the filter price the clique. Module binding runs after scheduling, so cycles, control steps, registers and storage values cannot move; the expected trade is area down for a slightly longer realized path.
+
+suite fingerprint: 9ddfca34be52c259dd3b8e697a568854536d20e18c8bf49638956a8504bbaf2b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: de7dd3738542202845c950c9bb1ee1fadce6072d
+
+parent commit: 919bd067325f7fd0fe664f3b66307c8818a60318
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"binary","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":1000,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.541188529224; best 0.447575786975
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the sharing happened, bought the area it was aimed at, and lost six times as much on the period. The attribution trial, the patch under the incumbent flags, is 0.541188529224 against the bar 0.447575786975, 20.9 percent above it and 6.6 percent worse than the parent 0.507829. The schedule is untouched as predicted: 82862 cycles, 11 control steps, 9 states, scheduler slack 6.750679ns and estimated fmax 307.7566MHz are the parent numbers to the last digit, and so are 25 storage values, 22 registers, register_SE 9, register_STD 13 and 446 flip-flops, so every difference here is module binding. What it did: the MUX2_GATEs rise from the 4 that every run on this parent carries to 9, and against them the area falls 6875.834 to 6783.532, 1.3 percent. But the effective period goes 1.414901ns to 1.702118ns, 20.3 percent, and the ten worst paths are now all inside the controller, present_state bit 2 to present_state bit 3 at 1.67ns, where the parent worst path was register to register. That is the finding this node buys, and it bounds the whole component: the period multiplies all 82862 cycles, and at weights 0.6 latency and 0.4 area, with latency already at 0.31 of the origin and area still at 0.80, 20 percent of period costs 0.037 of cost while 1.3 percent of area returns 0.004. Binding cannot trade period for area on this pair, and not because timing is at risk, since 8.297882ns of slack remains on the nominal clock and the result closes it easily, but because the realized period is set by the state decoding and every unit shared adds another select to it. The tuned score adds nothing, 0.541188529224 is the attribution trial itself and no proposal beat it. enable_fsmx false, which paid on gen-42, gen-43 and gen-44 and won the parent search, now loses: 0.558063 alone and the same 0.558063 in every combination with it, because the FSM it rewrites is the thing on the critical path. shared_input_registers true and constmultdiv_score area each returned the attribution trial exact numbers, inert on this design. 8 trials measured, 0 failed, 0 dropped. What to take from here is area at constant period: a sharing that leaves the next state logic alone, or the register side, where 446 flip-flops over 22 registers hold a sequential fraction of 22.01 percent of the area.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..3353c6871 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -2469,6 +2469,13 @@ bool cdfc_module_binding::can_be_clustered(OpGraph::vertex_descriptor v, const O
+    return true;
+ }
+ 
++/// Slack, counted in multiplexer delays, that both operations of a pair must hold before the small-unit veto
++/// releases their compatibility edge. The veto below reads precision and normalized area only, so it refuses
++/// every mux-adding sharing on a small resource however much room the control step has left; this is the room
++/// it has to leave. One multiplexer delay is what the pair itself adds, and a margin of two leaves the clique
++/// one more level of mux tree to grow into before the slack-based clique filter has to intervene.
++static const double SMALL_UNIT_SHARING_SLACK_MARGIN = 2.0;
++
+ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::vertex_descriptor v1,
+                                             OpGraph::vertex_descriptor v2, const double mux_time,
+                                             const OpGraph&
+@@ -2579,7 +2586,21 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+    }
+    else if((cond2 && _w <= threshold2))
+    {
+-      _w = 0;
++      /// The small-unit veto. cond2 is cond1 and either a precision of 8 bits or less or a resource whose area is
++      /// under small_normalized_resource_area multiplexers, so this branch refuses the edge of every pair on a
++      /// small resource whose sharing adds a multiplexer, whatever slack the control step has left. The clique
++      /// filter that judges the clique this edge would join asks the opposite question: it keeps a sharing whose
++      /// multiplexers cost less area than the units they save, which for the resources this veto catches is the
++      /// common case. So the veto discards candidates the filter would have accepted, before it can price them.
++      /// Keep the edge when both operations hold the multiplexer delay with the margin; the filter still prices
++      /// the real clique's muxes, in area and against the minimum slack in it, so this only lets a candidate
++      /// reach that judgement instead of being dropped ahead of it.
++      const auto both_can_pay_the_mux =
++          total_muxes > 0 && std::min(v1_slack, v2_slack) >= SMALL_UNIT_SHARING_SLACK_MARGIN * mux_time;
++      if(!both_can_pay_the_mux)
++      {
++         _w = 0;
++      }
+    }
+ 
+    if(_w > 31)

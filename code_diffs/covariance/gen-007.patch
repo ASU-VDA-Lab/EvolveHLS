@@ -1,0 +1,200 @@
+# covariance, generation 7
+# commit d06edb3cecc85f5f3c2ac01675f7c768a1e384b9
+
+experiment: polybench-lane-c__nangate45__covariance
+
+itr-count: 07
+
+summary: interconnection binding shapes each multiplexer tree by when its inputs arrive inside the control step, so the latest arrival gets the fewest multiplexer levels in front of it
+
+hypothesis: the incumbent cost is set by one achieved path -- all ten worst paths run from Controller_i.present_state into the shared soft-float adder registers at 3.62 to 3.74 ns, through two carry chains of address arithmetic and a wide array read mux -- and latency is cycles times that path, so it is paid on all 41033 cycles. gen-03 proved the chain is the limiter and that cutting it in scheduling buys 14 percent of the path, but it re-scheduled the soft-float adder and paid 70 percent more cycles. Carry that principle into binding instead. input_logic builds every mux tree with a FIFO: balanced depth and n-1 2:1 muxes whatever the order, and the only ordering rule is binary -- register sources to the front, so deepest, everything else to the back in map order. So which source gets one level ahead of it and which gets three is decided arbitrarily among all the non-register sources, the single-cycle address adders on this very path included. Give each source an estimated arrival inside the step -- zero for a register, a port or a multi-cycle unit that drives its output from an internal register, and the characterised execution time for a single-cycle functional unit -- and build the tree Huffman-style, always combining the two earliest arrivals and charging the mux they feed one characterised mux delay. Nothing else is modelled: a source whose arrival cannot be measured keeps the stock treatment. Expected: the same mux count and the same schedule, with the achieved path down by the mux levels taken off the hot chain and latency down with it at no cycle cost.
+
+suite fingerprint: 4788c5c85abead32be066eefdf253cacc9a3029ab62c95face76788733db8808
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 976535c6bba0217d6075cc9dcd6426ef3a1d1bd9
+
+operator: e2 10b1b0fd3aa148ad1250936831540050bcc09ebf
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.9,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"SRT4","inline_max_cost":100,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.659753144435; best 0.66652866267
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: accepted by 1.0 percent, and not by the mechanism the hypothesis named. The attribution trial -- the patch under the incumbent flags -- scores 0.659753144435 against a bar of 0.66652866267: latency 148426.191 ns against the origin 226893.331 (0.6542) and area 19486.627 against 29165.836 (0.6681). The flag search added nothing on top, tuned equals attribution at 0.659753144435 because no proposal beat it, and the reference trial with stock low-level values is 1.003932636265. Against the stock compiler under exactly these flags (the trace row gen-06 t001: 41033 cycles, 19812.744 area, 3.74 ns path, 31 control steps, 15 registers, 671 flip-flops, 1109 mux2) the patch gives 39241 cycles, 19486.627 area, 3.75 ns path, 29 control steps, 24 registers, 697 flip-flops and 1275 mux2. So the path did not move -- 3.75 against 3.74, effective period 3.7824 against 3.7774 -- and the mux cells went up by 166, while the win came from 4.4 percent fewer cycles, two control steps fewer, and 1.6 percent less area. That is the opposite of the predicted trade and it pins a route the tree has not used yet: interconnection binding runs after scheduling in each function flow, so the caller schedule can only have moved through the callee. The soft-float adder is a shared library unit whose delay and area the caller reads off the generated module, so a shallower mux tree inside the callee lowers what the caller is charged for a call, and the caller list scheduler then packs 29 steps where it needed 31. Both pipelined loops stay at II 2 equal to min_ii with iteration latency 4, so none of the cycle win came from the recurrence bound that killed gen-03 -- it came from the straight-line steps. The scheduler now sits at 0.0384 ns of slack against its 9.5 ns budget, which is why clock_scale 2.0 lost at 0.686655349608 both alone and with inline_max_cost 150: a looser budget chains more and gives the path back. shared_input_registers costs 0.683377792221 alone and with 150, so that crude depth cut is now redundant. inline_max_cost 150 and 120 both score exactly 0.659753144435, identical to the attribution trial: the patched compiler at 100 already reaches the 39241-cycle, 29-step schedule that the stock compiler needed 150 to find, and it implements it in less area than stock at 150, so that knob is now dead on this pair. The result closes its clock with 5.7176 ns of slack and a 3.75 ns path, and simulation passes, so this is a scored accept. The next step in this direction is the callee, not the caller: the arrival model is crude where it matters most, charging zero to every multi-cycle unit and to every conversion and assign object, and 131 UUdata_converter and 13 UIdata_converter instances sit between the real producers and the trees.
+
+targeted files: src/HLS/binding/interconnection/mux_connection_binding.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/interconnection/mux_connection_binding.cpp b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+index bcaf78c71..878fabadd 100644
+--- a/src/HLS/binding/interconnection/mux_connection_binding.cpp
++++ b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+@@ -68,6 +68,9 @@
+ #include "technology_node.hpp"
+ #include "utility.hpp"
+ 
++#include <algorithm>
++#include <vector>
++
+ #define USE_ALIGNMENT_INFO 1
+ 
+ namespace
+@@ -128,6 +131,64 @@ namespace
+       THROW_ASSERT(fu_module, "expected");
+       return fu_module->find_member(START_PORT_NAME, port_o_K, top) != nullptr;
+    }
++
++   /// One input of a multiplexer tree, with the time inside the control step at
++   /// which its data is estimated to become stable.
++   struct mux_tree_input
++   {
++      double arrival;
++      generic_objRef obj;
++   };
++
++   /// Estimated time, inside the control step, at which the data offered by a
++   /// multiplexer-tree input becomes stable.
++   ///
++   /// Every functional unit is characterised on its own, between registers, over
++   /// worst-case inputs, so a control step holding a chain of operations is
++   /// charged several worst cases at once -- a path the backend never builds.
++   /// What that pessimism hides is the ordering inside the step: a source that
++   /// leaves a register at the clock edge has the whole step ahead of it, while a
++   /// source chained behind a combinational unit has only the rest of the step,
++   /// and every multiplexer level put ahead of the second one is paid on the
++   /// achieved path. Only a unit's own characterised delay is read here, and a
++   /// source whose arrival cannot be measured keeps the stock treatment of
++   /// arriving at the clock edge, so nothing but the measurable ordering moves.
++   double chained_arrival_time(const hlsRef& HLS, const generic_objRef& src)
++   {
++      const auto* fu = GetPointer<funit_obj>(src);
++      if(!fu)
++      {
++         /// a register, a port, a constant or a bit-rewiring object: the stock
++         /// treatment, data available at the start of the step
++         return 0.0;
++      }
++      const auto fu_type = fu->get_fu();
++      if(HLS->allocation_information->get_worst_number_of_cycles(fu_type) > 1)
++      {
++         /// a multi-cycle unit -- a memory, a soft-float core -- drives its
++         /// output from an internal register, so it too starts the step
++         return 0.0;
++      }
++      return HLS->allocation_information->get_worst_execution_time(fu_type);
++   }
++
++   /// Order two multiplexer-tree inputs by arrival, earliest first, so that the
++   /// latest arrival is taken last and ends up closest to the target. Sources
++   /// that arrive together keep the stock order, registers before the rest.
++   bool arrives_earlier(const mux_tree_input& a, const mux_tree_input& b)
++   {
++      if(a.arrival != b.arrival)
++      {
++         return a.arrival < b.arrival;
++      }
++      const auto a_is_reg = a.obj->get_type() == generic_obj::REGISTER;
++      const auto b_is_reg = b.obj->get_type() == generic_obj::REGISTER;
++      if(a_is_reg != b_is_reg)
++      {
++         return a_is_reg;
++      }
++      return a.obj->get_string() < b.obj->get_string();
++   }
+ } // namespace
+ 
+ mux_connection_binding::mux_connection_binding(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+@@ -1422,7 +1483,9 @@ unsigned int mux_connection_binding::input_logic(const conn_binding::ConnectionS
+    std::map<std::pair<FSMInfo::state_descriptor, FSMInfo::state_descriptor>, generic_objRef> check_sources;
+ #endif
+ 
+-   std::list<generic_objRef> to_allocate;
++   std::vector<mux_tree_input> to_allocate;
++   /// the widest transfer through this tree: what one multiplexer level costs
++   unsigned long long tree_bitsize = 1;
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "  - Connection from: ");
+    for(const auto& src : srcs)
+    {
+@@ -1456,6 +1519,7 @@ unsigned int mux_connection_binding::input_logic(const conn_binding::ConnectionS
+          var2obj[var] = src.first;
+          var2src[var] = src.first;
+          obj2var[src.first].push_back(var);
++         tree_bitsize = std::max(tree_bitsize, static_cast<unsigned long long>(std::get<1>(var)));
+ #ifndef NDEBUG
+          if(check_sources.find(std::make_pair(std::get<2>(var), std::get<3>(var))) != check_sources.end() &&
+             check_sources.find(std::make_pair(std::get<2>(var), std::get<3>(var)))->second != src.first)
+@@ -1470,33 +1534,37 @@ unsigned int mux_connection_binding::input_logic(const conn_binding::ConnectionS
+          }
+ #endif
+       }
+-      if(src.first->get_type() != generic_obj::REGISTER)
+-      {
+-         to_allocate.push_back(src.first);
+-      }
+-      else
+-      {
+-         to_allocate.push_front(src.first);
+-      }
++      to_allocate.push_back({chained_arrival_time(HLS, src.first), src.first});
+    }
+ 
+    std::string tgt_string = tgt->get_string() + "_" + STR(op);
+    if(to_allocate.size() > 1)
+    {
+-      unsigned int level = 0;
++      /// Delay-driven tree shape. The tree holds the same n-1 2:1 multiplexers
++      /// whatever the order, and binding runs after scheduling, so neither the
++      /// state machine nor the cycle count can move here: the order decides only
++      /// how many multiplexer levels sit ahead of each source on the achieved
++      /// path. Take the two earliest-arriving inputs at every step and charge the
++      /// multiplexer they feed one characterised multiplexer delay, so the input
++      /// already reaching furthest into the control step gets the fewest levels
++      /// put in front of it.
++      const auto mux_delay = HLS->allocation_information->mux_time_unit(tree_bitsize);
+       std::map<unsigned int, unsigned int> level_map;
++      std::sort(to_allocate.begin(), to_allocate.end(), arrives_earlier);
+       do
+       {
+          /// all the inputs are connected with 2:1 multiplexers. Two inputs are taken at each time.
+-         generic_objRef first = to_allocate.front();
+-         to_allocate.pop_front();
+-         generic_objRef second = to_allocate.front();
+-         to_allocate.pop_front();
+-
+-         if(GetPointer<mux_obj>(first))
+-         {
+-            level = GetPointer<mux_obj>(first)->get_level() + 1;
+-         }
++         const auto first_in = to_allocate.front();
++         to_allocate.erase(to_allocate.begin());
++         const auto second_in = to_allocate.front();
++         to_allocate.erase(to_allocate.begin());
++         generic_objRef first = first_in.obj;
++         generic_objRef second = second_in.obj;
++
++         const auto input_level = [](const generic_objRef& input) -> unsigned int {
++            return GetPointer<mux_obj>(input) ? GetPointer<mux_obj>(input)->get_level() + 1 : 0;
++         };
++         const auto level = std::max(input_level(first), input_level(second));
+ 
+          std::string mux_name =
+              "MUX_" + STR(iteration) + "_" + tgt_string + "_" + STR(level) + "_" + STR(level_map[level]++);
+@@ -1507,7 +1575,8 @@ unsigned int mux_connection_binding::input_logic(const conn_binding::ConnectionS
+          generic_objRef sel_port = HLS->Rconn->bind_selector_port(conn_binding::IN, commandport_obj::SELECTOR, mux, 0);
+          GetPointer<mux_obj>(mux)->set_selector(sel_port);
+ 
+-         to_allocate.push_back(mux);
++         const mux_tree_input mux_in{std::max(first_in.arrival, second_in.arrival) + mux_delay, mux};
++         to_allocate.insert(std::lower_bound(to_allocate.begin(), to_allocate.end(), mux_in, arrives_earlier), mux_in);
+ 
+          std::list<data_transfer>::iterator v;
+ 

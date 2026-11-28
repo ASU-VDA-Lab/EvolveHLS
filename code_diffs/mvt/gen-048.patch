@@ -1,0 +1,166 @@
+# mvt, generation 48
+# commit ce9953734fd704aa07605bb9b6f372131722b292
+
+experiment: polybench-lane-e__nangate45__mvt
+
+itr-count: 48
+
+summary: at most three operations of their own delay may be chained one behind the other inside one control step, counted on the operations themselves and reset at every step boundary, beside the step time budget that already bounds the same chain
+
+hypothesis: the step time budget is the only thing that decides how long a combinational chain this scheduler packs into one control step, and on this design that budget is not measuring the path that is built. The model fills the step to its last picosecond -- minimum slack 0.787 ns of 10 ns -- while the netlist comes out at 2.302 ns, four times shorter, because each unit is characterized standing alone and the backend optimizes across the chain it is handed. The parent generation showed on this same design that the time model can be reduced by 25 percent with no change at all to the schedule, which says the budget is the wrong instrument. What the model has no number for is the one thing the backend cannot undo: a register is the only place a path can end, so every unit a value passes through before the next step boundary lies on one real register-to-register path, and the number of those units is a measure of that path no coefficient can be wrong about. Bounding that number at three -- enough for an address computation, the memory access and the first use of what it returns, not enough for a run of soft-float arithmetic -- should cut the realized period, which is half of the latency metric since latency is cycles times the measured period, at the price of more control steps and the registers they add. Zero-delay operations are wires, add no level, and are never refused; an operation that starts at a step boundary is never refused whatever it costs, so every step takes at least one operation.
+
+suite fingerprint: bbf7feed0ac431bb5b2ec3ecb833a4dee872c72c0874bba82e715a16205d14a3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9d8fabddd9a613c10930f6912641b9cef8683c30
+
+parent commit: ce19a3ac1e5764e9233c49d439d2ff9a6f3509ac
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.857217037746; best 0.445498303492
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism did exactly what it was built to do to the path and paid for it with the loop throughput. The attribution trial scores 0.857217037746 against a bar of 0.445498303492, 92 percent above it, so reject; the flag search took it to 0.849846048643 with fsm_encoding=binary, and that is the tuned configuration. The realized period falls from 2.302357 ns to 1.271252, 44.8 percent, which is the largest move on that axis anywhere in this tree and settles the question the parent left open: the chain of units, not the time model, is what sets this netlist path. The cost is throughput. II goes from 2 to 10 on BB6 with minII still 2 and maxII 4 to 19, iteration latency 4 to 19, control steps 10 to 25, states 11 to 34, so cycles go 2925 to 14136, 4.83 times, and latency 6734 ns to 17969 ns. Area goes 15972.501 to 23477.957, 47 percent, almost all of it sequential: 2691.388 to 6720.490, flip-flops 596 to 1761, storage values 52 to 422, registers 25 to 65, multiplexers 35 to 170, instances 10338 to 14568. The level bound reaches into the modulo-scheduled loop body, where every cut it makes is a stage the reservation table must then fit, and the II search walked from 2 to the first feasible value, 10. The flag rows are the sharp part. cprf=0.8 and cprf=0.6 both reproduce the attribution score to every digit, 0.857217037746, and so does mux_margins=0.25, and clock_scale=1.5 gives 0.857216997240: shrinking the schedulers period by 40 percent or reserving multiplexer time on every chained edge changes nothing on this design, while bounding the count of chained units changes everything, so the two bounds are not two settings of one knob and no successor should spend a trial on cprf, mux_margins or clock_scale here. no_chaining=True, the zero-level end of the same axis, costs 2.623312343432 and no_chain_memories=True 1.221666774824, so the trade is monotone in how much chaining is removed and the loop II dominates its price. fsm_encoding=binary was inert at 11 states and is now worth 0.0074 of cost, 23166.473 of area against 23477.957: the patch tripled the state count and made the state register worth encoding. The reference trial is 2.447771759196. The successor in this component should keep the bound off the modulo schedule: exec already knows which basic block is loop-pipelined through its LPBB_predicate template parameter, and a bound that applies only outside it, or a looser one inside it, keeps II=2 while still cutting the chains in the twenty-odd non-pipelined steps, where 44.8 percent of period is on offer at no cost in II.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp, src/HLS/scheduling/parametric_list_based.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..1bf8f95e7 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -364,6 +364,52 @@ static bool has_element_in_common(const std::set<std::string>& set1, const std::
+    return false;
+ }
+ 
++/// How many operations of their own delay may be chained one behind the other inside a single control step. The
++/// step's time budget is the other, older bound on the same thing, and on an ASIC it is the weaker one: the
++/// characterized time of a unit is measured on that unit standing alone, so a step the model fills to its last
++/// picosecond holds a chain the backend then optimizes across and lays out several times shorter than the model
++/// said. What the model has no number for is the one thing the backend cannot undo: a register is the only place a
++/// path can end, so every unit a value passes through before the next step boundary is on one real path, and the
++/// count of those units is a measure of that path that no coefficient can be wrong about. This bound is read off
++/// the count. Three keeps the pattern a memory access makes -- an address computation, the access itself and the
++/// first use of the value it returns -- inside one step, and cuts a longer run of arithmetic, which on a soft-float
++/// datapath is where the register-to-register path is actually spent. Zero-delay operations -- the assignments,
++/// the bit concatenations, the data converters -- are wires, add no level, and are never refused.
++static constexpr unsigned int MAX_CHAINED_LEVELS = 3;
++
++unsigned int parametric_list_based::ChainedLevel(const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations,
++                                                 OpGraph::vertex_descriptor v, const unsigned int cs,
++                                                 const Schedule& schedule, bool has_own_delay) const
++{
++   unsigned int deepest_predecessor = 0;
++   for(const auto ei : flow_graph.in_edges(v))
++   {
++      const auto from_vertex = flow_graph.source(ei);
++      if(operations.find(from_vertex) == operations.end())
++      {
++         /// another basic block: its result was registered before this one began
++         continue;
++      }
++      const auto& from_info = flow_graph.CGetNodeInfo(from_vertex);
++      if(from_info.node_type & (TYPE_PHI | TYPE_VPHI))
++      {
++         /// read through the registers the phi stands for, exactly as the chaining model above reads it
++         continue;
++      }
++      if(schedule.get_cstep_end(from_vertex).second != cs)
++      {
++         /// it ends in another step, so a register stands between the two and the chain starts here
++         continue;
++      }
++      const auto level = chained_levels.find(from_vertex);
++      if(level != chained_levels.end())
++      {
++         deepest_predecessor = std::max(deepest_predecessor, level->second);
++      }
++   }
++   return deepest_predecessor + (has_own_delay ? 1U : 0U);
++}
++
+ void parametric_list_based::CheckSchedulabilityConditions(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor& current_vertex,
+     unsigned int current_cycle, double& current_starting_time, double& current_ending_time,
+@@ -401,11 +447,19 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    }
+    const auto& curr_node = flow_graph.CGetNodeInfo(current_vertex);
+    const auto curr_vertex_type = curr_node.node_type;
++   /// How deep in a chain this operation would sit were it chained here. The step's time budget below says whether
++   /// the chain fits the model's clock; this says how many units long the real path through it would be, and an
++   /// operation that would make it longer than MAX_CHAINED_LEVELS waits for the next step, where a register ends
++   /// the path in front of it. An operation that starts at the step boundary is never refused, whatever it costs,
++   /// so the step always takes at least one operation and the list keeps making progress.
++   const auto chained_level = ChainedLevel(operations, current_vertex, current_cycle, schedule,
++                                           (current_ending_time - current_starting_time) > (10 * EPSILON));
+    cannotBeChained0 =
+        (current_starting_time >= current_cycle_ending_time) ||
+        ((!is_pipelined && !(curr_vertex_type & TYPE_RET) && n_cycles == 0 && (current_starting_time > ccst)) &&
+-        (current_ending_time + setup_hold_time + phi_extra_time + (complex_op ? scheduling_mux_margins : 0) >
+-         current_cycle_ending_time) &&
++        ((current_ending_time + setup_hold_time + phi_extra_time + (complex_op ? scheduling_mux_margins : 0) >
++          current_cycle_ending_time) ||
++         chained_level > MAX_CHAINED_LEVELS) &&
+         (current_ending_time - current_starting_time) > (10 * EPSILON));
+    if(cannotBeChained0)
+    {
+@@ -1881,6 +1935,13 @@ bool parametric_list_based::exec(
+                    current_vertex,
+                    current_cycle + static_cast<unsigned int>(floor(ending_time[current_vertex] / clock_cycle) -
+                                                              double(current_cycle)));
++               /// record how deep a chain this operation's result now ends, for the operations chained behind it.
++               /// It is measured in the step the result is handed on in, which is the step the operation ends in:
++               /// an operation holding the datapath across a step boundary hands on a chain of its own length
++               /// alone, because its own inputs were sampled a step earlier.
++               chained_levels[current_vertex] =
++                   ChainedLevel(operations, current_vertex, schedule.get_cstep_end(current_vertex).second, schedule,
++                                (current_ending_time - current_starting_time) > (10 * EPSILON));
+                /// check if we have operations taking more than one cycle
+                if(is_current_vertex_bounded && ending_time[current_vertex] > current_cycle_ending_time)
+                {
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..37b10868d 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -141,6 +141,11 @@ class parametric_list_based : public SchedulingStep
+    /// The ending time given the scheduling (used for chaining)
+    OpVertexMap<double> ending_time;
+ 
++   /// How many operations of their own delay each scheduled operation sits behind, counted inside its own control
++   /// step and reset at every step boundary: the depth of the combinational chain its result ends. Written when an
++   /// operation is scheduled and read by ChainedLevel to bound that depth.
++   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> chained_levels;
++
+    /// The clock cycle
+    double clock_cycle;
+ 
+@@ -216,6 +221,20 @@ class parametric_list_based : public SchedulingStep
+                             OpGraph::vertex_descriptor current_v, const unsigned int cs,
+                             const Schedule& schedule) const;
+ 
++   /**
++    * @brief ChainedLevel counts how deep in a combinational chain an operation sits inside one control step
++    * @param operations is the set of operations considered for chaining
++    * @param v is the operation
++    * @param cs is the control step the chain is measured in: the step v's result is handed on in
++    * @param schedule is the scheduling state used for chaining lookups
++    * @param has_own_delay is true when v itself takes time, so that it adds a level
++    * @return the number of operations of their own delay on the longest chain ending with v and starting at the
++    * beginning of cs; 1 for the first such operation of a step, 0 for an operation that is only wiring
++    */
++   unsigned int ChainedLevel(const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations,
++                             OpGraph::vertex_descriptor v, const unsigned int cs, const Schedule& schedule,
++                             bool has_own_delay) const;
++
+    void CheckSchedulabilityConditions(
+        const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor& current_vertex,
+        unsigned int current_cycle, double& current_starting_time, double& current_ending_time,

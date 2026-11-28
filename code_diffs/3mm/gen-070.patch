@@ -1,0 +1,208 @@
+# 3mm, generation 70
+# commit 6092309b48234b006a8fa3c0d1277518b4bb7b9f
+
+experiment: polybench-lane-a__nangate45__3mm
+
+itr-count: 70
+
+summary: give a pipelined loop body its recurrence at the head of a control step, so the work that only feeds the cycle stops lengthening it
+
+hypothesis: -s makes SDC_SCHEDULING a dependence of LIST_BASED_SCHEDULING, so parametric_list_based writes the final schedule: it is what prints the 30 control steps, the three II=1 solutions and the 100.5 MHz estimate in hls.log, which is why the two earlier scheduling nodes on this parent, gen-06 and gen-38, both patched sdc_scheduling2.cpp and both came back bit-identical. At clock_scale 2.0 its chaining budget is 10 ns against a 5 ns nominal clock and it spends almost all of it: scheduler_slack_ns is 0.053, so the longest chain is 9.947 ns of modelled delay, realized as 3.741 ns. In a pipelined body the operations on a loop-carried dependence cycle are the only ones the pipeline cannot hide: every other operation is overlapped with the next iteration by the initiation interval, while the recurrence has to close inside it. Work chained in front of the recurrence inside its control step therefore lengthens the one path that sets the realized period and buys no cycles back. The new pass finds, for every feedback dependence of the body, the operations that are both reached by the loop-carried value and feed it back, and the scheduler then refuses to admit such an operation into a control step in which a predecessor that is not on a recurrence ends. Recurrence operations still chain with each other, so the cycle keeps the single control step it already fits in and the II floor cannot move. Expected to move latency through the realized period, which carries 0.6 of the cost, against about one extra cycle per inner-loop invocation.
+
+suite fingerprint: 97baef6aa35c5ace43ad547b8a12e709783f9f374dbbad8ccb2386d94659c873
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: c2a2b4535237ba4524b50f0430109ea42f6ba6cb
+
+parent commit: 60c7520e2f82deeff98ab698a4fe5c2f85f2a351
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.380964052386; best 0.361794164189
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.380964052386 against the incumbent 0.361794164189, 5.3 percent worse, so the generation rejects. The patch is inert: its digest matches the gen-69 attribution trial in every field, 14253.078 um2, 17900 cycles, 30 control steps, 40 states, 39 muxes, 17 registers, 227 modules, 9257 instances, effective period 3.740988 ns, and scheduler_slack_ns 0.053305359148112075 to the last digit, so the schedule never changed and the rule never fired once. The recurrence already has its control step to itself. gen-01, the parent, left the two soft-float helpers constrained to one instance each, and hls.log shows each synthesized as its own one-state module with 0 flip-flops, so in kernel_3mm the multiply and the add are each a single call operation and the accumulator cycle is the add call alone; nothing off the cycle was ever chained in front of it, so there was nothing to move out. Two other measurements agree: the realized critical path runs register to register from bit 23, the exponent LSB, of reg_2 to the exponent bits of reg_2 and reg_0, which is one float module between two registers rather than two chained; and mux_margins=0.3, which charges EstimateControllerDelay to every operation and so tightens every step chain, scored exactly 0.367557944012 in flags/t007, the same as enable_fsmx=False alone in flags/t003, so the chain budget is not what binds this body. The flag search added 3.5 percent on top of the attribution trial: proposal 1, enable_fsmx=False (flags/t003), won at 0.367558, trading 245.8 um2 (14253.078 to 14007.294) and 0.204 ns of effective period (3.741 to 3.537) at the same 17900 cycles and 30 control steps; it is still 1.6 percent above the incumbent, so nothing is adopted. fsm_encoding=one-hot alone (flags/t004) scored 0.370274 and the two together (flags/t005) 0.387402, worse than either alone, which is new. registered_inputs=no was exactly inert, alone at 0.380964 (flags/t008) and alongside enable_fsmx=False at 0.367558 (flags/t006). The reference trial scores 0.690948. The lesson for this component is that on 3mm the pipelined body already puts one shared float module between two registers in its own control step, so the realized period is that module own delay: no chaining rule can shorten it without pushing the recurrence across a step boundary, and losing II=1 costs 13860 cycles, one per inner iteration, as every cprf and clock_scale probe has shown. A scheduling step here has to cut control steps outside the pipelined body, or change the modules, not what shares a step.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp, src/HLS/scheduling/parametric_list_based.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..f81604823 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -432,7 +432,44 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    {
+       return;
+    }
+-   cannotBeChained2 = (current_starting_time > ccst) && !parameters->getOption<bool>(OPT_chaining);
++   /// Keep the loop-carried recurrence at the head of its control step.
++   ///
++   /// In a pipelined loop body the operations on a loop-carried dependence cycle are the only ones whose
++   /// chained delay the pipeline cannot hide: every other operation is already overlapped with the next
++   /// iteration by the initiation interval, while the recurrence has to close inside it. Work chained in
++   /// front of the recurrence therefore lengthens the one path that sets the realized clock period and
++   /// buys no cycles back. So a recurrence operation does not join a control step in which a predecessor
++   /// that is not on a recurrence ends; it opens the next one instead. Recurrence operations still chain
++   /// freely with each other, so the cycle keeps the single control step it already fits in and the II
++   /// floor does not move -- what leaves the step is the work that merely feeds the cycle.
++   bool recurrenceChainCond = false;
++   if(recurrence_operations.find(current_vertex) != recurrence_operations.end())
++   {
++      for(const auto& e : flow_graph.in_edges(current_vertex))
++      {
++         const auto from_vertex = flow_graph.source(e);
++         if(operations.find(from_vertex) == operations.end())
++         {
++            continue;
++         }
++         const auto& from_info = flow_graph.CGetNodeInfo(from_vertex);
++         if(from_info.node_type & (TYPE_PHI | TYPE_VPHI))
++         {
++            continue;
++         }
++         if(recurrence_operations.find(from_vertex) != recurrence_operations.end())
++         {
++            continue;
++         }
++         if(schedule.get_cstep_end(from_vertex).second == current_cycle)
++         {
++            recurrenceChainCond = true;
++            break;
++         }
++      }
++   }
++   cannotBeChained2 = (current_starting_time > ccst) &&
++                      (!parameters->getOption<bool>(OPT_chaining) || recurrenceChainCond);
+    if(cannotBeChained2)
+    {
+       return;
+@@ -678,6 +715,85 @@ struct resource_table<false>
+    unsigned used_attribute{ResourceAttribute::NONE};
+ };
+ 
++void parametric_list_based::compute_recurrence_operations(const OpVertexSet& Operations)
++{
++   recurrence_operations.clear();
++   for(const auto source : Operations)
++   {
++      for(const auto& oe : flow_graph_with_feedbacks.out_edges(source))
++      {
++         const auto target = flow_graph_with_feedbacks.target(oe);
++         if(Operations.find(target) == Operations.end())
++         {
++            continue;
++         }
++         if(!(flow_graph_with_feedbacks.GetSelector(oe) &
++              (FB_DFG_SELECTOR | FB_ADG_AGG_SELECTOR | FB_ODG_AGG_SELECTOR)))
++         {
++            continue;
++         }
++         std::queue<OpGraph::vertex_descriptor> fifo;
++         /// What the loop-carried value reaches, forward from the operation that reads it back.
++         CustomUnorderedSet<OpGraph::vertex_descriptor> downstream;
++         downstream.insert(target);
++         fifo.push(target);
++         while(!fifo.empty())
++         {
++            const auto current = fifo.front();
++            fifo.pop();
++            for(const auto& e : flow_graph.out_edges(current))
++            {
++               if(!(flow_graph.GetSelector(e) & DFG_SELECTOR))
++               {
++                  continue;
++               }
++               const auto next = flow_graph.target(e);
++               if(Operations.find(next) != Operations.end() && downstream.insert(next).second)
++               {
++                  fifo.push(next);
++               }
++            }
++         }
++         if(downstream.find(source) == downstream.end())
++         {
++            /// The feedback closes no cycle inside this body, so it constrains nothing here.
++            continue;
++         }
++         /// What feeds the loop-carried value, backward from the operation that writes it.
++         CustomUnorderedSet<OpGraph::vertex_descriptor> upstream;
++         upstream.insert(source);
++         fifo.push(source);
++         while(!fifo.empty())
++         {
++            const auto current = fifo.front();
++            fifo.pop();
++            for(const auto& e : flow_graph.in_edges(current))
++            {
++               if(!(flow_graph.GetSelector(e) & DFG_SELECTOR))
++               {
++                  continue;
++               }
++               const auto previous = flow_graph.source(e);
++               if(Operations.find(previous) != Operations.end() && upstream.insert(previous).second)
++               {
++                  fifo.push(previous);
++               }
++            }
++         }
++         /// The cycle itself is what lies on both sides: reached by the value and reaching it back.
++         for(const auto operation : downstream)
++         {
++            if(upstream.find(operation) != upstream.end())
++            {
++               recurrence_operations.insert(operation);
++               INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                              "---recurrence operation " + flow_graph.CGetNodeInfo(operation).vertex_name);
++            }
++         }
++      }
++   }
++}
++
+ bool parametric_list_based::compute_minmaxII(
+     std::list<OpGraph::vertex_descriptor>& bb_operations, const OpVertexSet& Operations, const unsigned int& ctrl_steps,
+     unsigned bb_index, unsigned& minII, unsigned& maxII,
+@@ -2671,6 +2787,13 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+             operations.insert(bb_operation);
+          }
+       }
++      /// The recurrence rule applies to a pipelined body only: elsewhere a loop-carried cycle costs a
++      /// whole iteration anyway, so nothing is gained by giving it a control step of its own.
++      recurrence_operations.clear();
++      if(isLPBB)
++      {
++         compute_recurrence_operations(operations);
++      }
+       /// some simple checks to avoid waste of time
+       unsigned minIIBC = 1;
+       if(isLPBB)
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..d7e40c2ae 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -150,6 +150,18 @@ class parametric_list_based : public SchedulingStep
+    /// reachable proxy from a given function
+    std::map<std::string, std::set<std::string>> reachable_proxy_functions;
+ 
++   /// The operations of the basic block being scheduled that lie on a loop-carried dependence cycle.
++   /// Empty unless that basic block is a pipelined loop body.
++   CustomUnorderedSet<OpGraph::vertex_descriptor> recurrence_operations;
++
++   /**
++    * Fill recurrence_operations with the operations of a loop body that lie on a loop-carried dependence
++    * cycle: for every feedback dependence of the body, the operations which are both reached by the
++    * loop-carried value and feed it back.
++    * @param Operations is the set of operations of the body
++    */
++   void compute_recurrence_operations(const OpVertexSet& Operations);
++
+    /**
+     * Given the control step in which an operation is scheduled, compute the exact starting and ending time of an
+     * operation

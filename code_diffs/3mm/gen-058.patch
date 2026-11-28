@@ -1,0 +1,72 @@
+# 3mm, generation 58
+# commit 702e54158e5989deaf7f4ffde744c11e9d23977e
+
+experiment: polybench-lane-a__nangate45__3mm
+
+itr-count: 58
+
+summary: price module binding sharing vetoes against the clock the netlist must close, not the relaxed one the scheduler was given
+
+hypothesis: cdfc_module_binding decides every sharing against CLOCK_MARGIN times the clock period, and the period it reads is the one the scheduler was given, not the one the netlist has to close. Those are the same number only when the scheduler runs at the nominal clock, which is what the stock 0.97 was written for: a three per cent guard band for the multiplexer, the controller and the routing that binding own estimate leaves out. This configuration deliberately relaxes the scheduler, clock_scale 2.0 on a nominal 5.0 ns clock, which is what buys the 30 control steps and the initiation interval of one; binding inherits the relaxed number and measures a 9.7 ns budget against a path the netlist closes in 3.74. Both of its timing vetoes go silent at that budget. The performance-conflict check never fires because no pair combined window reaches 9.7 ns, and the cond1 slack veto never fires because every operation reports slack far wider than any multiplexer delay, so sharing is left to the area veto alone and the multiplexers land wherever it lets them, including on the chains the delay model already reports as full. Keep the stock guard band and apply it to the clock the netlist is signed off against: 0.97 of half the scheduler period is 0.485 of it, which prices binding at 4.85 ns. Expect the performance conflicts to rise from near zero, a few more units to be allocated, and the multiplexing to move off the model longest chains, so the effective period should fall. Cycles, control steps and states must not move, nothing here touching the schedule
+
+suite fingerprint: 97baef6aa35c5ace43ad547b8a12e709783f9f374dbbad8ccb2386d94659c873
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: c2a2b4535237ba4524b50f0430109ea42f6ba6cb
+
+parent commit: f4bf94dbc87665b4a5702825e22915fb93da96be
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"binary","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.370847856598; best 0.361794164189
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.370847856598 against the incumbent 0.361794164189, 2.50 percent above the bar, so the generation rejects. The tuned score is the same 0.370847856598, because the winner is the attribution trial itself, flags/t001, and no proposal beat it. Against the parent the patch is worth 2.66 percent: gen-57 flags/t001 is the same flags on the unpatched compiler at 0.380964052386. The digest says the mechanism worked as described. performance_conflicts goes from 6 to 361, so the veto that refuses to put two operations on one unit when their combined window will not fit a state was silent at a 9.7 ns budget and bites at 4.85. Six more modules are allocated, 233 against 227, and the netlist is smaller and faster for them: area 14253.078 to 14041.343, minus 1.49 percent, effective period 3.740988 to 3.594789, minus 3.91 percent, instances 9257 to 9039 and nets 10787 to 10569, both minus 218 exactly, with MUX2_X1 rising 434 to 481. Cycles 17900, control steps 30, states 40, HLS muxes 39, flip-flops 327, registers 17 against a lower bound of 17 and 53 storage values are all unmoved, which is what a binding-only change had to do; rtl_fingerprint is 41e116a140aeb220 and slack is 6.405 ns. The direction is right and 0.485 does not go far enough to clear the bar, so the lever is worth one more step rather than abandoning. The second result is that this patch inverts the two FSM levers this line had settled, and a future node must not assume them free. enable_fsmx=false, flags/t003, was worth minus 3.5 percent on gen-32, gen-52, gen-54, gen-56 and gen-57, always 0.368 on 14007.294 um2; here it scores 0.377352, 1.75 percent worse than the attribution trial, on 14204.134 um2 and 3.681292 ns with MUX2_X1 520 against 481. fsm_encoding=one-hot, flags/t004, scores 0.383208, 3.33 percent worse, where it was a 2.8 percent win before. Both levers were buying the same thing this patch buys, multiplexing moved off the long chains, and stacked on it they only add cells. The three knobs this stage had never moved are now measured. constmul_kcm_enable=false is inert: flags/t005 returns 0.370847856598 and flags/t010, pairing it with constmultdiv_score=area, returns the same number to every digit, so the constant-multiply expansion on 3mm does not depend on KCM and the score behind it has nothing to choose. inline_max_cost is inert either side of its 60: flags/t008 at 30 and flags/t009 at 120, both carried with enable_fsmx=false, return 0.377352, the same as enable_fsmx=false alone. constmul_enable=false, flags/t007, is the one real loss at 0.436028, 17.6 percent worse. The reference trial scores 0.690947625476
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..b746bcfff 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -87,7 +87,30 @@ struct spec_hierarchical_clustering : public hierarchical_clustering<>
+ #define DEFAULT_SMALL_NORMALIZED_RESOURCE_AREA 2.0
+ #define MODULE_BINDING_MUX_MARGIN 1.0
+ #define DSP_MARGIN 1.0
+-#define CLOCK_MARGIN 0.97
++
++/**
++ * The fraction of the scheduler's clock period that module binding is allowed to spend when it decides whether
++ * two operations may share a unit. It sets two vetoes and nothing else: the clock_budget the per-operation
++ * slacks are measured against, which the cond1 veto compares the multiplexer's delay to, and the clock_cycle
++ * the performance-conflict check uses to refuse a pair whose combined execution window would not fit in one
++ * state.
++ *
++ * The period this is a fraction of is the period the *scheduler* was given, not the period the netlist has to
++ * close. Those are the same number only when the scheduler runs at the design's nominal clock, and the stock
++ * 0.97 was written for that case: a three per cent guard band for the multiplexer, the controller and the
++ * routing that binding's own estimate leaves out. When the scheduler is deliberately relaxed - which is what
++ * buys the long chains, the few control steps and the initiation interval of one - binding inherits the
++ * relaxed number and believes it has time it will never be given. Here the scheduler runs at twice the
++ * nominal clock, so binding measures a 9.7 ns budget against a clock of 5.0 ns and a path the netlist closes
++ * in 3.6, and both vetoes go silent: every operation reports slack far wider than any multiplexer's delay, no
++ * pair's window ever reaches the budget, and sharing is left to be decided on area alone. The multiplexers
++ * then land wherever the area veto lets them, including on the chains the delay model already reports as full.
++ *
++ * Keep the stock guard band and apply it to the clock the netlist is signed off against: 0.97 of half the
++ * scheduler's period is 0.485 of it. Binding is then priced at 4.85 ns, the nominal clock less its three per
++ * cent, the timing vetoes bite on the model's longest chains, and sharing survives where it is cheap in time.
++ */
++#define CLOCK_MARGIN 0.485
+ #define OP_THRESHOLD 1000
+ 
+ template <typename OutputIterator>

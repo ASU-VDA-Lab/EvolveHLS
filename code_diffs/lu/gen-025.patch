@@ -1,0 +1,186 @@
+# lu, generation 25
+# commit bbf8d15b73d879d54fb991f3c7923dd26abf242e
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 25
+
+summary: an unbounded call is admitted into the control step a running operation holds when every operation still running there is a bounded direct access read, because the wait the call brings absorbs the read instead of the read costing the call a step of its own
+
+hypothesis: the path from the origin pays for the soft float calls of this kernel and is rewarded each time it makes one cost less: gen-02 priced a call by the measured path of its callee instead of the whole clock budget, gen-05 divided that path by the stage count of the callee and was accepted, and gen-14 and gen-20 took the multiplexers off the shared callee and its registers. The next step in that direction, in this component, is the control step a call is charged. A step that holds an unbounded operation does not last one cycle: the controller stays in its state until the done port rises, and on kernel_lu every soft float operation is such a call, as gen-02 established from the RTL. The scheduler refuses to put a call into a step where any operation is still running past the step boundary - line 1459 through is_live, and MultiCond0 again through seeMulticycle - because an operation that counts its own cycles cannot be left inside a state of unknown length. A bounded direct access read is the one live operation that can be left there: the state holds its enable and its address, re-reading the same address returns the same datum, and the datum stands at the output of the memory until the step that consumes it. One predicate, is_absorbed_by_unbounded_wait, decides this and drives both refusals and the assertion that guarded them, so the three cannot drift. A pipelined unit, an unbounded live operation and a store are all excluded, since a held state would push data into the first again, ask the controller for two waits in the second, and repeat a write in the third. The metric to move is latency through the control step count, every step saved inside the inner loop body being worth thousands of the 74906 cycles; area should fall slightly with the states, and the period should not move, since nothing new is chained.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: 9f33914cc7aac27f0fc8994ef4ebe21076516726
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.659048430921938,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":120,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.552517585798; best 0.547438634581
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, flags/t001, scores 0.552517585798 against a bar of 0.547438634581, so the candidate loses by 0.93 percent, and the tuned score is the same number, because the winner is the attribution trial itself and none of the eight proposals beat it. The result is not a loss but an inert one: the netlist is the parent one in every digit. Area 16540.945, effective period 2.7886099934952027, 74906 cycles in 23 control steps and 23 states, 13 registers against registers_lower_bound 13, 29 muxes, 798 MUX2_X1, 1194 INV_X1, 900 NAND2_X1, 645 HA_X1, 551 XNOR2_X1, 29 OAI33_X1 - every one of these is gen-20 own number, and 0.552517585798 is gen-20 score to the last digit, as it was for gen-22 and gen-23. Slack is 5.506590006504797 ns and co-simulation passes, so the design closes its nominal clock. The reading that fits is that the overlap this patch admits never arises on kernel_lu. A soft float call becomes ready only once the reads it consumes have ended, so the reads in its own chain are not in flight when it asks for a step, and gen-22 measured the other half: the basic blocks of this kernel are chains with one operation ready at a time, so there is no independent read left running beside the call either. The refusal the patch relaxes was therefore never raised here, and the predicate was never asked. The flag search says the same from the other side and adds a measured curve for this pair under one compiler: clock_scale 1.3 is 0.672088941313, 1.4 is 0.621989176407, 1.5 is 0.642238934046, the incumbent 1.659 is 0.552517585798 and 1.75 is 0.591100741207, so the incumbent sits in a local minimum that the low period end does not approach; with inline_max_cost=160 the same points are 0.602507194259 at 1.4, 0.640724026188 at 1.5, 0.573893073073 at 1.62 and 0.577287335291 at 1.659. Those proposals were chosen on the expectation that the patch would return control steps and so make a shorter period affordable, and they lost in the way an inert patch predicts; 0.573893073073 for inline_max_cost=160 with clock_scale 1.62 is gen-23 and gen-24 number for the same configuration to the last digit, which is further evidence that the compiler here is the parent one. Ten trials were measured, none dropped and none failed, and the reference trial is 0.814454170500275. The lesson for this component is that there is no independent work to overlap inside a basic block of this kernel: gen-22 found the step is never contested between two unit types, and this generation finds the step a call opens is never held by anything else either. A later generation should stop looking for packing inside the basic block, and should attack either the number of soft float calls or what each call is charged, which is where the only accepted node on this path came from.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp, src/HLS/scheduling/parametric_list_based.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..1c990967c 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -290,6 +290,55 @@ check_if_is_live_in_next_cycle(const std::set<OpGraph::vertex_descriptor, cs_ord
+    return false;
+ }
+ 
++/// True when an operation still running past the end of this control step is one whose execution the wait of an
++/// unbounded operation absorbs, so that the unbounded operation may be admitted into the step the live operation
++/// holds instead of opening a step of its own.
++///
++/// A step that holds an unbounded operation does not last one cycle: the controller stays in its state until the
++/// done port of that operation is raised, and while it stays there every control signal the state drives is held.
++/// A bounded direct access read is exactly the operation that survives such a hold: its enable and its address stay
++/// as the state drives them, re-reading the same address returns the same datum, and the datum stands at the output
++/// of the memory until the controller moves on and the consumer, scheduled in a later step, takes it. The read gets
++/// more cycles than its latency asks for and finishes inside the wait, free of charge.
++///
++/// The predicate is deliberately narrow, because the two kinds of live operation it leaves out do not survive the
++/// hold. A pipelined unit advances one stage per cycle and a held state would push the same datum into it again and
++/// again. An unbounded live operation drives a done port of its own, and two waits in one state are not what the
++/// controller builds. A store is left out as well: it is a write, so repeating it is only safe while nothing else
++/// in the state writes the same address, and that is a question this predicate cannot answer here.
++static bool is_absorbed_by_unbounded_wait(const OpGraph& flow_graph, const OpGraph::vertex_descriptor live_vertex,
++                                          const hlsRef HLS, const fu_bindingRef res_binding)
++{
++   const auto& live_info = flow_graph.CGetNodeInfo(live_vertex);
++   if(!(live_info.node_type & TYPE_LOAD) || (live_info.node_type & TYPE_STORE))
++   {
++      return false;
++   }
++   const auto live_fu_type = res_binding->get_assign(live_vertex);
++   return HLS->allocation_information->is_direct_access_memory_unit(live_fu_type) &&
++          HLS->allocation_information->is_operation_bounded(flow_graph, live_vertex, live_fu_type) &&
++          HLS->allocation_information->get_initiation_time(live_fu_type, live_vertex) == 0;
++}
++
++/// True when every operation running past the end of this control step is absorbed by the wait of an unbounded
++/// operation, in the sense of is_absorbed_by_unbounded_wait. With no such operation live the answer is true, and the
++/// caller then asks nothing of it, since the refusal it guards is raised only when one is live.
++static bool
++check_if_live_is_absorbed_by_unbounded(const std::set<OpGraph::vertex_descriptor, cs_ordering_functor>& live_vertices,
++                                       const OpVertexMap<double>& ending_time, double current_cycle_ending_time,
++                                       const OpGraph& flow_graph, const hlsRef HLS, const fu_bindingRef res_binding)
++{
++   for(const auto& live_vertex : live_vertices)
++   {
++      if(ending_time.find(live_vertex)->second > current_cycle_ending_time &&
++         !is_absorbed_by_unbounded_wait(flow_graph, live_vertex, HLS, res_binding))
++      {
++         return false;
++      }
++   }
++   return true;
++}
++
+ ParametricListBasedSpecialization::ParametricListBasedSpecialization(
+     const ParametricListBased_Metric _parametric_list_based_metric)
+     : parametric_list_based_metric(_parametric_list_based_metric)
+@@ -375,7 +424,7 @@ void parametric_list_based::CheckSchedulabilityConditions(
+     bool& cannotBeChained0, bool& chainingRetCond, bool& cannotBeChained1, bool& asyncCond, bool& cannotBeChained2,
+     bool& cannotBeChained3, bool& MultiCond0, bool& MultiCond1, bool& LoadStoreFunctionConflict,
+     bool& FunctionLoadStoreConflict, bool& proxyFunCond, bool unbounded_RW, bool seeMulticycle,
+-    bool is_current_vertex_bounded)
++    bool is_current_vertex_bounded, bool live_absorbed_by_unbounded)
+ {
+    predecessorsCond = current_ASAP.find(current_vertex) != current_ASAP.end() &&
+                       current_ASAP.find(current_vertex)->second > current_cycle;
+@@ -437,7 +486,13 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    {
+       return;
+    }
+-   MultiCond0 = (n_cycles > 1 && (unbounded_RW || unbounded)) || (seeMulticycle && !is_current_vertex_bounded) ||
++   /// An unbounded operation is refused from a step that saw a multi cycle operation, because the controller holds
++   /// that state until the done port rises and a multi cycle operation counts its own cycles by state transitions.
++   /// live_absorbed_by_unbounded says that every operation still running past the end of this step is a bounded
++   /// direct access read, which the hold does not disturb and the wait finishes for free, so the refusal then costs
++   /// this operation a control step of its own and buys nothing.
++   MultiCond0 = (n_cycles > 1 && (unbounded_RW || unbounded)) ||
++                (seeMulticycle && !is_current_vertex_bounded && !live_absorbed_by_unbounded) ||
+                 ((!is_pipelined && n_cycles > 0 && current_starting_time > ccst) &&
+                  current_ending_time - (n_cycles - 1) * clock_cycle + setup_hold_time + phi_extra_time +
+                          (complex_op ? scheduling_mux_margins : 0) >
+@@ -1373,6 +1428,16 @@ bool parametric_list_based::exec(
+                                                              clock_cycle, LPBB_predicate, HLS);
+                bool is_live_chaining = check_if_is_live_in_next_cycle(live_vertices, current_cycle, starting_time,
+                                                                       ending_time, clock_cycle, false, HLS);
++               /// True when this operation is an unbounded call that may be admitted into the step the live
++               /// operations hold, because the wait it brings absorbs every one of them. Loop pipelining is left
++               /// out, since there the multi cycle flag also comes from the resource table of the step and not from
++               /// a live operation, so this answer would not describe it. An unbounded read or write interface is
++               /// left out as well: it is governed by its own condition below, and the step it asks for is the one
++               /// the memory interface protocol needs.
++               const bool live_absorbed_by_unbounded =
++                   !is_current_vertex_bounded && !LPBB_predicate && RW_stmts.find(current_vertex) == RW_stmts.end() &&
++                   check_if_live_is_absorbed_by_unbounded(live_vertices, ending_time, current_cycle_ending_time,
++                                                          flow_graph, HLS, res_binding);
+                /// put these type of operations as last operation scheduled for the basic block
+                if((curr_vertex_type & (TYPE_RET | TYPE_GOTO)) &&
+                   (unbounded_chaining || unbounded_RW_chaining || is_live_chaining))
+@@ -1456,8 +1521,14 @@ bool parametric_list_based::exec(
+                           " postponed to the next cycle such that it will be scheduled in the last LP_II step");
+                   continue;
+                }
++               /// An unbounded operation is postponed out of a step that still holds a running operation. The reason
++               /// is the controller: the state it is put in lasts until its done port rises, and an operation that
++               /// counts its own cycles cannot be left inside such a state. A bounded direct access read is the one
++               /// live operation that can: the state holds its enable and its address, and its datum waits at the
++               /// output of the memory for the step that reads it. So the wait of this operation pays for the read
++               /// instead of the read costing this operation a step of its own.
+                else if(!is_current_vertex_bounded && RW_stmts.find(current_vertex) == RW_stmts.end() &&
+-                       (unbounded_RW || is_live))
++                       (unbounded_RW || (is_live && !live_absorbed_by_unbounded)))
+                {
+                   if(black_list.find(fu_type) == black_list.end())
+                   {
+@@ -1537,7 +1608,7 @@ bool parametric_list_based::exec(
+                    schedule, predecessorsCond, pipeliningCond, cannotBeChained0, chainingRetCond, cannotBeChained1,
+                    asyncCond, cannotBeChained2, cannotBeChained3, MultiCond0, MultiCond1, LoadStoreFunctionConflict,
+                    FunctionLoadStoreConflict, proxyFunCond, local_unbounded_RW, seeMulticycle,
+-                   is_current_vertex_bounded);
++                   is_current_vertex_bounded, live_absorbed_by_unbounded);
+ 
+                /// checking if predecessors have finished
+                if(predecessorsCond)
+@@ -1788,7 +1859,9 @@ bool parametric_list_based::exec(
+                {
+                   PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                 "                  " + current_info.vertex_name + " is unbounded");
+-                  THROW_ASSERT(!(is_live), "unexpected case");
++                  /// The only operation that may still be running here is one the wait of this operation absorbs:
++                  /// a bounded direct access read, admitted by the condition above. Anything else was postponed.
++                  THROW_ASSERT(!(is_live) || live_absorbed_by_unbounded, "unexpected case");
+                   double ex_time = HLS->allocation_information->get_execution_time(fu_type, current_vertex, flow_graph);
+                   if(ex_time > clock_cycle)
+                   {
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..b61ddd289 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -227,7 +227,7 @@ class parametric_list_based : public SchedulingStep
+        bool& predecessorsCond, bool& pipeliningCond, bool& cannotBeChained0, bool& chainingRetCond,
+        bool& cannotBeChained1, bool& asyncCond, bool& cannotBeChained2, bool& cannotBeChained3, bool& MultiCond0,
+        bool& MultiCond1, bool& LoadStoreFunctionConflict, bool& FunctionLoadStoreConflict, bool& proxyFunCond,
+-       bool unbounded_RW, bool seeMulticycle, bool is_current_vertex_bounded);
++       bool unbounded_RW, bool seeMulticycle, bool is_current_vertex_bounded, bool live_absorbed_by_unbounded);
+ 
+    HLSRelationships ComputeHLSRelationships(const DesignFlowStep::RelationshipType relationship_type) const override;
+ 

@@ -1,0 +1,79 @@
+# seidel-2d, generation 48
+# commit 4846dc73667d271c55cc4b717be174389eef5faa
+
+experiment: polybench-lane-e__nangate45__seidel-2d
+
+itr-count: 48
+
+summary: one control step of waiting is worth one control step of static slack in the dynamic-mobility priority of the list scheduler, instead of a thousand
+
+hypothesis: priority_dynamic_mobility starts every operation at asap_cstep - alap_cstep, its negative static mobility, and at the end of each control step adds CTRL_STEP_MULTIPLIER to every operation that is ready and still unscheduled. Both terms count control steps, but the increment is 1000 and the mobility of an operation cannot exceed the length of the schedule, 53 steps on this kernel, so one step of waiting outranks the widest possible mobility gap twenty times over. The priority is in effect whichever operation became ready first, with mobility left to break ties inside one readiness age. 1000 is not a priority weight at all: it is the fixed-point time resolution of ASLAP, which computes in units of clock_period/1000 and divides the 1000 back out before it reports a control step, reused for a quantity that is already in control steps. Give the aging term the units the other term has. An operation holding s steps of slack then overtakes a just-ready zero-slack operation after exactly s steps of waiting, the step past which delaying it further would stretch the critical path, and the contended functional unit goes to the operation nearest its ALAP deadline rather than to the one that queued earlier. Aging still guarantees progress, since mobility is bounded by the schedule length and the age is not. The metric is latency: this design is pinned at 53 control steps and 120759 cycles under nearly every configuration measured in this pair, latency carries weight 0.6, and a better order should also shorten the lifetimes of the high-slack values that are currently computed early and parked, which is the area term.
+
+suite fingerprint: 364f892acbac615df15a3573e87481332829878a3c9f7e07e38c2c5342a7d72a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 0fa19bd61f36ed0437fc20586a4d882d273a7488
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.783,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.95,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"yes","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.756528308147; best 0.756528308147
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the premise holds but the lever is inert on this pair, so the patch is RTL-neutral. The attribution trial, flags/t001, costs 0.756528308147 against the bar of 0.756528308147, the same number to every digit, and reproduces the incumbent in every digest field: area 16077.57, achieved path 1.31 ns, cycles 120759, 53 control steps, 53 states, 24 registers at a lower bound of 24, 47 multiplexers, 978 DFF_X1 and 1127 MUX2_X1. Not strictly below the bar, so reject. The log says why the order cannot matter. The priority only arbitrates between two ready operations competing for one bounded functional unit, and kernel_seidel_2d has nothing to arbitrate: the whole kernel is the one loop body BB2, whose eight calls to __float_adde8m23b_127nih_79 run on a single instance, each taking five cycles, and the log reports Minimum II=5 due to multi-cycles operations eight times over with minII=44 and maxII=45 against 53 control steps, then Loop pipelining not possible for loop (BB2). The adder chain is serial and accounts for about forty of the fifty-three steps, so at most one add is ever ready, while the remaining operations sit on unbounded units and are admitted in the step they become ready, subject only to the chaining tests. That is also why the step count is pinned at 53 across every configuration in the trace. The mechanism is not refuted, it is unreachable here: a scheduling change on this pair has to move the chaining tests, the latency model of the multi-cycle adder, or the single-instance allocation that serialises it, not the ready-queue order. On top of an RTL-neutral patch the flag search found a real win, which belongs to the flags and not to the compiler. The winner is proposal 1, cprf=0.95, flags/t003 at 0.741025708003, 2.0 percent under the bar on the incumbent compiler: the same 120759 cycles and 53 steps, but area 16077.57 to 15602.76, MUX2_X1 1127 to 733, DFF_X1 978 to 957, the path 1.31 to 1.29 ns and performance conflicts 11 to 2. cprf, the per-step time budget of the list scheduler itself, had never been moved by any trial in this pair, and it is a sharp optimum rather than a direction: cprf=1.0, flags/t004, is 0.8528 and cprf=0.85, flags/t005, is 0.9221, so 0.95 sits between two much worse neighbours. The two time budgets also do not add. cprf=0.95 with clock_scale=0.84, flags/t008, is 0.8269 and cprf=1.0 with clock_scale=0.86, flags/t009, is 0.8062, both far worse than either knob alone, while clock_scale=0.86, flags/t007, is 0.7583 and clock_scale=0.84, flags/t006, is 0.7684, confirming again that the clock neighbours fall just short. inline_max_cost=120, flags/t010, is dead at 0.756528308147 to the last digit. The reference trial is 0.918885927112.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..08e164841 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -522,6 +522,30 @@ const double parametric_list_based::EPSILON = 0.000000001;
+ 
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
++/// How much priority one control step of waiting is worth in priority_dynamic_mobility.
++///
++/// That priority starts every operation at asap_cstep - alap_cstep, its negative static mobility,
++/// and adds this increment to every ready but still unscheduled operation at the end of each
++/// control step. Both terms are counts of control steps, so the increment that trades them off is
++/// one: an operation holding s steps of slack overtakes a just-ready zero-slack operation after
++/// exactly s steps of waiting, which is the step past which delaying it further would stretch the
++/// critical path. The increment used to be CTRL_STEP_MULTIPLIER, but that constant is the
++/// fixed-point time resolution of ASLAP -- it computes in units of clock_period/1000 and divides
++/// the 1000 back out before it reports a control step -- so as a priority weight it is three
++/// orders of magnitude above the quantity it is added to. The mobility of an operation cannot
++/// exceed the length of the schedule, 53 control steps on this kernel, so a single step of waiting
++/// outranked the widest possible mobility gap twenty times over and the priority was in effect
++/// "whichever operation became ready first", with mobility left to break ties inside one readiness
++/// age. Priority only decides which ready operation takes a contended functional unit, so on a
++/// kernel whose control steps are set by contention this is the choice between the operation
++/// nearest its ALAP deadline and the operation that merely queued earlier.
++///
++/// Aging still guarantees progress: mobility is bounded by the schedule length while the age is
++/// not, so every operation reaches the front of its queue in a bounded number of control steps.
++/// Every operation in a priority queue is also in the ready set, so all of them age by the same
++/// amount and the order of the queues stays consistent.
++#define AGING_PRIORITY_INCREMENT 1
++
+ enum ResourceAttribute
+ {
+    NONE = 0,
+@@ -1020,7 +1044,7 @@ bool parametric_list_based::exec(
+       case ParametricListBased_Metric::DYNAMIC_MOBILITY:
+       {
+          Priority = refcount<priority_data<int>>(
+-             new priority_dynamic_mobility(get_aslap(), ready_vertices, CTRL_STEP_MULTIPLIER));
++             new priority_dynamic_mobility(get_aslap(), ready_vertices, AGING_PRIORITY_INCREMENT));
+          break;
+       }
+       case ParametricListBased_Metric::STATIC_FIXED:

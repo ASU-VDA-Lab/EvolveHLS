@@ -1,0 +1,79 @@
+# mvt, generation 40
+# commit 43052c540d71b5b181f93508067ba1ffad0c4051
+
+experiment: polybench-lane-e__nangate45__mvt
+
+itr-count: 40
+
+summary: the dominator pass admits a callee the design may build twice to the common-dominator placement, not only one it may build once
+
+hypothesis: the stock pass admits a constrained callee to the common-dominator placement only where its allowed instance count over its multiplicity is exactly 1, so a callee the design may build twice is excluded and gets its own copy inside every caller instead of two copies shared by all of them. That threshold of one is stricter than the placement needs: the walk up the dominator tree already stops at the first ancestor built as a single instance, which is what keeps the placement well defined, so the count of the callee itself is only a statement about when sharing is worth its proxies. The saving from sharing is one callee worth of area per caller beyond the first, and the cost is the proxy steering on its ports, which is one interface however many callers there are, so two is the first count at which the exchange is not already settled. The metric is area, through unit instances. On mvt the pass is dead: the call graph holds one function, the dominator subgraph has one vertex and Exec returns at the num_vertices test before this threshold is read, so the expected attribution result is the parent RTL unchanged and the generation is spent on the knobs this stage still has open, where fsm_encoding, constmultdiv_score and the two untested inline_max_cost steps are the only values not yet measured on this pair.
+
+suite fingerprint: bbf7feed0ac431bb5b2ec3ecb833a4dee872c72c0874bba82e715a16205d14a3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 808511e250f0bc0108e8e8ce990862b8f9e2d7e9
+
+parent commit: 808ae31834324ac79f9ec9c8d5e9b11980a37bc2
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.490782034277; best 0.460863380111
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert on this pair and the flag search is what this generation measured. The attribution trial scores 0.490782034277 against a bar of 0.460863380111, so reject. The inertness is not an inference: the attribution trial reproduces the winning trial of gen-23 to the digit -- area 15837.106, MUX2_X1 491, flip-flops 637, instances 10325, cycles 2925, slack 7.5934 and an effective period of 2.40657 ns -- because mvt has one function and no calls, so the dominator subgraph has a single vertex and Exec returns before the widened threshold is read. gen-24 reported the same early return at every inline_max_cost, and t008 confirms it from the other side: inline_max_cost 300 is bit-identical to 200 and produces no second function either. So this node records nothing about the threshold, which needs a pair whose design calls something, and the value of the generation is in the ten trials. One proposal won. fsm_encoding=one-hot, t003, scores 0.485708630451, 0.005073 under the attribution trial, and it is a pure timing trade: the effective period falls 2.40657 to 2.29947 ns and slack rises 7.5934 to 7.7005, while area rises 15837.106 to 15850.675 and MUX2_X1 rises 491 to 603, with instances falling 10325 to 10210 and cycles, control steps 10, states 11, registers 25, storage values 52, flip-flops 637 and the II 2 on BB6 all unchanged. At 0.6 latency against 0.4 area, 0.107 ns of period outweighs 13.6 of area, and this is the second compiler after gen-39 on which one-hot pays, both of them register-packing nodes. It is still 0.0248 above the bar, so nothing is adopted. Five rows came back bit-identical to the attribution trial at 0.490782034277 and close their knobs on this pair: fsm_encoding=binary t004, constmultdiv_score=area t005 and delay t006, inline_max_cost=300 t008, and function_proxy=true t010. With the atp row from gen-35, constmultdiv_score is now identical at all four values, which follows from the design holding exactly one ui_mul_node_FU, leaving the score nothing to reorder. function_proxy is closed for the same reason the patch is inert: one function, so there is no proxy to disable. t007, one-hot with constmultdiv_score=area, returns the one-hot number exactly, so the two do not interact. inline_max_cost is bracketed from below rather than above: 150 costs 0.671720964097 while 300 is bit-identical to 200, so the cliff sits between 150 and 200 and the plateau runs at least to 300, with gen-02 showing 500 at 19867 of area; the knob sits at the bottom of its useful range and is closed. The reference trial is 0.976630105189. For successors the open direction is unchanged and it is not here: gen-23 asked for width in sharing_cost in binding, and the only live lever this component has on a one-function design is naming operation types, which gen-33 measured at 0.0089 on the other branch. A later function_allocation generation on this pair should carry that mechanism rather than tune the call-graph walk, which has no path to the netlist here.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..1a69b8712 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -57,6 +57,24 @@
+ #include "utility.hpp"
+ #include <boost/range/adaptor/reversed.hpp>
+ 
++/// Largest number of allowed instances at which a constrained callee is still a candidate for the
++/// common-dominator placement below. A callee that reaches that placement is built once, in the function that
++/// dominates its call sites, and every other caller reaches it through a proxy; a callee that does not is left
++/// to the ordinary submodule path, which gives each caller its own copy of it.
++///
++/// The stock threshold is one: a constrained callee is a candidate only where the design is allowed exactly one
++/// copy of it. That is stricter than the placement needs. The dominator analysis places a callee once per
++/// allowed instance, not once absolutely, and nothing below it assumes the count is one -- the walk up the
++/// dominator tree already stops at the first ancestor the design builds a single instance of, which is what
++/// keeps the placement well defined. So the threshold is a statement about when sharing is worth its proxies,
++/// and at a count of one it is far inside the point where it stops being worth them. A callee allowed two
++/// copies is excluded here and so gets two copies inside every caller, where the placement would have given
++/// the whole design two copies between them; the cost of that is the callee's area times the number of callers,
++/// and the saving is the proxy steering on its ports, which is one callee's worth of interface however many
++/// callers there are. Two is the first count at which the exchange is not already settled, so that is where the
++/// threshold belongs.
++static constexpr unsigned int SHAREABLE_CALLEE_MAX_INSTANCES = 2;
++
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+                                                    const HLSFlowStep_Type _hls_flow_step_type)
+@@ -351,10 +369,10 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                   functions_constrained.find(called_fu_id) == functions_constrained.end() &&
+                   ((HLS_C->get_number_fu(called_fu_name, WORK_LIBRARY) == INFINITE_UINT &&
+                     HLS_C->get_number_fu(called_fu_name, INTERFACE_LIBRARY) == INFINITE_UINT) || // without constraints
+-                   HLS_C->get_number_fu(called_fu_name, WORK_LIBRARY) / multiplicity ==
+-                       1 || // or single instance functions
+-                   HLS_C->get_number_fu(called_fu_name, INTERFACE_LIBRARY) / multiplicity ==
+-                       1 // or single instance interface functions
++                   HLS_C->get_number_fu(called_fu_name, WORK_LIBRARY) / multiplicity <=
++                       SHAREABLE_CALLEE_MAX_INSTANCES || // or few enough instances to be worth sharing
++                   HLS_C->get_number_fu(called_fu_name, INTERFACE_LIBRARY) / multiplicity <=
++                       SHAREABLE_CALLEE_MAX_INSTANCES // or few enough instances of an interface function
+                    ))
+                {
+                   fun_dom_map[called_fu_name].insert(vert_dominator);

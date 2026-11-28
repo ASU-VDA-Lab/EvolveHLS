@@ -1,0 +1,192 @@
+# gramschmidt, generation 2
+# commit 80e8e6b44eba2bc6102970e6aa7a0ca7e6e1b912
+
+experiment: polybench-lane-b__nangate45__gramschmidt
+
+itr-count: 02
+
+summary: module_allocation: cap a carry chain operation at what the same library credits the comparison of the same width, instead of its own ripple carry characterization
+
+hypothesis: nangate45.xml credits ui_add_node_FU_32_32_32 1.715 ns and ui_lt_node_FU_32_32_32 0.498 ns, yet both operations have exactly one 32 bit carry propagation on their critical path -- a comparison is a subtraction of which only the carry out is kept. The adder series 0.56, 0.86, 1.72, 2.47 ns at 8, 16, 32, 64 bits grows with the width like a ripple carry while the comparison series 0.50, 0.48, 0.50, 0.78 ns is almost flat like the parallel prefix tree the synthesis backend actually builds, and the same library credits a three-input add 1.36 ns, less than the two-input add it contains, which no real adder can do. So the add, sub, gep and ternary add characterizations are the inconsistent ones, and the schedule has been reserving time for a structure that never reaches the netlist. Bound them instead by what the library itself measures: the comparison of the same width and signedness gives the carry chain, a sum needs the carry into every bit rather than only the one leaving the chain, which in a prefix structure is the down sweep on top of the up sweep, so twice that chain, plus one gate level for the output XOR and one more for the 3:2 compressor a three-input add puts in front. The bound only ever lowers a time and at 8 and 16 bits it does not bind at all. Freeing that time should let the list scheduler chain more per control step and cut cycles, so latency at weight 0.6, while the measured critical path grows by the real delay of the operations newly chained and stays inside the 5 ns clock.
+
+suite fingerprint: 3ed2b2c7388755f46811ae7006b2fceb36381514623ef2c66807ca2284937b37
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.84807182414547,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.697778426487; best 0.751640101579
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: the bound fired where it was predicted to and the netlist moved with it. The attribution trial (flags/t001, the candidate under the incumbent flags) scores 0.697778426487 against the bar of 0.751640101579, a 7.2 per cent cut, and the tuned score is the same 0.697778426487 because no proposal beat it. Against the incumbent run at identical flags the cycles fall 32105 to 22700 (-29.3 per cent) over 27 control steps instead of 32 and 33 states instead of 37, while the measured critical path rises 3.316 to 4.213 ns, so the scored latency, cycles times that path, falls 106463 to 95625 (-10.2 per cent); the path still closes the nominal clock with 5.028 ns of slack. Area falls 23772.42 from 24353.63 as a side effect of the shorter schedule: storage values 65 to 57, register_SE 52 to 40, DFF_X1 745 to 606, muxes 70 to 66. The mechanism is visible in the loop report: BB16 went from ii=3 with min_ii=3 to ii=1 with min_ii=1 and its iteration latency from 5 to 3, and the performance conflicts from 5 to 0, which is the loop whose recurrence ran through the soft float adder whose own body was scheduled around these same carry chains. BB6 stays at ii=2 against min_ii=1, so one loop is still short of its resource bound. The flag search found nothing on top and its rows say why: clock_scale=2.0, which won gen-01 at rel 0.982, now costs 0.762351136093, and 1.7, 1.5 and 1.3 cost 0.895420462289, 0.818519025947 and 0.791064042243, so the incumbent 1.848 now sits at the best point of that curve and the patch has already taken the budget a longer period used to buy. constmultdiv_score=delay reproduced the attribution score exactly, and timing_model=SIMPLE was the one failed trial of nine. The stock low-level reference sat at 0.926433232352. The lesson for this component is that an inconsistent characterization, not the clock constraint, was the binding limit on chaining here, and that the same cross-check is still open on the units whose delay no second unit in the library measures.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..b2a74aefb 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -64,6 +64,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <limits>
++#include <map>
+ #include <tuple>
+ 
+ const std::tuple<const std::vector<unsigned int>&, const std::vector<unsigned int>&>
+@@ -1080,15 +1081,19 @@ bool AllocationInformation::is_return(const unsigned int fu_name) const
+ double AllocationInformation::get_execution_time_dsp_modified(const unsigned int fu_name,
+                                                               const technology_nodeRef& node_op) const
+ {
+-   if(get_DSPs(fu_name) > 0)
+-   {
+-      THROW_ASSERT(GetPointer<operation>(node_op), "");
+-      return DSPs_margin * time_m_execution_time(GetPointerS<operation>(node_op));
+-   }
+-   else
++   THROW_ASSERT(GetPointer<operation>(node_op), "");
++   const auto raw_time = get_DSPs(fu_name) > 0 ?
++                             DSPs_margin * time_m_execution_time(GetPointerS<operation>(node_op)) :
++                             time_m_execution_time(GetPointerS<operation>(node_op));
++   /// The unit's own name and precision say whether the library credited it a ripple carry; without either of them
++   /// there is nothing to check the characterization against.
++   const auto unit_names = id_to_fu_names.find(fu_name);
++   const auto prec = precision_map.find(fu_name);
++   if(unit_names == id_to_fu_names.end() || prec == precision_map.end())
+    {
+-      return time_m_execution_time(GetPointerS<operation>(node_op));
++      return raw_time;
+    }
++   return carry_chain_calibrated_time(unit_names->second.first, node_op->get_name(), prec->second, raw_time);
+ }
+ 
+ double AllocationInformation::get_stage_period_dsp_modified(const unsigned int fu_name,
+@@ -1713,6 +1718,73 @@ double AllocationInformation::mux_time_unit_raw(unsigned long long fu_prec) cons
+    return mux_delay;
+ }
+ 
++/// The library operation whose characterization measures a bare width-W carry propagation and nothing else: a
++/// comparison is a subtraction of which only the carry out is kept, so its delay is the carry chain's delay.
++#define CARRY_CHAIN_REFERENCE_OPERATION "lt_node"
++
++/// Operations whose critical path is one width-W carry propagation, each with the number of gate levels it needs
++/// around that chain: a sum output costs one XOR level over the carry it is given, and a three-input add costs one
++/// more for the 3:2 compressor that feeds the chain.
++static const std::map<std::string, unsigned int> carry_chain_operations = {
++    {"add_node", 1},         {"sub_node", 1},         {"gep_node", 1},        {"ternary_add_node", 2},
++    {"ternary_as_node", 2},  {"ternary_sa_node", 2},  {"ternary_ss_node", 2}};
++
++double AllocationInformation::carry_chain_calibrated_time(const std::string& unit_name,
++                                                          const std::string& operation_name,
++                                                          unsigned long long fu_prec, double raw_time) const
++{
++   /// A characterized delay is only ever lowered here, so an operation that carries no chain, or a unit whose name
++   /// does not name its own operation, is left exactly as the library describes it.
++   const auto levels = carry_chain_operations.find(operation_name);
++   if(levels == carry_chain_operations.end() || raw_time <= 0.0 || fu_prec == 0)
++   {
++      return raw_time;
++   }
++   const auto operation_pos = unit_name.find(operation_name);
++   if(operation_pos == std::string::npos)
++   {
++      return raw_time;
++   }
++   /// The reference has to be the same width and the same signedness, and the unit's name carries both: everything
++   /// before the operation name is the signedness prefix ("ui_" or nothing).
++   const auto prec = resize_1_8_pow2(fu_prec);
++   const auto reference_name = unit_name.substr(0, operation_pos) + CARRY_CHAIN_REFERENCE_OPERATION + "_FU_" +
++                               STR(prec) + "_" + STR(prec) + "_" + STR(prec);
++   const auto reference_unit = HLS_D->get_technology_manager()->get_fu(reference_name, LIBRARY_STD_FU);
++   if(!reference_unit)
++   {
++      return raw_time;
++   }
++   const auto reference_op =
++       GetPointerS<functional_unit>(reference_unit)->get_operation(CARRY_CHAIN_REFERENCE_OPERATION);
++   if(!reference_op)
++   {
++      return raw_time;
++   }
++   /// Both characterizations are measured register to register, so the reference's own setup and hold has to come
++   /// off before its logic can be scaled and go back on once, to leave a number of the same kind as raw_time.
++   const auto setup_hold = get_setup_hold_time();
++   const auto carry_logic = time_m_execution_time(GetPointerS<operation>(reference_op)) - setup_hold;
++   if(carry_logic <= 0.0)
++   {
++      return raw_time;
++   }
++   /// The comparison only needs the carry that leaves the chain, while a sum needs the carry that enters every bit:
++   /// in a parallel prefix structure that is the down sweep on top of the up sweep, so twice the chain the
++   /// comparison measures. Anything above that bound is the signature of a ripple carry the synthesis backend does
++   /// not build -- in this library a 32 bit add is credited 1.72 ns against 0.50 ns for the 32 bit comparison of the
++   /// same carry chain, and a three-input add less than a two-input one, which no real adder can do.
++   const auto bound = 2.0 * carry_logic + static_cast<double>(levels->second) * mux_time_unit_raw(1) + setup_hold;
++   if(bound >= raw_time)
++   {
++      return raw_time;
++   }
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                  "---Carry chain calibration of " + unit_name + ":" + operation_name + " from " + STR(raw_time) +
++                      " to " + STR(bound) + " against " + reference_name);
++   return bound;
++}
++
+ void AllocationInformation::print(std::ostream& os) const
+ {
+    auto fu_end = list_of_FU.end();
+@@ -2107,6 +2179,10 @@ std::pair<double, double> AllocationInformation::GetTimeLatency(const unsigned i
+          auto op_execution_time = time_m_execution_time(new_stmt_op);
+          INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                         "---Uncorrected execution time is " + STR(op_execution_time));
++         /// An operation with no unit allocated to it reads the same characterization as an allocated one, so it
++         /// has to be checked against the same carry chain reference before its setup and hold comes off.
++         op_execution_time =
++             carry_chain_calibrated_time(fu_name, ir_node::GetString(op1_kind), fu_prec, op_execution_time);
+          op_execution_time = op_execution_time - get_setup_hold_time();
+          INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Time is " + STR(op_execution_time) + ",0.0");
+          return std::make_pair(op_execution_time, 0.0);
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..66789bba5 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -303,6 +303,27 @@ class AllocationInformation
+     */
+    CustomSet<unsigned int> GetZeroDistanceOperations(const unsigned int statement_index) const;
+ 
++   /**
++    * Lower a characterized execution time to what the same library says a carry chain of that width costs.
++    *
++    * An add, a subtract, an address computation and a three-input add all have one width-W carry propagation on
++    * their critical path, and so does a comparison of the same width, which is a subtraction of which only the
++    * carry out is kept. When a library credits the comparison far less than the add it characterized the add
++    * around a ripple carry that the synthesis backend does not build, and the schedule reserves time for a
++    * structure that never reaches the netlist. This returns the smaller of the characterized time and the bound
++    * the comparison of the same width and signedness implies; it never raises a time, and it leaves a library
++    * whose adders already agree with its comparisons untouched.
++    *
++    * @param unit_name is the name of the functional unit, which carries both the operation name and the
++    *        signedness prefix the reference has to match
++    * @param operation_name is the operation being credited
++    * @param fu_prec is the precision of the unit
++    * @param raw_time is the characterized execution time, setup and hold included
++    * @return the calibrated execution time, setup and hold included
++    */
++   double carry_chain_calibrated_time(const std::string& unit_name, const std::string& operation_name,
++                                      unsigned long long fu_prec, double raw_time) const;
++
+  public:
+    /**
+     * Constructor

@@ -1,0 +1,106 @@
+# trmm, generation 1
+# commit 90046a335e3dc830330f23e740d988b9240637f9
+
+experiment: polybench-lane-b__nangate45__trmm
+
+itr-count: 01
+
+summary: function_allocation: give a large single-caller callee one shared instance instead of leaving it unconstrained
+
+hypothesis: with function proxying on, fun_dominator_allocation refuses a shared instance to any callee that has a single caller, so a large callee stays unconstrained (INFINITE_UINT) inside that caller: the scheduler plans against an unbounded instance count and the module binder is the only pass that folds the call points back onto one unit, paying for muxing the schedule never budgeted. Allocating such a callee as one shared function makes module allocation admit it as a wrapped proxy with a constraint of one, so the bound is visible at schedule time. Gated on callee body size (32 operations) so small helpers keep being replicated. Should cut area, and latency only where the call points were genuinely concurrent.
+
+suite fingerprint: 879363efb887b0e02e28542a02a57098f14c0693758d4edb148f999f347a2dd2
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.616718414088906,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":300,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.747017568348; best 0.747017568348
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial (flags t001, the candidate under the incumbent flags) cost 0.747017568348, exactly equal to the incumbent's 0.747017568348, so the patch produced identical RTL and cannot clear the bar. The digest says why: trmm's fu_counts hold only primitive node units and no WORK_LIBRARY call unit, so bambu's frontend has already inlined every soft-float helper and kernel_trmm's call subgraph collapses to the top vertex, leaving fun_dominator_allocation with no callee to decide about and the new rule unreachable. A second, independent block applies: with neither proxy option given, the default experimental setup BAMBU-BALANCED-MP disables the function proxy and installs a wildcard function constraint, which puts every reached function into functions_constrained and empties fun_dom_map. This component is therefore inert for this pair unless inline_max_cost is pushed low enough to keep calls, and the search shows the cost moves the other way. The flag search added real ground: the winner was flags t006, inline_max_cost 300, tuned 0.714871518823, which inlines further and cuts cycles from 22637 to 18020, about 20 percent, and states from 13 to 11, for 33 percent more area, 11914 to 15865; a trade the 0.6 latency weight rewards. The reference trial scored 1.009716089720, so the incumbent's tuned low-level values are worth about 26 percent over stock. The three proposals that turned the function proxy on, t003, t004 and t005, did not beat the attribution trial, consistent with there being nothing left to proxy.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..f1041f208 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,10 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// Smallest callee body, in operations, for which a single instance shared between the call points of one caller is
++/// assumed to pay for the input multiplexing it needs. Below it replicating the body is the cheaper option.
++static const unsigned int min_shared_body_operations = 32;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -278,6 +282,8 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       CustomMap<std::string, CustomOrderedSet<CallGraph::vertex_descriptor>> fun_dom_map;
+       CustomMap<std::string, CustomOrderedSet<unsigned int>> where_used;
+       CustomMap<std::string, bool> indirectlyCalled;
++      /// body size, in operations, of every called function unit seen in this thread
++      CustomMap<std::string, unsigned int> body_operations;
+ 
+       std::list<CallGraph::vertex_descriptor> topology_sorted_vertex;
+       subgraph.TopologicalSort(topology_sorted_vertex);
+@@ -303,6 +309,20 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+             {
+                const auto called_fu_id = CGM.get_function(subgraph.target(eo));
+                const auto called_fu_name = functions::GetFUName(called_fu_id, HLSMgr);
++               if(!body_operations.count(called_fu_name))
++               {
++                  const auto called_behavior = HLSMgr->CGetFunctionBehavior(called_fu_id);
++                  if(called_behavior && called_behavior->CGetBehavioralHelper()->has_implementation())
++                  {
++                     /// the CFG carries one ENTRY and one EXIT vertex on top of the operations
++                     const auto n_vertices = called_behavior->GetOpGraph(FunctionBehavior::CFG).num_vertices();
++                     body_operations[called_fu_name] = n_vertices > 2 ? static_cast<unsigned int>(n_vertices - 2) : 0u;
++                  }
++                  else
++                  {
++                     body_operations[called_fu_name] = 0u;
++                  }
++               }
+                unsigned multiplicity = 1;
+                // check if global constraints are actually propagated. It may happen in case this class add them
+                if(HLSMgr->global_resource_constraints.find(std::make_pair(called_fu_name, WORK_LIBRARY)) !=
+@@ -517,9 +537,23 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                          fu_name + " not used anywhere");
+             if(where_used.at(fu_name).size() == 1 && funID == *where_used.at(fu_name).begin())
+             {
++               /// One caller needs no proxy, so the function used to be left unconstrained inside that caller: the
++               /// scheduler then plans against an unbounded number of instances of the whole body and the module
++               /// binder is the only pass that may fold the call points back onto one instance, paying for muxing
++               /// the schedule never accounted for. Keep the unconstrained form while replication is harmless -- a
++               /// single call point, or a body cheap enough to copy -- and otherwise allocate one shared instance,
++               /// which the module allocator admits with a constraint of one and the scheduler can therefore see.
++               const auto call_points = num_instances.count(fu_name) ? num_instances.at(fu_name) : 1u;
++               const auto callee_operations = body_operations.count(fu_name) ? body_operations.at(fu_name) : 0u;
++               if(call_points < 2 || callee_operations < min_shared_body_operations)
++               {
++                  INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                                 "---Skipped because called only by one other function");
++                  continue;
++               }
+                INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
+-                              "---Skipped because called only by one other function");
+-               continue;
++                              "---Single caller, but " + STR(call_points) + " call points on a body of " +
++                                  STR(callee_operations) + " operations: one shared instance");
+             }
+             const auto fnode = HLSMgr->get_ir_manager()->GetFunction(fu_name);
+             if(fnode && HLSMgr->hasToBeInterfaced(fnode->index))

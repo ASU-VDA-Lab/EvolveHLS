@@ -1,0 +1,73 @@
+# 3mm, generation 15
+# commit 681d6947868381f2b5a3f5d560f84dd791b64e84
+
+experiment: polybench-lane-a__nangate45__3mm
+
+itr-count: 15
+
+summary: credit a call to another function with four fifths of the clock budget instead of all of it, so a call no longer owns a whole control step by construction
+
+hypothesis: add_library.cpp writes a called function's library entry with execution time estimate_call_delay(), and estimate_call_delay returns the whole clock budget, cprf times the clock period, for every call whatever the callee really costs. The incumbent run says what that does here: __float_mule8m23b_127nih and __float_adde8m23b_127nih each schedule to one state with zero flip-flops, so both are pure combinational logic, and their own schedules estimate 5.677 ns and 9.9467 ns, yet both calls are charged the same 9.9467 ns, the budget less one setup-hold time; kernel_3mm then reports exactly the adder's 9.9467 ns while the netlist closes in 3.59 ns, a model 2.77 times pessimistic. Charging the whole budget makes a call's control step full by construction at every budget, so nothing may ever share a state with a call and no smaller clock budget can leave room for one. Replace the implicit factor 1.0 on the budget with 0.8, kept above one half so two calls still never share one state. It should let the address arithmetic feeding a call join the call's state, cutting control steps and so area, and it should make the clock budget a quantity the flag search can tune: with the call no longer filling a step, a smaller clock_scale should squeeze the integer chains the timing report shows, five half-adder and carry stages in one step, without the cycle count leaving 17900.
+
+suite fingerprint: 97baef6aa35c5ace43ad547b8a12e709783f9f374dbbad8ccb2386d94659c873
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 60c7520e2f82deeff98ab698a4fe5c2f85f2a351
+
+parent commit: cb4a9fe28e6dfc62926f4cc199c8b391d0d58388
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.3780796489; best 0.3780796489
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.3780796489001757 against 0.3780796489001757 for the incumbent, equal to every digit, and the tuned score is that same number because the attribution trial won the search. The patch is inert on this design: every digest column is the incumbent's, 17900 cycles, 30 control steps, 40 states, 248 modules, 51 muxes, 365 MUX2_X1, 327 flip-flops, 14422.521 um2, 3.635 ns effective period, II 1 and iteration latency 3 on all three loops. Giving the call a fifth of the step back therefore freed room that no operation could use: with iteration latency 3 against a three-deep load, multiply, add recurrence, the loop body is already at its dependence-limited minimum, and the next operation in every chain is another call or a load, neither of which fits in 2 ns of modelled budget. The schedule at clock_scale 2.0 is dependence-limited, not budget-limited, so the 9.9467 ns modelled period is a consequence of the call charge and not a constraint that binds anything. The flag search refutes the second half of the hypothesis far more usefully, and now on an uncontaminated compiler, which gen-14's clock_scale rows were not. Shrinking the budget does not shorten the real path: clock_scale 1.25 (flags/t004, the best proposal at 0.578953) cut the modelled budget 37.5 percent and moved the real path the wrong way, 3.59 to 3.68 ns, while II went 1 to 2, iteration latency 3 to 6, cycles 17900 to 33340, control steps 30 to 39, states 40 to 61, MUX2_X1 365 to 737 and area 14422.521 to 17517.961. clock_scale 1.0 (flags/t005, 0.722473) halved the budget for a 9.5 percent path gain, 3.59 to 3.25 ns, and paid II 3, iteration latency 9, 48780 cycles, 48 control steps, 82 states, 1269 MUX2_X1 and 20766.889 um2. clock_scale 1.5 scored 0.589851 and 0.8 scored 0.659163; registered_inputs=yes made both of its pairings worse, 0.683782 at 1.5 and 0.798086 at 1.0. No proposal beat the attribution trial. The reference trial scores 0.705003. What these seven rows establish for the next node is that latency on this pair is closed to scheduling: the cycle count is already at its floor at clock_scale 2.0, and the 3.59 ns period is a floor too, set by the inlined soft-float adder's own combinational depth, which is one operation in one state and which no budget, chaining or binding decision can split. The remaining reachable lever is area, where 607 full adders, 751 half adders and a 3667 um2 ui_mul_node_FU carry 57 percent of the chip across 248 modules for 262 operations.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..e2635693f 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2743,6 +2743,18 @@ double AllocationInformation::get_correction_time(unsigned int fu, const std::st
+    return res_value;
+ }
+ 
++/**
++ * Share of the clock budget a call to another function is credited with. A called function has already been
++ * scheduled when its library entry is written, so the cycle count it costs its caller is known exactly, but the
++ * combinational delay it adds inside a control step is not read back from it: the call is simply charged the whole
++ * budget. A function that fits in a single state is pure combinational logic, and charging it the entire budget
++ * makes its state full by construction, so nothing may share a state with a call and no smaller budget can ever
++ * leave room for one. Credit a call with this share of the budget instead, so a call's state keeps the remainder
++ * for the operations feeding it and the budget stays a quantity the schedule can be tuned against. Kept above one
++ * half, so that two calls still never share one state.
++ */
++#define CALL_DELAY_CLOCK_BUDGET_SHARE 0.8
++
+ double AllocationInformation::estimate_call_delay() const
+ {
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Estimating call delay");
+@@ -2753,11 +2765,11 @@ double AllocationInformation::estimate_call_delay() const
+    double call_delay;
+    if(!dfp_P)
+    {
+-      call_delay = clock_budget;
++      call_delay = CALL_DELAY_CLOCK_BUDGET_SHARE * clock_budget;
+    }
+    else
+    {
+-      call_delay = clock_budget;
++      call_delay = CALL_DELAY_CLOCK_BUDGET_SHARE * clock_budget;
+       INDENT_DBG_MEX(
+           DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+           "---Minimum slack " +

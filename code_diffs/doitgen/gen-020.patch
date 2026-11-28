@@ -1,0 +1,226 @@
+# doitgen, generation 20
+# commit ef9a50ad83872496a548708b05f3526d64832234
+
+experiment: polybench-lane-f__nangate45__doitgen
+
+itr-count: 20
+
+summary: the bipartite register allocator charges its crowding penalty only to the storage values whose producing chain is within one multiplexer level of the deepest chain in the design, instead of to every value in proportion to the fraction of its control step
+
+hypothesis: the path says the same thing four times: a cost that is paid once is not comparable to a cost that is paid every iteration, and each step paid because a constant was replaced by the quantity that decides what the constant is worth. gen-04 charged register crowding in proportion to lateness, the fraction of the control step already spent when the value is produced, gen-07 bent that by the writer count, gen-10 capped it and lost, and all three measured the same failure: a penalty charged to every value only moves the sharing, because the register count is the fixed column count the bipartite solver was given and the storage value count is fixed too, so the multiplexer inputs taken out of one tree go into another. The fraction was also the wrong quantity. What the score reads is the cycle count times the longest register-to-register path on the device, latency 33438 at 9092 cycles and 3.6778 ns on the incumbent, not the step budget the scheduler was given: the design closes its nominal 5 ns clock with 1.3 ns to spare at a 9 ns modelled step, so there is no threshold at which a path becomes free, and every picosecond off the deepest path is paid back on all 9722 cycles at weight 0.6. So compare chains against each other rather than against the budget. Keep each chain depth in nanoseconds, the time from the boundary of its control step to the moment the value reaches its register D input, take the deepest of them, and charge the crowding penalty only where one more multiplexer level, allocation_information mux_time_unit(32), would push that chain past the deepest one. Every other value keeps exactly the stock cost, so the rest of the assignment stays the stock area-driven packing and this cannot pay area for a period it did not buy, which is what the three earlier attempts in this file and the multiplexer reordering of gen-13 each paid. It should cut the effective period at constant cycles, constant register count and no more multiplexers.
+
+suite fingerprint: 1885dba8ecddb1abf15ae28ad9bbfc5cf9e1bc0879ae88b3d015d2f8d66532ea
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: e7eb2067df48127e9232efdf0a2786fa6dc3e529
+
+parent commit: 4645a8f3b963b392fc85a987ae21fc7acf3e79a2
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.9,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"binary","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"UNIQUE","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.644558321322; best 0.619784434043
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: attribution 0.644558321322 against a bar of 0.619784434043, so the compiler change is 4.0 percent short of the incumbent and this is a reject; tuned 0.634884764012 from proposal 8, fsm_encoding=binary with clock_scale=1.9, trial flags/t010, which is still 2.4 percent above the bar, and the reference trial 0.795428174728. No proposal reached the bar, and none of the four clock rows around 1.8 nor shared_input_registers nor constmultdiv_score=delay beat the attribution trial by more than binary at 1.9 did. The mechanism fired and the log line says exactly how it went wrong: "Deepest producing chain 9 ns, one multiplexer level 0.32080979788866659 ns: 8 of 26 storage values may not take another writer". The deepest chain measured 9 ns, which is the clock period itself, because of the step boundary convention this node carried over from gen-13: an operation ending exactly on a boundary is read as having filled the whole step. That reading is right where gen-13 used it, ordering a multiplexer tree by the ending time of the consumer whose path runs through the source, and it is backwards here, where the time measured is the producer end: a producer that finishes on the boundary has produced its value at the boundary with no combinational depth behind it at all, which is every multi-cycle memory read and every registered functional unit output on this design. So the threshold came out at 8.68 ns of a 9 ns step and flagged 8 of 26 values rather than the one or two genuinely deep ones, and the penalty was charged to a third of the assignment: the narrow gate that was the whole idea of this node never existed, and the patch degenerated into the broad reshuffle gen-04, gen-07 and gen-13 each paid for. The netlist shows that exact price. At identical 9722 cycles, 16 control steps, 22 states, 15 registers, 26 storage values and 418 flip-flops, this run has 16 multiplexer instances where the parent lineage has 15, area 12868.282 and an effective period of 3.6782 ns, so one value was moved out of a crowded register into a column that then needed a new multiplexer, and the period did not move: the ten worst paths run reg_13 to reg_11 and reg_13 to reg_13 at 3.61 to 3.64 ns, the same length as the incumbent reg_12 to reg_12 paths, because the depth is one inlined float adder and a multiplexer level is 0.06 ns of it. For a successor: the quantity is right and the boundary convention is wrong. A producer ending on a step boundary has depth 0, not clock_period; drop that promotion here, or take the deepest strictly interior chain as the reference, so the flagged set is the one or two values it was meant to be. The tuned row also says where the period actually lives: binary encoding at clock_scale 1.9 gives 3.5991 ns against 3.6782, with 250 MUX2_X1 cells against 284 and 359 flip-flops against 376, so the select decode still answers to the encoding on this compiler even though gen-13 found one-hot inert on its own.
+
+targeted files: src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+index 50c13c7b2..8d1938ace 100644
+--- a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
++++ b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+@@ -28,6 +28,7 @@
+ #include "weighted_clique_register.hpp"
+ 
+ #include "Parameter.hpp"
++#include "allocation_information.hpp"
+ #include "behavioral_helper.hpp"
+ #include "cdfc_module_binding.hpp"
+ #include "clique_covering.hpp"
+@@ -45,12 +46,19 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <filesystem>
++#include <limits>
+ #include <vector>
+ 
+-/// How much more a value produced late in its control step pays for joining a register
+-/// that is already written by somebody else. The crowding penalty of a candidate
+-/// register is multiplied by 1 + LATE_WRITE_PENALTY * lateness, with lateness in [0,1].
+-static constexpr double LATE_WRITE_PENALTY = 8.0;
++/// How much a value whose producing chain is one of the deepest in the design pays for
++/// joining a register that is already written by somebody else. The crowding penalty of a
++/// candidate register is multiplied by CRITICAL_WRITE_PENALTY, and only for such a value:
++/// the magnitude is the one this lineage has used since it charged crowding at all, what
++/// this node changes is who is charged it.
++static constexpr double CRITICAL_WRITE_PENALTY = 8.0;
++
++/// How close to a control step boundary an operation has to end before its chain is read
++/// as having filled the whole step rather than as ending at the start of the next one.
++static constexpr double STEP_BOUNDARY_TOLERANCE = 1e-6;
+ 
+ /// How much the crowding penalty bends upwards with the number of writers the candidate
+ /// register already has. The penalty is multiplied by 1 + CROWD_CONVEXITY * (writers - 1),
+@@ -94,25 +102,35 @@ struct register_filter_clique : public filter_clique<vertex_type>
+       /// level in front of the register: mux_connection_binding gives a register port
+       /// with a single source a direct connection and a register port with several
+       /// sources a multiplexer tree. That level is in series with the chain that
+-      /// produced the value, so a value that arrives late in its control step cannot
+-      /// absorb it while an early one can. Charge the crowding of a candidate register
+-      /// in proportion to how late the arriving value is, so that the late values take
+-      /// the registers with the fewest writers. The number of registers does not move:
+-      /// it is the number of columns the solver was given.
++      /// produced the value.
++      ///
++      /// Charge that crowding convexly. Each writer the candidate register already has is
++      /// one more leaf of the multiplexer tree in front of it and one more state the
++      /// select decode has to tell apart, so the writer after it costs more than it did.
++      /// The convex term is charged to every value and is what keeps the trees shallow.
+       ///
+-      /// Charge that crowding convexly as well. Each writer the candidate register
+-      /// already has is one more leaf of the multiplexer tree in front of it and one
+-      /// more state the select decode has to tell apart, so the writer after it costs
+-      /// more than it did. Without that bend the penalty is linear in the writer count
+-      /// and the lateness only moves the sharing: the registers are a fixed set of
+-      /// columns, so the values that refuse to share concentrate into the few columns
+-      /// nobody avoided. The convex term is charged to every value, late or early, and
+-      /// is what keeps the trees shallow; the lateness term only chooses among the
+-      /// columns that are still thin.
++      /// Charge the extra level itself only where it lands on the deepest path in the
++      /// design. The ancestors of this node charged it to every value, in proportion to
++      /// the fraction of its control step already spent, and measured the result twice: a
++      /// penalty spread over every value only moves the sharing around, and a fixed
++      /// register count with a fixed value count means the multiplexer inputs it takes out
++      /// of one tree it puts into another, which costs cells and buys nothing. The
++      /// fraction was also the wrong quantity. What the score reads is the cycle count
++      /// times the longest register-to-register path on the device, not the step budget
++      /// the scheduler was given, so a chain with the whole step's room to spare is still
++      /// expensive if it is the deepest chain there is, and a chain sitting at the end of
++      /// its step is free if some other chain is deeper. So compare chains against each
++      /// other rather than against the budget: a value whose chain is within one
++      /// multiplexer level of the deepest chain cannot take that level without lengthening
++      /// the path every one of the design's cycles is charged, and it is the only value
++      /// that pays here. Every other value keeps exactly the stock cost, so the rest of
++      /// the assignment stays the stock area-driven packing and this cannot pay area for a
++      /// period it did not buy.
+       const auto writers = candidate_clique.size();
+-      const auto lateness = vv1 < sv_lateness.size() ? sv_lateness[vv1] : 0.0;
++      const auto depth = vv1 < sv_depth.size() ? sv_depth[vv1] : 0.0;
++      const auto is_critical = depth > critical_depth_threshold;
+       const auto crowding_weight = CROWD_CONVEXITY * static_cast<double>(writers > 0 ? writers - 1 : 0) +
+-                                   LATE_WRITE_PENALTY * lateness;
++                                   (is_critical ? CRITICAL_WRITE_PENALTY : 0.0);
+       const auto crowding_penalty = static_cast<double>(acc_cost) * crowding_weight;
+       return acc_cost + static_cast<size_t>(std::lround(crowding_penalty));
+    }
+@@ -120,8 +138,9 @@ struct register_filter_clique : public filter_clique<vertex_type>
+    {
+       return false;
+    }
+-   register_filter_clique(const hlsRef _HLS, const std::vector<double>& _sv_lateness)
+-       : HLS(_HLS), sv_lateness(_sv_lateness)
++   register_filter_clique(const hlsRef _HLS, const std::vector<double>& _sv_depth,
++                          const double _critical_depth_threshold)
++       : HLS(_HLS), sv_depth(_sv_depth), critical_depth_threshold(_critical_depth_threshold)
+    {
+    }
+ 
+@@ -129,9 +148,14 @@ struct register_filter_clique : public filter_clique<vertex_type>
+    /// HLS data structure of the function to be analyzed
+    const hlsRef HLS;
+ 
+-   /// for each storage value, the fraction of its control step already spent when the
+-   /// value is produced; 0 for a value that is available at the step boundary
+-   const std::vector<double>& sv_lateness;
++   /// for each storage value, the combinational depth in ns of the chain that produces it:
++   /// the time from the boundary of its control step to the moment the value is ready at
++   /// its register's D input; 0 for a value that is available at the step boundary
++   const std::vector<double>& sv_depth;
++
++   /// the depth, in ns, above which one more multiplexer level in front of a register
++   /// lengthens the deepest path in the design: the deepest chain less one level
++   const double critical_depth_threshold;
+ };
+ 
+ WeightedCliqueRegisterBindingSpecialization::WeightedCliqueRegisterBindingSpecialization(
+@@ -184,12 +208,16 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+    const auto register_clique =
+        clique_covering<unsigned>::create_solver(clique_covering_algorithm, number_of_storage_values);
+    HLS->storage_value_information->Initialize();
+-   /// How late in its control step each storage value is produced, as a fraction of the
+-   /// step. A value coming out of a chain of chained operations lands close to the end of
+-   /// its step and has no room left for a multiplexer in front of its register; a value
+-   /// that is available at the step boundary has the whole step. Taken from the schedule's
+-   /// ending time, so chaining is accounted for.
+-   std::vector<double> sv_lateness(number_of_storage_values, 0.0);
++   /// The combinational depth, in nanoseconds, of the chain that produces each storage
++   /// value: the time from the boundary of its control step to the moment the value is
++   /// ready at its register's D input. That is one register-to-register path of the
++   /// design. Taken from the schedule's ending time, so chaining is accounted for. An
++   /// operation that ends exactly on a step boundary has filled the whole step before it,
++   /// not started the one after it.
++   std::vector<double> sv_depth(number_of_storage_values, 0.0);
++   /// the deepest of those chains: the longest register-to-register path the schedule
++   /// knows about, and the one the cycle count is multiplied by
++   double critical_depth = 0.0;
+    {
+       const auto clock_period = HLS->HLS_C->get_clock_period() * HLS->HLS_C->get_clock_period_resource_fraction();
+       if(HLS->Rsch && clock_period > 0.0)
+@@ -212,11 +240,37 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+             {
+                continue;
+             }
+-            const auto steps = HLS->Rsch->GetEndingTime(def_it->second) / clock_period;
+-            sv_lateness[vi] = std::min(1.0, std::max(0.0, steps - std::floor(steps)));
++            const auto ending_time = HLS->Rsch->GetEndingTime(def_it->second);
++            const auto steps = ending_time / clock_period;
++            auto depth = std::min(clock_period, std::max(0.0, (steps - std::floor(steps)) * clock_period));
++            if(depth < STEP_BOUNDARY_TOLERANCE && ending_time > STEP_BOUNDARY_TOLERANCE)
++            {
++               depth = clock_period;
++            }
++            sv_depth[vi] = depth;
++            critical_depth = std::max(critical_depth, depth);
+          }
+       }
+    }
++   /// A register port with several sources gets a multiplexer tree, so one more writer is
++   /// one more level in series with the chain that produced the arriving value. Where that
++   /// level lands on the deepest chain it lengthens the path every cycle of the run is
++   /// charged; anywhere else it is free. The threshold is the deepest chain less one
++   /// level, and it is out of reach when there is nothing to measure, which leaves the
++   /// crowding convexity alone as the whole cost.
++   const auto mux_level = HLS->allocation_information ? HLS->allocation_information->mux_time_unit(32) : 0.0;
++   auto critical_depth_threshold = std::numeric_limits<double>::max();
++   if(critical_depth > 0.0 && mux_level > 0.0)
++   {
++      critical_depth_threshold = critical_depth - mux_level;
++      const auto critical_values = static_cast<size_t>(
++          std::count_if(sv_depth.begin(), sv_depth.end(),
++                        [critical_depth_threshold](double d) { return d > critical_depth_threshold; }));
++      INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                     "---Deepest producing chain " + STR(critical_depth) + " ns, one multiplexer level " +
++                         STR(mux_level) + " ns: " + STR(critical_values) + " of " + STR(number_of_storage_values) +
++                         " storage values may not take another writer");
++   }
+    for(auto vi = 0U; vi < number_of_storage_values; ++vi)
+    {
+       register_clique->add_vertex(vi, STR(vi));
+@@ -287,7 +341,7 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+          register_clique->writeDot(FB->GetDotPath() / "HLS_RegisterBinding.dot");
+       }
+       /// performing clique covering
+-      register_filter_clique<unsigned> fc(HLS, sv_lateness);
++      register_filter_clique<unsigned> fc(HLS, sv_depth, critical_depth_threshold);
+       register_clique->exec(fc);
+       /// vertex to clique map
+       CustomUnorderedMap<unsigned, unsigned int> v2c;

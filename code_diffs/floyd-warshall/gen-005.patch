@@ -1,0 +1,167 @@
+# floyd-warshall, generation 5
+# commit b695ab7ada6473aa32fdc39fc08bddabe51d79c6
+
+experiment: polybench-lane-b__nangate45__floyd-warshall
+
+itr-count: 05
+
+summary: bound the instance count of every area dominant functional unit by the operations it serves, so its replication is decided on area and not on scheduled slack
+
+hypothesis: an unconstrained functional unit reaches module binding under a slack rule, not an area rule: the clique covering drops every compatibility edge between two of its operations when the scheduled slack of either falls under one input multiplexer delay, so a unit the schedule chains tightly is replicated once per operation whatever it costs in area. That slack is the schedulers, taken from the standalone characterization of the units, and it is not the slack the netlist has: this design is scheduled with a modelled minimum slack of 1.61ns and closes the same control steps with 8.60ns to spare, so the rule replicates units to protect a path that is not critical. A unit whose instance count carries any bound is exempt from that rule and is covered on area alone, through the multiplexer against resource filter inside the clique covering. The new pass therefore writes a bound for every admitted unit whose normalized area, its area in multiples of one 2 to 1 multiplexer of its own width, is over AREA_DOMINANT_SHARING_RATIO 2.0, which is the point where removing one instance pays for the two multiplexers that sharing adds. The bound written is the number of operations mapped on the unit, which is the number of instances it already has, so no legal schedule is constrained and nothing but the covering rule changes. Units at or under the ratio keep the stock unconstrained allocation, because replicating them is the cheaper of the two. Area should fall, through fewer instances of the large units, at the cost of multiplexers on their inputs, with cycles and control steps unchanged.
+
+suite fingerprint: 9ddfca34be52c259dd3b8e697a568854536d20e18c8bf49638956a8504bbaf2b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: bfaf7e93f3c713c9e6c50a2cc54590b73cf9ac6b
+
+parent commit: bfaf7e93f3c713c9e6c50a2cc54590b73cf9ac6b
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":1000,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.524139651996; best 0.524139651996
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert on this design. The attribution trial, the candidate under the incumbent flags, reproduces the incumbent run digit for digit: cost 0.524139651996 against the bar 0.524139651996, 82862 cycles, 11 control steps, 9 states, area 7268.184, 4 multiplexers, 321 MUX2_X1 cells, 10 registers, 289 flip flops, critical path 1.36ns. No rtl.diff was written in flags/t001, so the netlist is the incumbents byte for byte, and acceptance needs a score strictly under the bar: reject. The cause is visible in the log. The new pass reports at OUTPUT_LEVEL_MINIMUM whenever it bounds at least one unit, and that line is absent from flags/t001/hls.log, so area_dominant_units is zero and tech_constraints was never written. The pass itself does run, since the Number of complex operations line that precedes its call site is printed, twice, so fus_to_node_id was populated both times. What it means is that no unit this kernel admits clears the combined filter, and the first filter is the one to suspect rather than the 2.0 ratio: the pass skips any unit whose tech_constraints entry is not INFINITE_UINT, and in allocation.cpp the per operation specialized unit paths push a finite 1 for exactly the datapath units this kernel is built from, while INFINITE_UINT is pushed only on the read only memory duplication path. A follow up should confirm that at pedantic debug level before tuning the ratio, because tuning a threshold that is never reached buys nothing. The flag search added nothing on top: 8 proposals, 10 trials measured, 0 failed, 0 dropped, and the winner is the attribution trial, so tuned 0.524139651996 equals the attribution score. The proposals also show how little the flags still reach on this compiler. Every clock_scale cut is inert, 1.6 at 0.524139739396, 1.3 at 0.524139761246 and 1.0 at 0.524139724830, all within two parts in ten million of the default 2.0, which repeats what gen-03 found and says that the gen-03 delay model has made the schedule independent of the clock budget on this kernel. timing_model=SIMPLE returned the attribution score to the last digit alone, and to the last digit of the 1.6 trial when paired with it, so the EC and SIMPLE delay models pick the same units here. constmultdiv_score=area likewise returned the attribution score exactly, as the index arithmetic carries no constant multiply or divide for it to rescore. registered_inputs=yes is the only proposal that moved the number and it loses badly, 0.542263075582 alone and 0.542263104716 with clock_scale 1.6, 3.5 percent worse, so the extra input registers are not worth their area on a datapath this shallow. The reference trial, the incumbent high level values with stock low level values, is 0.523443743109, which is 0.13 percent better than the attribution trial: on this compiler the incumbent low level settings are now slightly worse than the stock ones, which is worth a later flip generation but cannot win here, since the reference is not a proposal. Timing closes with 8.601ns of slack on the nominal clock.
+
+targeted files: src/HLS/module_allocation/allocation.cpp, src/HLS/module_allocation/allocation.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation.cpp b/src/HLS/module_allocation/allocation.cpp
+index d4464fd7d..07a13eb1c 100644
+--- a/src/HLS/module_allocation/allocation.cpp
++++ b/src/HLS/module_allocation/allocation.cpp
+@@ -83,6 +83,12 @@
+ #define VAL(str) #str
+ #define TOSTRING(str) VAL(str)
+ 
++/// Sharing one functional unit between two operations removes one instance of it and adds one multiplexer in
++/// front of each of its inputs, so a two input unit has to be worth more than two multiplexers of its own width
++/// before sharing it saves any area. compute_normalized_area returns the unit's area in units of one such
++/// multiplexer, and module binding calls a unit below this same ratio too small to be worth sharing.
++#define AREA_DOMINANT_SHARING_RATIO 2.0
++
+ static bool is_other_port(const structural_objectRef& port)
+ {
+    const auto p = GetPointer<port_o>(port);
+@@ -1089,6 +1095,71 @@ void allocation::add_tech_constraint(technology_nodeRef cur_fu, unsigned int tec
+    }
+ }
+ 
++void allocation::ConstrainAreaDominantSharing()
++{
++   unsigned int area_dominant_units = 0;
++   const auto n_fu_types = allocation_information->get_number_fu_types();
++   for(unsigned int fu = 0; fu < n_fu_types; ++fu)
++   {
++      if(allocation_information->tech_constraints[fu] != INFINITE_UINT)
++      {
++         /// already bounded: a memory channel count, a proxy, or a constraint the user asked for
++         continue;
++      }
++      const auto fu_ops = allocation_information->fus_to_node_id.find(fu);
++      if(fu_ops == allocation_information->fus_to_node_id.end() || fu_ops->second.size() < 2)
++      {
++         /// a single operation uses it, so there is no second operation to share it with
++         continue;
++      }
++      if(!allocation_information->has_to_be_synthetized(fu) || allocation_information->is_artificial_fu(fu) ||
++         allocation_information->is_memory_unit(fu) || allocation_information->is_proxy_unit(fu) ||
++         allocation_information->is_indirect_access_memory_unit(fu) ||
++         allocation_information->get_number_channels(fu) >= 1 ||
++         allocation_information->get_worst_number_of_cycles(fu) > 1 || allocation_information->get_DSPs(fu) > 0.0)
++      {
++         /// nothing is synthetized for it, or it is a memory, a port, a multi cycle or a DSP unit, whose
++         /// instance count answers to something other than the area it costs
++         continue;
++      }
++      if(allocation_information->precision_map.find(fu) == allocation_information->precision_map.end())
++      {
++         /// no precision is recorded, so the width of its multiplexers is unknown
++         continue;
++      }
++      const auto library_it = allocation_information->id_to_fu_names.find(fu);
++      if(library_it == allocation_information->id_to_fu_names.end() || library_it->second.second == WORK_LIBRARY ||
++         library_it->second.second == PROXY_LIBRARY || library_it->second.second == INTERFACE_LIBRARY)
++      {
++         /// a called function and its proxies carry their own instance count
++         continue;
++      }
++      if(allocation_information->estimate_mux_area(fu) <= 0.0)
++      {
++         continue;
++      }
++      const auto sharing_profit = allocation_information->compute_normalized_area(fu);
++      if(sharing_profit <= AREA_DOMINANT_SHARING_RATIO)
++      {
++         /// the unit is no bigger than the multiplexers sharing it would need, so replicating it is the
++         /// cheaper of the two and the stock unconstrained allocation is right
++         continue;
++      }
++      const auto n_ops = static_cast<unsigned int>(fu_ops->second.size());
++      allocation_information->tech_constraints[fu] = n_ops;
++      ++area_dominant_units;
++      INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                     "Area dominant unit " + library_it->second.first + " in position " + STR(fu) +
++                         ": normalized area " + STR(sharing_profit) + " over " + STR(AREA_DOMINANT_SHARING_RATIO) +
++                         ", bounded to " + STR(n_ops) + " instances");
++   }
++   if(area_dominant_units)
++   {
++      INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                     "---Number of area dominant functional units: " + STR(area_dominant_units));
++   }
++}
++
+ bool allocation::check_templated_units(double clock_period, node_kind_prec_infoRef node_info,
+                                        const library_managerRef library, technology_nodeRef current_fu,
+                                        operation* curr_op)
+@@ -2324,6 +2395,8 @@ DesignFlowStep_Status allocation::InternalExec()
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                      "---Number of complex operations: " + STR(allocation_information->n_complex_operations));
+    }
++   /// fus_to_node_id is complete now, so the operations each unit has to serve are known
++   ConstrainAreaDominantSharing();
+    if(!allocation_information->node_id_to_fus.empty() and bb_version == 0)
+    {
+       for(const auto& op : allocation_information->node_id_to_fus)
+diff --git a/src/HLS/module_allocation/allocation.hpp b/src/HLS/module_allocation/allocation.hpp
+index 81a63fbc9..f13027ab0 100644
+--- a/src/HLS/module_allocation/allocation.hpp
++++ b/src/HLS/module_allocation/allocation.hpp
+@@ -156,6 +156,28 @@ class allocation : public HLSFunctionStep
+ 
+    void add_tech_constraint(technology_nodeRef cur_fu, unsigned int tech_constrain_value, unsigned int pos,
+                             bool proxy_constrained);
++
++   /**
++    * Bound the instance count of every admitted functional unit that is large enough for sharing it to save
++    * area, by the number of operations that use it.
++    *
++    * An unconstrained unit is offered to module binding under a slack rule rather than an area rule: every
++    * compatibility edge between two of its operations is dropped when the scheduled slack of either of them is
++    * below one input multiplexer delay, so a unit the schedule chains tightly is replicated once per operation
++    * whatever it costs. That slack is the scheduler's, computed from the standalone characterization of the
++    * units, and it is not the slack the netlist has: this design reports a modelled minimum slack of 1.61ns and
++    * closes the same steps with 8.60ns to spare. A unit whose instance count carries a bound is exempt from
++    * that rule and is covered on area alone, by the multiplexer-against-resource filter inside the clique
++    * covering.
++    *
++    * The bound set here is the number of operations mapped on the unit, which is the number of instances the
++    * unit already has: no legal schedule ever needs more, so the bound cannot constrain scheduling or binding.
++    * What it does is state that this unit's replication is an area decision, not a timing one.
++    *
++    * Only units above AREA_DOMINANT_SHARING_RATIO are bound, so a unit no bigger than the multiplexers that
++    * sharing it needs keeps the stock unconstrained allocation and is left replicated.
++    */
++   void ConstrainAreaDominantSharing();
+    bool check_templated_units(double clock_period, node_kind_prec_infoRef node_info, const library_managerRef library,
+                               technology_nodeRef current_fu, operation* curr_op);
+    bool check_for_memory_compliancy(bool Has_extern_allocated_data, technology_nodeRef current_fu,

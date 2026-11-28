@@ -1,0 +1,130 @@
+# jacobi-2d, generation 39
+# commit 8c7e297fa97cc2aef802e73bdfb4c6e6eb43c8d4
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 39
+
+summary: charge each operation its own end delay in the module binding execution frame test, instead of charging one operation the output delay of the other
+
+hypothesis: cdfc_module_binding refuses a compatibility edge between two single-cycle operations when the clock cycle falls below setup_hold_time plus the starting time of the first operation plus the whole window of the second, ending_time minus starting_time. Both operations are candidates for the same functional unit fu_s1, so the unit takes the same time for either of them, and the only part of the second window that can differ is get_fo_correction of that operation against 0, which GetConnectionTime resolves to the phi connection latency or the to-DSP-register delay on the output of the value it writes. That delay is paid in the state where the second operation runs, behind its own starting time, and its own slack already reserves it; adding it to the starting time of the first refuses a pair whenever one of the two feeds a deeper phi than the other has slack for, which says nothing about whether one unit can carry both. The patch subtracts from each window the end delay of the operation it belongs to, and adds back the end delay of the operation whose state is being checked, so the test fires only when the two execution windows genuinely differ by more than the slack left in the step. The incumbent digest counts performance_conflicts 44 with slack_ns 2.94 on a 3.52 ns path, so 44 sharing pairs were refused on a design with 45 percent of its period free. The gain was expected in area at an unchanged cycle count, because binding runs after scheduling.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: e1b4a798781ac6e3e1a23db10a9deb6aa1298e1f
+
+parent commit: 1ef22b7cb87f360c71d6b78bc77eedd25b2ca533
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.3,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.449937253931; best 0.407035256123
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism did not fire and the node is inert. The attribution trial, the candidate under the incumbent flags, costs 0.449937253931 against a bar of 0.407035256123, and the tuned score only reaches 0.420178437079, so both are above the bar. The proof that nothing changed is in the counters, not in the cost: performance_conflicts is 44 in the attribution trial and 44 in the tuned trial, exactly the 44 of the incumbent, so the frame test refused the same pairs it refused before. The rtl_fingerprint of every trial is one the stock binder already produced: the attribution trial at clock_scale 1.18 is 31fdeb652bfdda10, which is gen-38 t001, the run recorded as the same RTL as this same parent; the tuned trial at 1.3 is 2bc95813b4ac9952, which is gen-36 t001; the 1.12 trial is 3afb9952b226376e and the shared_input_registers trial 1f2b0edc87f2a968, both already measured in gen-36 and gen-38. The patched expression is therefore the stock one on every pair the test reaches: get_fo_correction against 0 returns the larger of GetPhiConnectionLatency and GetToDspRegisterDelay, and on jacobi-2d the operations that reach this test are single-cycle integer units with no DSP register and no phi to drive, so the correction the patch takes back out is zero. With it zero the test reduces to the execution window not fitting behind starting_time, and starting_time is how far into its control step list scheduling placed the operation. The 44 refusals are written by scheduling, exactly as gen-36 found the register count is. The flag search gives the rest of the picture: clock_scale 1.3 wins at 0.420178, 1.45 is 0.420504, 1.12 is 0.424009 and the incumbent 1.18 is the worst of the four at 0.449937, the same ordering gen-36 measured, so the winner is a clock move and not a compiler gain; the reference trial sits at 0.489068. Two knobs moved for the first time in this pair and both are inert to the last digit: constmultdiv_score=area in t008 and constmul_kcm_enable=false in t010 each score 0.449937253931, exactly the attribution trial, so the 105 ui_shl and 101 ui_shr operations are not reachable from the constant multiply and divide scoring. shared_input_registers=true is a loss for the third generation running, 0.451935 at 1.18 and 0.428642 at 1.12. The lesson for the next node in this component: binding is pinned from both ends on this design. The pre-run already showed every clique solver gives the same RTL, eight no-effect rows; the register count sits on its lower bound of 31; and the one remaining binding guard refuses on starting_time, which scheduling writes. What binding can still reach is the interconnect: estimated_mux_area is 38703 of 136566 estimated area and MUX2_X1 is 1484 of 14021 instances, so interconnection/mux_connection_binding.cpp and storage_value_insertion/, neither touched on this path, are where the remaining binding area sits.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..60ad8d85a 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -814,6 +814,23 @@ static inline bool compute_condition2(bool cond1, unsigned long long fu_prec, do
+    return cond2;
+ }
+ 
++/// How long the functional unit itself is busy for one operation inside its
++/// control step, with the end delay the schedule charged to that operation's
++/// output taken back out.
++///
++/// ending_time holds GetEndingTime plus get_fo_correction(op, 0), and that
++/// correction is an output-side delay: GetConnectionTime(op, 0, false) returns
++/// the phi connection latency or the to-DSP-register delay of the value the
++/// operation writes, never anything about the unit that computes it. The
++/// execution frame test below asks whether one unit can carry both operations,
++/// and only the part of the window that belongs to the unit answers that
++/// question.
++static inline double shared_unit_window(double starting, double ending, double end_delay)
++{
++   const auto window = ending - starting - end_delay;
++   return window > 0.0 ? window : 0.0;
++}
++
+ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+ {
+    long step_time = 0;
+@@ -1388,27 +1405,57 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+                   allocation_information->get_cycles(fu_s1, *cv2_it, sdg) <= 1)
+                {
+                   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Checking for execution frames");
+-                  if(clock_cycle <
+-                     (setup_hold_time + starting_time[*cv1_it] + ending_time[*cv2_it] - starting_time[*cv2_it]))
++                  /// Each operation carries its own end delay in its own state.
++                  ///
++                  /// The stock frame test charges the whole of the other
++                  /// operation's window, get_fo_correction included, on top of
++                  /// this operation's starting time. Both operations here are
++                  /// candidates for the same functional unit fu_s1, so the unit
++                  /// takes the same time for either of them and the only part of
++                  /// the window that can differ is that correction, which is the
++                  /// phi-mux or to-DSP-register delay on the *output* of the
++                  /// value the operation writes. In the state where this
++                  /// operation runs, the shared unit drives this operation's
++                  /// destination, through this operation's output delay; the
++                  /// other operation's destination is driven in the state where
++                  /// the other operation runs. Adding the other one's output
++                  /// delay to this one's starting time therefore refuses a pair
++                  /// whenever one of the two happens to feed a deeper phi than
++                  /// the other has slack for, which says nothing about whether
++                  /// one unit can carry both.
++                  ///
++                  /// Charging each operation its own end delay leaves the test
++                  /// measuring what it is for: the frame fails only when the
++                  /// unit's execution window for one operation genuinely does not
++                  /// fit behind the other one's starting time. Because the
++                  /// schedule already guarantees
++                  /// setup_hold_time + starting + window + end_delay <=
++                  /// clock_cycle for each operation on its own, the test now
++                  /// fires exactly when the two execution windows differ by more
++                  /// than the slack left in the step.
++                  const auto v1_end_delay = HLS->Rsch->get_fo_correction(cv1_info.GetNodeId(), 0);
++                  const auto v2_end_delay = HLS->Rsch->get_fo_correction(cv2_info.GetNodeId(), 0);
++                  const auto v1_window =
++                      shared_unit_window(starting_time[*cv1_it], ending_time[*cv1_it], v1_end_delay);
++                  const auto v2_window =
++                      shared_unit_window(starting_time[*cv2_it], ending_time[*cv2_it], v2_end_delay);
++                  if(clock_cycle < (setup_hold_time + starting_time[*cv1_it] + v2_window + v1_end_delay))
+                   {
+                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                     "---Performance based problem in sharing " + cv1_info.vertex_name + "(" +
+                                         cv1_info.GetOperation() + ")" + cv2_info.vertex_name + "(" +
+                                         cv2_info.GetOperation() + ")=" + STR(clock_cycle) + "<" +
+-                                        STR(setup_hold_time + starting_time[*cv1_it] + ending_time[*cv2_it] -
+-                                            starting_time[*cv2_it]));
++                                        STR(setup_hold_time + starting_time[*cv1_it] + v2_window + v1_end_delay));
+                      ++n_performance_conflicts;
+                      continue;
+                   }
+-                  if(clock_cycle <
+-                     (setup_hold_time + starting_time[*cv2_it] + ending_time[*cv1_it] - starting_time[*cv1_it]))
++                  if(clock_cycle < (setup_hold_time + starting_time[*cv2_it] + v1_window + v2_end_delay))
+                   {
+                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                     "---Performance based problem in sharing " + cv1_info.vertex_name + "(" +
+                                         cv1_info.GetOperation() + ")" + cv2_info.vertex_name + "(" +
+                                         cv2_info.GetOperation() + ")=" + STR(clock_cycle) + "<" +
+-                                        STR(setup_hold_time + starting_time[*cv2_it] + ending_time[*cv1_it] -
+-                                            starting_time[*cv1_it]));
++                                        STR(setup_hold_time + starting_time[*cv2_it] + v1_window + v2_end_delay));
+                      ++n_performance_conflicts;
+                      continue;
+                   }

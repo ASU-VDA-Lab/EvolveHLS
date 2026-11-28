@@ -1,0 +1,111 @@
+# deriche, generation 2
+# commit 38a78d8e02213b6822a8e69e807d3d237ce4a621
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 02
+
+summary: module allocation charges the operand muxes of every data input port before it calls a unit worth sharing
+
+hypothesis: compute_normalized_area divided a unit area by ONE mux input (estimate_mux_area is muxNto1_area(prec,2)), but sharing k operations on one instance pays k-1 mux inputs on EVERY data input port of the unit, so a two input operator was credited with twice the sharing value it has. cdfc_module_binding drops a vertex from the compatibility graph when that ratio is below 0.5 and otherwise uses it as the covering weight, so undercounting makes the covering share units no bigger than their own operand muxes. Multiplying the mux cost by the number of data input ports (new helper muxed_input_ports, clock and reset and start excluded) should take the cheap units out of the graph: fewer MUX2 cells (area, 0.4 of the cost) and a shorter operand path, hence a shorter effective period (latency, 0.6 of the cost), at equal or fewer cycles.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.3309245256422348,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.597984671889; best 0.597984671889
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial scores 0.597984671889 against an incumbent bar of 0.597984671889, equal to sixteen significant digits, with the same cycles 62658, area 70331.992, muxes 206 and control steps 77 as the incumbent run and no rtl.diff emitted: the patch is inert under the incumbent configuration, so it cannot be strictly better and rejects. The mechanism never fired. The most likely cause is that muxed_input_ports fell back to its guard value of 1 because the library functional units carry no structural manager at the point compute_normalized_area runs during module binding, which makes the multiplied mux cost identical to the stock one; a follow-up in this component should read the port count from the technology node or from the operation operands instead of from the structural module. The flag search still found a strict gain on the incumbent compiler: tuned 0.583470637028 at flags/t007, proposal 5, no_async_memories true, which moves the four 64x64 float arrays off distributed RAM onto BRAM (ARRAY_1D_STD_DISTRAM_SDS 9 to 0, ARRAY_1D_STD_BRAM_SDS 4 to 13) and shortens the effective period from 3.655 ns to 3.513 ns at 62663 cycles and 69821.016 area. No other proposal beat the attribution trial: clock_scale 1.45 cost 0.587279, timing_model SIMPLE 0.595288, inline_max_cost 250 0.604939, registered_inputs auto 0.711696 and the two together 0.737745, confirming again that the schedule is resource bound at 77 control steps and that relaxing the timing budget loses on the effective period. The reference trial is 0.825018495619.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..8333ec190 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -56,6 +56,7 @@
+ #include "schedule.hpp"
+ #include "string_manipulation.hpp"
+ #include "structural_manager.hpp"
++#include "structural_objects.hpp"
+ #include "technology_manager.hpp"
+ #include "technology_node.hpp"
+ #include "time_info.hpp"
+@@ -2793,9 +2794,42 @@ double AllocationInformation::estimate_call_delay() const
+    return call_delay;
+ }
+ 
++unsigned int AllocationInformation::muxed_input_ports(unsigned int fu_s1) const
++{
++   const auto fu_node = GetPointer<functional_unit>(list_of_FU[fu_s1]);
++   if(!fu_node || !fu_node->CM)
++   {
++      return 1U;
++   }
++   const auto mod = GetPointer<module_o>(fu_node->CM->get_circ());
++   if(!mod)
++   {
++      return 1U;
++   }
++   unsigned int ports = 0U;
++   for(auto p = 0U; p < mod->get_in_port_size(); ++p)
++   {
++      const auto& port_name = mod->get_in_port(p)->get_id();
++      if(port_name != CLOCK_PORT_NAME && port_name != RESET_PORT_NAME && port_name != START_PORT_NAME &&
++         port_name != START_PORT_NAME_CFC)
++      {
++         ++ports;
++      }
++   }
++   return ports > 1U ? ports : 1U;
++}
++
+ double AllocationInformation::compute_normalized_area(unsigned int fu_s1) const
+ {
+-   double mux_area = estimate_mux_area(fu_s1);
++   /// Sharing k operations on one instance of this unit saves (k-1) copies of
++   /// the unit and pays (k-1) mux inputs on EVERY data input port of it, so
++   /// what decides whether sharing is worth anything is the unit's area
++   /// against one mux input TIMES the number of those ports. The stock cost
++   /// divided by a single mux input, so a two input operator was credited
++   /// with twice the sharing value it has: a unit no bigger than its own
++   /// operand muxes still looked worth sharing, and the covering paid for it
++   /// in muxes and in the operand path they sit on.
++   double mux_area = estimate_mux_area(fu_s1) * muxed_input_ports(fu_s1);
+    double resource_area =
+        is_single_bool_test_select_node_units(fu_s1) ? (mux_area > 1 ? (mux_area - 1) : 0) : get_area(fu_s1);
+    if(resource_area > mux_area && resource_area - mux_area < 4)
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..eae47a59c 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -746,6 +746,15 @@ class AllocationInformation
+     */
+    std::string get_string_name(unsigned int fu_name) const;
+ 
++   /**
++    * Number of data input ports that sharing this functional unit has to
++    * multiplex. Clock, reset and start ports are not data ports, and a unit
++    * whose ports cannot be inspected counts as one.
++    * @param fu_s1 is the functional unit id
++    * @return the number of data input ports of fu_s1, at least one
++    */
++   unsigned int muxed_input_ports(unsigned int fu_s1) const;
++
+    /**
+     * compute a number representing the "weight" of the functional unit
+     * @param fu_s1 is the functional unit id

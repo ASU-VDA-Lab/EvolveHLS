@@ -1,0 +1,125 @@
+# fdtd-2d, generation 2
+# commit 815da6f3ce7cacafea85afa9bdaca25fb08533fc
+
+experiment: polybench-lane-c__nangate45__fdtd-2d
+
+itr-count: 02
+
+summary: credit a multiplexer with the width-dependent part of its characterized area
+
+hypothesis: on this device every characterized cell area carries a large width-independent characterization overhead: MUX2_GATE_1_1_1_1 is credited 1064 where a 1-bit 2-to-1 multiplexer is three gates, and the whole 32-bit family then sits in one narrow band (ui_and 1772, ui_add 2020, ui_sub 2089, ui_select 2122, MUX2_GATE 1843) while ui_mul is 5009. Every consumer of the multiplexer credit multiplies it, one multiplexer per operand port of the unit being shared and one more input per extra operation put on it, against a resource area that carries the overhead once: the sharing filter in module binding drops a clique when the estimated multiplexer area reaches the resource area it would save, and 2 by 1843 is 3686, which exceeds every unit in that band, so nothing but the multiplier is ever shared. The same overhead collapses the normalized resource area behind the small-resource rule to about 1.1 for all of them. In real cells two 32-bit 2-to-1 multiplexers are about 119 um2 against about 200 um2 for the adder they share, so the model has the sign wrong on the most common case. mux_area_unit_raw now subtracts the overhead it measures on the narrowest cell of the multiplexer family, which is what the FPGA branch of the same function already does by building the credit per bit. Delay estimates are untouched, so the schedule and the cycle count cannot move and the slack-based filter still protects the critical path; the gain has to come from area, and from the shorter paths left when duplicated logic disappears.
+
+suite fingerprint: d2429c20903fd1d29dd2ccc0b9c122ab01b4773088c26510b6e3ae0ed5531402
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.4974925171701263,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":400,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.668812517721; best 0.704286355716
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: the patch moved both terms of the cost and moved them for the predicted reason. Attribution 0.668812517721 against the bar of 0.704286355716, the incumbent compiler under the same flags, a 5.0 percent gain from the compiler change alone. Cycles are identical at 59582 and control steps at 47, as they must be when only the area model changes and binding runs after scheduling. Area falls from 22123.49 to 21097.52 and the achieved period from 3.5237 to 3.3371 ns, so latency falls from 209948.9 to 198830.6: area ratio 0.661, latency ratio 0.674. The netlist shows the trade the corrected credit asked for: modules 182 to 152 and allocated multiplexers 66 to 98, MUX2_X1 cells 1275 to 2087, paid for by the duplicated logic that left with the extra instances, HA_X1 894 to 606, OAI21_X1 1029 to 803, AOI21_X1 1151 to 936, XNOR2_X1 738 to 469; ui_mul_node_FU stays at 1 and the registers at 24. Slack is 4.15 ns on a 5 ns clock, so the added multiplexer levels cost nothing in timing. The tuned score 0.668783660255 came from flags/t003, inline_max_cost=400, and beat the attribution trial by 0.00003: that proposal cut area further to 20377.73 but paid a longer period of 3.4113 ns and 697 flip flops, a wash. The 11 percent that the same knob was worth in gen-01 is already taken by the patch, which removes the duplication inlining was removing. The reference trial scored 0.898009987258. The lesson for this component is that on this device the characterized areas of simple bit-sliced units carry no information about their relative cost until the per-cell overhead is removed, and that the sharing filter is where that costs hardware.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..f31e3be15 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2217,6 +2217,29 @@ unsigned int AllocationInformation::GetFuType(const unsigned int operation) cons
+    return fu_type;
+ }
+ 
++double AllocationInformation::mux_characterization_overhead() const
++{
++   if(mux_characterization_overhead_cache >= 0.0)
++   {
++      return mux_characterization_overhead_cache;
++   }
++   mux_characterization_overhead_cache = 0.0;
++   const technology_managerRef TM = HLS_D->get_technology_manager();
++   const auto narrowest_mux = TM->get_fu(MUX2_GATE_STD + STR("_1_1_1_1"), LIBRARY_STD_FU);
++   if(narrowest_mux)
++   {
++      const auto narrowest_area =
++          area_estimation::get_lut_equivalent_area(HLS_D, GetPointerS<functional_unit>(narrowest_mux)->area_m);
++      if(narrowest_area > 0.0)
++      {
++         mux_characterization_overhead_cache = narrowest_area;
++      }
++   }
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                  "---Multiplexer characterization overhead is " + STR(mux_characterization_overhead_cache));
++   return mux_characterization_overhead_cache;
++}
++
+ double AllocationInformation::mux_area_unit_raw(unsigned long long fu_prec) const
+ {
+    const auto vendor = hls_manager->GetParameterFromParameterOrDeviceOrDefault<std::string>("vendor", HLS_D, "");
+@@ -2235,9 +2258,21 @@ double AllocationInformation::mux_area_unit_raw(unsigned long long fu_prec) cons
+                                 STR(fu_prec) + "_" + STR(fu_prec));
+    auto* fu_mux = GetPointerS<functional_unit>(f_unit_mux);
+    double area = area_estimation::get_lut_equivalent_area(HLS_D, fu_mux->area_m);
+-   if(area > 0.0)
+-   {
+-      area -= 1.0;
++   /// Credit the multiplexer with the width-dependent part of its characterized area only.
++   /// A cell characterized on this kind of device carries a large width-independent overhead:
++   /// the narrowest 2-to-1 multiplexer of the family is credited the area of a whole
++   /// characterization run, and the family then grows by a few units per bit. That overhead is
++   /// not hardware an instance pays for, and every consumer of this credit multiplies it: one
++   /// multiplexer per operand port of the unit being shared, and one more input per extra
++   /// operation put on it, against a resource area that carries the overhead once. On this
++   /// device the uncorrected credit makes a 2-to-1 multiplexer as expensive as the adder it
++   /// would share, so the binding refuses to share anything but a multiplier. The
++   /// width-independent branch above already builds the credit per bit; do the same here.
++   area -= mux_characterization_overhead();
++   if(area < 1.0)
++   {
++      /// the credit stays strictly positive: it is a divisor in the normalized resource area
++      area = 1.0;
+    }
+    return area;
+ }
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..43e18a01c 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -208,6 +208,10 @@ class AllocationInformation
+    /// Cached connection times between scheduled operations.
+    mutable CustomMap<std::pair<unsigned int, unsigned int>, double> connection_times;
+ 
++   /// Cached width-independent part of this device's characterized multiplexer areas.
++   /// A negative value means it has not been computed yet.
++   mutable double mux_characterization_overhead_cache{-1.0};
++
+    /// store DSP x sizes
+    std::vector<unsigned int> DSP_x_db;
+ 
+@@ -890,6 +894,15 @@ class AllocationInformation
+    double get_connection_time(unsigned fu_type, bool add_delay1, bool add_delay2, size_t n_complex_ops,
+                               size_t n_mem_ops) const;
+ 
++   /**
++    * Return the width-independent part of this device's characterized multiplexer areas.
++    * It is measured on the narrowest cell of the multiplexer family: a 1-bit 2-to-1
++    * multiplexer is three gates of real hardware, so whatever area the characterization
++    * credits it with is overhead that does not belong to any instance of the cell.
++    * @return the per-cell characterization overhead, 0.0 when it cannot be measured
++    */
++   double mux_characterization_overhead() const;
++
+    double mux_area_unit_raw(unsigned long long fu_prec) const;
+ 
+    /**

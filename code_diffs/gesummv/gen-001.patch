@@ -1,0 +1,90 @@
+# gesummv, generation 1
+# commit 17650b675351f5ef3109a7225bd1cfdabc18e577
+
+experiment: polybench-lane-a__nangate45__gesummv
+
+itr-count: 01
+
+summary: size a wildcard function constraint by call pressure instead of pinning every called function to one instance
+
+hypothesis: under the default wildcard constraint, fun_dominator_allocation caps every reachable non-top function at exactly one hardware instance, blind to the call graph. On gesummv that pins the two soft-float units to one copy each, so the two independent multiplies and two independent accumulations in the inner loop queue on one multiplier and one adder; the origin log shows the adder forcing II=4 and the multiplier II=3 in the same block, and about 9.3 cycles per inner iteration. Counting direct call points per function and granting ceil(points/2) instances, capped at 2, should let independent calls overlap and cut cycles, while an extra copy is only built where the scheduler can use it. Should move latency down at some cost in area.
+
+suite fingerprint: 88e682cbd7cd09ac0fd50d614c79a0d98678d2ec66c92c07df3c05a65d23c682
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"G","inline_max_cost":150,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"WEIGHTED_TS","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.681583352853; best 0.667889586483
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism works but is sized one unit too generously. The attribution trial scores 0.681583 against the incumbent at 0.667890, so the patch alone under the incumbent flags is 2.0 percent worse and the generation rejects; the tuned trial reaches 0.666377, only 0.0015 below the incumbent, and the winner is proposal 7 (inline_max_cost 150), which left cycles at 15568 and bought its gain purely by shortening the effective period from 4.137 ns to 3.891 ns. The direction is nevertheless right: the cap of 2 cut cycles from 75596 at the origin to 15568 and latency to a ratio of 0.3383, roughly 24 percent below the incumbent latency, and the reference trial measures the patch at the origin flag point at 0.941181, a 5.9 percent gain over the origin. It lost on area: 20646.654 against 17255.686 at the origin, a ratio of 1.1965, so 0.4 times 0.1965 equals 0.0786 of area penalty swamped 0.6 times 0.1082 equals 0.0649 of latency gain. The diagnostic is sharp: ui_mul_node_FU went from 1 to 2 and the whole area increase of 3391 um2 is almost exactly one integer multiplier node, priced at 3662 um2 in the origin synth_stat; the second float adder was nearly free. Yet the adder, not the multiplier, is the II bottleneck (II=4 against II=3). A cap that discriminates by unit cost and grants the second instance only to the cheap bottleneck unit should keep most of the latency win at close to origin area. Proposal 6 (function_proxy true, which drops the wildcard constraint entirely and leaves every function uncapped) scored 0.678181, no better than the cap of 2, so lifting the ceiling above 2 is not where the remaining gain lies. Flags confirmed the incumbent point: clock_scale 1.5 scored 0.827911 and 1.0 scored 0.937231, fsm_encoding one-hot 0.702354 and binary 0.684659, registered_inputs yes 0.805581, all worse than auto at clock_scale 2.0. Verification passed with 5.86 ns slack on the 5 ns nominal clock.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..98b0ea023 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -149,6 +149,31 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ 
+    // manage function constraints first
+    CustomOrderedSet<unsigned int> functions_constrained;
++
++   /// Call pressure of a function: the number of direct call points that reach it from the
++   /// functions actually synthesized. A function reached from many independent call points is a
++   /// serialization point when it is built exactly once, because every call has to queue on the
++   /// single instance.
++   const auto call_pressure = [&](unsigned int called_id) -> unsigned {
++      const auto& CG = CGM.GetCallGraph();
++      const auto called_vertex = CGM.GetVertex(called_id);
++      unsigned points = 0;
++      for(const auto& ie : CG.in_edges(called_vertex))
++      {
++         const auto caller_id = CGM.get_function(CG.source(ie));
++         if(caller_id != called_id && reached_from_all.count(caller_id))
++         {
++            points += static_cast<unsigned>(CG.CGetEdgeInfo(ie).direct_call_points.size());
++         }
++      }
++      return points;
++   };
++   /// How many call points one instance is expected to absorb, and the largest implicit budget a
++   /// wildcard constraint may hand out. Past a second instance the area grows faster than the
++   /// overlap a resource-constrained list scheduler can actually find.
++   constexpr unsigned CALL_POINTS_PER_INSTANCE = 2;
++   constexpr unsigned MAX_WILDCARD_INSTANCES = 2;
++
+    if(parameters->isOption(OPT_function_constraints))
+    {
+       auto tmp_string = parameters->getOption<std::string>(OPT_function_constraints);
+@@ -179,6 +204,18 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                if(splitted.size() == 1)
+                {
+                   num_resources = 1;
++                  /// A bare wildcard is bambu's own default, not a count a user wrote for one
++                  /// function: size the instance budget on call pressure instead of pinning every
++                  /// function to a single copy. An exact name keeps its stated meaning of one.
++                  if(splitted.at(0) != fu_name)
++                  {
++                     const auto points = call_pressure(funid);
++                     if(points > CALL_POINTS_PER_INSTANCE)
++                     {
++                        const auto budget = (points + CALL_POINTS_PER_INSTANCE - 1) / CALL_POINTS_PER_INSTANCE;
++                        num_resources = budget > MAX_WILDCARD_INSTANCES ? MAX_WILDCARD_INSTANCES : budget;
++                     }
++                  }
+                }
+                else if(splitted.size() == 2)
+                {

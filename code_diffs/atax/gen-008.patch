@@ -1,0 +1,107 @@
+# atax, generation 8
+# commit 8f74f4575fdbfafa2254cce5df30140e7dfdfa24
+
+experiment: polybench-lane-a__nangate45__atax
+
+itr-count: 08
+
+summary: give a callee pinned to a single shared instance a scheduling budget scaled by the number of call points it serves
+
+hypothesis: fun_dominator_allocation pins every wildcard-matched callee to one shared instance and decides it with no regard for what that resource costs per use. The callee body is scheduled against the design clock period and the state count it ends up with is published to every caller as the cycle count of the call, so a callee needing two states bounds the initiation interval of every caller loop that calls it, at all of its call points at once, however little of the period its body really needs: the parent log says exactly that, twice, as Minimum II=2 for BB11 due to multi-cycles operations, __float_adde8m23b_127nih_50, and the same for BB8. The single instance already serializes every call point through one unit, and that serialization is the budget the callee may spend on its own body, since a callee serving N call points cannot be used more often than once every N useful steps anyway. So scale the budget a single-instance callee body is scheduled against by its number of direct call points, capped at four, and let its own scheduler collapse the states that fit. This should cut cycles by removing the multi-cycle initiation bound, and spend the critical path of the states that merge; the nominal clock the result is checked against is what bounds how far it may go.
+
+suite fingerprint: b89861fda1fe7a265da7f36131822464979570b30b991000e8ea35ae272642eb
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 5e49cc1e1ae080c8e4985885be508f4b0ebc574a
+
+parent commit: 23d1d1cd3a8267f95a418ba746576a61811f4e49
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.988318925885177,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.75,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.611967289219; best 0.581947126379
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial scores 0.611967 against the incumbent bar of 0.581947 and is also worse than the parent 0.591633, so the change rejects on both counts; the flag search added nothing, tuned 0.611967 at flags/t001, the attribution trial itself, because no proposal beat it. The mechanism fired completely and the cycle win is real. The log reports Single instance of __float_mule8m23b_127nih serves 2 call points, and the same for the adder, each scheduled against 19.8832 ns instead of 9.9416. The adder collapsed from 2 states to 1 with its minimum slack going from 2.854 to 8.815, so its body needs only about 11.07 ns of the budget; its 16 internal registers went with it, register_SE falling 25 to 9. Both Minimum II lines are gone, BB11 now pipelines at II=1 where it sat at II=2, control steps fell 19 to 18, muxes 26 to 24, and cycles fell 16.1 percent, 9887 to 8291, with registers still at the lower bound of 9 and the simulation passing. The direction is refuted by what the collapse costs: the real critical path grew 24.9 percent, 3.2785 to 4.0967 ns, so latency rose 4.8 percent, 32414 to 33966 ns, and area rose 2.2 percent to 12515.03. The design still closes its clocks, 5.84 ns of slack at the 9.94 ns synthesis period and 4.0967 ns inside the 5.0 ns nominal, so this is a scored loss and not a timing failure, and the margin that remains says a callee body of this size is near the limit of what the nominal clock can absorb in one state. The useful negative is where the pessimism sits: the kernel own estimated slack went up, 3.266 to 3.523, while its real path went up 0.82 ns, because add_library publishes a one-cycle bounded callee to its callers as call_delay alone and never as its body, so the caller model cannot see what a collapsed callee costs and prices the merge at zero. Any further work on callee granularity has to fix that publication first. Two flag results confirm the shift: constmultdiv_score=atp, which beat its attribution trial in gen-04, gen-06 and gen-07, now loses at 0.624494, and the clock_scale walk is uniformly worse, 1.75 and 1.5 both 0.676471 and 1.25 0.817906, so the caller own budget and not the callee remains the dominant term. fsm_encoding=binary scored 0.611967289218661, bit for bit the attribution score, so auto already resolves to binary on this design and the knob is inert here.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..cebc6209b 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,11 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// Upper bound on the scheduling budget granted to a callee pinned to a single shared instance, as a
++/// multiple of the design clock period. A helper reached from very many call points would otherwise be
++/// given a budget large enough to swallow any body at all.
++static const unsigned int MAX_SHARED_CALLEE_BUDGET_MULTIPLIER = 4;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -149,6 +154,9 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ 
+    // manage function constraints first
+    CustomOrderedSet<unsigned int> functions_constrained;
++   /// the callees whose scheduling budget has already been scaled, so a second matching constraint
++   /// pattern cannot scale the same callee twice
++   CustomOrderedSet<unsigned int> budget_relaxed;
+    if(parameters->isOption(OPT_function_constraints))
+    {
+       auto tmp_string = parameters->getOption<std::string>(OPT_function_constraints);
+@@ -200,6 +208,45 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ 
+                INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
+                               "Constraining function " + fu_name + " with " + STR(num_resources) + " resources");
++
++               /// A callee pinned to a single shared instance is a resource of its callers, and this is
++               /// the step that decides it. The decision is taken with no regard for what that resource
++               /// costs per use: the callee's body is scheduled against the design clock period, and the
++               /// number of states it ends up with is published to every caller as the cycle count of the
++               /// call. A callee that needs two states therefore bounds the initiation interval of every
++               /// caller loop that calls it to two, at all of its call points at once, however little of
++               /// the clock period its body really needs.
++               /// The single instance already serializes every call point through one unit, and that
++               /// serialization is the budget the callee may spend on its own body: a callee serving N call
++               /// points cannot be used more than once every N useful steps anyway. So scale the budget its
++               /// body is scheduled against by the number of direct call points it must serve, capped, and
++               /// let its own scheduler collapse the states that fit. A body that collapses into one state
++               /// costs its callers one cycle per call instead of one per state. What this spends is the
++               /// critical path, which grows by the logic of the states that merged; the nominal clock the
++               /// result is checked against is what bounds how far this may go.
++               if(num_resources == 1 && budget_relaxed.find(funid) == budget_relaxed.end() && CGM.IsVertex(funid))
++               {
++                  const auto& CG = CGM.GetCallGraph();
++                  unsigned int call_points = 0;
++                  for(const auto& ie : CG.in_edges(CGM.GetVertex(funid)))
++                  {
++                     call_points += static_cast<unsigned int>(CG.CGetEdgeInfo(ie).direct_call_points.size());
++                  }
++                  const auto multiplier = call_points > MAX_SHARED_CALLEE_BUDGET_MULTIPLIER ?
++                                              MAX_SHARED_CALLEE_BUDGET_MULTIPLIER :
++                                              call_points;
++                  const auto callee_hls = multiplier > 1 ? HLSMgr->get_HLS(funid) : hlsRef();
++                  if(callee_hls && callee_hls->HLS_C)
++                  {
++                     const auto budget = callee_hls->HLS_C->get_clock_period() * multiplier;
++                     callee_hls->HLS_C->set_clock_period(budget);
++                     budget_relaxed.insert(funid);
++                     INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                                    "---Single instance of " + fu_name + " serves " + STR(call_points) +
++                                        " call points: scheduling its body against a budget of " + STR(budget) +
++                                        " ns");
++                  }
++               }
+             }
+          }
+       }

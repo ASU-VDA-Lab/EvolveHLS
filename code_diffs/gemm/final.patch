@@ -1,0 +1,252 @@
+diff --git a/src/HLS/binding/interconnection/mux_connection_binding.cpp b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+index bcaf78c71..6fa39f57e 100644
+--- a/src/HLS/binding/interconnection/mux_connection_binding.cpp
++++ b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+@@ -70,6 +70,24 @@
+ 
+ #define USE_ALIGNMENT_INFO 1
+ 
++/// How many state transitions the selected port of a 2:1 multiplexer must save before the two
++/// inputs are exchanged to get them, in `input_logic` below.
++///
++/// The exchange trades one quantity for another. What it buys is terms: the controller ORs one
++/// term per (from state, to state) pair in the activation set of the selected port, so the side
++/// with the smaller set is the cheaper one to record. What it spends is sharing: the cone of a
++/// selector is not built alone, it is built together with its siblings' cones, and replacing an
++/// activation set with its complement breaks whatever a sibling used to share with it. Only the
++/// first quantity is countable here, which is why this is a margin and not a comparison of the
++/// two: fire the exchange where the term saving is large enough to outweigh a cone, and leave the
++/// near-ties to the order the allocation queue produced, which is at least the order every
++/// selector's siblings were built against.
++///
++/// A margin of one leaves exactly the one-term differences alone. Those are the pairs whose two
++/// sides cost the same to within a single OR term, so the term count is not what separates them
++/// and the sharing is; a difference of two terms or more still swaps.
++#define MUX_SELECTOR_TRANSITION_MARGIN 1
++
+ namespace
+ {
+    ir_nodeConstRef getCallPredicate(const ir_nodeConstRef& node)
+@@ -1481,6 +1499,32 @@ unsigned int mux_connection_binding::input_logic(const conn_binding::ConnectionS
+    }
+ 
+    std::string tgt_string = tgt->get_string() + "_" + STR(op);
++
++   /// The number of distinct state transitions an input of a 2:1 multiplexer carries, which is
++   /// exactly the number of terms the controller has to OR together if that input is put on the
++   /// selected port.
++   ///
++   /// A 2:1 multiplexer built below is asymmetric in one way only: the loop records an activation
++   /// for the first input and leaves the second one as the default, so the selector is asserted
++   /// precisely on the transitions the first input serves and is zero everywhere else. The FSM
++   /// controller turns that set into one OR per (from state, to state) pair, so the first input's
++   /// transition count, and not its transfer count and not its bitsize, is what sizes the selector's
++   /// logic cone. Two inputs never share a transition -- the pass asserts one source per transition
++   /// above -- so the two sets partition the transitions of the subtree rooted at this multiplexer,
++   /// and whichever side is put first the other side's set is what is saved.
++   const auto transition_count = [&obj2var](const generic_objRef& obj) -> size_t {
++      CustomOrderedSet<std::pair<FSMInfo::state_descriptor, FSMInfo::state_descriptor>> transitions;
++      const auto obj_vars = obj2var.find(obj);
++      if(obj_vars != obj2var.end())
++      {
++         for(const auto& var : obj_vars->second)
++         {
++            transitions.insert(std::make_pair(std::get<2>(var), std::get<3>(var)));
++         }
++      }
++      return transitions.size();
++   };
++
+    if(to_allocate.size() > 1)
+    {
+       unsigned int level = 0;
+@@ -1493,10 +1537,50 @@ unsigned int mux_connection_binding::input_logic(const conn_binding::ConnectionS
+          generic_objRef second = to_allocate.front();
+          to_allocate.pop_front();
+ 
++         /// Put the input carrying fewer state transitions on the selected port, but only when it
++         /// carries enough fewer to pay for the exchange.
++         ///
++         /// Which of the two inputs lands on the selected port is decided by the queue order above --
++         /// registers to the front, everything else to the back, then the front two at a time -- and
++         /// that order is built from the kind of each source, never from how many transitions it
++         /// carries. So the side with the larger transition set is put first whenever the queue
++         /// happens to present it first, and the controller builds the larger of the two OR trees
++         /// although the smaller one was free and describes the same multiplexer. Taking the smaller
++         /// set is worth doing where the two sets are really of different sizes, because the sets
++         /// partition each subtree's transitions and a term saved here is a term the controller
++         /// never ORs.
++         ///
++         /// It is not worth doing for a difference of one term, and that is what the margin is for.
++         /// The choices are not independent, because the cones of sibling selectors are built
++         /// together and an activation set replaced by its complement is a cone a sibling no longer
++         /// shares; the deeper the state transition graph the more of that sharing there is to lose.
++         /// A one-term difference is the case where the two sides cost the same to within a single
++         /// OR term, so what really separates them is which cones they already share, and the queue
++         /// order -- whatever it is -- is at least the order every sibling selector was built
++         /// against. See MUX_SELECTOR_TRANSITION_MARGIN at the top of this file.
++         ///
++         /// The swap exchanges in1 with in2 and, with them, which side's transitions are recorded,
++         /// so the two move together and the multiplexer still routes the same source on the same
++         /// transition: the selector is asserted on the recorded set and the unrecorded side is the
++         /// default. It leaves the shape of the tree, the number of multiplexers, every
++         /// multiplexer's bitsize and every source's distance from the target exactly as they were,
++         /// so the only thing it can move is the controller's selector logic.
++         if(transition_count(second) + MUX_SELECTOR_TRANSITION_MARGIN < transition_count(first))
++         {
++            std::swap(first, second);
++         }
++
++         /// The level is the depth of the deeper input, read off whichever inputs are multiplexers.
++         /// Stock reads it off the first input alone, which the swap above may now have made a leaf
++         /// while the second input is the subtree, so take it from both.
+          if(GetPointer<mux_obj>(first))
+          {
+             level = GetPointer<mux_obj>(first)->get_level() + 1;
+          }
++         if(GetPointer<mux_obj>(second))
++         {
++            level = std::max(level, GetPointer<mux_obj>(second)->get_level() + 1);
++         }
+ 
+          std::string mux_name =
+              "MUX_" + STR(iteration) + "_" + tgt_string + "_" + STR(level) + "_" + STR(level_map[level]++);
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..266e65274 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -200,6 +200,65 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ 
+                INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
+                               "Constraining function " + fu_name + " with " + STR(num_resources) + " resources");
++
++               /// The step budget the one instance of a shared callee has to fit its body into.
++               ///
++               /// Pinning a callee to a single instance is only half of the decision, and the half
++               /// this pass has never taken is what clock that one instance is built to. A callee
++               /// inherits its caller's clock period, so its own scheduler is free to chain its whole
++               /// body into one control step, and `add_library` then reads `minCycles` off the
++               /// callee's FSM and, finding one cycle, declares the module COMBINATIONAL. A
++               /// combinational callee is one the caller chains straight through: its full depth
++               /// settles inside one of the caller's steps, in series with everything the caller puts
++               /// around it.
++               ///
++               /// What the caller puts around it is what the pin itself bought. One instance serving
++               /// several call points means a multiplexer in front of it selecting the live call
++               /// point's operands, and a register behind it taking the result back for whichever
++               /// call point asked. So the pin creates a chain of three things -- select, body,
++               /// capture -- and then lets the body claim the entire step the three have to share.
++               /// The body is the part this pass can bound: give it half the step and leave the other
++               /// half to the select and capture logic the sharing costs. Its scheduler then has to
++               /// cut the body in two, `minCycles` becomes two, the module stops being
++               /// combinational, and the caller can no longer chain through it -- the depth the
++               /// caller sees is one stage of the body instead of all of it.
++               ///
++               /// Only where a single instance is really forced, and only where sharing really
++               /// costs interconnect: `num_resources` of one is the pin, and two or more call points
++               /// routed to that instance are what put a multiplexer in front of it. With one call
++               /// point there is nothing to select between, the body is in series with nothing the
++               /// pin added, and halving its step would buy a register for no reason. Read the count
++               /// off the call graph's direct call points alone, never the operation graph, as
++               /// gen-24 found this pass must.
++               ///
++               /// This costs cycles and it costs them in the one place that can afford them. A
++               /// two-cycle callee is two cycles of the caller's schedule instead of one, so the
++               /// body of a pipelined loop calling it grows one step deeper; the II does not follow,
++               /// because a feed-forward callee held two cycles puts two in resMII and the
++               /// recurrence this loop carries already asks for three. Each function owns its own
++               /// HLS_constraints, so only the callee's period moves: the top function keeps the
++               /// period the backend constrains against, and every result still has to close the
++               /// nominal clock.
++               if(num_resources == 1)
++               {
++                  const auto& call_graph = CGM.GetCallGraph();
++                  unsigned int call_points = 0;
++                  for(const auto& ie : call_graph.in_edges(CGM.GetVertex(funid)))
++                  {
++                     call_points +=
++                         static_cast<unsigned int>(call_graph.CGetEdgeInfo(ie).direct_call_points.size());
++                  }
++                  const auto callee_HLS = HLSMgr->get_HLS(funid);
++                  if(call_points > 1 && callee_HLS)
++                  {
++                     const auto shared_step = callee_HLS->HLS_C->get_clock_period() / 2.0;
++                     callee_HLS->HLS_C->set_clock_period(shared_step);
++                     INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                                    "One instance of " + fu_name + " serves " + STR(call_points) +
++                                        " call points: its body gets half a step, " + STR(shared_step) +
++                                        " ns, and the select and capture logic around it the other half");
++                  }
++               }
+             }
+          }
+       }
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..bd5477907 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2124,6 +2124,64 @@ bool parametric_list_based::exec(
+                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                     "operation pair " + first_info.vertex_name + " <- " + last_info.vertex_name +
+                                         " not satisfying the loop pipelining constraints-1");
++                     /// The sink of a loop-carried dependence, held to the control step its own source
++                     /// asks for.
++                     ///
++                     /// This inequality is the whole recurrence condition: the next iteration's sink
++                     /// must not issue before this iteration's source has finished. The list
++                     /// scheduling that precedes it is a forward pass placing every ready operation as
++                     /// early as the clock allows, which is precisely wrong for the sink of a
++                     /// recurrence -- it starts the sink at the top of the body, where it has the
++                     /// least room, and the source of the back edge then lands too late to satisfy the
++                     /// inequality. Where the sink is a PHI the code below makes an attempt: it finds a
++                     /// later step for it, and where that is not enough it writes the step into the
++                     /// tabu table and returns false, which makes the caller's do/while re-run this
++                     /// same II with the sink held until that step. Where the sink is anything else --
++                     /// a load whose value a store writes back across the back edge being the usual
++                     /// case -- the pass clears the tabu table and abandons the II with no attempt
++                     /// made, though the very same machinery would serve.
++                     ///
++                     /// So make the attempt, and make it against the source rather than against the
++                     /// body. cs_last_vertex + last_vertex_n_cycles is the step this iteration's source
++                     /// really finishes at, measured on the schedule in hand rather than bounded by the
++                     /// length of the body, so cs_last_vertex + last_vertex_n_cycles - LP_II is the
++                     /// earliest step at which this pair's sink satisfies the inequality, and it is the
++                     /// smallest such step: a sink held one step less fails the same check again, and
++                     /// one held a step more spends slack the rest of the body may need. It is read off
++                     /// this pair alone, because two sinks of the same loop whose sources finish at
++                     /// different steps do not ask for the same hold, and one number for all of them is
++                     /// either too loose for the late source or too tight for the early one.
++                     ///
++                     /// The hold is floored at one step past where the sink sits now, so it can only
++                     /// ever delay the sink and never advance it. It is withheld in the two cases where
++                     /// it describes a placement this loop cannot hold: a step at or past
++                     /// max_iteration_latency, which is outside the body the II has room for, and a
++                     /// vertex that has already had its one hold at this II, whose source has moved in
++                     /// answer to it. Both then give up exactly as the stock code does, so the II is
++                     /// abandoned rather than searched forever, and one hold per vertex bounds the
++                     /// retries at this II by the number of sinks the loop carries.
++                     ///
++                     /// Holding an operation back is dependence-safe on its own -- it only ever delays
++                     /// -- and nothing here writes a schedule: the re-run has to pass the per-step
++                     /// timing feasibility, the modulo reservation table and this verification itself
++                     /// before the II is taken, and update_Infeasible already abandons a hold the list
++                     /// pass cannot satisfy. So no schedule the stock code would have refused can be
++                     /// taken.
++                     const auto required_cs = cs_last_vertex + last_vertex_n_cycles - LP_II;
++                     const auto held_cs = std::max(required_cs, cs_first_vertex + 1);
++                     if(tabu_table.count(first_vertex) == 0 && (held_cs - initialCycle) < max_iteration_latency)
++                     {
++                        INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                                       "---  II=" + STR(LP_II) + " holds non-PHI loop-carried dependence sink " +
++                                           first_info.vertex_name + " to step " + STR(held_cs - initialCycle) + " of " +
++                                           STR(max_iteration_latency) + ", the step its own source asks for");
++                        tabu_table[first_vertex] = held_cs;
++                        return false;
++                     }
++                     INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                                    "---  II=" + STR(LP_II) + " cannot hold non-PHI loop-carried dependence sink " +
++                                        first_info.vertex_name + " to step " + STR(held_cs - initialCycle) + " of " +
++                                        STR(max_iteration_latency));
+                      tabu_table.clear();
+                      return false;
+                   }

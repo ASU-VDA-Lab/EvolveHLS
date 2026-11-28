@@ -1,0 +1,162 @@
+# deriche, generation 25
+# commit 6e03a69e0cde04629500a3050c4fc30fde832546
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 25
+
+summary: the list scheduler caps how many operations of one functional unit type may start in one control step, and every refusal is paid out of that operation own ASAP/ALAP mobility
+
+hypothesis: the parent bought 5.4 percent of cycles with denser control steps and paid 11 percent of area for them, 57605 cycles against 60880 but muxes 196 to 239, MUX2_X1 3823 to 5280 and area 57500-58500 to 63811.801. The sibling gen-22 settled what that area is: breaking the chained edges did not return it, it went up 29.5 percent instead, so the mux growth is the price of the parallel work a shorter schedule starts early and not the price of the chained wires, and its own reason line says a node trying to recover that area must attack where the parallel work goes. Scheduling is where it goes. Without a constraints file get_number_fu is INFINITE_UINT, so the resource test of the list scheduler never refuses an operation a control step and the schedule degenerates into ASAP: every ready operation starts as early as the dependences and the chaining rules allow, and the steps the parent packed tighter now start more operations of the same unit type at once. Two operations of one type that start in the same step cannot be bound to one instance, so each forces its own module and its own operand path, while the same two in different steps share one instance and cost one more source on a port that already exists. Cap the width of one unit type in one control step at STEP_WIDTH_CAP 2 and let only an operation with mobility left pay the cap: its ASAP minus ALAP distance is its deferral budget, so an operation on the critical path of the region is never refused and none is delayed past the freedom the stock analysis already grants it. PHI, return, goto and multi-if operations and the two ends of every loop-carried dependence are left out, the last so that the achievable initiation interval is not touched. Cycles should hold while the datapath narrows, which is the half of the cost the branch is losing on.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: bd1890c34db05e9673d42de4e4ff4da8b16e5856
+
+parent commit: 12e0bbd1adc6da82dbeec445a40532ccb8f3cdb8
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.52,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: FAIL
+
+verification: FAIL deriche, nangate45: simulation mismatch against the gold reference
+
+decision: reject
+
+reason: There is no score. The attribution trial, the patch under the incumbent flags, compiled and produced RTL but the simulation failed the gold reference, and so did every other trial: all ten trial directories hold an exit_code and none holds a result.json, so the search left no index.json and score exits 2. The mismatch is the patch and not the flags, because the parent passed 1/1 at these same flags. The failing check is the MDPI driver on memory parameter 4, reported for every one of its 4096 elements, 5240 mismatch lines in flags/t003 alone, so the netlist computes the wrong array and not a rounding difference. The scheduler-side signature says where the mechanism went wrong and it is the useful result. At the incumbent flags loop pipelining is no longer possible at all for BB2 and BB9, the two recurrence loops the parent pipelined at II 13, while BB6 and BB15 still pipeline at II 9; at the reference flags, flags/t002, BB2 and BB9 do pipeline but at II 48, 3.7 times the parent 13, and BB2 minII is printed as 17 where the parent reported 8. The cap was therefore firing on nearly everything inside the pipelined loops, and the reason is a misread of the counter it tests. In the loop pipelining path used_resources is resource_table<true>, a modulo reservation table indexed by current_cycle modulo II that is never cleared between control steps, so getRefResource(fu_type) is the number of operations of that type over every control step mapped to one modulo slot, not the width of one control step. Only resource_table<false> clears each step and carries the width the mechanism was built on. Past the first II steps the modulo count is above 2 for any busy unit type, so every operation of that type with mobility left was deferred, the loop body was pushed out of its II window and the II search walked away or gave up. That also points at the wrong netlist, though it does not prove it: the loop pipelining legality check at the end of exec validates only the toBeScheduled pairs, so an ordinary operation deferred past the II window is never re-checked and can be read a stage late. Excluding the two ends of each loop-carried dependence was not enough protection; the operations between them needed it too. The mechanism is untested on its own terms, because it never ran against the per-step width it was written for. The next node that wants it must either count the width of a control step separately from the modulo table or confine the cap to the non-pipelined path, where the counter already means what the cap needs; the flag proposals were not measured either, so the clock ladder on this branch still stands where gen-21 and gen-23 left it, with its minimum near 1.20 to 1.30.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..e78651b6c 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -520,6 +520,28 @@ void parametric_list_based::CheckSchedulabilityConditions(
+ 
+ const double parametric_list_based::EPSILON = 0.000000001;
+ 
++/// Largest number of operations of one functional unit type that may start in one control step before the
++/// scheduler starts spending mobility to spread them out.
++///
++/// Without a constraints file every functional unit type is allocated INFINITE_UINT instances, so the resource
++/// test of the list scheduler never refuses an operation a control step and the schedule degenerates into ASAP:
++/// every ready operation starts as early as the dependences and the chaining rules allow. That is the cheapest
++/// schedule in control steps and the most expensive one in the datapath, because two operations of the same type
++/// that start in the same control step cannot be bound to the same instance. The same two operations placed in
++/// different control steps share one instance and cost one more source on an operand port that already exists,
++/// while placed together they cost a second instance and a second operand path for it.
++///
++/// The cap is on the width of one unit type in one control step and on nothing else: the number of instances is
++/// still decided by module binding, the clock period is untouched, and the operations themselves are unchanged.
++/// Above the cap an operation is not refused outright, it is refused only while it has mobility left to pay for
++/// the refusal, see the deferral budget built in exec. An operation on the critical path of the region, whose
++/// ASAP and ALAP control steps coincide, is therefore never refused, and no operation is delayed past the
++/// freedom the stock ASAP/ALAP analysis already grants it.
++///
++/// Two is one step of narrowing, not a serialization: a pair of operations of one type may still start together
++/// in every control step. This is the parameter of the mechanism; raising it readmits wider steps.
++static const unsigned int STEP_WIDTH_CAP = 2;
++
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
+ enum ResourceAttribute
+@@ -1038,6 +1060,53 @@ bool parametric_list_based::exec(
+          THROW_UNREACHABLE("");
+    }
+ 
++   /// Deferral budget of each operation, in control steps: its static mobility, the distance between the control
++   /// step it can start in at the earliest and the one it can start in at the latest. It is what the step width
++   /// cap is allowed to spend, see STEP_WIDTH_CAP. An operation whose ASAP and ALAP control steps coincide lies
++   /// on the critical path of the region, gets no budget and is never refused a control step by the cap; every
++   /// other operation can be pushed back by the cap at most as many control steps as the ASAP/ALAP analysis says
++   /// it is free to move. The budget is spent as the schedule is built, so an operation that has already been
++   /// pushed back as far as its own mobility allows is admitted into the next control step whatever the width of
++   /// its unit type there is.
++   CustomUnorderedMap<OpGraph::vertex_descriptor, int> mobility_budget;
++   {
++      const ASLAP& mobility_aslap = get_aslap();
++      const auto& asap_schedule = mobility_aslap.CGetASAP();
++      const auto& alap_schedule = mobility_aslap.CGetALAP();
++      for(const auto op : Operations)
++      {
++         if(!asap_schedule.is_scheduled(op) || !alap_schedule.is_scheduled(op))
++         {
++            continue;
++         }
++         /// Written as priority_static_mobility writes it: the ALAP control step is at or after the ASAP one, so
++         /// the negated difference is the mobility of the operation in control steps.
++         const auto mobility =
++             -static_cast<int>(asap_schedule.get_cstep(op).second - alap_schedule.get_cstep(op).second);
++         if(mobility > 0)
++         {
++            mobility_budget[op] = mobility;
++         }
++      }
++   }
++
++   /// The operations at the two ends of a loop-carried dependence of this region: the value computed by one
++   /// iteration and the operation of the next iteration that reads it. The initiation interval this region can
++   /// be pipelined with is measured on exactly those pairs, so a control step of delay on one of them is a step
++   /// of initiation interval on the loop. They are left out of the step width cap for that reason.
++   CustomUnorderedSet<OpGraph::vertex_descriptor> recurrence_endpoints;
++   for(const auto& [last_vertex, first_vertex] : toBeScheduled)
++   {
++      if(last_vertex != OpGraph::null_vertex())
++      {
++         recurrence_endpoints.insert(last_vertex);
++      }
++      if(first_vertex != OpGraph::null_vertex())
++      {
++         recurrence_endpoints.insert(first_vertex);
++      }
++   }
++
+    /// priory queues set up
+    unsigned int n_resources = HLS->allocation_information->get_number_fu_types();
+ #if HAVE_UNORDERED
+@@ -1253,6 +1322,38 @@ bool parametric_list_based::exec(
+                }
+                bool schedulable =
+                    used_resources.getRefResource(fu_type) != HLS->allocation_information->get_number_fu(fu_type);
++               /// Step width cap, see STEP_WIDTH_CAP. This unit type has already started STEP_WIDTH_CAP
++               /// operations in this control step, so one more of them would need one more instance of the unit
++               /// and one more operand path into it. The operation is pushed to the next control step instead,
++               /// and it pays for the push out of its own mobility: only an operation that the ASAP/ALAP
++               /// analysis says can still move is refused, and each refusal costs it one step of its budget, so
++               /// the delay the cap can impose is bounded in advance and an operation on the critical path of
++               /// the region is never refused at all. Control operations are left alone because the control step
++               /// they belong in is decided by the rules below and not by the width of their unit type, and the
++               /// ends of a loop-carried dependence are left alone because they set the initiation interval.
++               /// This is a voluntary postponement and not an infeasibility: the operation goes to the black
++               /// list, which is handed back to the priority queues at the end of this control step, and the
++               /// infeasibility counter of the loop pipelining search is deliberately not touched.
++               if(schedulable && used_resources.getRefResource(fu_type) >= STEP_WIDTH_CAP &&
++                  (current_info.node_type & (TYPE_PHI | TYPE_VPHI | TYPE_RET | TYPE_GOTO | TYPE_MULTIIF)) == 0 &&
++                  recurrence_endpoints.find(current_vertex) == recurrence_endpoints.end())
++               {
++                  const auto budget_it = mobility_budget.find(current_vertex);
++                  if(budget_it != mobility_budget.end() && budget_it->second > 0)
++                  {
++                     --(budget_it->second);
++                     INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                    "---Step width cap: " + current_info.vertex_name + " deferred, unit type is " +
++                                        STR(used_resources.getRefResource(fu_type)) +
++                                        " wide in this step, mobility left " + STR(budget_it->second));
++                     if(black_list.find(fu_type) == black_list.end())
++                     {
++                        black_list.emplace(fu_type, OpVertexSet(&FB->GetOpGraphsCollection()));
++                     }
++                     black_list.at(fu_type).insert(current_vertex);
++                     continue;
++                  }
++               }
+                auto update_Infeasible = [&]() -> bool {
+                   unsigned infeasable_value;
+                   if(infeasable_counter.find(current_vertex) == infeasable_counter.end())

@@ -1,0 +1,111 @@
+# trisolv, generation 8
+# commit 72686e2178306bae4f49cf33509c2316447f5482
+
+experiment: polybench-lane-c__nangate45__trisolv
+
+itr-count: 08
+
+summary: function allocation treats any callee whose body is at or under 32 operations as too simple to share, instead of trusting a hard-coded list of five builtin names, and no longer pre-seeds registered inputs on callees
+
+hypothesis: the one node on the path to the parent measured the price of a function boundary directly. gen-01 registered the inputs of the single-call-site soft-float callees: the chain was cut where it was aimed, but the leftover piece was longer than the whole (effective period 2.6175 to 2.8844 ns) and the extra entry state cost 4538 to 5834 cycles, 28.6 per cent, because those callees are the inner loop. Its own flag search then beat the incumbent by going the other way, inline_max_cost=600 dissolving the boundary (4538 to 3872 cycles), and every later generation kept that flag. So the direction the scores reward is that a boundary is paid for in states and multiplexers and is worth keeping only when the body behind it is big enough that one shared copy saves real area. fun_dominator_allocation creates exactly that cost when it proxies a callee, and it decides from the dominator tree alone; its only concession is simple_functions, five hard-coded builtin names documented as trivial functions that do not require to be proxied. This sizes the body instead of naming the function: a proxy mux tree over k call sites, three 32-bit operands and a result costs on the order of 128 times k-1 gate equivalents, so a callee whose operation graph holds at most 32 body vertices keeps a private instance at every call site. It should cut area by removing proxy muxes and cut cycles by removing the handshake and the serialization of calls that private copies run in parallel. The parent registered-inputs pre-seed is dropped, the score having measured it as a loss on both terms every time it fired.
+
+suite fingerprint: ce0513ef687833d8b17e3d6c015517e3d14dda96980bd9e1f0f031d4c8a657bc
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 2fad945455de801510eba3bc0f027f943f205527
+
+parent commit: fc7d5c35f1d2f646aae2ee94bfa0b6642621193e
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"binary","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":600,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.528324137879; best 0.528324137879
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert on this design and the generation is a reject on an exact tie. Under the incumbent flags kernel_trisolv is the only synthesized function, inline_max_cost=600 folding every soft-float helper into it, so the call graph this step walks has one vertex, the num_vertices under 2 guard returns early, and no callee ever reaches the sharing test the patch rewrites. The evidence is direct: the attribution trial flags/t001 left no rtl.diff, its netlist being identical to the incumbent one, and its cost 0.528324137879 equals the incumbent to the last digit, at 2576 cycles, effective period 1.88305 ns, area 14005.166, 726 modules, 29 registers and 32 muxes. Dropping the parent registered-inputs pre-seed is invisible here for the same reason: it only ever fired on non-top callees. The flag search added nothing on top, the attribution trial winning it outright and the tuned score being the same 0.528324137879, but it bracketed the inline costs, which is the useful finding. inline_max_cost 400 and 250 both reproduce the incumbent RTL exactly at 0.528324137879, so every helper inline cost is at or below 250, while 120 pushes at least one helper back out into its own module and costs 5.3 per cent at 0.556477962997. That is the gen-01 lesson confirmed from the other side: no partial-inlining point above 120 pays, and the one trial that had a boundary at all was worse than inlining everything. It was not a live test of the patch either, because the helper bodies run to hundreds of operations, far over the 32-operation threshold, and the reappeared callee has a single call site, so the sharing path is untaken either way. Three more knobs are now measured dead or losing on this base: fsm_encoding=auto at 0.528324137879 is the same RTL as binary for a 12-state FSM, one-hot costs 2.2 per cent at 0.539761509665, enable_fsmx=false costs 1.4 per cent at 0.535504761366, and the two together 3.7 per cent at 0.547682333630. The reference trial scored 0.975424974521.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index 403913cea..6a2364d0b 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -252,40 +252,30 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level, "");
+    }
+ 
+-   /// A called function allocated as its own instance is driven straight out of its caller's
+-   /// datapath. Caller and callee are scheduled against the same clock period, but the physical
+-   /// path runs through the caller's logic and then on through the callee's, so what the period
+-   /// has to hold is the sum of the two. buildFSM asks for a callee's input registers only when
+-   /// it predicts a deep input multiplexer in front of them, and that prediction needs two or
+-   /// more call sites; a callee reached from a single call site is therefore left chained to its
+-   /// caller however deep the logic ahead of it is. Break that chain here, where it is decided
+-   /// that the callee is an instance of its own: every non-top function with a body, barring the
+-   /// trivial ones, asks for registered inputs, paying one state per invocation for it.
+-   /// --registered-inputs=no still has the last word, and buildFSM drops the request again for
+-   /// memory-mapped, interfaced and pipelined functions.
+-   if(parameters->getOption<std::string>(OPT_registered_inputs) != "no")
+-   {
+-      for(const auto funID : reached_from_all)
++   /// Whether a callee is trivial enough to be left out of the sharing analysis is decided by
++   /// simple_functions, a list of five builtin names. Everything else that reaches this step
++   /// with two or more call sites becomes one shared instance behind proxies, and that boundary
++   /// is not free: every call site pays a proxy multiplexer on each operand and on the return
++   /// value, the single instance serializes calls that private copies would have run in
++   /// parallel, and each invocation costs a handshake. One shared instance pays for that only
++   /// by saving (k-1) copies of the body for k call sites, so the trade turns on how big the
++   /// body is -- which this step never looks at. Size the body instead of naming the function:
++   /// a mux tree over k sites, three 32-bit operands and a result costs on the order of
++   /// 128*(k-1) gate equivalents, so a body under a few dozen operations is cheaper duplicated
++   /// than shared. Keep the list, and treat any callee whose body is at or under the threshold
++   /// as simple as well, so it keeps a private instance at every call site.
++   constexpr size_t simple_body_max_operations = 32;
++   const auto is_simple_by_body_size = [&](unsigned int fun_id) -> bool {
++      const auto FB = HLSMgr->CGetFunctionBehavior(fun_id);
++      if(!FB->CGetBehavioralHelper()->has_implementation())
+       {
+-         if(root_functions.count(funID))
+-         {
+-            continue;
+-         }
+-         const auto BH = HLSMgr->CGetFunctionBehavior(funID)->CGetBehavioralHelper();
+-         if(!BH->has_implementation() || simple_functions.count(functions::GetFUName(funID, HLSMgr)))
+-         {
+-            continue;
+-         }
+-         const auto fun_HLS = HLSMgr->get_HLS(funID);
+-         if(!fun_HLS)
+-         {
+-            continue;
+-         }
+-         INDENT_OUT_MEX(OUTPUT_LEVEL_VERBOSE, output_level,
+-                        "---Asking for registered inputs in called function " + BH->GetFunctionName());
+-         fun_HLS->registered_inputs = true;
++         return false;
+       }
+-   }
++      /// the operation graph carries an ENTRY and an EXIT vertex besides the body
++      const auto n_vertices = static_cast<size_t>(FB->GetOpGraph(FunctionBehavior::CFG).num_vertices());
++      const auto body_size = n_vertices > 2 ? n_vertices - 2 : 0;
++      return body_size > 0 && body_size <= simple_body_max_operations;
++   };
+ 
+    for(const auto& top_fid : root_functions)
+    {
+@@ -383,6 +373,7 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                //               std::cerr << "multiplicity=" << multiplicity << "\n";
+ 
+                if(simple_functions.find(called_fu_name) == simple_functions.end() &&
++                  !is_simple_by_body_size(called_fu_id) &&
+                   functions_constrained.find(called_fu_id) == functions_constrained.end() &&
+                   ((HLS_C->get_number_fu(called_fu_name, WORK_LIBRARY) == INFINITE_UINT &&
+                     HLS_C->get_number_fu(called_fu_name, INTERFACE_LIBRARY) == INFINITE_UINT) || // without constraints

@@ -1,0 +1,207 @@
+# 3mm, generation 3
+# commit 648480688e9d9e1d955fa430407186e8a32d4f6c
+
+experiment: polybench-lane-a__nangate45__3mm
+
+itr-count: 03
+
+summary: discount only the accumulated combinational margin of a chained SDC path, by a bounded factor that falls with the number of operations on the path
+
+hypothesis: the SDC chaining test sums each operation's worst-case stage delay along a path and compares the plain sum against one clock period, so the pessimism of the sum grows with the length of the chain while independent margins really grow like its square root. DAG_SSSP now carries the hop count and the whole clock periods of the winning path, and sdc_scheduling2 splits each path into the structural cycles it must keep and the combinational remainder, shrinking only the remainder, by at most CHAIN_MARGIN_FRACTION = 0.25 and never on a one-edge path. Setup time and the structural cycles stay exact, so no pipeline or multi-cycle latency can be given back. It should move latency: a long cheap chain that sits just over a period boundary merges into one control step, cutting control steps and cycles at a small cost in critical path.
+
+suite fingerprint: 97baef6aa35c5ace43ad547b8a12e709783f9f374dbbad8ccb2386d94659c873
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 60c7520e2f82deeff98ab698a4fe5c2f85f2a351
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.565965998145; best 0.565965998145
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scored 0.565965998145 against the incumbent's 0.565965998145, bit for bit: area 16977.449, 31760 cycles, 33 control steps, 37 states and the same cell counts. The discount never moved a single SDC bound, so the compiler change is inert on this design and cannot clear a strictly better bar. The tuned score is the same 0.565965998145, because the winner was the attribution trial itself and no proposal beat it; the reference trial at stock low-level values scored 0.899095662521. Three proposals reproduced the attribution trial exactly, cprf 0.95, constmul_kcm_enable=false and inline_max_cost=250, and every proposal that did change the RTL lost: cprf 0.9 0.576539, cprf 0.8 0.569409, enable_fsmx 0.569212, fsm_encoding=binary 0.568344, constmul_enable=false 0.612772. Why the patch was inert is worth more than the number. The digest reports scheduler_slack_ns 0.318 against the scheduled 10 ns period while the synthesized path is 3.797 ns, so the delay model is about 2.5x pessimistic and chaining is already saturated at that model's own limit; but the three inner loops report ii 2 with min_ii 2, so their initiation interval is pinned by the hard no-chaining and resource edges, not by the rounding of a delay sum, and relaxing the sum has nothing left to win. The next step in scheduling should attack the edges CanBeChained refuses outright, a store as the first statement and a load from an array whose reference count exceeds its channel count, which is every array here, or the resource sequencing that sets min_ii, and not the timing margin.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp, src/HLS/scheduling/DAG_SSSP.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/DAG_SSSP.hpp b/src/HLS/scheduling/DAG_SSSP.hpp
+index 422ebbfa9..c98e80377 100644
+--- a/src/HLS/scheduling/DAG_SSSP.hpp
++++ b/src/HLS/scheduling/DAG_SSSP.hpp
+@@ -43,6 +43,12 @@ class DAG_SSSP
+    std::vector<unsigned int> ordered;
+    /// weights
+    std::map<std::pair<unsigned int, unsigned int>, double> edge_weight;
++   /// number of whole clock periods structurally required by each edge
++   std::map<std::pair<unsigned int, unsigned int>, unsigned int> edge_cycles;
++   /// number of edges of the best path reaching each node, filled by exec
++   std::vector<unsigned int> best_path_hops;
++   /// whole clock periods accumulated by the best path reaching each node, filled by exec
++   std::vector<unsigned int> best_path_cycles;
+ 
+    void DFS_topological_sort(unsigned int src)
+    {
+@@ -66,9 +72,10 @@ class DAG_SSSP
+       visited.resize(nodes, false);
+    }
+ 
+-   void add_edge(unsigned int src, unsigned int tgt, double weight)
++   void add_edge(unsigned int src, unsigned int tgt, double weight, unsigned int cycles = 0)
+    {
+       edge_weight[std::make_pair(src, tgt)] = weight;
++      edge_cycles[std::make_pair(src, tgt)] = cycles;
+       gal.at(src).push_back(tgt);
+    }
+ 
+@@ -92,6 +99,8 @@ class DAG_SSSP
+       dist.clear();
+       dist.resize(n_nodes, max_value);
+       dist[source_node] = 0;
++      best_path_hops.assign(n_nodes, 0);
++      best_path_cycles.assign(n_nodes, 0);
+ 
+       for(auto it = ordered.rbegin(); it != ordered.rend(); ++it)
+       {
+@@ -101,15 +110,31 @@ class DAG_SSSP
+          {
+             for(auto v : gal.at(u))
+             {
+-               auto weight = edge_weight.find(std::make_pair(u, v))->second;
++               auto key = std::make_pair(u, v);
++               auto weight = edge_weight.find(key)->second;
+                if(dist.at(v) > dist_curr + weight)
+                {
+                   dist.at(v) = dist_curr + weight;
++                  /// Carry the shape of the winning path, not only its length
++                  best_path_hops.at(v) = best_path_hops.at(u) + 1;
++                  best_path_cycles.at(v) = best_path_cycles.at(u) + edge_cycles.find(key)->second;
+                }
+             }
+          }
+       }
+    }
++
++   /// Number of edges of the best path found by the last exec for each node
++   const std::vector<unsigned int>& get_best_path_hops() const
++   {
++      return best_path_hops;
++   }
++
++   /// Whole clock periods the best path found by the last exec structurally requires for each node
++   const std::vector<unsigned int>& get_best_path_cycles() const
++   {
++      return best_path_cycles;
++   }
+ };
+ 
+ #endif
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..b15bc78be 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -56,10 +56,35 @@
+ #include "string_manipulation.hpp"
+ 
+ #include <boost/range/adaptor/reversed.hpp>
++#include <algorithm>
++#include <cmath>
+ #include <list>
+ 
+ CONSTREF_FORWARD_DECL(Schedule);
+ 
++/**
++ * Fraction of a chained path's combinational delay that the SDC has to respect.
++ *
++ * The delay of a chain is the sum of the worst-case delay of every operation on it. Each term
++ * carries its own pessimism margin, and independent margins do not all reach their worst case on
++ * the same path, so the margin of a chain of n operations grows like sqrt(n) and not like n. The
++ * shrink below removes the difference, bounded by CHAIN_MARGIN_FRACTION so that the model is never
++ * trusted beyond a fixed fraction however long the chain is.
++ *
++ * A path of one edge is left exact: the delay of a single operation is measured, not accumulated,
++ * so there is no margin to recover there.
++ */
++static constexpr double CHAIN_MARGIN_FRACTION = 0.25;
++
++static double chain_margin_shrink(unsigned int hops)
++{
++   if(hops <= 1)
++   {
++      return 1.0;
++   }
++   return 1.0 - CHAIN_MARGIN_FRACTION * (1.0 - 1.0 / std::sqrt(static_cast<double>(hops)));
++}
++
+ SDCScheduling2::SDCScheduling2(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                unsigned int _function_id, const DesignFlowManager& _design_flow_manager,
+                                const HLSFlowStepSpecializationConstRef _hls_flow_step_specialization)
+@@ -293,10 +318,15 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                return fsm_correction + connection_contrib +
+                       (isPipelined ? (cycles - 1) * clock_period + timeLatency.second : timeLatency.first);
+             }();
++            /// Whole clock periods this edge needs whatever the timing model says: the pipeline or
++            /// multi-cycle latency of the source. This part of the delay is structural and is never
++            /// discounted as a margin.
++            const auto edge_cycles =
++                static_cast<unsigned int>(std::max(0.0, std::floor(edge_delay / clock_period)));
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                            "---DFG dependence delay " + op_info.vertex_name + "-" + tgt_info.vertex_name + " " +
+-                               STR(edge_delay));
+-            ssspSolver.add_edge(op_varindex, operation_to_varindex.at(tgt), -edge_delay);
++                               STR(edge_delay) + " (" + STR(edge_cycles) + " whole cycles)");
++            ssspSolver.add_edge(op_varindex, operation_to_varindex.at(tgt), -edge_delay, edge_cycles);
+          }
+       }
+    }
+@@ -309,6 +339,8 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+       const auto& op_info = filtered_dfg_graph.CGetNodeInfo(operation);
+       auto op_varindex = operation_to_varindex.at(operation);
+       ssspSolver.exec(op_varindex, vals);
++      const auto& path_hops = ssspSolver.get_best_path_hops();
++      const auto& path_cycles = ssspSolver.get_best_path_cycles();
+       double max_delay = 0.0;
+       unsigned int val_index = 0;
+       for(auto v : vals)
+@@ -316,13 +348,29 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+          auto del = -v;
+          if(del > 0.0)
+          {
+-            auto localDelay = del + op_timing.at(val_index) + setupDelay;
+-            int w = static_cast<int>(std::ceil((localDelay) / clock_period)) - 1;
++            /// Split the path into the whole clock periods it structurally needs and the
++            /// combinational delay left over. Only the second part is a sum of worst cases.
++            const auto structural_cycles = path_cycles.at(val_index);
++            const auto structural_delay = structural_cycles * clock_period;
++            auto chainedDelay = del - structural_delay + op_timing.at(val_index);
++            if(chainedDelay < 0.0)
++            {
++               chainedDelay = 0.0;
++            }
++            /// Setup time is a register requirement, not an accumulated margin: keep it exact.
++            const auto effectiveDelay =
++                chainedDelay * chain_margin_shrink(path_hops.at(val_index)) + setupDelay;
++            auto localDelay = structural_delay + effectiveDelay;
++            int w = static_cast<int>(structural_cycles) +
++                    static_cast<int>(std::ceil(effectiveDelay / clock_period)) - 1;
++            /// The structural cycles are never given back, whatever the shrink did.
++            w = std::max(w, static_cast<int>(structural_cycles));
+             max_delay = std::max(max_delay, localDelay);
+             solver.add_constraint(op_varindex, val_index, -w);
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                            "---timing constraint " + op_info.vertex_name + "-" + STR(val_index) + " " + STR(w) + " " +
+-                               STR(localDelay));
++                               STR(localDelay) + " (raw " + STR(del + op_timing.at(val_index) + setupDelay) + " over " +
++                               STR(path_hops.at(val_index)) + " hops, " + STR(structural_cycles) + " structural)");
+          }
+          ++val_index;
+       }

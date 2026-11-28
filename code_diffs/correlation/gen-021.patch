@@ -1,0 +1,165 @@
+# correlation, generation 21
+# commit e95ba46b73e5d55424c856855deefbcdf10b2aef
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 21
+
+summary: price the chained-operation register overhead credit by loop nesting: credit one register overhead per level of loop the operation sits in, up to three, nothing at all outside a loop, and never more than half of the operation own delay
+
+hypothesis: the three references agree on one shape -- gen-01 sizes a flat budget by a measured per-item quantity and caps it, gen-03 replaces a blanket ban with a fraction-of-the-step budget test, gen-07 prices a merge by the resource it would grow and takes the credit only where it is free. Apply that shape to the one quantity this component sets and the scheduler consumes: the delay charged to a chained operation. A unit characterized execution time is a register-to-register measurement, so beyond the one setup time get_correction_time already removes it still carries the launching register clock-to-output delay and the characterization load. A control step pays that overhead once, not once per operation chained inside it, so charging it per operation counts it again at every link of a chain. Crediting it back everywhere, though, spends synthesised critical path on every chain in the design, and most chains are cold: a step inside the innermost loop is paid once per iteration of every loop around it, a step in straight-line code is paid once. So price the credit by what it buys -- one register overhead per level of loop nesting, capped at three levels, zero outside any loop, and never more than half the operation own characterized delay, so no unit is credited down to free and the cold logic that sets the synthesised period keeps its full delay. On correlation the loop bodies are the 896 to 12096 iteration nests, so this should take most of the cycles a uniform credit takes while leaving the sqrt and divider datapaths, where the 4.35 ns path lives, untouched
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: e1 08270e9ea4a4f65bfc9d83d7535e88615de8b37e 269deade1f27af65958cd4950ea7238c3e24684b 3e6a66f8026721d223a1b8fdc6d6c3f1ac6b1059
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.735103023657; best 0.59560305933
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.735103 against a bar of 0.595603, so the compiler change loses, and it loses by doing nothing where it was aimed: the candidate reproduces the stock schedule exactly -- 42193 cycles, 45 control steps, 70 states, II 2 on BB19, BB21 and BB22 with iteration latencies 4, 8 and 4 -- the same numbers gen-01 and gen-03 measured on the unpatched compiler, against the incumbent 29648 cycles and 36 control steps. The credit does fire (the RTL differs from the incumbent, 19 registers against 18, 94 muxes, 925 DFF, area 33409.9 against 33225.0, period 4.3027 ns against 4.3873, model slack down to 0.0533 ns) but it buys no control step, and the reason is mechanical and worth keeping: nothing that sets a step boundary in a hot block is reached by a loop-depth price. A soft-float call has get_cycles 1, so get_execution_time returns before the credit; and what a caller is charged for that call is estimate_call_delay, clock budget minus the callee own minimumSlack, measured inside the callee straight-line one-state body, which has no loop at all and so is credited nothing. The hot loop bodies of correlation are one control step per call and per memory access, not combinational chains, so crediting their address arithmetic packs nothing. That inverts the hypothesis and explains the tree two data points: gen-02 won 42193 to 30454 cycles with the same credit applied everywhere precisely because it reached the loop-free soft-float bodies, where a cheaper chain raises the callee minimumSlack and so lowers every call delay in the caller; gen-18 lost by doubling it in the cold logic that sets the period. The next step in this component should price the credit by whether the operation sits in a module whose whole body is one control step, not by loop nesting. The flag search recovered the patch cost but no more: timing_model=EC, trial t003, wins with tuned 0.723085 at the same 42193 cycles, area 32648.3 and path 4.2496 ns, and trial t008, clock_scale=1.9, produces byte-identical RTL to it, fingerprint 7850e8b9699a46d6 in both, which measures how exactly the connection-delay model and a 5 percent tighter clock budget trade against each other here. EC with inline_max_cost=60 scored 0.730088, inline_max_cost=60 alone 0.740653, and fsm_encoding=binary and constmultdiv_score=delay both reproduced the attribution score to full precision, so neither has any effect on this design. The reference trial scores 0.886357
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..f57551f96 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -51,6 +51,8 @@
+ #include "ir_helper.hpp"
+ #include "ir_manager.hpp"
+ #include "ir_node.hpp"
++#include "loop.hpp"
++#include "loops.hpp"
+ #include "math_function.hpp"
+ #include "memory.hpp"
+ #include "schedule.hpp"
+@@ -228,6 +230,23 @@ bool AllocationInformation::CanImplementSetNotEmpty(const unsigned int v) const
+    return node_id_to_fus.find(std::pair<unsigned int, std::string>(v, node_operation)) != node_id_to_fus.end();
+ }
+ 
++/// Loop-priced chaining credit.
++/// A unit's characterized execution time is a register-to-register measurement: besides the one
++/// setup time get_correction_time already removes, it still carries the launching register's
++/// clock-to-output delay and the load the characterization drove. A control step pays that
++/// overhead once, not once for every operation chained inside it, so charging it per operation
++/// counts it again at each link of a chain and the scheduler opens control steps the hardware
++/// does not need. Crediting it back everywhere, however, spends synthesised critical path on
++/// every chain in the design, and most chains are cold: a control step inside the innermost
++/// loop is paid once per iteration of every loop around it, while a step in straight-line code
++/// is paid once. So price the credit by what it buys -- one register overhead per level of loop
++/// nesting the operation sits in, up to HOT_CHAIN_MAX_DEPTH levels, and nothing at all outside
++/// a loop -- and never give back more than HOT_CHAIN_CREDIT_CAP of the operation's own
++/// characterized delay, so that no unit is ever credited down to free and a wide or deep unit
++/// keeps its real logic delay.
++static const unsigned int HOT_CHAIN_MAX_DEPTH = 3;
++static const double HOT_CHAIN_CREDIT_CAP = 0.5;
++
+ double AllocationInformation::get_execution_time(const unsigned int fu_name, OpGraph::vertex_descriptor v,
+                                                  const OpGraph& g) const
+ {
+@@ -291,6 +310,49 @@ double AllocationInformation::get_execution_time(const unsigned int fu_name, uns
+          }
+       }
+    }
++   /// Loop-priced chaining credit: how many register overheads this operation gets back is
++   /// decided by the loop nesting depth of the basic block it sits in (see HOT_CHAIN_MAX_DEPTH).
++   const auto loop_priced_credit = [&](double raw_time) -> double {
++      if(raw_time <= 0.0 || is_memory_unit(fu_name) || is_proxy_memory_unit(fu_name) ||
++         is_direct_access_memory_unit(fu_name) || is_proxy_unit(fu_name))
++      {
++         return 0.0;
++      }
++      if(!bb_loop_depth_built)
++      {
++         const auto FB = hls_manager->CGetFunctionBehavior(function_index);
++         CustomMap<unsigned int, unsigned int> depth_of_loop;
++         const auto loops = FB->getConstLoops();
++         if(loops)
++         {
++            for(const auto& loop : loops->getList())
++            {
++               depth_of_loop[loop->getLoopId()] = loop->getLoopDepth();
++            }
++         }
++         const auto bb_graph = FB->GetBBGraph(FunctionBehavior::BB);
++         for(const auto& bb : bb_graph.vertices())
++         {
++            const auto& bb_info = bb_graph.CGetNodeInfo(bb);
++            const auto loop_it = depth_of_loop.find(bb_info.loop_id);
++            bb_loop_depth[bb_info.get_bb_index()] = loop_it == depth_of_loop.end() ? 0 : loop_it->second;
++         }
++         bb_loop_depth_built = true;
++      }
++      const auto bb_index = GetPointerS<const node_stmt>(IRM->GetIRNode(v))->bb_index;
++      const auto depth_it = bb_loop_depth.find(bb_index);
++      const auto depth = depth_it == bb_loop_depth.end() ? 0U : depth_it->second;
++      if(depth == 0U)
++      {
++         return 0.0;
++      }
++      const auto overheads = static_cast<double>(std::min(depth, HOT_CHAIN_MAX_DEPTH));
++      const auto credit = std::min(overheads * get_setup_hold_time(), HOT_CHAIN_CREDIT_CAP * raw_time);
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Applying loop-priced chaining credit " + STR(credit) + " at loop depth " + STR(depth));
++      return credit;
++   };
++
+    /// DSP based components are underestimated when the RTL synthesis backend converts in LUTs, so we slightly increase
+    /// the execution time
+    if(GetPointerS<functional_unit>(list_of_FU[fu_name])->component_timing_alias != "")
+@@ -305,10 +367,12 @@ double AllocationInformation::get_execution_time(const unsigned int fu_name, uns
+       /// fu_name is used to identify if the operation is mapped on the DSP, so for non DSP operations works
+       auto op_alias_node = fu_alias->get_operation(operation_name);
+       op_alias_node = op_alias_node ? op_alias_node : fu_alias->get_operations().front();
+-      return get_execution_time_dsp_modified(fu_name, op_alias_node);
++      const auto alias_execution_time = get_execution_time_dsp_modified(fu_name, op_alias_node);
++      return alias_execution_time - loop_priced_credit(alias_execution_time);
+    }
+ 
+-   return get_execution_time_dsp_modified(fu_name, node_op);
++   const auto raw_execution_time = get_execution_time_dsp_modified(fu_name, node_op);
++   return raw_execution_time - loop_priced_credit(raw_execution_time);
+ }
+ 
+ double AllocationInformation::get_attribute_of_fu_per_op(OpGraph::vertex_descriptor v, const OpGraph& g,
+@@ -3475,6 +3539,8 @@ void AllocationInformation::Initialize()
+    single_bool_test_select_node_units.clear();
+    simple_gep_node.clear();
+    connection_times.clear();
++   bb_loop_depth.clear();
++   bb_loop_depth_built = false;
+    std::tie(DSP_x_db, DSP_y_db) = InitializeDSPDB(this);
+ }
+ 
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..cd2761718 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -208,6 +208,14 @@ class AllocationInformation
+    /// Cached connection times between scheduled operations.
+    mutable CustomMap<std::pair<unsigned int, unsigned int>, double> connection_times;
+ 
++   /// Loop nesting depth of every basic block of this function, by basic block index: how many
++   /// times a control step placed in that block is paid. Built on first use by the loop-priced
++   /// chaining credit in get_execution_time.
++   mutable CustomMap<unsigned int, unsigned int> bb_loop_depth;
++
++   /// true once bb_loop_depth has been built for the current function
++   mutable bool bb_loop_depth_built{false};
++
+    /// store DSP x sizes
+    std::vector<unsigned int> DSP_x_db;
+ 

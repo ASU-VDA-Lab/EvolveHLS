@@ -1,0 +1,58 @@
+# ludcmp, generation 18
+# commit f35614cd20809e00714b2e4a7516a9cd20c66553
+
+experiment: polybench-lane-a__nangate45__ludcmp
+
+itr-count: 18
+
+summary: normalize a unit area by the two multiplexers that sharing it really installs, one per input port, instead of one, so a unit worth less than its sharing cost loses its compatibility edges
+
+hypothesis: compute_normalized_area answers one question for the module binder, how many multiplexers is this unit worth, and cdfc_module_binding drops the compatibility edge between two operations whose unit is worth less than a break-even of two: weight_computation sets the weight to 0 under cond2, and TS_WEIGHTED_CLIQUE_COVERING keeps only an edge with positive weight. The denominator of that ratio is one multiplexer of the unit width. Sharing a unit between two operations does not install one multiplexer in front of the unit, it installs one in front of every input port, and the units cond1 admits are the unconstrained single-cycle operators of the datapath, which are binary. The model therefore credits sharing with twice the area it saves, and a unit worth only one multiplexer clears a break-even of two. The incumbent netlist carries the symptom, 98 muxes and 1473 MUX2_X1 cells against 20 registers. Normalizing by the two multiplexers the sharing really costs should push the marginal units below the break-even, kill their edges, and trade multiplexer cells for small unit instances, cutting area, which carries 0.4 of the cost, and shortening the datapath with it. gen-05, gen-12 and gen-15 each refuted a delay charge in this component and gen-15 named area as the next target, so this tune is spent on the area credit instead of on a hop charge.
+
+suite fingerprint: 32ed6bc127d8bc0235a81306b0ec940456e2865e26797def4a5b2cb09941a31d
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 7e09824bfe5273edc3848d2f033ae1e701a6ba12
+
+parent commit: f57383b54b701421d3675c96925e5a42c3394778
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.3,"constdiv_lowering_mode":"llvm_magic","constmul_enable":false,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":true,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.573478599065; best 0.537114673423
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The mechanism fired exactly as designed and the design refused the trade. The attribution trial, the patched compiler under the incumbent flags, costs 0.573479 against the incumbent bar of 0.537115, so this rejects; the tuned score is 0.570648 and also above the bar, so the flag search added 0.0028 and did not rescue it. The de-sharing is real and visible: against the incumbent the netlist loses 174 multiplexer cells, MUX2_X1 1473 down to 1299, and 6 of the muxes bambu counts, 98 down to 92. It is paid for twice over. Area goes the wrong way by 8.0 percent, 21241.963 up to 22934.787 um2, while the multiplexer cells fall 11.8 percent, so every unit this patch stopped sharing costs more on its own than the two multiplexers that used to share it; on nangate45 the unconstrained single-cycle operators the binder tests here are not the marginal units the hypothesis assumed. The schedule moved too, which a binding change was not expected to do: control steps 55 to 57, states 87 to 89, cycles 59754 to 60457, and the effective period 2.784313 to 2.913206 ns, with the four inner loops unchanged at II 2 and iteration latency 6, 20 registers against a lower bound of 20 and 125 storage values. The sharing decision therefore feeds back into the control step count and cannot be judged on area alone. Against the parent the trade is narrower but still negative: area 23408.531 down to 22934.787, minus 2.0 percent, bought with cycles 59051 up to 60457, plus 2.4 percent, at a flat period, and at latency 0.6 against area 0.4 that nets 0.571596 up to 0.573479. The winner was proposal 1, fsm_encoding binary alone at the incumbent scale, 0.570648 at 22432.047 um2 and 1238 MUX2_X1 cells on the same 60457 cycles and 57 control steps, so binary still buys area and still does not reach the bar. The clock_scale half of the proposal set is refuted outright: the hypothesis that a shorter datapath would move the control step cliff below 1.3 is wrong, since 1.25 costs 0.688582 and binary at 1.25 costs 0.630196, while 1.4 costs 0.574222 and binary at 1.4 costs 0.588757. registered_inputs auto costs 0.685316 and constmul_enable true costs 0.593187, both refuted. The reference trial at stock low-level values costs 0.802317. All 9 trials passed, none failed and none were dropped, and the attribution trial closed its nominal clock with 3.59 ns of slack. The lesson for the next step in this component is that the 2.0 break-even was not over-crediting sharing on this library and must not be pushed further down; the area is not in how the units are shared but in how many unit types are admitted at all, since the attribution run allocates 137 UUdata_converter_FU, 109 ui_and_node_FU, 105 ui_shl_node_FU and 101 ui_shr_node_FU, so the next move here belongs in allocation.cpp, at which functional units an operation may be implemented on, not at the sharing break-even.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 16fdd1e21..0b6b8b21b 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2806,7 +2806,17 @@ double AllocationInformation::estimate_call_delay() const
+ 
+ double AllocationInformation::compute_normalized_area(unsigned int fu_s1) const
+ {
+-   double mux_area = estimate_mux_area(fu_s1);
++   /// This ratio answers one question for the module binder: how many multiplexers is this unit worth? The binder
++   /// drops the compatibility edge between two operations whose unit is worth less than its break-even, because
++   /// sharing a unit that small costs more multiplexer than the instance it saves. The break-even is two.
++   ///
++   /// The denominator has to be the multiplexer the sharing really installs. Sharing a unit between two operations
++   /// does not put one multiplexer in front of the unit: it puts one in front of every input port, and the units the
++   /// binder tests this ratio on are the unconstrained single-cycle operators of the datapath, which are binary. The
++   /// datapath pays two multiplexers of the unit's width, so normalizing by one credits sharing with twice the area
++   /// it saves and lets a unit worth only one multiplexer clear a break-even of two. Normalize by the two the
++   /// sharing costs. estimate_muxNto1_area is worth mux_ins - 1 unit multiplexers, so three inputs is two of them.
++   double mux_area = estimate_muxNto1_area(get_prec(fu_s1), 3);
+    double resource_area =
+        is_single_bool_test_select_node_units(fu_s1) ? (mux_area > 1 ? (mux_area - 1) : 0) : get_area(fu_s1);
+    if(resource_area > mux_area && resource_area - mux_area < 4)

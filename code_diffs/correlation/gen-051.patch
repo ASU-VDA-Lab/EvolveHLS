@@ -1,0 +1,101 @@
+# correlation, generation 51
+# commit c779a3454c7d355ebef55feae6b7e80c026ab34d
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 51
+
+summary: credit one register boundary back per chained data edge, in the scheduler where the chain is known, instead of per unit type capped at half the unit own delay
+
+hypothesis: the only two levers this component has been shown to have are which operations share a control step and which edges exist, because under timing_model SIMPLE every connection and controller estimate is zero, and the three scheduling nodes before this one died on that. Along a chain of operations inside one control step the model adds each unit characterized delay end to end, and each of those delays was measured register to register, so each carries one register boundary that a chained edge does not build: there is no register between two operations in the same step. gen-02 credited that boundary back and was accepted for it, but on the unit side, per unit type and capped at half the unit own credited delay, so the cheap bit-level units the soft-float operator modules are built from keep most of the overhead, and gen-37 raising that credit was inert because the cap and not the credit binds. The scheduler is the only place that knows a chain exists, so credit one boundary there, on the edge, capped at what the predecessor itself contributes inside this step so the credit can never reach past it and the outer maximum still pins every start at or after the start of the step. It should pack more operations per step, shorten the operator modules own schedules, and cut the cycle count of the 12096-iteration inner loop whose loop-carried dependence is one float add.
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+parent commit: 2f03425ce798c7c3c65ba60148d5c68b40a2ed49
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: FAIL
+
+verification: FAIL correlation, nangate45: the attribution trial simulated correctly, 29622 cycles and return value 0, but its critical path is 7.4323 ns against the design 5.0 ns nominal clock, so the evaluator wrote no result and there is nothing to score
+
+decision: reject
+
+reason: the FAIL route. The search left an exit code of 0 and a netlist in every one of its seven trials and an index in only one, the reference trial, so the attribution trial, the candidate under the incumbent flags, finished without a result: trial t001 produced rtl.sha fdcc5ff7b7577dcc, simulated clean at 29622 cycles, synthesised to area 32618.783 and 7.4323 ns of critical path with 2.5677 ns of slack against the 10 ns period it was scheduled and synthesised at, and missed the 5.0 ns nominal clock of the design by 2.4323 ns. The mechanism did exactly what it was built to do and the numbers say so: the kernel went from 36 control steps and 53 states to 35 and 47, and several operator modules collapsed to a single state of three control steps each. It bought 26 cycles of 29648, 0.09 per cent, and paid 70 per cent of critical path, 4.3631 ns to 7.4323 ns. The worst path runs from the state decoder to a datapath register, 7.39 ns of arrival, which is the chained path through a control step that the credit lengthened. The lesson closes this whole direction from this node and is worth stating exactly: the scheduler budget is 10 ns at clock_scale 2.0 while the design must close 5.0 ns, so the roughly twofold pessimism of the delay model is not slack lying around to be harvested, it is precisely what pays for clock_scale 2.0. gen-02 was accepted for spending part of it and capped itself at half a unit delay; clock_scale 2.0 spends the rest. Any further reduction of the chained path estimate cashes the same margin twice and misses the nominal clock, which is why this patch fails where it was meant to win, and why the next scheduling node has to change which edges exist or how many instances an operation may queue on, never what a chained path is estimated to cost. The flag search adds that this is not a failure a flag can tune out of: all six trials under timing_model SIMPLE failed the same way, and mux_margins 0.25 and 0.1 and registered_inputs no each reproduced the attribution netlist to the digit, area 32618.783 and path 7.4323 ns, so the one knob gen-41 found alive on a tighter compiler cannot claw back 2.43 ns here; inline_max_cost 120 gave a different netlist, 258aa2a6c04f3420, and failed too at 7.6391 ns and area 32465.301. Only the reference trial scored, 0.972650, and it carries clock_scale 1.0 and timing_model EC, the configuration that does not lean on the pessimism at all.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..b826bdfee 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2370,12 +2370,58 @@ void parametric_list_based::compute_starting_ending_time_asap(
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Controller correction=" + STR(fsm_correction));
+       auto from_statement = from_info.GetNodeId();
+       auto v_statement = op_info.GetNodeId();
+-      double connection_time = (isDfgEdge && schedule.get_cstep_end(from_vertex).second == cs) ?
++      const bool is_chained_edge = isDfgEdge && schedule.get_cstep_end(from_vertex).second == cs;
++      double connection_time = is_chained_edge ?
+                                    HLS->allocation_information->GetConnectionTime(from_statement, v_statement, false) :
+                                    0.0;
++      /// A chained edge does not build the register boundary that the predecessor's delay carries.
++      ///
++      /// Every delay this model adds end to end along a chain was characterized register to register,
++      /// so each one of them pays for one register boundary: the clock-to-output of the register the
++      /// unit reads and the setup time of the register it writes. Between two operations in the *same*
++      /// control step there is no such register -- that is what chaining means -- so a chain of k cheap
++      /// units is charged k boundaries where the silicon builds one, at the end of the step, and the
++      /// step's own test already charges that one as setup_hold_time. The overcharge is a fixed amount
++      /// per edge, so it is invisible on a unit worth several nanoseconds and is most of the price of
++      /// the bit-level adders, shifters and comparators the soft-float operator modules are built from,
++      /// which is where this design spends its control steps.
++      ///
++      /// The unit side of this was credited already, but per unit *type* and capped at half the unit's
++      /// own credited delay, so a cheap unit keeps most of the overhead and raising that credit does
++      /// nothing once the cap binds. The scheduler is the only place that knows a chain exists at all:
++      /// credit one register boundary here, on the edge, where the boundary is really absent.
++      ///
++      /// The credit is capped at what the predecessor itself contributes inside this control step, so
++      /// it can never reach past the predecessor into the operations before it and can never push a
++      /// path below the point where the predecessor started; a predecessor whose value was already
++      /// standing at the step boundary contributes nothing and is credited nothing. The maximum below
++      /// still pins every starting time at or after the start of the step, so no operation can be
++      /// moved before its own control step and no multi-cycle ending time moves: those are recomputed
++      /// from the step grid. Only how many operations one control step holds can change.
++      const double chaining_register_credit = [&]() -> double {
++         if(!is_chained_edge)
++         {
++            return 0.0;
++         }
++         const auto from_ending_time = ending_time.find(from_vertex)->second;
++         const auto from_starting_time = starting_time.find(from_vertex);
++         const auto from_step_starting_time =
++             from_starting_time == starting_time.end() ?
++                 double(cs) * clock_cycle :
++                 std::max(double(cs) * clock_cycle, from_starting_time->second);
++         const auto produced_in_this_step = from_ending_time - from_step_starting_time;
++         if(produced_in_this_step <= 0.0)
++         {
++            return 0.0;
++         }
++         return std::min(HLS->allocation_information->get_setup_hold_time(), produced_in_this_step);
++      }();
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Chaining register credit=" + STR(chaining_register_credit));
+       /// ending time is equal to the connection time plus the controller time and
+       /// the operation ending time
+-      double local_ending_time = connection_time + fsm_correction + ending_time.find(from_vertex)->second;
++      double local_ending_time =
++          connection_time + fsm_correction + ending_time.find(from_vertex)->second - chaining_register_credit;
+       current_starting_time = std::max(current_starting_time, local_ending_time);
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "---current_starting_time of " + op_info.vertex_name + " updated to " +

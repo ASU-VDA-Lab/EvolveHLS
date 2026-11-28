@@ -1,0 +1,135 @@
+# gesummv, generation 93
+# commit 06f8aafa88caf381199b99d1ee72b9b46bd94451
+
+experiment: polybench-lane-a__nangate45__gesummv
+
+itr-count: 93
+
+summary: refuse the low-affinity register-sharing budget to any storage value whose producing operation ends in the deepest quarter of the within-step depth distribution, instead of spending it wherever the endpoints share least
+
+hypothesis: gen-04 built the budget and lost on the clock alone. Its registers fell 54 to 33 and its area fell, but the effective period went 4.73 to 4.88 nanoseconds and all ten of its reported critical paths ended at three merged registers whose input multiplexer the budget had just created. The budget ranks pairs by how little sharing their endpoints already have, which says nothing about where in the schedule they sit, so it spends as readily on a value whose producer closes the clock as on one whose producer ends in the first nanosecond of its step. Add a timing guard from the schedule the binder already holds: for each storage value take the time its producing operation ends minus the start of the control step it ends in, score that depth against the deepest producer in the same function rather than against the clock period so the guard keeps its meaning when the flag search moves clock_scale, and refuse a weight-1 edge whose either endpoint sits at or above three quarters of the deepest. A value with no scheduled producer keeps a depth of zero and keeps its budget, because its register is fed from a port and not from a chain. Slack-rich values should keep most of the register cut while the near-critical registers keep a private, multiplexer-free input, so area should hold and the effective period should not grow.
+
+suite fingerprint: 88e682cbd7cd09ac0fd50d614c79a0d98678d2ec66c92c07df3c05a65d23c682
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 863f2d76067e98a3ce1e3dd5b2a7ab84f9170037
+
+parent commit: 00a073ee877da41802a8f911248c9cd39f182c7c
+
+operator: e2
+
+tuned config: {"bram_high_latency":"3","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":false,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"G","inline_max_cost":250,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"WEIGHTED_TS","registered_inputs":"no","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.714177909248; best 0.527442356421
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: rejected by a wide margin, and the margin is mostly the parent, not the mechanism. The attribution trial scores 0.714178 against the incumbent 0.527442, 35 percent worse. The parent gen-04 is an early node that has never been measured under the incumbent configuration, and this branch carries its whole deficit: the attribution trial runs 30446 cycles in 18 control steps where every recent trial of the incumbent lineage under these same flags records 15568 cycles in 15 steps, so the candidate pays roughly twice the cycle count before the guard does anything. Against the origin the candidate is still ahead on both metrics, a latency ratio of 0.6434 from 30446 cycles at an effective period of 4.023454 nanoseconds against 75596 cycles at 2.518520, and an area ratio of 0.8203 from 14155.457 against 17255.686, which is how 0.6 times 0.6434 plus 0.4 times 0.8203 reaches the 0.714178 score. The flag search found 4.5 percent on top: proposal 2, clock_scale 2.0 alone, won as trial t004 at 0.682181, cutting the effective period to 3.777635 and the area to 13836.788 and taking out one control step and one register, the third generation running in which 2.0 beats the incumbent 1.9. The reference trial at 0.973181 confirms the low-level knobs are worth a quarter of the score on this compiler. None of the other seven proposals beat it, and clock_scale 1.7, which gen-91 and gen-92 both measured at rel 0.988, did not repeat here. The mechanism itself can be neither credited nor blamed from this run, because gen-04 has no measurement under the incumbent configuration to difference against, but two facts it produced are worth more than the score. First, the guard reads a timing model that is wrong by more than a factor of two: scheduler_fmax_mhz is 110.61, a 9.04 nanosecond path, while OpenROAD measures the effective period at 4.02 and leaves 5.4765 nanoseconds of slack on the 5 nanosecond nominal clock, so within-step depth as the scheduler computes it ranks chains the synthesiser does not agree are deep. Second, and more damaging to this whole line of attack, all ten reported critical paths start at the controller present_state register and end inside the generated float adder submodule p_float_adde8m23b_127nih_55, at its own reg_0, reg_3 and reg_5, and not in the kernel datapath at all. Register binding runs per function, so the guard scored the adder depths against the adder deepest and the kernel depths against the kernel deepest, while the registers that really close this design sit behind a state-driven select cone inside a submodule whose own depth distribution says nothing about its caller. A schedule-depth guard cannot reach them. The next step in this component should target the submodule boundary or the state-driven select cone directly, not the within-step depth.
+
+targeted files: src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+index b44944cf0..38a092c0f 100644
+--- a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
++++ b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+@@ -35,8 +35,11 @@
+ #include "function_behavior.hpp"
+ #include "hls.hpp"
+ #include "hls_manager.hpp"
++#include "hls_constraints.hpp"
+ #include "liveVariables.hpp"
++#include "op_graph.hpp"
+ #include "reg_binding.hpp"
++#include "schedule.hpp"
+ #include "storage_value_information.hpp"
+ 
+ #include <algorithm>
+@@ -185,6 +188,71 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+             }
+          }
+ 
++         /// How deep into its last control step each storage value's producer ends.
++         ///
++         /// The budget below buys registers with multiplexers, and a multiplexer in front
++         /// of a register lengthens every path that ends at it: the select cone from the
++         /// state register, and the extra data-path stage between the producing operation
++         /// and the setup of the register. The budget as it stands cannot see that. It
++         /// ranks pairs by how little sharing their endpoints already have, which says
++         /// nothing about where in the schedule they sit, so it spends just as readily on
++         /// the value whose producer closes the clock as on the one whose producer ends in
++         /// the first nanosecond of its step.
++         ///
++         /// Measure the depth from the schedule the binder already has: the time the
++         /// producing operation ends, minus the start of the control step it ends in. A
++         /// deep producer is the end of a long chain of chained operations, with no room
++         /// left in its step for a multiplexer; a shallow one has the rest of the step
++         /// spare. The depth is scored against the deepest producer in this function and
++         /// not against the clock period, so the guard keeps the same meaning whatever
++         /// period the design is scheduled for.
++         ///
++         /// A storage value with no scheduled producer -- a parameter, a value whose
++         /// defining operation the scheduler never placed -- keeps a depth of zero and so
++         /// keeps its budget: its register is fed from a port, not from a chain.
++         constexpr double NEAR_CRITICAL_DEPTH_FRACTION = 0.75;
++         std::vector<double> producer_step_depth(number_of_storage_values, 0.0);
++         auto deepest_producer = 0.0;
++         if(HLS->Rsch)
++         {
++            const auto data = FB->GetOpGraph(FunctionBehavior::DFG);
++            CustomUnorderedMap<unsigned int, OpGraph::vertex_descriptor> var2def;
++            for(const auto op : data.vertices())
++            {
++               for(const auto def : getVariablesScalarDef(data, op))
++               {
++                  var2def.emplace(def, op);
++               }
++            }
++            const auto clock_period =
++                HLS->HLS_C->get_clock_period() * HLS->HLS_C->get_clock_period_resource_fraction();
++            for(auto vi = 0U; vi < number_of_storage_values; ++vi)
++            {
++               const auto def_it = var2def.find(HLS->storage_value_information->get_variable(vi).first);
++               if(def_it == var2def.end())
++               {
++                  continue;
++               }
++               const auto statement_index = data.CGetNodeInfo(def_it->second).GetNodeId();
++               if(!HLS->Rsch->is_scheduled(statement_index))
++               {
++                  continue;
++               }
++               const auto step_start =
++                   static_cast<double>(HLS->Rsch->get_cstep_end(statement_index).second) * clock_period;
++               const auto depth = HLS->Rsch->GetEndingTime(statement_index) - step_start;
++               /// clamp: the schedule keeps the ending time and the ending step in step with
++               /// each other, so this only guards against a degenerate clock period
++               producer_step_depth[vi] = std::min(std::max(depth, 0.0), clock_period);
++               deepest_producer = std::max(deepest_producer, producer_step_depth[vi]);
++            }
++         }
++         const auto near_critical_depth = NEAR_CRITICAL_DEPTH_FRACTION * deepest_producer;
++         const auto is_near_critical = [&producer_step_depth, &deepest_producer,
++                                        &near_critical_depth](const unsigned int sv) {
++            return deepest_producer > 0.0 && producer_step_depth[sv] >= near_critical_depth;
++         };
++
+          /// Budgeted low-affinity register sharing.
+          ///
+          /// get_compatibility_weight returns 1 for a pair of storage values that share
+@@ -226,8 +294,10 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+                      ++high_affinity_degree[v1];
+                      ++high_affinity_degree[v2];
+                   }
+-                  else
++                  else if(!is_near_critical(v1) && !is_near_critical(v2))
+                   {
++                     /// the budget is offered only where a multiplexer has room to fit:
++                     /// a near-critical endpoint keeps its register private
+                      low_affinity_pairs.emplace_back(v1, v2);
+                   }
+                }

@@ -1,0 +1,133 @@
+# jacobi-2d, generation 36
+# commit 572a570405f823f8418d261eff9cc160b2d2b0f7
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 36
+
+summary: two storage values that differ only in signedness and carry the same width no longer conflict, so the register allocator may colour them alike
+
+hypothesis: conflict_based_register::create_conflict_graph draws a conflict edge between every pair are_storage_value_compatible refuses, and that test rejects a pair whose isInt flags differ before it looks at anything else, so a signed integer and an unsigned or pointer value of exactly the same width can never share a register. A register is a flat bit vector: reg_binding::compute_bitsize sizes it at the widest value bound to it and nothing else in the binding reads the type, while the signedness is spent one transfer at a time in mux_connection_binding, which takes is_signed from the variable being moved and not from the register the datum sits in. Two values of equal width are therefore the same bits whichever way each is read back, and that edge class is pure conservatism. Equal width is what makes it safe and is why the exact-size rule between two signed values is left alone: a narrow signed value in a wider register would be sign extended from the register top bit instead of its own. Real values are excluded entirely. This is the lever gen-04, gen-20 and gen-26 each closed their reason with: the register count sits on its clique lower bound, so at nearly every step of the maximum-cardinality order exactly one colour is legal and the parent affinity rule has nothing to choose between, and no rule that only picks among legal colours can move the binding. Removing the signedness-only edges is the first change that widens that choice, and because the merged values have identical width it widens no register, which is the cost the affinity clustering paid in gen-04 for the groupings it could already make. The gain was expected in the interconnect: fewer and narrower multiplexers around the register file at an unchanged register count and an unchanged cycle count.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f8344361c3e61c813e1aed4421c834004cf8cb12
+
+parent commit: 1ef22b7cb87f360c71d6b78bc77eedd25b2ca533
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.3,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.420178437079; best 0.420178437079
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism had nothing to act on and the node is inert. The attribution trial, the candidate under the incumbent flags, costs 0.420178437079 against a bar of 0.420178437079 -- equal, not strictly below, so the patch is rejected. No rtl.diff was written beside the attribution run and its rtl.sha is 2bc95813b4ac9952, so the generated RTL is the incumbent RTL, bit for bit: cycles 14742, area 22271.381, 146 modules, 86 multiplexers, 899 flip-flops, 180 states, 38 control steps, 125 storage values, registers 31 against a lower bound of 31, slack 3.11 ns. The design says why the relaxed edge never mattered. Every integer unit in fu_counts is an unsigned one, ui_add, ui_shl, ui_shr, ui_select and the rest, and the only signed traffic left is the 6 IUdata_converter_FU and 8 UIdata_converter_FU among 146 modules; the values that make up the bulk of the live sets are the e8m23 floats, which are reals and which the rule excludes on purpose. There is no population of equal-width signed and unsigned storage values on jacobi-2d to join, and with the register count already pinned to its clique bound the handful that exist are separated by liveness anyway. The flag search says the same from the other side: the attribution trial t001 was itself the winning trial, tuned 0.420178437079, so none of the eight proposals beat it. The clock is at a local minimum under timing_model EC: clock_scale 1.45 in t008 costs 0.420504, 1.12 in t006 0.424009, 1.18 in t007 0.449937, all above the incumbent 1.3. shared_input_registers, the knob coupled to the affinity weight this patch feeds, is a loss on this branch for the first time, 0.424924 alone in t003 and 0.428642 with clock_scale 1.12 in t005, against the 3.4 percent it paid in gen-10 and gen-23; registered_inputs=auto in t010 is 0.438499; fsm_encoding=binary with 1.18 in t009 scores 0.449937, to the last digit the score of 1.18 alone, so that knob is inert at this clock as well. The reference trial sits at 0.489828, so none of this is a flag-baseline artefact. The lesson for the next node in this component: the type half of the conflict rule has no removable edges on this design, because the signed and unsigned worlds barely meet and the real values are off limits, so what holds the register count at 31 is the liveness half, which scheduling writes and binding cannot reach. A node that wants to move the register file here has to change how many values are live together, not which of them are allowed to share.
+
+targeted files: src/HLS/binding/register/algorithms/conflict_based_register.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/conflict_based_register.cpp b/src/HLS/binding/register/algorithms/conflict_based_register.cpp
+index 8cf4cdeda..c40ec2caa 100644
+--- a/src/HLS/binding/register/algorithms/conflict_based_register.cpp
++++ b/src/HLS/binding/register/algorithms/conflict_based_register.cpp
+@@ -30,13 +30,73 @@
+ #include "Parameter.hpp"
+ #include "dbgPrintHelper.hpp"
+ #include "hls.hpp"
++#include "hls_manager.hpp"
+ #include "ir_helper.hpp"
++#include "ir_manager.hpp"
+ #include "liveVariables.hpp"
+ #include "op_graph.hpp"
+ #include "storage_value_information.hpp"
+ 
++#include <utility>
+ #include <vector>
+ 
++/// Whether the only thing that keeps two storage values out of one register is
++/// the signedness of their type.
++///
++/// StorageValueInformation::are_storage_value_compatible refuses a pair whose
++/// isInt flags differ before it looks at anything else, so a signed integer and
++/// an unsigned or pointer value of exactly the same width are declared
++/// incompatible and create_conflict_graph draws a conflict edge between them.
++/// A register is a flat bit vector: reg_binding::compute_bitsize sizes it at the
++/// widest value bound to it and nothing else about the binding reads the type.
++/// The signedness is spent one transfer at a time, in mux_connection_binding,
++/// which takes is_signed from the variable being moved and not from the register
++/// the datum sits in, so two values of equal width are the same bits whichever
++/// way each of them is read back.
++///
++/// Equal width is what makes this safe, and it is why the exact-size rule the
++/// stock test applies between two signed values is left alone: a narrow signed
++/// value in a wider register would be sign extended from the register's top bit
++/// instead of its own. Here the two values have the same width, so the register
++/// is as wide as each of them, every extension starts at the right bit, and no
++/// register is widened by the merge -- which is the cost that the affinity
++/// clustering on this file paid for the groupings it could already make.
++///
++/// Real values are left out entirely: a register holding one carries a real
++/// structural type, and trading that for a handful of extra colours is not what
++/// this mechanism is for.
++static bool only_signedness_separates(const ir_managerRef& IRM, const std::pair<unsigned int, unsigned int>& var1,
++                                      const std::pair<unsigned int, unsigned int>& var2)
++{
++   const auto node1 = IRM->GetIRNode(var1.first);
++   const auto node2 = IRM->GetIRNode(var2.first);
++   if(!node1 || !node2)
++   {
++      return false;
++   }
++   if(ir_helper::IsRealType(node1) || ir_helper::IsRealType(node2))
++   {
++      return false;
++   }
++   /// when the two agree on signedness the stock test has already decided the
++   /// pair on its own terms, and this one must not overrule it
++   if(ir_helper::IsSignedIntegerType(node1) == ir_helper::IsSignedIntegerType(node2))
++   {
++      return false;
++   }
++   if(ir_helper::Size(node1) != ir_helper::Size(node2))
++   {
++      return false;
++   }
++   /// a parameter in its first stage keeps its own register, as the stock test
++   /// requires
++   if((ir_helper::IsParameter(node1) && var1.second == 0) || (ir_helper::IsParameter(node2) && var2.second == 0))
++   {
++      return false;
++   }
++   return true;
++}
++
+ conflict_based_register::conflict_based_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+                                                  unsigned int _funId, const DesignFlowManager& _design_flow_manager,
+                                                  const HLSFlowStep_Type _hls_flow_step_type)
+@@ -77,12 +137,16 @@ void conflict_based_register::create_conflict_graph(conflict_graph& cg)
+          }
+       }
+    }
+-   /// variables of different size are in conflict
++   /// variables of different size are in conflict; two values that differ only
++   /// in signedness are not, see only_signedness_separates above
++   const auto IRM = HLSMgr->get_ir_manager();
++   const auto& svi = HLS->storage_value_information;
+    for(unsigned int vj = 1; vj < cg_num_vertices; ++vj)
+    {
+       for(unsigned int vi = 0; vi < vj; ++vi)
+       {
+-         if(!HLS->storage_value_information->are_storage_value_compatible(vi, vj))
++         if(!svi->are_storage_value_compatible(vi, vj) &&
++            !only_signedness_separates(IRM, svi->get_variable(vi), svi->get_variable(vj)))
+          {
+             boost::add_edge(boost::vertex(vi, cg), boost::vertex(vj, cg), cg);
+          }

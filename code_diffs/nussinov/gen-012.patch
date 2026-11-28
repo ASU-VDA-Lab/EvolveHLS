@@ -1,0 +1,77 @@
+# nussinov, generation 12
+# commit 0e53e42ff2d03d31e9f41015fcf1b23418e3ed6b
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 12
+
+summary: refuse chaining a load from a shared-port memory only when the address path really does not fit a control step, instead of whenever its producer has any delay at all
+
+hypothesis: CanBeChained holds a blanket refusal: a load from a one-cycle direct access memory with more references than channels cannot be chained behind any producer whose modelled delay exceeds 0.001 ns. That threshold is not a budget, it is a veto, and it separates an address computation from its own load however cheap that computation is. What the shared port actually costs is a path: the delay of the producer, then the address multiplexer the FSM drives because the port is shared, then the access delay of the memory, then the register setup. Measure that sum against the control step budget and keep the refusal only when the sum does not fit. The multiplexer term is charged here because the fsm_correction in sdc_scheduling2 applies it only when this memory is the source of an edge, never when it is the target, so the test closes that gap rather than opening a hole. This is the next step along what gen-03 recorded: shared-unit serialization is dead on this pair because allocation gives it one unconstrained unit per operation, and the live levers it named are chaining and the timing constraints. The scheduler here is packed to 3.665 ns of its 3.75 ns budget, scheduler_slack_ns 0.0845, so the quantitative constraint refuses anything that genuinely does not fit and only the chains with room should come through. Fewer control steps in the inner loop should move latency through cycles, and admitting nothing but chains that fit the budget should leave the achieved period where it is.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: ffaf5d951e18eb43c98a8023a244123b86fa8633
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.75,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.788508690645; best 0.788508690645
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: At the incumbent budget the budget test and the blanket rule return the same answer, and the finding is that this is not pessimism being confirmed, it is the budget speaking. The attribution trial flags/t001 scores 0.788508690645 against best 0.788508690645, equal to twelve digits, with 138765 cycles, 35 control steps, 34 states, area 14044.534, achieved period 1.38437 ns and scheduler_slack_ns 0.0845, every scored number identical to the incumbent run. The whole rtl.diff is 14 lines and three hunks swapping the i00 and i01 suffixes between the start ports of the two unbounded soft-float calls, the same electrically empty renaming gen-06 produced, so not one chain was admitted. The cause is arithmetic: the access delay of a BRAM read plus EstimateControllerDelay for the shared address multiplexer plus the setup time already fill the 3.75 ns step to within 0.0845 ns, so adding any producer delay overflows it and the refusal stands. The flag search confirmed that from two independent directions and added nothing, the attribution trial winning outright. no_async_memories true in flags/t006 and distram_threshold 1024 in flags/t007 both reproduced 0.788508690645 to twelve digits, and those are exactly the two knobs that move which arrays sit in the one-cycle shared-port class the gate keys on, so that class is not where the cycles of this design are. The decisive measurement is flags/t003, clock_scale 1.0, which widens the budget to 5.0 ns and lets the test admit the chains the blanket rule refused: control steps fall 35 to 32, states 34 to 31, cycles 138765 to 111374, down 19.7 percent, and area 14044.534 to 13559.083, down 3.5 percent, while the achieved period rises 1.38437 to 1.82141 ns, up 31.6 percent, for a latency 5.6 percent worse and a score of 0.800952. On the compiler of gen-11 the same clock_scale 1.0 reached only 34 steps and 125521 cycles at 0.788, so the extra two steps are this patch, and they cost more period than they save in cycles. That is the number worth carrying forward: on this pair an admitted address-to-load chain is not free pessimism, it is real logic, and the design already sits at the optimum of the cycles against period trade. clock_scale 0.9 cost 0.897615, 0.7 cost 0.872484, bram_high_latency 3 cost 0.877227 and enable_fsmx false with 0.9 cost 0.886223; inline_max_cost 150 came closest at 0.795322 with the same 138765 cycles, area 14116.088 and period 1.40025. The reference trial was 0.857562. Reject on the strict bar: the candidate ties the incumbent and is not below it. For later generations on this pair, a chaining gate keyed on the memory class is inert at the incumbent budget and harmful at a wider one, and the remaining module_allocation levers are not area either, because the binder already refuses to share correctly here: ui_and, ui_shl, ui_shr and ui_select with a constant operand carry library area 1, and characterized units such as ui_eq at 1591 sit below two MUX2_GATE_1_32_32_32 at 1844, which is the small_normalized_resource_area threshold of 2.0, so the counts of 51 and 53 instances are physics, not a missed sharing opportunity.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..0b0e1ef8b 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3354,8 +3354,35 @@ bool AllocationInformation::CanBeChained(const unsigned int first_statement_inde
+                                                       get_proxy_memory_var(GetFuType(second_statement_index)))) >
+        get_number_channels(GetFuType(second_statement_index))))
+    {
+-      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--No because second is a load from distributed memory");
+-      return false;
++      /// The refusal above is a blanket one: it fires on any producer whose delay is more than 0.001 ns,
++      /// so it separates an address computation from its own load however cheap that computation is.
++      /// What the shared port really costs is a path, not a veto: the producer's delay, then the address
++      /// multiplexer the FSM drives because this memory has more references than channels, then the
++      /// memory's own access delay, then the register setup. That path either fits a control step or it
++      /// does not. Measure it. When it does not fit, keep refusing, which is what the blanket rule was
++      /// protecting. When it fits, let the chain through and leave the placement to the timing
++      /// constraint, which reserves the same terms and is the only thing entitled to spend the budget.
++      /// The multiplexer term has to be charged here, because the scheduler's own correction for this
++      /// memory only applies when the memory is the source of the edge, never when it is the target.
++      const auto first_delay =
++          GetTimeLatency(
++              first_statement_index,
++              CanImplementSetNotEmpty(first_statement_index) ? GetFuType(first_statement_index) : fu_binding::UNKNOWN,
++              0)
++              .first;
++      const auto second_delay = GetTimeLatency(second_statement_index, GetFuType(second_statement_index), 0).first;
++      const auto chained_delay = first_delay + EstimateControllerDelay() + second_delay + get_setup_hold_time();
++      const auto control_step_budget = HLS_C->get_clock_period_resource_fraction() * HLS_C->get_clock_period();
++      if(chained_delay > control_step_budget)
++      {
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "<--No because second is a load from distributed memory and the chain does not fit (" +
++                            STR(chained_delay) + " > " + STR(control_step_budget) + ")");
++         return false;
++      }
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Second is a load from distributed memory but the chain fits (" + STR(chained_delay) + " <= " +
++                         STR(control_step_budget) + ")");
+    }
+    auto second_store = behavioral_helper->IsStore(second_statement_index);
+ 

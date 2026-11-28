@@ -1,0 +1,64 @@
+# ludcmp, generation 47
+# commit 8bd94cb8b1ee08bc634f6c64ca1f57c88eada480
+
+experiment: polybench-lane-a__nangate45__ludcmp
+
+itr-count: 47
+
+summary: a bounded callee is charged what its own scheduling measured, the clock period less its recorded minimum slack, instead of a flat half of the step budget
+
+hypothesis: the parent charges every bounded callee the same flat floor, half the clock budget, whatever that callee really costs. estimate_call_delay runs in the callee's own context, right after the list scheduler stored minimumSlack, the slack of the callee's worst control step, and the function-proxy branch above discards that number unless the proxy is disabled. clock_period minus minimumSlack is therefore the callee's measured critical path, which is what the caller's last control step really loses to the call. ludcmp schedules at 6.75 ns, 5.0 ns nominal times 1.35, while the synthesized path is about 2.9 ns, so the soft-float callees for float multiply and float subtract were expected to leave most of their states empty and the flat half-budget floor to over-charge them. Replacing the constant floor with the measured tail, still floored at the physical register hand-over and capped at the budget, should open more chaining after a loose callee and keep a tight one honest, cutting control steps at unchanged area.
+
+suite fingerprint: 32ed6bc127d8bc0235a81306b0ec940456e2865e26797def4a5b2cb09941a31d
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 7e09824bfe5273edc3848d2f033ae1e701a6ba12
+
+parent commit: 9966df8c4dba58b44ba031f147c68f158bcc8d12
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.35,"constdiv_lowering_mode":"llvm_magic","constmul_enable":false,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":true,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.657170450771; best 0.527661771239
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired hard and in the opposite direction to the hypothesis, so this rejects by a wide margin: the attribution trial, the patched compiler under the incumbent flags, costs 0.657170 against the incumbent bar of 0.527662. The measured margin turned out to be far larger than the half budget it replaced, not smaller. minimumSlack is the minimum over every operation of the callee, not a property of its hand-over, and the list scheduler packs operations up to whatever budget it is given, so some operation always ends near its step boundary and the recorded slack is tiny: the figure in this run is 0.055 ns on a 6.75 ns budget. The clock period less that slack is therefore close to the whole period, roughly 4.95 ns against the 3.38 ns half budget, so the call charge rose instead of falling and closed the chaining the parent had opened. Cycles go from 59051 to 80028, control steps from 55 to 67, states from 87 to 115, and the four inner loops fall from II 2 at iteration latency 6 to II 3 at iteration latency 9. Area follows the extra steps up, 21577.4 um2 against 20548.5 for the winner, with storage values 153 against 125, registers 21 against a lower bound of 20 and muxes 106 against 100. Timing was never the constraint: the path is 2.83 ns with 3.88 ns of slack. The clock_scale sweep confirms the diagnosis rather than rescuing it, because minimumSlack scales with the budget the scheduler is handed: 1.7 costs 0.658799, 1.6 costs 0.657741, 1.5 costs 0.663153 and 1.15 costs 0.667854, all flat and all worse than the attribution trial. The flag search did find a real winner, proposal 5, timing_model=SIMPLE alone at the incumbent clock scale, tuned score 0.538268. The SIMPLE delay model leaves enough slack in the callee states that the measured margin falls back under the budget, restoring the incumbent 59051 cycles, 55 control steps and II 2, at 20548.5 um2, but 0.538268 is still above the 0.527662 bar. enable_fsmx reached 0.646254 and fsm_encoding=one-hot with clock 1.7 was the worst proposal at 0.684614. The reference trial at stock low-level values scored 0.837223. All 10 trials passed, none failed and none were dropped. The lesson for this direction is that a per-callee charge needs the slack of the callee final state alone, which minimumSlack does not carry: a worst-case-over-all-operations figure is useless as a hand-over estimate.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 695359657..39f048c25 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2791,10 +2791,21 @@ double AllocationInformation::estimate_call_delay() const
+       /// consume the whole budget of the caller's last control step: only the path from those registers through the
+       /// caller's interconnect does. Charging the whole budget closes that step to chaining, so every consumer of a
+       /// call starts a fresh control step and a chain of calls costs one control step per call. Charge the registered
+-      /// hand-over instead, floored at half the budget so that a callee whose last state is nearly full keeps a
+-      /// margin, and never more than the budget already computed above.
++      /// hand-over instead, with a margin for a callee whose last state is nearly full, and never more than the
++      /// budget already computed above.
+       const double handover_delay = get_setup_hold_time() + mux_time_unit(32) + EstimateControllerDelay();
+-      call_delay = std::min(call_delay, std::max(handover_delay, 0.5 * clock_budget));
++      /// That margin was a flat half of the budget, the same for every callee. It need not be a guess: this runs in
++      /// the context of the callee itself, right after its own scheduling stored the slack of its worst control step
++      /// in minimumSlack, and the branch above discards that number unless the function proxy is disabled. The clock
++      /// period less that slack is the measured critical path of the callee, which is exactly how much of the
++      /// caller's step the callee's own logic can take away. So let the measurement set the margin: a callee whose
++      /// states are mostly empty opens the caller's step to chaining, and a callee that really fills its states keeps
++      /// the step closed. The physical hand-over stays the floor, the budget stays the cap, and the flat half budget
++      /// remains the fallback for a callee whose slack was never recorded.
++      const bool slack_is_known = minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max();
++      const double callee_margin =
++          slack_is_known ? (HLS_C->get_clock_period() - minimumSlack) : (0.5 * clock_budget);
++      call_delay = std::min(call_delay, std::max(handover_delay, callee_margin));
+    }
+    if(call_delay >= clock_budget - scheduling_mux_margins)
+    {

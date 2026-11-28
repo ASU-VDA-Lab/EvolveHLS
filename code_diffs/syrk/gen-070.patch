@@ -1,0 +1,143 @@
+# syrk, generation 70
+# commit 1efbc427474a9ab43d74fc5237dab9ae864c4ccf
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 70
+
+summary: parametric_list_based declares a memory variable contended, and so unchainable, only when its static references outnumber its channels by more than a factor of two, instead of by one reference
+
+hypothesis: four tests in parametric_list_based ask the same question the same way -- is memory::get_maximum_references of a variable larger than AllocationInformation::get_number_channels of the unit that reaches it -- and the two numbers are not of the same kind. get_number_channels counts ports available in one control step; get_maximum_references counts the load and store statements that name the variable anywhere in the function, and those statements are spread over the whole schedule. The scheduler own per-control-step resource table is what actually caps how many of them may occupy one step, so the comparison declares contention for any array named by more statements than it has ports, however far apart in time they land. For such a variable the scheduler refuses to chain any load of it behind anything (asyncCond), refuses to chain a dependent load behind another one-cycle direct access (check_non_direct_operation_chaining), and charges EstimateControllerDelay on every same-step producer-consumer edge into it (compute_starting_ending_time_asap and the shortest-path edge weight behind the minimum initiation interval) -- each of which puts an address computation and the access it feeds in different control steps. So the threshold becomes references per channel, at two: an array whose statements outnumber its ports by more than a factor of two is still contended, a lightly referenced one may chain. The target is latency, weight 0.6: the parent is 15 control steps and 23410 cycles with the tightest state modelled at 6.503 ns of a 10 ns budget, so the model has room for an address adder, and the netlist closes its nominal 5 ns clock with a 3.381 ns path, 1.6 ns of real headroom for the extra combinational depth
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 173c1594def084164bdd878477242d49779432d4
+
+parent commit: 363ad21566bbe289e2788469af0f2f69be7d3ad2
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.551839999176; best 0.551839999176
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the threshold is dead code on this pair, and the four trials that ran around it are worth more than the patch. Attribution 0.551839999176 against the bar 0.551839999176 is not strictly below, and it is not merely equal but the same chip digit for digit as the parent: area 12382.034, cycles 23410, 15 control steps, 13 states, 26 storage values, 18 muxes, 18 registers, MUX2_X1 551, DFF_X1 454, 452 flip-flops, 7721 instances, 8895 nets, path 3.35 ns, slack 6.618942026261438, scheduler slack 3.4974283570368243. Tuned 0.551839999176 is the attribution trial itself at flags/t001, so no proposal beat the compiler change, and reference 0.849529594379. The reason the patch cannot fire is a guard in front of all four comparisons, not the threshold inside them: every one of the four sites tests is_one_cycle_direct_access_memory_unit first, which allocation_information.cpp:1196 defines as memory_type == MEMORY_TYPE_ASYNCHRONOUS or a distributed proxy controller, and this pair has neither -- fu_counts shows one BMEMORY_CTRLN and nothing else, the synchronous BRAM bus controller, because memory_policy is ALL_BRAM and the MINI_DATASET arrays are far above the 256-byte distram_threshold that would make one of them asynchronous. So the contention comparison is never evaluated on syrk under any flag configuration reachable from this incumbent, and with it asyncCond, the one-cycle branch of check_non_direct_operation_chaining and both controller-delay corrections are all permanently false. That closes a whole family of scheduling levers on this pair: anything gated on direct or asynchronous memory access is unreachable while every array sits behind the bus controller, and the live memory lever is the indirect-access branch, REMOVE_DIRECT_TO_INDIRECT and v_is_indirect, which is what BMEMORY_CTRLN actually trips. The four trials are the measurement to keep. no_chaining=True at flags/t008 costs 2.506299026437, 4.54 times the incumbent, which is the first number this pair has for that knob and it prices chaining as a whole: the 15-step schedule is held together by chaining and is nowhere near the dependence-only bound, so loosening chaining is the right direction even though this threshold was the wrong door. no_chain_memories=True at flags/t005 failed outright, while the same value with cprf=0.9 at flags/t006 ran and cost 0.850556127355, so forbidding memory chaining is not a safe knob at the full 10 ns budget and both values of it are now closed. cprf=0.9 at flags/t003 and cprf=0.95 at flags/t004 are digit-identical to each other at 0.701528769408, and clock_scale=1.75 at flags/t007 is 0.701528785977, the same netlist with a different synthesis clock: three different ways of tightening the state budget all land on one schedule, which says the budget between 8.75 and 9.5 ns buys exactly one extra control step and no more, and brackets the 10 ns incumbent as the only budget in that band worth having. The reading for the tree: scheduling has no reachable memory-chaining threshold on syrk, and the next scheduling lever has to be the indirect-access path or the state budget itself, while the 4.7061 ns adder cone in module_allocation and the 551 MUX2_X1 cells in binding are still the two largest unexplained numbers
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..51a0fc88a 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -364,6 +364,35 @@ static bool has_element_in_common(const std::set<std::string>& set1, const std::
+    return false;
+ }
+ 
++/// How many static references to one memory variable each of its channels may carry before the list scheduler treats
++/// accesses to that variable as contended.
++///
++/// Four tests in this file ask whether a memory variable is contended, and all four ask it the same way: is
++/// memory::get_maximum_references of the variable larger than AllocationInformation::get_number_channels of the unit
++/// that reaches it. The two numbers are not of the same kind. get_number_channels is a count of ports available in
++/// one control step; get_maximum_references is a count of load and store *statements* that name the variable anywhere
++/// in the function, and those statements are spread over the whole schedule. The scheduler's own per-control-step
++/// resource table is what actually caps how many of them may occupy one step, so comparing the static count against
++/// the port count declares contention for any array named by more statements than it has ports, however far apart in
++/// time those statements end up. For such a variable the scheduler then refuses to chain any load of it behind
++/// anything (asyncCond), refuses to chain a dependent load behind another one-cycle direct access
++/// (check_non_direct_operation_chaining), and charges a controller delay on every same-step producer-consumer edge
++/// into it (compute_starting_ending_time_asap and the shortest-path edge weight used for the minimum initiation
++/// interval) -- each of which pushes an address computation and the access it feeds into different control steps.
++///
++/// This is the number of references per channel at which that treatment starts. At 1.0 the tests are the original
++/// ones. Two references per channel: a variable whose statements outnumber its ports by more than a factor of two is
++/// still treated as contended, and a lightly referenced one is allowed to chain.
++static const double memory_references_per_channel = 2.0;
++
++/// Whether accesses to a memory variable are contended enough to forbid chaining and to be charged a controller
++/// delay, given how many static references name the variable and how many channels reach it. See
++/// memory_references_per_channel.
++static bool memory_accesses_contend(size_t references, unsigned int channels)
++{
++   return static_cast<double>(references) > memory_references_per_channel * static_cast<double>(channels);
++}
++
+ void parametric_list_based::CheckSchedulabilityConditions(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor& current_vertex,
+     unsigned int current_cycle, double& current_starting_time, double& current_ending_time,
+@@ -424,10 +453,11 @@ void parametric_list_based::CheckSchedulabilityConditions(
+                HLS->allocation_information->is_one_cycle_direct_access_memory_unit(fu_type) &&
+                (!HLS->allocation_information->is_readonly_memory_unit(fu_type) ||
+                 (!HLS->Param->isOption(OPT_rom_duplication) || !parameters->getOption<bool>(OPT_rom_duplication))) &&
+-               ((HLSMgr->Rmem->get_maximum_references(HLS->allocation_information->is_memory_unit(fu_type) ?
+-                                                          HLS->allocation_information->get_memory_var(fu_type) :
+-                                                          HLS->allocation_information->get_proxy_memory_var(fu_type))) >
+-                HLS->allocation_information->get_number_channels(fu_type));
++               memory_accesses_contend(
++                   HLSMgr->Rmem->get_maximum_references(HLS->allocation_information->is_memory_unit(fu_type) ?
++                                                            HLS->allocation_information->get_memory_var(fu_type) :
++                                                            HLS->allocation_information->get_proxy_memory_var(fu_type)),
++                   HLS->allocation_information->get_number_channels(fu_type));
+    if(asyncCond)
+    {
+       return;
+@@ -805,11 +835,12 @@ bool parametric_list_based::compute_minmaxII(
+                                       (!HLS->allocation_information->is_readonly_memory_unit(opFuType) ||
+                                        (!parameters->isOption(OPT_rom_duplication) ||
+                                         !parameters->getOption<bool>(OPT_rom_duplication))) &&
+-                                      HLSMgr->Rmem->get_maximum_references(
+-                                          HLS->allocation_information->is_memory_unit(opFuType) ?
+-                                              HLS->allocation_information->get_memory_var(opFuType) :
+-                                              HLS->allocation_information->get_proxy_memory_var(opFuType)) >
+-                                          HLS->allocation_information->get_number_channels(opFuType)) ?
++                                      memory_accesses_contend(
++                                          HLSMgr->Rmem->get_maximum_references(
++                                              HLS->allocation_information->is_memory_unit(opFuType) ?
++                                                  HLS->allocation_information->get_memory_var(opFuType) :
++                                                  HLS->allocation_information->get_proxy_memory_var(opFuType)),
++                                          HLS->allocation_information->get_number_channels(opFuType))) ?
+                                          HLS->allocation_information->EstimateControllerDelay() :
+                                          0.0;
+                return fsm_correction + connection_contrib +
+@@ -2358,10 +2389,12 @@ void parametric_list_based::compute_starting_ending_time_asap(
+          if(cs == cs_prev && HLS->allocation_information->is_one_cycle_direct_access_memory_unit(from_fu_type) &&
+             (!HLS->allocation_information->is_readonly_memory_unit(from_fu_type) ||
+              (!parameters->isOption(OPT_rom_duplication) || !parameters->getOption<bool>(OPT_rom_duplication))) &&
+-            HLSMgr->Rmem->get_maximum_references(HLS->allocation_information->is_memory_unit(from_fu_type) ?
+-                                                     HLS->allocation_information->get_memory_var(from_fu_type) :
+-                                                     HLS->allocation_information->get_proxy_memory_var(from_fu_type)) >
+-                HLS->allocation_information->get_number_channels(from_fu_type))
++            memory_accesses_contend(
++                HLSMgr->Rmem->get_maximum_references(
++                    HLS->allocation_information->is_memory_unit(from_fu_type) ?
++                        HLS->allocation_information->get_memory_var(from_fu_type) :
++                        HLS->allocation_information->get_proxy_memory_var(from_fu_type)),
++                HLS->allocation_information->get_number_channels(from_fu_type)))
+          {
+             return HLS->allocation_information->EstimateControllerDelay();
+          }
+@@ -2953,10 +2986,11 @@ bool parametric_list_based::check_non_direct_operation_chaining(
+        (HLS->allocation_information->is_one_cycle_direct_access_memory_unit(v_fu_type) &&
+         (!HLS->allocation_information->is_readonly_memory_unit(v_fu_type) ||
+          (!HLS->Param->isOption(OPT_rom_duplication) || !parameters->getOption<bool>(OPT_rom_duplication)))) &&
+-       HLSMgr->Rmem->get_maximum_references(HLS->allocation_information->is_memory_unit(v_fu_type) ?
+-                                                HLS->allocation_information->get_memory_var(v_fu_type) :
+-                                                HLS->allocation_information->get_proxy_memory_var(v_fu_type)) >
+-           HLS->allocation_information->get_number_channels(v_fu_type);
++       memory_accesses_contend(
++           HLSMgr->Rmem->get_maximum_references(HLS->allocation_information->is_memory_unit(v_fu_type) ?
++                                                    HLS->allocation_information->get_memory_var(v_fu_type) :
++                                                    HLS->allocation_information->get_proxy_memory_var(v_fu_type)),
++           HLS->allocation_information->get_number_channels(v_fu_type));
+ 
+    /// Set of already analyzed operations
+    CustomUnorderedSet<OpGraph::vertex_descriptor> already_analyzed_operations;

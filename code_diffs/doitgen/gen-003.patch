@@ -1,0 +1,158 @@
+# doitgen, generation 3
+# commit b8b83095d4d3513753a6268555145aecc1258323
+
+experiment: polybench-lane-f__nangate45__doitgen
+
+itr-count: 03
+
+summary: the list scheduler asks for a pipelined loop body no longer than the plain schedule of the same operations before it accepts the stretched one
+
+hypothesis: a pipelined loop costs II times its trip count plus (iteration latency minus II) per entry, so a modulo schedule longer than the plain schedule of the same body pays the extra steps as prologue and epilogue at every entry and buys nothing in steady state. The search in parametric_list_based::InternalExec walks II upward and keeps the first schedule it finds at the first feasible II, whatever that schedule spans. On this pair the log shows the gap: BB12 reports maxII=5, the control steps the plain schedule of its body takes, and the FSM then reports iteration latency 6 at II=2. The inner loop is entered 540 times, so the one stretched step is 540 of the 17282 cycles. II=2 is the recurrence bound through the 2-cycle soft-float adder, so the 12960 steady-state cycles are fixed and the drain is the only cycle term this component can reach. exec takes an iteration_latency_cap and each candidate II is now tried twice, first capped at maxII and then, only if no such schedule exists, uncapped exactly as before, so the II chosen is never worse and the body is shorter or identical. It should move latency through cycles, with area unchanged or slightly lower because fewer iterations are in flight.
+
+suite fingerprint: 1885dba8ecddb1abf15ae28ad9bbfc5cf9e1bc0879ae88b3d015d2f8d66532ea
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.3599779619152388,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"UNIQUE","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.768486063072; best 0.768486063072
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial scores 0.768486063072, the incumbent bar to every digit, so the patch is inert: 17282 cycles, 13641.278 um2, 2.71 ns path, 19 control steps, 29 states, 17 registers, 22 multiplexers and BB12 still at II=2 with iteration latency 6 against maxII=5, all matching the incumbent run. The capped pass found no 5-step body at II=2 and the uncapped fallback reproduced the stock schedule bit for bit, which is the designed behaviour and confirms the fallback costs nothing. The finding is why: BB12 iteration latency is timing-bound, not modulo-resource-bound. Proposal 4, clock_scale 2.0, keeps II=2 but compacts the same body to iteration latency 4 and the function to 17 control steps and 21 states, 16022 cycles, so the 1260 cycles behind the stretch sit in the modelled delay of the load-multiply-add chain at a 6.8 ns budget, not in the scheduler accepting a loose schedule; a node extending this direction has to shorten that modelled chain at a fixed clock, not ask for a shorter body. The tuned score is also 0.768486063072 with flags/t001, the attribution trial, as the winner: no proposal beat it. clock_scale 1.33 ties it at 0.768486146836, an identical netlist, so 1.33 to 1.36 is a flat plateau and the pre-run sits on its lower edge. Everything else is worse: clock_scale 1.30 and cprf 0.95 both 0.800477, the same 17282-cycle schedule but area 14084.435 and path 2.878, so the backend is not monotone in the target clock; fsm_encoding one-hot 0.789143 alone and 0.789143 with clock_scale 1.33; clock_scale 2.0 0.830271, which is the one trial to cut area, 12888.232, but pays a 3.521 ns path for it; clock_scale 1.75 0.853001; registered_inputs yes 1.017916. The reference trial is 0.965867602003, so the pre-run clock still carries the whole gain on this pair.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp, src/HLS/scheduling/parametric_list_based.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..b83418fdb 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -867,7 +867,7 @@ bool parametric_list_based::compute_minmaxII(
+ 
+    std::vector<std::pair<OpGraph::vertex_descriptor, OpGraph::vertex_descriptor>> emptyVector;
+    CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> tabu_table_dummy;
+-   exec<false>(Operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
++   exec<false>(Operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy, 0);
+    auto last_cs = HLS->Rsch->get_csteps();
+    maxII = last_cs - ctrl_steps;
+ 
+@@ -890,7 +890,8 @@ template <bool LPBB_predicate>
+ bool parametric_list_based::exec(
+     const OpVertexSet& Operations, unsigned int current_cycle, unsigned LP_II,
+     const std::vector<std::pair<OpGraph::vertex_descriptor, OpGraph::vertex_descriptor>>& toBeScheduled,
+-    unsigned max_iteration_latency, CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int>& tabu_table)
++    unsigned max_iteration_latency, CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int>& tabu_table,
++    unsigned iteration_latency_cap)
+ {
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "Executing parametric_list_based::exec...");
+    THROW_ASSERT(Operations.size(), "At least one vertex is expected");
+@@ -1066,6 +1067,17 @@ bool parametric_list_based::exec(
+    CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> infeasable_counter;
+    while((schedule.num_scheduled() - already_sch) != operations_number)
+    {
++      /// The body still needs a control step, and opening it would make this iteration span more
++      /// steps than the cap allows. Every step above the plain schedule of the same operations is
++      /// paid again as prologue and epilogue at each loop entry, so give up on this schedule and
++      /// let the caller retry the same II without the cap.
++      if(LPBB_predicate && iteration_latency_cap && (current_cycle - initialCycle) >= iteration_latency_cap)
++      {
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---iteration latency cap " + STR(iteration_latency_cap) + " reached with II=" + STR(LP_II));
++         tabu_table.clear();
++         return false;
++      }
+       used_resources.init(current_cycle - initialCycle, LP_II);
+       unsigned int cstep_vuses_ARRAYs = used_resources.getRefAttribute() & ResourceAttribute::cstep_vuses_ARRAYs;
+       bool unbounded = used_resources.getRefAttribute() & ResourceAttribute::UNBOUNDED;
+@@ -2733,14 +2745,30 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+             {
+                PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "  .trying II=" + STR(II));
+                bool res_sched = false;
+-               do
+-               {
+-                  res_sched = exec<true>(operations, ctrl_steps, II, toBeScheduled, maxII, tabu_table);
+-                  if(!res_sched && !tabu_table.empty())
++               /// Two attempts at this II. maxII is the number of control steps the plain schedule of
++               /// this body takes, so a modulo schedule longer than that spends its extra steps only
++               /// on prologue and epilogue, once per loop entry, and nothing on throughput. Ask for a
++               /// body no longer than the plain one first; if no such schedule exists, retry this same
++               /// II with no cap, which is what the scheduler did before. The II search order does not
++               /// change, so the II chosen here is never worse than the uncapped one.
++               for(unsigned attempt = 0; attempt < 2 && !res_sched; ++attempt)
++               {
++                  const unsigned iteration_latency_cap = attempt == 0 ? maxII : 0u;
++                  tabu_table.clear();
++                  do
++                  {
++                     res_sched =
++                         exec<true>(operations, ctrl_steps, II, toBeScheduled, maxII, tabu_table, iteration_latency_cap);
++                     if(!res_sched && !tabu_table.empty())
++                     {
++                        clean_sched();
++                     }
++                  } while(!res_sched && !tabu_table.empty());
++                  if(!res_sched)
+                   {
+                      clean_sched();
+                   }
+-               } while(!res_sched && !tabu_table.empty());
++               }
+                if(res_sched)
+                {
+                   doLP = true;
+@@ -2764,19 +2792,19 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+                }
+                INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                               "---  Loop pipelining not possible for loop (BB" + STR(BBI.block->number) + ")");
+-               exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
++               exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy, 0);
+             }
+          }
+          else if(FB->is_function_pipelined())
+          {
+             clean_sched();
+-            exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
++            exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy, 0);
+             FB->disable_function_pipelining();
+          }
+       }
+       else
+       {
+-         exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
++         exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy, 0);
+       }
+ 
+       ctrl_steps = HLS->Rsch->get_csteps();
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..956eefeb4 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -249,12 +249,16 @@ class parametric_list_based : public SchedulingStep
+ 
+    /**
+     * Function that computes the List-Based scheduling of the graph.
++    * @param iteration_latency_cap is the largest number of control steps the body may span; 0 means no cap.
++    *        A pipelined body longer than the plain schedule of the same operations pays the extra steps as
++    *        prologue and epilogue at every loop entry, so the caller may ask for a tight body first.
+     * @return true in case a solution exists.
+     */
+    template <bool LPBB_predicate>
+    bool exec(const OpVertexSet& operations, unsigned int current_cycle, unsigned II,
+              const std::vector<std::pair<OpGraph::vertex_descriptor, OpGraph::vertex_descriptor>>& toBeScheduled,
+-             unsigned max_iteration_latency, CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned>& tabu_table);
++             unsigned max_iteration_latency, CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned>& tabu_table,
++             unsigned iteration_latency_cap);
+ 
+    void Initialize() override;
+ };

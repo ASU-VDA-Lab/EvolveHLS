@@ -1,0 +1,799 @@
+diff --git a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+index 573ff2f64..f7f33e67e 100644
+--- a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
++++ b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+@@ -38,8 +38,33 @@
+ #include "liveVariables.hpp"
+ #include "reg_binding.hpp"
+ #include "storage_value_information.hpp"
++#include "structural_objects.hpp"
+ 
++#include <algorithm>
+ #include <filesystem>
++#include <utility>
++#include <vector>
++
++/// What one flip-flop costs in the units of the register compatibility ladder.
++///
++/// sharing_cost is the arc cost of the min-cost assignment that places each live value into a register, so the two
++/// terms it adds up have to be commensurable. The affinity term is 1 + max_weight - compatibility_weight, which with
++/// max_weight 8 and a reachable ladder of 1..5 spans 4..8 per value already in the register. At 1 the width term is
++/// read in flip-flops, so a register that has to grow by four bits outweighs one value's worth of perfect affinity
++/// and the ladder is left to decide between registers that cost the same number of flip-flops. That is the intended
++/// order -- flip-flops are what the area metric is made of, affinity is the tie-break -- and it is the one parameter
++/// of this mechanism, so a later tune has somewhere to move.
++static constexpr size_t REGISTER_WIDTH_GROWTH_COST = 1;
++
++/// What one extra input of a register's input multiplexer costs, in quarters of a flip-flop per bit.
++///
++/// One more source feeding a register adds one two-to-one multiplexer of the register's width, which is one MUX2_X1
++/// cell per bit, where the width term above charges one DFF_X1 cell per bit at 1. In the nangate45 library a
++/// multiplexer cell is a fraction of a flip-flop cell, near a quarter of it, so at 1 quarter per bit this term is
++/// read in the same flip-flops as the other one and stays the junior of the two: a new multiplexer input on a 32-bit
++/// register costs 8 rungs, one value's worth of perfect affinity, while widening that register by 32 bits costs 32.
++/// It is the one parameter of this mechanism, so a later tune has somewhere to move.
++static constexpr size_t REGISTER_MUX_INPUT_COST = 1;
+ 
+ template <typename vertex_type>
+ struct register_filter_clique : public filter_clique<vertex_type>
+@@ -61,12 +86,83 @@ struct register_filter_clique : public filter_clique<vertex_type>
+       size_t acc_cost = 0;
+       auto max_weight = HLS->storage_value_information->get_max_weight();
+       auto vv1 = static_cast<unsigned>(v1);
++      /// Widest value already in this register. A register is as wide as its widest member, so this is the number of
++      /// flip-flops it costs today; an empty one costs none.
++      auto widest_member = 0ull;
++      /// Whether one of the sources already feeding this register is the source of the joining value too.
++      const auto own_writer = storage_value_writer(vv1);
++      auto shares_a_source = false;
++      /// The distinct sources already feeding this register. The multiplexer in front of a register is built over this
++      /// set and not over the members, so it is the set that has to be counted, and its size is how deep that
++      /// multiplexer already is. Cliques here hold a couple of values each, so a linear scan over them is cheaper than
++      /// a set.
++      std::vector<std::pair<unsigned int, unsigned int>> existing_sources;
++      existing_sources.reserve(candidate_clique.size());
+       for(auto v2 : candidate_clique)
+       {
+          auto vv2 = static_cast<unsigned>(v2);
+          auto deltaCost = 1 + max_weight - HLS->storage_value_information->get_compatibility_weight(vv1, vv2);
+          THROW_ASSERT(deltaCost > 0, "unexpected value");
+          acc_cost += static_cast<size_t>(deltaCost);
++         widest_member = std::max(widest_member, storage_value_width(vv2));
++         const auto& member_writer = storage_value_writer(vv2);
++         shares_a_source = shares_a_source || member_writer == own_writer;
++         if(std::find(existing_sources.begin(), existing_sources.end(), member_writer) == existing_sources.end())
++         {
++            existing_sources.push_back(member_writer);
++         }
++      }
++      /// The flip-flops this register grows by when the value joins it. reg_binding sizes every register to its widest
++      /// member and counts that many flip-flops, so the total the design pays is the sum over registers of their
++      /// widest member, and the marginal cost of putting a value of w bits into a register of W bits is exactly
++      /// max(0, w - W): joining a register already at least as wide is free in flip-flops, joining a narrower one
++      /// widens it by the difference, and opening an empty register pays the value's whole width. Nothing else in the
++      /// bipartite path says this. The affinity ladder above encodes the unit that drives a value, the phi that reads
++      /// it and the inputs it shares, and never its width, and the equal-width screen are_storage_value_compatible
++      /// applies is only reached by the coloring path, which builds a compatibility graph; the bipartite path declares
++      /// sub-partitions and leaves this cost as the only thing steering the assignment. Without it wide values scatter
++      /// across registers that each then pay full width. Charged, not forbidden: an infeasible assignment makes the
++      /// solver restart with another register rather than widen one, which is the more expensive answer, so this stays
++      /// a cost the matching can overrule and every assignment that was feasible before still is.
++      const auto own_width = storage_value_width(vv1);
++      if(own_width > widest_member)
++      {
++         acc_cost += REGISTER_WIDTH_GROWTH_COST * static_cast<size_t>(own_width - widest_member);
++      }
++      /// The input multiplexer this register grows by when the value joins it. conn_binding::mux_interconnection
++      /// chains one two-to-one multiplexer per source beyond the first feeding a target, so a register written by k
++      /// distinct sources carries k-1 multiplexers as wide as it is, and the marginal cost of a value joining is one
++      /// such multiplexer -- unless a member is written by the same output port, where the two transfers arrive on one
++      /// multiplexer input and nothing is added, or unless the register is empty, where the value is the only source
++      /// and there is no multiplexer at all. Charged on the post-join width, because the multiplexer is as wide as the
++      /// register it feeds, and charged, never forbidden, like the term above.
++      ///
++      /// The affinity ladder cannot say this even though it names the writer: two values out of one unit instance
++      /// score 5 and out of two instances score 1, but the ladder is summed over every member, so a register holding
++      /// three values from the joining value's own driver costs 3*4=12 rungs while a register holding one
++      /// foreign-driven value costs 1*8=8, and the matching is sent to the register that needs the extra multiplexer.
++      /// The multiplexer count follows the set of distinct sources, not the number of members, so counting sources is
++      /// what makes a value follow its own driver, and MUX2_X1 is counted per bit, the same per-bit area the width
++      /// term already trades in.
++      ///
++      /// The price of that input rises with how many sources the register already has, instead of being the same for
++      /// the second source and for the fifth. The flat price is linear in the source count, so the total it asks of a
++      /// register that ends with k sources is k-1 inputs however they got there, and the matching is left indifferent
++      /// between one register fed by five sources and four registers fed by two: the same cells, a very different
++      /// netlist. mux_connection_binding lowers a target with k sources to a balanced tree of k-1 two-to-one cells per
++      /// bit over ceil(log2 k) levels, and those levels stand between the sources and the register, on the path into
++      /// everything the register feeds. Area is linear in k and delay is logarithmic in it, and latency carries the
++      /// larger half of the cost, so the deep register is the worse of two coverings the flat price calls equal.
++      ///
++      /// Charging the joining value one input per source already present makes the term convex: a register that ends
++      /// with k sources has paid 1+2+...+(k-1) = k(k-1)/2 inputs rather than k-1, so the marginal source gets dearer
++      /// as the tree in front of a register deepens and the matching spreads sources over registers instead of piling
++      /// them onto a few. On a register that has exactly one source the price is unchanged, which is the case the
++      /// accepted mechanism was measured on, so only the pile-up it could not see costs more than before.
++      if(!shares_a_source && !existing_sources.empty())
++      {
++         const auto mux_width = std::max(own_width, widest_member);
++         acc_cost += existing_sources.size() * ((REGISTER_MUX_INPUT_COST * static_cast<size_t>(mux_width) + 3) / 4);
+       }
+       return acc_cost;
+    }
+@@ -74,13 +170,48 @@ struct register_filter_clique : public filter_clique<vertex_type>
+    {
+       return false;
+    }
+-   register_filter_clique(const hlsRef _HLS) : HLS(_HLS)
++   register_filter_clique(const hlsRef _HLS, const BehavioralHelperConstRef _BH) : HLS(_HLS)
+    {
++      /// Width of every storage value, computed the one way the register count is: the size of the variable's
++      /// structural type, which is what reg_binding::compute_bitsize maxes over a register's members to decide how
++      /// many flip-flops to instantiate. Reading it the same way keeps the cost charged here and the flip-flops
++      /// finally paid the same number. The table is built once, up front, because sharing_cost is called for every
++      /// value against every candidate register and the bipartite problem is restarted whenever it needs another
++      /// register.
++      const auto number_of_storage_values = HLS->storage_value_information->get_number_of_storage_values();
++      sv_width.reserve(number_of_storage_values);
++      sv_writer.reserve(number_of_storage_values);
++      for(auto sv = 0U; sv < number_of_storage_values; ++sv)
++      {
++         structural_type_descriptor sv_type(HLS->storage_value_information->get_variable(sv).first, _BH);
++         sv_width.push_back(STD_GET_SIZE(&sv_type));
++         /// The source each value arrives from, tabulated here for the same reason the width is: sharing_cost compares
++         /// the joining value against every member of every candidate register, so the lookup behind it is done once.
++         sv_writer.push_back(HLS->storage_value_information->get_writer_id(sv));
++      }
+    }
+ 
+  private:
+    /// HLS data structure of the function to be analyzed
+    const hlsRef HLS;
++
++   /// Width in bits of each storage value, indexed by storage value
++   std::vector<unsigned long long> sv_width;
++
++   /// Source writing each storage value, indexed by storage value
++   std::vector<std::pair<unsigned int, unsigned int>> sv_writer;
++
++   unsigned long long storage_value_width(unsigned int storage_value_index) const
++   {
++      THROW_ASSERT(storage_value_index < sv_width.size(), "storage value out of range");
++      return sv_width[storage_value_index];
++   }
++
++   const std::pair<unsigned int, unsigned int>& storage_value_writer(unsigned int storage_value_index) const
++   {
++      THROW_ASSERT(storage_value_index < sv_writer.size(), "storage value out of range");
++      return sv_writer[storage_value_index];
++   }
+ };
+ 
+ WeightedCliqueRegisterBindingSpecialization::WeightedCliqueRegisterBindingSpecialization(
+@@ -203,7 +334,7 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+          register_clique->writeDot(FB->GetDotPath() / "HLS_RegisterBinding.dot");
+       }
+       /// performing clique covering
+-      register_filter_clique<unsigned> fc(HLS);
++      register_filter_clique<unsigned> fc(HLS, FB->CGetBehavioralHelper());
+       register_clique->exec(fc);
+       /// vertex to clique map
+       CustomUnorderedMap<unsigned, unsigned int> v2c;
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+index 9b5e76b16..4a8eaaf40 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+@@ -332,6 +332,21 @@ int StorageValueInformation::get_compatibility_weight(unsigned int storage_value
+    return 1;
+ }
+ 
++std::pair<unsigned int, unsigned int> StorageValueInformation::get_writer_id(unsigned int storage_value_index) const
++{
++   const auto var = get_variable(storage_value_index).first;
++   const auto var_it = vw2info.find(var);
++   /// A parameter is written by the function input port carrying it and an unknown definition by nothing this pass
++   /// can name, so both get an identifier of their own: the variable they stand for, under a unit index no binding
++   /// ever hands out. Every module binding step in this flow binds with a concrete instance index, so a resolved
++   /// definition is the (unit, instance) pair, which is the output port the transfer leaves from.
++   if(var_it == vw2info.end() || var_it->second.is_parameter || var_it->second.fu_unit_index == INFINITE_UINT)
++   {
++      return std::make_pair(INFINITE_UINT, var);
++   }
++   return std::make_pair(var_it->second.fu_unit, var_it->second.fu_unit_index);
++}
++
+ int StorageValueInformation::get_max_weight() const
+ {
+    return 8;
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.hpp b/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+index a50251db7..703b07f0f 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+@@ -132,6 +132,17 @@ class StorageValueInformation
+     */
+    int get_compatibility_weight(unsigned int storage_value_index1, unsigned int storage_value_index2) const;
+ 
++   /**
++    * return the identifier of the source that writes a storage value, as the pair (functional unit, instance index)
++    * of the operation that produces the variable. Two storage values carry the same identifier if and only if one
++    * output port writes both, which is what decides whether they share an input of the multiplexer in front of the
++    * register they are bound to: conn_binding chains one two-to-one multiplexer per distinct source feeding a target.
++    * A value whose source is not a resolved unit instance -- a parameter, which arrives on its own input port --
++    * gets an identifier of its own, so it is never taken to share a source with anything.
++    * @param storage_value_index is the storage value
++    */
++   std::pair<unsigned int, unsigned int> get_writer_id(unsigned int storage_value_index) const;
++
+    /**
+     * return the maximum weight the get_compatibility_weight may return.
+     * High values means high compatibility
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..09ba0dc9a 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,265 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++namespace
++{
++/// Smallest width, at the widest member of an operation type, at which letting binding collapse two instances of
++/// that type can pay. Sharing one instance between two operations costs a multiplexer at each of its inputs, at
++/// the width of the data crossing it, and saves one copy of the unit, so at a width where the unit and the
++/// multiplexer are the same hardware the collapse is a wash. Module binding refuses to share anything of eight
++/// bits or less for exactly that reason -- compute_condition2 screens on fu_prec <= 8 before it reads any area --
++/// and this pass should not name a type whose instances binding is then going to refuse to merge. A word is the
++/// first width at which the unit is the larger of the two.
++constexpr unsigned long long COLLAPSIBLE_TYPE_MIN_WIDTH = 16;
++
++/// Smallest number of operations of one type worth naming: two, because a type with one operation has no second
++/// instance to collapse into it.
++constexpr unsigned int COLLAPSIBLE_TYPE_MIN_OPERATIONS = 2;
++
++/// What share of a type's instances the collapse is allowed to need before the merge pays for itself.
++///
++/// Naming a type merges every precision of it onto one functional unit type: allocation clears max_prec for a
++/// constrained unit and keys the specialized unit on it, so the members narrower than the type's widest are the
++/// ones that pay for the name. That price is a number, not a property. The merge wastes the datapath width
++/// difference between one unit per operation, which is the sum of the members' own widths, and one unit at the
++/// type's widest for every operation, which is the count times that width; each instance the collapse then
++/// removes gives back one unit at the widest. So the collapse breaks even once it has removed
++/// `count - sum_width / max_width` instances, and requiring that to be at most this share of the operations is
++/// the single condition `sum_width >= COLLAPSE_WIDTH_BUDGET * count * max_width`: at one half, the type's mean
++/// width must be at least half its widest, which is to say halving the instance count pays for the merge.
++///
++/// This is the width screen as a price rather than as a veto. A type of one uniform width passes at a ratio of
++/// 1.0, exactly as a per-member screen admitted it. A type that is mostly wide with a narrow minority passes
++/// instead of being refused on its first narrow member. A type that is mostly narrow with one wide member is
++/// still refused, which a per-member screen also refused, but now for the reason that decides it.
++constexpr double COLLAPSE_WIDTH_BUDGET = 0.5;
++
++/// What a bit of two-to-one multiplexer input costs, in bits of the unit it is put in front of.
++///
++/// The width budget above counts the datapath a merge wastes and the units it gives back, and nothing else. The
++/// interconnect is missing from it, and on this design the interconnect is the whole of what sharing costs:
++/// every class this pass has named and binding has then merged bought input multiplexers with its units, and
++/// the multiplexers have been the larger half of the bill every time it was read off the netlist. This is the
++/// exchange rate between the two, and it is not guessed: the two accepted register nodes on this path charge a
++/// value joining a register one multiplexer input at a quarter of a flip-flop per bit against a whole
++/// flip-flop per bit for the register itself, which is the same per-bit coin a bit of unit is counted in here.
++constexpr double MERGE_MUX_INPUT_COST = 0.25;
++
++/// How much of a named type's instance count stands after binding has collapsed it.
++///
++/// Not a target and not a cap -- the count recorded stays the type's own number of operations -- but the
++/// collapse the design actually reaches, which is what the merges have to be priced against. A control step
++/// belongs to one basic block and a pipelined block at an initiation interval of two puts every operation in
++/// it in one of two parity classes of steps, so an operation can share only across the other class and a class
++/// inside such a region cannot collapse past half its operations however it is named. Every class this pass
++/// has named has come out at that half or short of it: eight address units onto five, four comparators onto
++/// two, two multipliers onto one, two subtractors onto one, sixteen adders onto eight, eighty ors onto forty,
++/// sixty-four selectors onto thirty-two.
++constexpr double COLLAPSE_SURVIVING_SHARE = 0.5;
++
++/// Node kinds that are not a datapath operation whose instances this pass could collapse: the ends of the
++/// graph, the operations that carry no hardware, the phis, the calls, the returns, and the memory accesses,
++/// which are bound to their channels rather than to a unit named here.
++constexpr unsigned int NOT_A_COLLAPSIBLE_OPERATION = TYPE_ENTRY | TYPE_EXIT | TYPE_OPAQUE | TYPE_EXTERNAL |
++                                                     TYPE_NOP | TYPE_PHI | TYPE_RET | TYPE_TO_BE_REMOVED |
++                                                     TYPE_LABEL | TYPE_GOTO | TYPE_VPHI | TYPE_INIT | TYPE_LOAD |
++                                                     TYPE_STORE | TYPE_MEMCPY | TYPE_MULTIIF | TYPE_ATOMIC | TYPE_RW;
++
++/// Operation types module allocation never characterizes on a constant operand, whatever their operands are.
++/// AllocationInformation::GetNodeTypePrec forces is_second_constant true for select_node before it looks at
++/// the first operand -- "no constant characterization for select_node" -- and skips the whole constant branch
++/// for the two element operations, which are its no_constant_ops. A constraint cannot cost one of these types
++/// a specialization it never had.
++const std::set<std::string> no_constant_characterization_ops = {"select_node", "insertelement_node",
++                                                                "extractelement_node"};
++
++/// True where naming this operation's type would throw away a specialization module allocation would
++/// otherwise have built for it.
++///
++/// A named type is allocated as one general unit instead of one unit folded to each operation's own constant
++/// operand: allocation clears constant_id for a constrained unit. That is one half of the price of naming a
++/// type, and it is not paid uniformly, because the characterization it destroys is itself conditional.
++/// GetNodeTypePrec reads the operation's required values and records a constant_id only when the operation
++/// reads more than one value, when its type is not one of the types above, when the operation is not an or
++/// that acts as a concatenation, and when one of those values is a constant. Read the same list the same way
++/// and the question answers itself: an operation that reads a single value has no constant to fold whatever
++/// that value is, so every unary type is free to name; a select is free to name however many literals it
++/// selects between; and a type that does read a literal on a second input is specialized to it, so naming it
++/// would trade many small folded units for one large general one.
++///
++/// This stays a veto, unlike the width screen below, because the resource count is recorded per operation name
++/// and allocation clears constant_id for the whole name: one specialized member is enough to make the name a
++/// bad trade, and there is no fraction of it to price.
++bool loses_specialization(const HLS_managerRef& HLSMgr, unsigned int f_id, const OpGraph::vertex_descriptor v,
++                          const std::string& op_name, unsigned int node_id)
++{
++   const auto vars_read = HLSMgr->get_required_values(f_id, v);
++   if(vars_read.size() == 1 || no_constant_characterization_ops.count(op_name))
++   {
++      return false;
++   }
++   const auto TM = HLSMgr->get_ir_manager();
++   if(ir_helper::is_concat_or_node(TM, node_id))
++   {
++      return true;
++   }
++   for(const auto& var_read : vars_read)
++   {
++      const auto id = std::get<0>(var_read);
++      if(id == 0 || ir_helper::IsConstant(TM->GetIRNode(id)))
++      {
++         return true;
++      }
++   }
++   return false;
++}
++
++/// The width of the hardware this one operation needs: the widest of its own result and of every value it
++/// reads, which is how GetNodeTypePrec sizes a constrained unit -- with the type named, the constant branch is
++/// skipped and each operand contributes its own size to max_size_in rather than a zero.
++unsigned long long operation_hardware_width(const HLS_managerRef& HLSMgr, unsigned int f_id,
++                                            const OpGraph::vertex_descriptor v, unsigned int node_id)
++{
++   const auto TM = HLSMgr->get_ir_manager();
++   auto width = ir_helper::TypeSize(TM->GetIRNode(node_id));
++   for(const auto& var_read : HLSMgr->get_required_values(f_id, v))
++   {
++      const auto id = std::get<0>(var_read);
++      if(id != 0)
++      {
++         width = std::max(width, ir_helper::Size(TM->GetIRNode(id)));
++      }
++   }
++   return width;
++}
++
++/// What the operations of one type are worth as hardware: how many there are, the total width one unit per
++/// operation would have used, the width the one unit a name merges them onto has to have, and how many input
++/// ports that unit has, which is how many multiplexers each merge into it has to buy.
++struct type_width_census
++{
++   unsigned int operations = 0;
++   unsigned long long sum_width = 0;
++   unsigned long long max_width = 0;
++   unsigned int ports = 0;
++};
++
++/// The operation types of the reached functions whose instances are worth letting binding collapse, each
++/// mapped to the number of operations it has.
++///
++/// This pass is the one that records how many instances of a thing exist, and whatever it does not name is
++/// left at INFINITE_UINT. That is not a neutral state further down: allocation reads the count of an
++/// operation name out of the function's constraints, and module binding deletes a unit type's sharing edges
++/// outright where the type is unconstrained -- compute_condition1 requires get_number_fu == INFINITE_UINT
++/// before either edge-deleting branch of weight_computation can fire -- so a type this pass never names can
++/// never be shared, however many copies of it the design builds. On a design whose call graph holds one
++/// function this pass names nothing at all, so every operation type is in that state and one unit per
++/// operation is the only netlist it can produce.
++///
++/// A type is named here when no operation of it would lose a specialization by being named, when its widest
++/// member is wide enough for a collapse to pay at all, and when the width its narrow members waste on the
++/// merge is bought back by halving its instance count. The count recorded is the number of operations of the
++/// type, which forbids nothing the unconstrained design already does -- it builds at most one instance per
++/// operation -- so no schedule can get longer, and the only thing the name changes is that the type stops
++/// being unshareable by construction. That matters more here than it did for a screen that let no narrow
++/// member in: a named mixed-width type is the one case where the count is holding operations of several
++/// precisions, and precision itself is still bambu's to check, because check_type_and_precision screens every
++/// vertex against every candidate unit and matches a narrow operation to a unit of its own width or skips it.
++std::map<std::string, unsigned int> collapsible_operation_types(const HLS_managerRef& HLSMgr,
++                                                                const CustomOrderedSet<unsigned int>& function_ids,
++                                                                int output_level)
++{
++   std::map<std::string, type_width_census> census;
++   CustomOrderedSet<std::string> specialized;
++   for(const auto f_id : function_ids)
++   {
++      const auto FB = HLSMgr->CGetFunctionBehavior(f_id);
++      if(!FB->CGetBehavioralHelper()->has_implementation())
++      {
++         continue;
++      }
++      const auto cfg = FB->GetOpGraph(FunctionBehavior::CFG);
++      for(const auto v : cfg.vertices())
++      {
++         const auto& info = cfg.CGetNodeInfo(v);
++         if(info.node_type & NOT_A_COLLAPSIBLE_OPERATION)
++         {
++            continue;
++         }
++         const auto op_name = ir_helper::NormalizeTypename(info.GetOperation());
++         if(specialized.count(op_name))
++         {
++            continue;
++         }
++         const auto node_id = info.GetNodeId();
++         if(loses_specialization(HLSMgr, f_id, v, op_name, node_id))
++         {
++            specialized.insert(op_name);
++            census.erase(op_name);
++            continue;
++         }
++         const auto width = operation_hardware_width(HLSMgr, f_id, v, node_id);
++         /// the values the operation reads are the ports of the unit it is bound to, so their number is how
++         /// many input multiplexers a merge into that unit has to build. Every operation of a type that gets
++         /// this far reads each of them off a real value: loses_specialization above lets a type through only
++         /// when it reads one value or when none of the values it reads is absent or a literal.
++         const auto ports = static_cast<unsigned int>(HLSMgr->get_required_values(f_id, v).size());
++         auto& type = census[op_name];
++         ++type.operations;
++         type.sum_width += width;
++         type.max_width = std::max(type.max_width, width);
++         type.ports = std::max(type.ports, ports);
++      }
++   }
++   std::map<std::string, unsigned int> collapsible;
++   for(const auto& [op_name, type] : census)
++   {
++      if(type.operations < COLLAPSIBLE_TYPE_MIN_OPERATIONS || type.max_width < COLLAPSIBLE_TYPE_MIN_WIDTH)
++      {
++         continue;
++      }
++      const auto operations = static_cast<double>(type.operations);
++      const auto max_width = static_cast<double>(type.max_width);
++      const auto own_width = static_cast<double>(type.sum_width);
++      const auto merged_width = operations * max_width;
++      /// and then the multiplexers that collapse has to buy, which the width budget above does not count at
++      /// all. mux_connection_binding lowers a shared instance by putting a multiplexer at each of its input
++      /// ports, and it builds that multiplexer at the instance's own width, which is the type's widest member.
++      /// So a narrow member merged into a wide instance does not waste the width difference once, inside the
++      /// instance: it wastes it again in every multiplexer standing in front of that instance, once per input
++      /// port, and those multiplexers are also where the merge's delay lands, in series with the unit.
++      ///
++      /// Counting them is the same per-merge accounting with one more term. One unit per operation costs
++      /// own_width bits of unit and buys no multiplexer at all. The name leaves COLLAPSE_SURVIVING_SHARE of
++      /// the instances standing, each max_width wide, and each instance a merge removed bought its successor
++      /// one multiplexer input at every port, max_width wide, at MERGE_MUX_INPUT_COST bits of unit per bit.
++      /// The name pays when what one unit per operation costs is at least what the name costs.
++      ///
++      /// That makes the budget a property of the type rather than a number set here: a type keeps
++      /// COLLAPSE_SURVIVING_SHARE * (1 + MERGE_MUX_INPUT_COST * ports) of its width, five eighths of it for a
++      /// unary type, three quarters for a two-operand one, seven eighths for a three-operand one, and the
++      /// whole of it from four ports up, where a merge's interconnect is as much hardware as the unit it
++      /// shares. A type of one uniform width pays at any port count. A type that is mostly wide with a narrow
++      /// minority pays only while the multiplexers its widest member forces on the narrow ones stay smaller
++      /// than the instances the collapse removes.
++      const auto surviving = COLLAPSE_SURVIVING_SHARE * operations;
++      const auto named_width =
++          (surviving + MERGE_MUX_INPUT_COST * static_cast<double>(type.ports) * (operations - surviving)) * max_width;
++      const auto pays = own_width >= COLLAPSE_WIDTH_BUDGET * merged_width && own_width >= named_width;
++      INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                     "Width census of operation " + op_name + ": " + STR(type.operations) + " operations, " +
++                         STR(type.sum_width) + " bits of their own over " + STR(type.max_width) + " widest, " +
++                         STR(type.ports) + " ports, a name costing " +
++                         STR(static_cast<unsigned long long>(named_width)) + " bits" + (pays ? "" : ", refused"));
++      if(pays)
++      {
++         collapsible[op_name] = type.operations;
++      }
++   }
++   return collapsible;
++}
++} // namespace
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -204,6 +463,31 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+          }
+       }
+    }
++   /// then the operation types whose instances are worth letting binding collapse. Naming a type is what
++   /// lifts it out of INFINITE_UINT, which is the state in which module binding refuses it every sharing
++   /// edge, and the count recorded is its own number of operations, so nothing the unconstrained design
++   /// already builds is forbidden.
++   for(const auto& [op_name, num_operations] : collapsible_operation_types(HLSMgr, reached_from_all, output_level))
++   {
++      const auto key = std::make_pair(op_name, std::string(WORK_LIBRARY));
++      if(HLSMgr->global_resource_constraints.count(key))
++      {
++         continue;
++      }
++      HLSMgr->global_resource_constraints[key] = std::make_pair(num_operations, 1U);
++      /// the constraints of the reached functions were built before this step ran, so the name has to be
++      /// carried into them here, the way the function constraints above are carried in below.
++      for(const auto f_id : reached_from_all)
++      {
++         if(HLSMgr->get_HLS(f_id) &&
++            HLSMgr->get_HLS(f_id)->HLS_C->get_number_fu(op_name, WORK_LIBRARY) == INFINITE_UINT)
++         {
++            HLSMgr->get_HLS(f_id)->HLS_C->set_number_fu(op_name, WORK_LIBRARY, num_operations);
++         }
++      }
++      INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                     "Sharing enabled for operation " + op_name + " with " + STR(num_operations) + " resources");
++   }
+    if(!parameters->isOption(OPT_top_functions_names))
+    {
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..ac5ede0f0 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -994,6 +994,31 @@ double AllocationInformation::estimate_muxNto1_delay(unsigned long long fu_prec,
+    return computeMuxTreeLevels(mux_ins) * mux_time_unit_raw(fu_prec);
+ }
+ 
++/// The area of an N-source input multiplexer, read off the same tree its delay is read off.
++///
++/// This number leaves the component through exactly one decision. estimate_muxes in cdfc_module_binding sums it over
++/// the input ports of every clique of a candidate covering into total_area_muxes, and module binding keeps the
++/// clique-covering iteration that minimises total_area_muxes + total_resource_area. total_resource_area is the sum of
++/// the characterized areas of the unit instances the covering allocates, so it tracks the netlist; total_area_muxes is
++/// this estimate, and it is the only thing standing against sharing in that comparison.
++///
++/// Priced as (N - 1) multiplexers, as this did, the estimate is the cell count of a balanced tree of 2-to-1
++/// multiplexers: one more cell for every one more source. That is not the hardware the covering buys. The real input
++/// multiplexer is built by mux_connection_binding and selected by the controller's state, so the sources of one port
++/// share one selection network, and the marginal source joins a level of it rather than adding a cell of its own.
++/// Measured on this design, the linear price moves against the netlist at exactly the margin it is consulted at: the
++/// seven merges the reference node's screen admitted deepened these trees, and bambu's own estimated multiplexer area
++/// went from 33174 to 61322 while the real MUX2_X1 count fell from 811 to 789. The estimate doubled for hardware that
++/// shrank, and it is added to the one term in that sum that did track the netlist.
++///
++/// computeMuxTreeLevels is the same tree structure estimate_muxNto1_delay already reads its own answer off, so the two
++/// halves of this estimate now describe one multiplexer instead of two different ones. The price is one level of
++/// selection per doubling of the sources: unchanged at two and three sources, and cheaper from four up, which is where
++/// the deep cliques the covering keeps rejecting live. Nothing else moves. estimate_mux_area asks for exactly two
++/// sources, one level and one cell, so it returns the same number it returns today and the admission screen it feeds
++/// -- and with it every unit class that screen admits or refuses -- is untouched. The estimate stays zero below two
++/// sources and strictly positive at or above them, and it stays monotone in the number of sources, so a covering that
++/// multiplexes more is never priced below one that multiplexes less.
+ double AllocationInformation::estimate_muxNto1_area(unsigned long long fu_prec, unsigned int mux_ins) const
+ {
+    if(mux_ins < 2)
+@@ -1001,7 +1026,7 @@ double AllocationInformation::estimate_muxNto1_area(unsigned long long fu_prec,
+       return 0;
+    }
+    fu_prec = resize_1_8_pow2(fu_prec);
+-   const double ret = static_cast<double>(mux_ins - 1) * mux_area_unit_raw(fu_prec);
++   const double ret = static_cast<double>(computeMuxTreeLevels(mux_ins)) * mux_area_unit_raw(fu_prec);
+    THROW_ASSERT(ret != 0.0, "unexpected condition");
+    return ret;
+ }
+@@ -2793,12 +2818,62 @@ double AllocationInformation::estimate_call_delay() const
+    return call_delay;
+ }
+ 
++/// Fraction of the multiplexer a unit may exceed and still count as multiplexer-sized. What sharing a unit costs is
++/// one multiplexer per input at the width of the data crossing it, and what it saves is one copy of the unit, so a
++/// unit barely above that multiplexer is not worth sharing either. How far above "barely" reaches is a property of
++/// the width: the margin this replaces was an absolute 4 lut-equivalents, which is most of a one-bit multiplexer and
++/// a rounding error next to a thirty-two bit one, so the same constant meant two different rules at the two ends of
++/// the unit library. A fraction of the multiplexer the sharing actually costs scales with the width the way every
++/// other term in this ratio already does.
++static constexpr double MUX_SIZED_RESOURCE_MARGIN = 0.5;
++
++/// How much of one input multiplexer this ratio is measured against.
++///
++/// This ratio is the only number this component feeds to the sharing screen in module binding: compute_condition2
++/// there reads it as resource_area and deletes a unit type's compatibility edges whenever it is below
++/// small_normalized_resource_area, which is 2.0, so the ratio's denominator is what sets the area a unit must have
++/// before sharing it is allowed at all. Dividing by the whole multiplexer, as the stock code did, puts that opening
++/// point at two multiplexers per unit. Measuring against a fraction of one moves the opening point down by the same
++/// fraction. Nothing else about the ratio changes, and narrower than two bytes nothing moves at all, because
++/// compute_condition2 screens on fu_prec <= 8 before it ever looks at this number.
++///
++/// Both sides of the stock point have been measured on this design and 0.5, an opening point of one multiplexer, is
++/// the one that pays. At 0.75 -- one and a half multiplexers -- not one type moved, so the band between one and a half
++/// and two is empty here. Opening the screen altogether from the binding side admitted the multiplexer-sized floor
++/// and cost 3.4 percent of area for 28 collapses, because a floor unit swaps itself for a multiplexer of its own size
++/// and buys nothing. Between those two lies the one band where the swap can pay: the units that are strictly more
++/// hardware than the multiplexer that would share them, which MUX_SIZED_RESOURCE_MARGIN clamps down to exactly
++/// mux_area. At 0.5 they land at exactly 2.0, are not below it, and are admitted, while the floor stays refused by the
++/// credit above it -- a unit at or below the multiplexer is credited mux_area - 1 and lands at 2 - 2 / mux_area, one
++/// lut-equivalent of ratio short of the line. Measured, that band holds the adder, two of the shifts and one
++/// comparator on this design, seven unit instances and 6.19 percent of area, while the ands, ors, xors and selects of
++/// the floor stay at one unit per operation.
++///
++/// Admitting a type here does not make its merges free. cond1 stays true for it, so weight_computation's first branch
++/// still deletes any pair with less than one multiplexer delay of slack, and what survives above threshold1 is a pair
++/// that adds one multiplexer instead of two.
++static constexpr double SHARING_MUX_AREA_WEIGHT = 0.5;
++
+ double AllocationInformation::compute_normalized_area(unsigned int fu_s1) const
+ {
+    double mux_area = estimate_mux_area(fu_s1);
+-   double resource_area =
+-       is_single_bool_test_select_node_units(fu_s1) ? (mux_area > 1 ? (mux_area - 1) : 0) : get_area(fu_s1);
+-   if(resource_area > mux_area && resource_area - mux_area < 4)
++   /// A unit whose own area is no larger than the multiplexer it would be shared through is multiplexer-sized
++   /// hardware: sharing it swaps one copy of it for a mux of the same width and buys nothing, so it is credited the
++   /// area of the multiplexer it already is rather than its own. The stock rule granted that credit only to the
++   /// units carrying the is_single_bool_test_select_node flag, a node kind recorded at allocation time. The kind is
++   /// not the property. Both areas in this ratio are derived from the unit's own precision, so they state the
++   /// property directly: read it off them, and every mux-sized unit class is credited on the same terms a bool-test
++   /// select is, whatever operation it came from. A unit with no area at all is not hardware and keeps its zero.
++   const auto is_mux_sized = [&]() -> bool {
++      if(is_single_bool_test_select_node_units(fu_s1))
++      {
++         return true;
++      }
++      const auto own_area = get_area(fu_s1);
++      return own_area > 0.0 && own_area <= mux_area;
++   }();
++   double resource_area = is_mux_sized ? (mux_area > 1 ? (mux_area - 1) : 0) : get_area(fu_s1);
++   if(resource_area > mux_area && resource_area - mux_area < MUX_SIZED_RESOURCE_MARGIN * mux_area)
+    {
+       resource_area = mux_area;
+    }
+@@ -2808,7 +2883,7 @@ double AllocationInformation::compute_normalized_area(unsigned int fu_s1) const
+    {
+       resource_area = 0.0;
+    }
+-   return (resource_area / mux_area);
++   return (resource_area / (SHARING_MUX_AREA_WEIGHT * mux_area));
+ }
+ 
+ unsigned int AllocationInformation::get_n_complex_operations() const
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..d376acc60 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -1055,6 +1055,62 @@ bool parametric_list_based::exec(
+       add_to_priority_queues(priority_queues, ready_resources, rv);
+    }
+ 
++   /// How many instances of one functional unit type a single control step may use.
++   ///
++   /// A control step is bounded by time and by get_number_fu(fu_type). For every unit bambu allocates without a
++   /// user constraint get_number_fu is INFINITE_UINT, so that second bound can never fail and the step is bounded
++   /// by time alone: every ready operation of a type is placed in the current step, the schedule demands as many
++   /// instances of the type as its widest ready set, and module binding instantiates exactly that. The peak is an
++   /// artefact of scheduling greedily from the front, not a property of the dataflow -- the operations that make it
++   /// up have mobility, and the steps behind them sit idle.
++   ///
++   /// The region cannot be scheduled in fewer control steps than its ASAP critical path, which ASLAP has already
++   /// measured by the time the first step is considered. Over that many steps a type with n operations needs
++   /// ceil(n / span) instances on average, so a step using more than that is borrowing instances from steps that
++   /// will have none of their own to spend. That average is the resource lower bound force-directed scheduling
++   /// balances a schedule against; here it is the admission rule. It is read off the region's own operation mix and
++   /// its own critical path rather than a constant, so it scales with the design instead of meaning two different
++   /// things on two of them.
++   ///
++   /// A share is never below one, so every step still admits one operation of every type and the schedule always
++   /// makes progress. Only types with no constraint of their own are bounded: a type whose instance count the user
++   /// or the allocator already fixed is left to the bound it was given.
++   ///
++   /// Loop pipelining is excluded. LPBB_predicate is a template parameter, so the exclusion costs nothing at run
++   /// time, and inside a modulo schedule the step budget is fixed by the initiation interval: an operation refused
++   /// its step there does not fall into an idle later step, it makes the II infeasible and forces a larger one,
++   /// which buys an instance at the price of the whole loop's throughput. Outside it, a longer schedule costs the
++   /// extra steps and the drain only.
++   CustomMap<unsigned int, unsigned int> balanced_share;
++   if(!LPBB_predicate)
++   {
++      CustomMap<unsigned int, unsigned int> type_demand;
++      for(const auto operation : Operations)
++      {
++         unsigned int bound_fu;
++         if(!schedule.is_scheduled(operation) &&
++            HLS->allocation_information->is_vertex_bounded_with(operation, bound_fu) &&
++            HLS->allocation_information->get_number_fu(bound_fu) == INFINITE_UINT)
++         {
++            ++type_demand[bound_fu];
++         }
++      }
++      if(!type_demand.empty())
++      {
++         const auto reported_span = get_aslap().CGetASAP().get_csteps();
++         const unsigned int span = reported_span > 1 ? reported_span : 1;
++         for(const auto& demand : type_demand)
++         {
++            const unsigned int share = (demand.second + span - 1) / span;
++            balanced_share[demand.first] = share > 1 ? share : 1;
++            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                           "---balanced share of " + HLS->allocation_information->get_fu_name(demand.first).first +
++                               " is " + STR(balanced_share.at(demand.first)) + " (" + STR(demand.second) +
++                               " operations over " + STR(span) + " control steps)");
++         }
++      }
++   }
++
+    CustomUnorderedSet<OpGraph::vertex_descriptor> RW_stmts;
+    compute_RW_stmts(RW_stmts, flow_graph, HLSMgr, funId);
+ 
+@@ -1253,6 +1309,22 @@ bool parametric_list_based::exec(
+                }
+                bool schedulable =
+                    used_resources.getRefResource(fu_type) != HLS->allocation_information->get_number_fu(fu_type);
++               /// An unconstrained type is bounded by its balanced share of this control step as well. The
++               /// operation refused here is black-listed like any other operation that finds no free resource, and
++               /// the step's black list is pushed back into the priority queues before the next step, so it is
++               /// retried one step later with a share of its own to spend.
++               if(schedulable && !LPBB_predicate)
++               {
++                  const auto share = balanced_share.find(fu_type);
++                  if(share != balanced_share.end() && used_resources.getRefResource(fu_type) >= share->second)
++                  {
++                     schedulable = false;
++                     INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                    "---Balanced share of " +
++                                        HLS->allocation_information->get_fu_name(fu_type).first + " (" +
++                                        STR(share->second) + ") already spent in this control step");
++                  }
++               }
+                auto update_Infeasible = [&]() -> bool {
+                   unsigned infeasable_value;
+                   if(infeasable_counter.find(current_vertex) == infeasable_counter.end())
+@@ -2487,6 +2559,57 @@ void parametric_list_based::compute_exec_stage_time(const unsigned int fu_type,
+          THROW_ERROR("unexpected case");
+       }
+    }
++   /// A bounded multi-cycle operation is measured from the clock edge it waits for, not from where its inputs
++   /// arrived.
++   ///
++   /// A unit the library gives more than one cycle is sequential: it latches its operands at the first clock edge
++   /// of its first allotted cycle and its result appears a fixed time after the edge that closes its last one. The
++   /// only time the logic in front of it spends is therefore the room before that first edge, and whatever of that
++   /// room is left over is not time the unit gets to keep. The library's execution time is quoted as if the
++   /// operation began at the start of its control step, so it already contains the whole of that first cycle; the
++   /// in-step offset this operation actually starts at has to come back out of it, or the same wait is counted
++   /// twice.
++   ///
++   /// Without the subtraction, ending_time is cs*clock_cycle plus the offset plus the quoted time, so it slides out
++   /// of the step by exactly how far into the step the operation starts. Two things are paid for that slide.
++   /// MultiCond0 in CheckSchedulabilityConditions compares the ending time less (n_cycles - 1) clock periods
++   /// against the end of the step, so a multi-cycle operation is refused every chained position past a threshold
++   /// that depends on nothing but the offset: the address arithmetic feeding a load or a store is forced into a
++   /// control step of its own, and the boundary between the two is paid in states and in the registers that hold
++   /// the address across it. Further out, set_execution_end reads the end control step off floor(ending_time /
++   /// clock_cycle), so a large enough offset credits the operation an extra control step of occupancy and makes its
++   /// result reach its consumers one step later than the hardware offers it.
++   ///
++   /// Measured from the edge, the ending time is cs*clock_cycle plus the quoted time whatever the offset, which is
++   /// where the hardware really puts it, and the end control step stops depending on where in the step the inputs
++   /// turned up. The pipelined branch just above already measures its recomputed time exactly this way, and the
++   /// indirect-access clamp earlier in this function is the special case the reference node patched on its own: it
++   /// is covered here instead, because it rewrites op_execution_time and leaves it measured from the inputs, like
++   /// every other multi-cycle operation.
++   ///
++   /// Three guards keep the correction to what it can justify. Only a bounded operation is corrected, because an
++   /// unbounded one has its ending time clamped to the step by the caller and its length is not a library time at
++   /// all. Only a non-pipelined one -- stage_period is zero and the initiation time is zero -- so the subtraction
++   /// the branch above already applies is never applied twice. And the subtraction is given only while the inputs
++   /// still settle before that first edge; past that point the operation keeps the length it has today, so the
++   /// ending time still leaves the step and the operation still waits for the next one. The correction only ever
++   /// shortens a modelled length, so a step admits at least what it admits today: control steps, cycles and the
++   /// initiation interval of a loop can only fall or stay, and the metric is area, 0.4 weighted, through the states
++   /// and the registers the extra boundaries cost.
++   if(stage_period == 0.0 && n_cycles > 1 && HLS->allocation_information->get_initiation_time(fu_type, v) == 0 &&
++      HLS->allocation_information->is_operation_bounded(op_graph, v, fu_type))
++   {
++      const double in_step_offset = current_starting_time - double(cs) * clock_cycle;
++      const bool inputs_settle_in_first_cycle =
++          in_step_offset + setup_hold_time + phi_extra_time + scheduling_mux_margins < clock_cycle;
++      if(in_step_offset > 0.0 && inputs_settle_in_first_cycle && op_execution_time > in_step_offset)
++      {
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---Multi-cycle operation measured from the clock edge: execution time " +
++                            STR(op_execution_time) + " less the in-step offset " + STR(in_step_offset));
++         op_execution_time -= in_step_offset;
++      }
++   }
+    /// Stage period has already been used for computing ending time of operation
+    /// If the operation has registered inputs, the stage period of first stage is 0 (mux delay is described by
+    /// connection time)

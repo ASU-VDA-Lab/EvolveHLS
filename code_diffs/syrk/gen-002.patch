@@ -1,0 +1,149 @@
+# syrk, generation 2
+# commit fa8084003c96af2cd25ac4678a1edb6f67b7c72c
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 02
+
+summary: allocation_information credits an operation of a flat datapath function half its characterized delay, so a combinational leaf module is not cut into more states than its logic needs
+
+hypothesis: the syrk inner loop costs exactly four cycles per iteration because a call always consumes whole states and the three calls per iteration are __float_mule (1 state), __float_mule (1 state) and __float_adde (2 states). __float_adde needs two states only because the delay model is about four times pessimistic: the timing report closes the whole 24x24 float multiply plus 1.26 ns of trailing logic in 3.20 ns where the model credits 6.28 ns for the multiply alone. A function with no memory operation and no call is one combinational cone from its inputs to its outputs, and synthesis flattens and re-optimizes a whole state, so each unit characterized standing between its own registers is credited boundary overhead that is not there. Credit such a function half its characterized delay and __float_adde should collapse to one state, taking the inner loop to three cycles and freeing its internal register stage, while the caller keeps its own pessimism because estimate_call_delay reports the undiscounted internal path. Cycles down by a quarter at a longer critical path, area down by the register stage.
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.95,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.670292784535; best 0.707599875352
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: the mechanism fired on both soft-float modules and did what it was drafted to do. __float_adde went from 2 states and 2 cycles to 1 state and 1 cycle, its 103 internal flip-flops to 0, and both the registered done port and the BB8 note "Minimum II=2 due to multi-cycles operations" disappeared, minII 3 to 2. __float_mule was already one state and did not move, but its reported slack went 2.2679 to 5.8320, so the discount reached it and had nothing to collapse. kernel_syrk went 17 to 16 control steps, 15 to 14 states, register_SE 32 to 18. Attribution 0.670293 against the bar 0.707600 accepts: cycles 37214 to 30312, down 18.5 percent and 3.26 per inner iteration instead of 4; critical path 3.2413 to 3.6072 ns, up 11.3 percent; latency 120621 to 109342, down 9.4 percent. Area is almost flat, 13325.8 to 13279.3, down 0.35 percent, because the adder register stage came out while its combinational cone grew. The deeper state still closes the 5.0 ns nominal clock with 1.39 ns to spare, which is the headroom the four-times model pessimism predicted. Tuned 0.670293 at flags/t004, clock_scale 1.95, is the same RTL as the attribution trial down to the digest and won by rounding, so no proposal added anything on top of the compiler change. The eight trials say this design has no chaining left to give at the flag level: 1.95 is bit-identical, 1.4 costs 0.792242, fsm_encoding one-hot 0.673061 and binary bit-identical to auto, timing_model SIMPLE bit-identical, inline_max_cost 200 0.713481 because inlining dissolves the very leaf functions this patch acts on and replicates the float units, and with 1.95 on top 0.761757. reference 0.850666. The lesson for later nodes: the cycle count is now one state per call, three per inner iteration, and the floor of this mechanism; going below it needs two calls in one state, which the registered inputs of a constrained function still forbid.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..51e52beff 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -36,6 +36,7 @@
+ #include "area_info.hpp"
+ #include "basic_block.hpp"
+ #include "behavioral_helper.hpp"
++#include "call_graph_manager.hpp"
+ #include "custom_map.hpp"
+ #include "custom_set.hpp"
+ #include "dbgPrintHelper.hpp"
+@@ -104,6 +105,13 @@ AllocationInformation::InitializeDSPDB(const AllocationInformation* allocation_i
+ 
+ static const double epsilon = 0.000000001;
+ 
++/// Fraction of its characterized delay credited to an operation of a flat datapath function (see
++/// AllocationInformation::IsFlatDatapathFunction). A unit is characterized standing alone, between its own registers,
++/// so its delay carries boundary overhead that disappears once the unit is one gate cone among many inside a single
++/// state: synthesis flattens the whole state and re-optimizes it. This is the share of the characterized delay that
++/// survives that flattening.
++static const double flat_datapath_delay_share = 0.5;
++
+ namespace
+ {
+    unsigned int computeMuxTreeLevels(unsigned int mux_ins)
+@@ -135,14 +143,31 @@ AllocationInformation::AllocationInformation(const HLS_managerRef _hls_manager,
+    debug_level = _parameters->get_class_debug_level(GET_CLASS(*this));
+ }
+ 
++bool AllocationInformation::IsFlatDatapathFunction() const
++{
++   /// The top function owns the interface and the memory controller: it is never a plain cone of logic.
++   if(hls_manager->CGetCallGraphManager().GetRootFunctions().count(function_index))
++   {
++      return false;
++   }
++   for(const auto v : op_graph.vertices())
++   {
++      if(op_graph.CGetNodeInfo(v).node_type & (TYPE_LOAD | TYPE_STORE | TYPE_MEMCPY | TYPE_RW | TYPE_EXTERNAL))
++      {
++         return false;
++      }
++   }
++   return true;
++}
++
+ double AllocationInformation::time_m_execution_time(operation* op) const
+ {
+-   return op->time_m->get_execution_time() * time_multiplier;
++   return op->time_m->get_execution_time() * time_multiplier * flat_datapath_discount;
+ }
+ 
+ double AllocationInformation::time_m_stage_period(operation* op) const
+ {
+-   return op->time_m->get_stage_period() * time_multiplier;
++   return op->time_m->get_stage_period() * time_multiplier * flat_datapath_discount;
+ }
+ 
+ double AllocationInformation::lut_time_unit(unsigned int in_bits) const
+@@ -2763,6 +2788,14 @@ double AllocationInformation::estimate_call_delay() const
+           "---Minimum slack " +
+               STR(minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0));
+       call_delay -= minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0;
++      /// The slack above was measured with this function's operations credited only their flat-datapath share, which is
++      /// a claim about this function's own cone. The caller chains its own logic after the call, a different cone, and
++      /// must not inherit the claim: report the undiscounted estimate of the internal path. A module whose state count
++      /// did not change is reported exactly as before; one whose states merged is charged a whole state.
++      if(flat_datapath_discount < 1.0 && call_delay > 0.0)
++      {
++         call_delay = std::min(clock_budget, call_delay / flat_datapath_discount);
++      }
+    }
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Call delay without slack " + STR(call_delay));
+    if(call_delay < 0.0)
+@@ -3397,6 +3430,11 @@ void AllocationInformation::Initialize()
+        hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("mux_time_multiplier", HLS_D, 1.0);
+    memory_correction_coefficient =
+        hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("memory_correction_coefficient", HLS_D, 0.7);
++   /// A function with no memory operation and no call is one combinational cone from its inputs to its outputs. Every
++   /// state boundary inside it is a decision of this scheduler alone, taken on characterized delays that were measured
++   /// with each unit standing between its own registers. Credit those delays the share that survives the flattening of
++   /// a state, so that such a function is not cut into more states than its logic needs.
++   flat_datapath_discount = IsFlatDatapathFunction() ? flat_datapath_delay_share : 1.0;
+ 
+    double relative_connection_offset = 0.0;
+    const bool has_relative_connection_offset = hls_manager->TryGetParameterFromParameterOrDevice<double>(
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..bbbef6273 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -128,6 +128,10 @@ class AllocationInformation
+    /// The coefficient used for estimating fanout delay
+    double fanout_coefficient;
+ 
++   /// coefficient applied to the characterized delay of the operations of this function when the function is a flat
++   /// combinational datapath; 1.0 when it is not
++   double flat_datapath_discount{1.0};
++
+    /// coefficient used to modify DSPs execution time
+    double DSPs_margin;
+ 
+@@ -219,6 +223,10 @@ class AllocationInformation
+ 
+    std::string get_latency_string(const std::string& lat) const;
+ 
++   /// return true when the body of this function is a single combinational cone: no memory operation and no call, so
++   /// every operation of the function belongs to one block of logic that synthesis flattens and re-optimizes
++   bool IsFlatDatapathFunction() const;
++
+    /// return the execution time of the operation corrected by time_multiplier factor
+    double time_m_execution_time(operation* op) const;
+ 

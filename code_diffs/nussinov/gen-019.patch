@@ -1,0 +1,75 @@
+# nussinov, generation 19
+# commit 78483f6bbca8d232a9d52e7708c02d4d2e790795
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 19
+
+summary: let a control-dependence edge be decided by whether its target may move across the control dependence instead of by whether its source can be chained
+
+hypothesis: in sdc_scheduling2.cpp the dependence loop asks CanBeChained(operation, tgt) first and, when it is false, charges a -1 constraint on every out-edge of the operation, which forces the target a whole control step after the source. CanBeChained answers from datapath facts alone: the source is a store, the source is unbounded, the target is a load from a distributed memory. An edge that carries only a control dependence moves no value from the source to the target, so none of those facts apply to it; the target waits for the branch that guards it, not for the source result to settle through combinational logic. The chainable branch of the same if-chain already decides that kind of edge with CanBeMovedAcrossControlDependence and skips the constraint when the target may move, so the patch makes the chaining verdict govern data edges only and lets all three branches share the control-dependence test. This brings the gen-09 reference idea, charge a constraint only along what is really owed, onto the one structural quantity this file owns, the -1 itself, while keeping the parent gen-06 chained-path delay weight. It changes which constraints exist and not what any of them costs: no delay the scheduler reserves is touched and the chained-delay graph still refuses every edge CanBeChained refuses, so the data path is unchanged by construction and the gain, if any, is control steps at a flat critical path. nussinov is full of stores and of unbounded soft-float calls, which is where CanBeChained is false, so the freed edges should be plentiful.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 48f093e3e0e2a43733af7b9ec2edd3f8c684a45c
+
+parent commit: 5965deab0c38197edaa84763bcfd688921ad8524
+
+operator: e2 dff6ad5734d6c2cc62741a2cc8852694e36f5670
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.75,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.788916771308; best 0.758468896477
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The edge class the patch targets is empty on this kernel. The attribution trial flags/t001 scores 0.788916771308 against best 0.758468896477 and reproduces the long-standing no-change baseline of this pair exactly: 138765 cycles, 35 control steps, 34 states, 24 registers, 36 muxes, area 13926.696, critical path 1.36 ns, slack 2.35507 ns, 1011 MUX2_X1 and 704 flip-flops, every one of those the same number gen-18, the other child of gen-06, measured under these same incumbent flags. The unit counts, storage values, performance conflicts, scheduler fmax 272.815 MHz and scheduler slack 0.084518 ns are identical too, so not one constraint changed and the schedule is the stock one. The tuned trial flags/t007 confirms it from the other side: enable_fsmx true gives 0.788508690645, the gen-09 attribution score to all twelve digits, and gen-09 reported byte-identical RTL. The RTL diff is large only because the score compares against the incumbent gen-17, whose relaxed root budget schedules nussinov in 34 control steps and 125521 cycles under its own flags; it is not evidence this patch moved anything. The explanation is that the guard the patch adds, a selector with no bit outside CDG_SELECTOR, is almost never true in this op graph: bambu carries the control dependence on the same edge as the data, anti or output dependence that joins the same pair, and a store or an unbounded soft-float call reaches its successors through a memory dependence as well, so the new branch is unreachable here and the chaining verdict still decides every edge. That completes the picture gen-06 and gen-09 drew: both quantitative terms of the SDC formulation are slack, and now the one structural term this file owns, the -1 from CanBeChained, cannot be reached from the scheduler at all, because the edges that would carry it are not purely control dependences. A later scheduling generation on this pair that is to move anything must change CanBeChained itself, which lives in the allocation layer, or the multi-cycle term a BRAM read adds to an edge delay. The flag search added nothing to the decision: the attribution trial lost to the incumbent and the winner was proposal 5, enable_fsmx true, at 0.788508690645, which only recovers the parent number and still does not reach the bar. The reference trial was 0.857562091840. The clock_scale probes all lost and left the mapped shape unchanged, which is itself consistent with an inert patch: 0.73 gave 0.788916774824, equal to the attribution to eight digits, 0.78 gave 0.810687884237, 0.70 gave 0.896943157141 and 0.80 gave 0.908122660704, the cliff sitting exactly where gen-06 found it. inline_max_cost 150 gave 0.791653795253 alone and 0.867022323441 with clock_scale 0.78, so the extra inlining created no reachable control-dependence edges either. Reject on the strict bar: 0.788916771308 is above the incumbent 0.758468896477.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index 14a20a7f5..76ea9cfbc 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -200,15 +200,33 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+          else
+          {
+             auto chainingP = allocation_information->CanBeChained(operation, tgt);
++            /// An edge that carries only a control dependence moves no value from the source to the target:
++            /// the target waits for the branch that guards it, not for the source's result to settle through
++            /// combinational logic. Chaining feasibility is a question about that combinational path, and
++            /// CanBeChained answers it from datapath facts alone - the source is a store, the source is
++            /// unbounded, the target is a load from a distributed memory. None of those facts say anything
++            /// about a dependence along which no value travels.
++            ///
++            /// So the chaining verdict governs data edges only. On a control-dependence edge the question that
++            /// is actually owed is whether the target may be moved across its control dependence, which is the
++            /// test the chainable case below already applies to this same kind of edge, and which the three
++            /// branches now share. Where the target may move, the original code still charged a whole control
++            /// step, the largest separation this constraint can express, purely because the source happened to
++            /// be a store or an unbounded call. Every such step is paid on every execution of the block.
++            ///
++            /// This changes which constraints exist, not what any of them costs: no delay the scheduler
++            /// reserves is touched, and the chained-delay graph built below still refuses every edge
++            /// CanBeChained refuses, so the data path the backend has to close is unchanged by construction.
++            const auto data_dependence = (filtered_op_graph.GetSelector(oe) & ~CDG_SELECTOR) != 0;
+             /// check first chaining
+-            if(!chainingP)
++            if(!chainingP && data_dependence)
+             {
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                               "---Added no-chaining constraint -1 " + op_info.vertex_name + "-" + tgt_info.vertex_name);
+                solver.add_constraint(operation_to_varindex.at(operation), operation_to_varindex.at(tgt), -1);
+             }
+             /// Not control dependence
+-            else if(filtered_op_graph.GetSelector(oe) & ~CDG_SELECTOR)
++            else if(data_dependence)
+             {
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                               "---Added dependence constraint 0 " + op_info.vertex_name + "-" + tgt_info.vertex_name);

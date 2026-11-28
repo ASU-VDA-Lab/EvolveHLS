@@ -1,0 +1,191 @@
+# fdtd-2d, generation 38
+# commit 1c3242f33ef72ee8cbfdf20a421cd3ec14bda1b6
+
+experiment: polybench-lane-c__nangate45__fdtd-2d
+
+itr-count: 38
+
+summary: level the list scheduler per-type concurrency to the average a schedule spread over the basic block dependence-critical depth would need
+
+hypothesis: two operations of one functional-unit type started in the same control step force two instances, and module binding can never merge them, because it may only share operations that are not concurrent. The incumbent schedule holds 2147 operations in 38 control steps and binding instantiates 2124 modules, ui_shl 323, ui_shr 327, ui_and 338, so sharing is essentially nil, 88 percent of the 27544 area is combinational datapath, and the area ratio 0.863 is the weak half of the cost against latency 0.4325. The flag trace says the step count is not bought with concurrency here: it is frozen at 38 for every clock_scale from 1.5 to 1.65 while bambu own slack is already 0.0397 ns, so the steps are set by the memory chain through the single BMEMORY_CTRLN with four channels, not by how many soft-float masks and shifts fit beside each other. The patch therefore counts each basic block operations per functional-unit type, reads the block dependence-critical depth off the resource-free ASAP schedule the priority metric already builds, and gives every unconstrained type a per-step quota of the census divided by that depth, rounded up, at least one; an operation whose type already occupies its quota in the current step is blacklisted for that step and retried in the next. Memory, control, external, unbounded and resource-constrained operations are exempt, and loop-pipelined blocks are exempt, so the memory chain, the FSM and the II search keep their schedule. Capacity cannot be short, because the rounded-up quota times the depth is at least the census and the block needs at least depth steps, so the predicted effect was fewer instances and less area at no cost in control steps.
+
+suite fingerprint: d2429c20903fd1d29dd2ccc0b9c122ab01b4773088c26510b6e3ae0ed5531402
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 32426bfefd48f313817c6e7a7a426c54ceb48130
+
+parent commit: 815da6f3ce7cacafea85afa9bdaca25fb08533fc
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.55,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":400,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 1.93346514416; best 0.595159460865
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the quota paid the whole control-step price and collected none of the area it was meant to buy. Attribution 1.93346514416 against the bar of 0.595159460865, a 3.2x loss, and the tuned score 1.37089861681 from flags/t005, inline_max_cost=400, is still more than twice the bar; the reference trial scored 1.53750251158. Control steps went 38 to 132 and cycles 40826 to 234878 while the achieved period only moved 3.125 to 3.383 ns, so latency rose 5.8x. Both halves of my capacity argument were wrong. The ASAP depth is far larger than the greedy step count, so the quota was much tighter than the realized schedule could absorb, and capacity free in a later step is useless to an operation whose dependences make it ready only in a narrow window: the block kept spilling into fresh steps, and scheduler_slack_ns went 0.0397 to 2.9436, which says the new steps are mostly empty and the per-step budget now goes unused. Worse, the instance count barely moved, modules 2124 to 1973 and ui_and 338 to 320, ui_shl 323 to 316, ui_shr 327 to 320, even though performance_conflicts fell from 11542 to 0: with every conflict removed, module binding still refused to share, because the clique-covering filter drops a clique when the multiplexer area it would add reaches the resource area it would save, and on this device that is true of every one of these small bit-sliced units. The levelling then charged for the longer value lifetimes it created, storage_values 199 to 595, allocated multiplexers 183 to 737, MUX2_X1 1455 to 2192, flip-flops 718 to 858, so area fell only 27544 to 25361 while bambu own mux-area estimate went 2514 to 230819. The lesson for this component is that concurrency is not what prevents functional-unit sharing in this compiler, the module-binding area filter is, so any scheduling heuristic that spends control steps to reduce same-type concurrency on this design pays in latency and in muxes and registers and buys no instances back; the area lever for these units lives in that filter, not in the schedule.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..2b372b566 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -1012,15 +1012,43 @@ bool parametric_list_based::exec(
+    /// Setting priority
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "   Setting priority...");
+    refcount<priority_data<int>> Priority;
++   /// Balanced reuse: the dependence-critical depth of this basic block, in control
++   /// steps, read off the resource-free ASAP schedule the priority metric already
++   /// builds. The block cannot be scheduled in fewer steps than this, so a
++   /// functional-unit type levelled over that many steps needs only its average
++   /// concurrency, never its greedy per-step peak.
++   unsigned int chain_depth = 0;
++   const auto record_chain_depth = [&](const ASLAP& aslap) {
++      const auto& asap = aslap.CGetASAP();
++      auto first = std::numeric_limits<unsigned int>::max();
++      auto last = 0u;
++      for(const auto op : Operations)
++      {
++         if(!asap.is_scheduled(op))
++         {
++            continue;
++         }
++         const unsigned int cs = asap.get_cstep(op).second;
++         first = std::min(first, cs);
++         last = std::max(last, cs);
++      }
++      chain_depth = first <= last ? last - first + 1u : 0u;
++   };
+    switch(parametric_list_based_metric)
+    {
+       case ParametricListBased_Metric::STATIC_MOBILITY:
+-         Priority = refcount<priority_data<int>>(new priority_static_mobility(get_aslap()));
++      {
++         const ASLAP& aslap = get_aslap();
++         record_chain_depth(aslap);
++         Priority = refcount<priority_data<int>>(new priority_static_mobility(aslap));
+          break;
++      }
+       case ParametricListBased_Metric::DYNAMIC_MOBILITY:
+       {
++         const ASLAP& aslap = get_aslap();
++         record_chain_depth(aslap);
+          Priority = refcount<priority_data<int>>(
+-             new priority_dynamic_mobility(get_aslap(), ready_vertices, CTRL_STEP_MULTIPLIER));
++             new priority_dynamic_mobility(aslap, ready_vertices, CTRL_STEP_MULTIPLIER));
+          break;
+       }
+       case ParametricListBased_Metric::STATIC_FIXED:
+@@ -1038,6 +1066,85 @@ bool parametric_list_based::exec(
+          THROW_UNREACHABLE("");
+    }
+ 
++   /// Balanced reuse quota. Two operations of one functional-unit type started in
++   /// the same control step force two instances, and no later binding pass can
++   /// merge them: module binding may only share operations that are not
++   /// concurrent. The greedy fill of the list scheduler therefore buys its
++   /// concurrency in hardware even where it buys no control step, which is the
++   /// common case for the unconstrained glue of a soft-float datapath: the step
++   /// count of such a block is set by its memory chain, not by how many masks and
++   /// shifts fit beside each other. For every type without an explicit resource
++   /// constraint the quota is the concurrency a schedule levelled over
++   /// chain_depth steps would need, at least one. Capacity is never short:
++   /// ceil(n/chain_depth) * chain_depth >= n, and the block takes at least
++   /// chain_depth steps anyway, so the surplus operations land in later steps
++   /// where one instance can serve them all.
++   CustomUnorderedMap<unsigned int, unsigned int> reuse_quota;
++   const bool balanced_reuse = !LPBB_predicate && chain_depth > 1;
++   if(balanced_reuse)
++   {
++      CustomUnorderedMap<unsigned int, unsigned int> type_census;
++      for(const auto op : Operations)
++      {
++         if(schedule.is_scheduled(op))
++         {
++            continue;
++         }
++         unsigned int bound_type;
++         if(HLS->allocation_information->is_vertex_bounded_with(op, bound_type))
++         {
++            ++type_census[bound_type];
++         }
++         else
++         {
++            /// An unbound operation is counted against every type that could take
++            /// it, so an ambiguous operation only ever loosens a quota.
++            for(const auto candidate : HLS->allocation_information->can_implement_set(op))
++            {
++               ++type_census[candidate];
++            }
++         }
++      }
++      for(const auto& census : type_census)
++      {
++         reuse_quota[census.first] = std::max(1u, (census.second + chain_depth - 1u) / chain_depth);
++      }
++   }
++
++   /// True when one more operation of this type would take the current control
++   /// step above the levelled quota. Memory, control, external and unbounded
++   /// operations are exempt: they are what sets the step count of the block, so
++   /// deferring them lengthens the schedule and buys no instance back. Types with
++   /// an explicit resource constraint are exempt too, they are already capped.
++   const auto over_reuse_quota = [&](const unsigned int fu_type, const OpGraph::vertex_descriptor v,
++                                     const unsigned int occupancy) -> bool {
++      if(!balanced_reuse || !reuse_quota.count(fu_type))
++      {
++         return false;
++      }
++      if(HLS->allocation_information->get_number_fu(fu_type) != INFINITE_UINT)
++      {
++         return false;
++      }
++      if(HLS->allocation_information->is_direct_access_memory_unit(fu_type) ||
++         HLS->allocation_information->is_indirect_access_memory_unit(fu_type))
++      {
++         return false;
++      }
++      const auto node_type = flow_graph.CGetNodeInfo(v).node_type;
++      if(node_type & ((TYPE_LOAD) | (TYPE_STORE) | (TYPE_MEMCPY) | (TYPE_EXTERNAL) | (TYPE_RW) | (TYPE_RET) |
++                      (TYPE_GOTO) | (TYPE_MULTIIF) | (TYPE_LABEL) | (TYPE_PHI) | (TYPE_VPHI) | (TYPE_INIT) |
++                      (TYPE_ATOMIC)))
++      {
++         return false;
++      }
++      if(!HLS->allocation_information->is_operation_bounded(flow_graph, v, fu_type))
++      {
++         return false;
++      }
++      return occupancy >= reuse_quota.at(fu_type);
++   };
++
+    /// priory queues set up
+    unsigned int n_resources = HLS->allocation_information->get_number_fu_types();
+ #if HAVE_UNORDERED
+@@ -1253,6 +1360,19 @@ bool parametric_list_based::exec(
+                }
+                bool schedulable =
+                    used_resources.getRefResource(fu_type) != HLS->allocation_information->get_number_fu(fu_type);
++               if(schedulable && over_reuse_quota(fu_type, current_vertex, used_resources.getRefResource(fu_type)))
++               {
++                  INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                 "---" + current_info.vertex_name + " deferred: its unit type is already at the "
++                                                                    "levelled reuse quota " +
++                                     STR(reuse_quota.at(fu_type)));
++                  if(black_list.find(fu_type) == black_list.end())
++                  {
++                     black_list.emplace(fu_type, OpVertexSet(&FB->GetOpGraphsCollection()));
++                  }
++                  black_list.at(fu_type).insert(current_vertex);
++                  continue;
++               }
+                auto update_Infeasible = [&]() -> bool {
+                   unsigned infeasable_value;
+                   if(infeasable_counter.find(current_vertex) == infeasable_counter.end())

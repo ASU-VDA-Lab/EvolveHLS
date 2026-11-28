@@ -1,0 +1,120 @@
+# deriche, generation 41
+# commit 4bf96bbaa11d28d8d16b3ea74793aa16619d5a6e
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 41
+
+summary: the computed list priority charges an operation for the queue at its functional unit, call points over instances, so the height stops crediting a parallelism the shared units do not have
+
+hypothesis: gen-27 showed that fun_dominator_allocation over-counted by charging one calling instance a callee instance per call point. Call points are not instances: module binding gives one unit per callee per caller however many call sites it has, and the call points only decide how often that one unit is started. The computed fixed priority on this branch makes the mirror of that error. The height of an operation is the longest path in execution time to a sink and it sums one execution time per operation, as if every operation had a unit of its own; it never asks how many instances serve the operations it counts. On deriche the shared units are the ones gen-27 studied: kernel_deriche calls expf seven times and the netlist holds one p_internal_expf, and the scheduler's own proxyFunCond then refuses two calls to one proxied function in a control step, so those operations do not run in parallel, they queue. Carry gen-27's ratio into the priority. For each functional unit type the queue depth is its call points over its instances, rounded up, which is how many operations one instance serves one after another, and an operation that loses that race waits the depth less one times its own execution time beyond what its height claims. QUEUE_WEIGHT times that wait is added to the height. A unit with an unbounded instance count, or one whose call points fit in its instances, keeps a wait of zero, so the order moves only where a unit is oversubscribed. The calls into the shared float units should then leave the ready list ahead of equally tall operations on free units, start the serialized queue earlier and cut cycles, the larger term of a latency that is 60880 cycles times the period.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f9298638d44c932576125046d040840707d11391
+
+parent commit: 45d772bd86d9a0f53da5ca74ec3420e6cd84a968
+
+operator: e2 1063f4f2209c0f07a0606a1a700e3148ae3eb897
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.52,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.548049427592; best 0.539392698421
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The patch is inert. The attribution trial scores 0.548049427592 against a bar of 0.539392698421, 1.60 percent short, and the tuned score is the same 0.548049427592 because the winner is the attribution trial itself and none of the eight proposals beat it. The score is not merely close to the parent's, it is the parent's to every digit: gen-20 measured 0.548049427592 under this same configuration, and every digest field it reported comes back unchanged here, area 58245.488, critical path 3.69 ns from Controller_i.present_state bit 4 to a Datapath_i.reg_0.reg_out1 bit, 60880 cycles, 78 control steps, 92 states, 195 muxes, MUX2_X1 4221, 35 registers against a lower bound of 34, 272 modules, 222 storage values, zero performance conflicts. The reference trial is 0.779478106764, gen-20's reference to twelve digits as well. The queue wait is therefore zero for every operation, and the cause is a scope error, not a modelling one: parametric_list_based::exec builds the priority per scheduling region, so Operations holds one basic block's operations, and deriche's seven expf calls sit in seven different regions. Within a region each shared unit has one call point, the depth is one everywhere, and the term vanishes. get_number_fu also returns INFINITE_UINT for every unit the list scheduler allocates on demand, which leaves only the proxied functions and the single memory channel constrained at all. The finding for the tree is that gen-27's ratio is a whole-function quantity and has to be counted over the call graph, or over every region of the function, before it is charged to one region's priority; charged per region it is identically one. The flag search still bought four readings on this netlist. cprf had never been measured on this pair: 0.9 costs 1.7 percent at 0.557549602739 and 0.8 costs 22.7 percent at 0.672467059308, and 0.8 paired with clock_scale 1.45 is no better at 0.661979411372, so no later node should spend a trial on cprf below 1.0. The clock_scale ladder is not monotone and 1.52 remains its minimum: 1.38 is 0.552371193625, 1.45 is 0.565435301232, which reproduces gen-20's 1.45 reading exactly, and 1.6 is 0.558533137214. inline_max_cost 120 is 0.556541618270 alone and 0.553958088705 with clock_scale 1.45, the best proposal of the eight and still 1.08 percent behind the attribution trial, so the plateau gen-27 won on does not carry to this netlist.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index 33a409889..32f8c1909 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -520,6 +520,27 @@ void parametric_list_based::CheckSchedulabilityConditions(
+ 
+ const double parametric_list_based::EPSILON = 0.000000001;
+ 
++/// Weight of the queue wait carried by the computed fixed priority.
++///
++/// The computed priority of an operation is its height, the longest path in execution time from the
++/// operation to a sink of the region. The height adds up one execution time per operation on that path, so
++/// it describes a region in which every operation has a functional unit of its own. It never asks how many
++/// instances serve the operations it counts.
++///
++/// Call points are not instances. Module binding gives one functional unit per operation type per function
++/// however many operations of that type the function holds; the number of those operations only decides how
++/// often that one unit is started. Operations that share a unit therefore do not run in parallel, they
++/// queue at it, and for a proxied function the scheduler enforces that queue itself: proxyFunCond refuses
++/// to place two calls to one proxied function in the same control step.
++///
++/// The queue wait charges an operation for that serialization. The queue depth of a unit is the ratio of
++/// its operations in the region to its instances, rounded up, so it is how many operations one instance has
++/// to serve one after another; an operation that loses that race waits the depth less one times its own
++/// execution time beyond what its height claims. At weight one the wait is added to the height in the same
++/// units. A unit with an unbounded instance count, or one whose operations fit in its instances, has depth
++/// one and a wait of zero, so the order only moves where a unit is genuinely oversubscribed.
++static const double QUEUE_WEIGHT = 1.0;
++
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
+ enum ResourceAttribute
+@@ -1034,7 +1055,12 @@ bool parametric_list_based::exec(
+          /// starts a long dependence chain then leaves the ready list first, and because the height is
+          /// measured in time rather than in control steps it also orders operations that share a control
+          /// step. A priority read from the constraints file always wins over the computed one.
++         ///
++         /// The height is given the queue wait of the operation, see QUEUE_WEIGHT: the height counts one
++         /// execution time per operation and never counts the instances that serve them, so an operation
++         /// bound to an oversubscribed unit is credited a parallelism the hardware does not have.
+          CustomUnorderedMap<OpGraph::vertex_descriptor, double> op_height;
++         CustomUnorderedMap<OpGraph::vertex_descriptor, double> op_queue_wait;
+          {
+             /// Time charged to one operation: its execution time, or the control steps it occupies when it
+             /// spans more than one.
+@@ -1096,6 +1122,28 @@ bool parametric_list_based::exec(
+                   }
+                }
+             }
++            /// The call points of each functional unit type: how many operations of the region GetFuType
++            /// sends to that unit, the same unit the height charged one execution time per operation to.
++            CustomUnorderedMap<unsigned int, size_t> fu_call_points;
++            for(const auto op : Operations)
++            {
++               ++fu_call_points[HLS->allocation_information->GetFuType(op)];
++            }
++            /// The queue depth of a unit is its call points over its instances, rounded up: how many
++            /// operations one instance serves one after another. A unit with an unbounded instance count,
++            /// or one whose call points fit in its instances, has depth one and no wait.
++            for(const auto op : Operations)
++            {
++               const auto fu_type = HLS->allocation_information->GetFuType(op);
++               const auto instances = HLS->allocation_information->get_number_fu(fu_type);
++               size_t queue_depth = 1;
++               if(instances != INFINITE_UINT && instances > 0)
++               {
++                  const auto call_points = fu_call_points.at(fu_type);
++                  queue_depth = (call_points + static_cast<size_t>(instances) - 1) / static_cast<size_t>(instances);
++               }
++               op_queue_wait[op] = static_cast<double>(queue_depth - 1) * op_time(op);
++            }
+          }
+          for(auto op : Operations)
+          {
+@@ -1107,7 +1155,8 @@ bool parametric_list_based::exec(
+             else
+             {
+                /// A thousandth of a control step is the resolution of the computed priority.
+-               priority_value[op] = static_cast<int>(op_height[op] * 1000.0 / clock_cycle);
++               priority_value[op] =
++                   static_cast<int>((op_height[op] + QUEUE_WEIGHT * op_queue_wait[op]) * 1000.0 / clock_cycle);
+             }
+          }
+          Priority = refcount<priority_data<int>>(new priority_fixed(priority_value));

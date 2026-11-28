@@ -1,0 +1,124 @@
+# correlation, generation 15
+# commit 80490b65fa52e1e87e52072dd195f94d3c9621a5
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 15
+
+summary: price the chained-operation register overhead credit by the width of the unit it is credited to: up to three quarters of the credited delay at one bit, the previous half at 32 bits, a quarter at 64, bounded so that no unit is ever credited down to free
+
+hypothesis: the credit gen-02 added gives back one launching register clock-to-output delay, a fixed absolute quantity, but caps it at a width-blind half of the delay the unit is about to be credited with. Only the logic part of a characterized time grows with operand width, so the share of the measurement that overhead can account for falls as the unit widens: a reference width of 32 over the precision of the unit prices that share, which leaves a 32-bit unit the flat half it had, hands the one-bit flag and exponent-width operations of an inlined soft-float chain up to three quarters of their own small delay, and leaves a mantissa multiplier or any other wide unit as little as a quarter. The bounds at 0.25 and 0.75 keep a credit from ever making an operation free, which is the reference node width guard carried over: there a merge may never add a flip-flop, here pricing may never take away a whole delay. The expected move is in latency, weighted 0.6: packing shifts toward the narrow links of the soft-float chains, where one more operation per control step costs almost no real path, and away from the wide links, where it costs the most, so cycles should hold or fall while the 4.5646 ns effective period falls with them.
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+parent commit: 9e61baa93711fbc0b85a6584d944365ca4bd9911
+
+operator: e2 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.612182770811; best 0.604991743106
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, scores 0.612183 against the bar of 0.604992, so this is a reject, and a reject with nothing of its own in it: trial t001 produced rtl.sha 53b0a1d3cc29842d, the same hash the parent attribution trial produced, so the netlist is identical -- 29648 cycles, 36 control steps, 53 states, 18 registers, 80 muxes, 1770 MUX2 cells, area 32521.162 and effective period 4.5646 ns. Trial t006 confirms it a second way: under timing_model=EC the candidate scores 0.636489726649, the gen-02 attribution score to twelve digits. The pricing is invisible, and the structure of the credit says why. The credit is the smaller of get_setup_hold_time and a share of the credited delay, so the share can only bind where that delay is small, and on correlation the setup-hold term is evidently the smaller one for every unit the credit reaches. The other reading is the precision itself: allocation.cpp forces max_prec to 0 for memory, proxy, resource-constrained and bambu-provided units, get_prec then reports 32, and 32 is exactly the width at which the priced share equals the flat half it replaced, so the soft-float operators that dominate this kernel may all be priced unchanged. Both readings say the share is not the lever: the next step in this component has to move the absolute term, how many register delays are credited back, or widen which units qualify at all. The flag search did find something. Tuned 0.604161192242 at trial t003, enable_fsmx=True, is the one proposal that beat the attribution trial: cycles hold at 29648 and 80 cells of extra area, 32521.162 to 32601.227, buy an effective period of 4.4471 ns against 4.5646, which lands below the incumbent 0.604992 -- on a compiler byte-identical to the parent, so the gain belongs to the flag and not to the patch, and acceptance rightly does not follow. Trial t004 adds fsm_encoding=binary to it and scores the identical 0.604161192242, so that encoding is inert under fsmx as well; t007, constmul_kcm_enable=False, reproduces the attribution score exactly and is inert; registered_inputs=yes is the clear loss at 0.807974408976. The reference trial scores 0.876841504733.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 40fb92c80..0e0858100 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2324,11 +2324,24 @@ std::string AllocationInformation::get_latency_string(const std::string& lat) co
+ 
+ #define ARRAY_CORRECTION 0
+ 
+-/// Largest share of a single-cycle unit's credited delay that the chained-operation register
+-/// overhead credit may take back. Half keeps every unit at least half of its own logic delay, so
+-/// the credit can only matter where the characterization overhead dominates the logic.
++/// Share of a single-cycle unit's credited delay that the chained-operation register overhead
++/// credit may take back at the reference datapath width below. The credit itself is one register
++/// delay, a fixed absolute quantity; this is only the cap that keeps a unit from losing its own
++/// logic delay to it.
+ static const double CHAINING_OVERHEAD_FRACTION = 0.5;
+ 
++/// Datapath width at which that share is spent in full. A unit's characterized time is register
++/// overhead plus logic, and only the logic grows with width, so the overhead's share of the
++/// measurement falls as the unit widens: the cap is priced by this width over the unit's own.
++static const unsigned long long CHAINING_OVERHEAD_REFERENCE_PREC = 32;
++
++/// Bounds on the priced share. The lower bound leaves every unit, however wide, at least a
++/// quarter of its own credited delay, so a credit can never make an operation free; the upper
++/// bound stops a one-bit unit from giving back nearly all of its delay on the strength of the
++/// pricing alone.
++static const double CHAINING_OVERHEAD_FRACTION_MIN = 0.25;
++static const double CHAINING_OVERHEAD_FRACTION_MAX = 0.75;
++
+ double AllocationInformation::get_correction_time(unsigned int fu, const std::string& operation_name,
+                                                   unsigned int n_ins) const
+ {
+@@ -2745,15 +2758,30 @@ double AllocationInformation::get_correction_time(unsigned int fu, const std::st
+          res_value = res_value + correction;
+       }
+    }
+-   /// Chained-operation register overhead credit.
++   /// Width-priced chained-operation register overhead credit.
+    /// A unit's characterized execution time is a register-to-register measurement: besides the one
+    /// setup time removed above it still carries the launching register's clock-to-output delay and
+    /// the load the characterization drove. That overhead is paid once by the control step, not by
+    /// every operation chained inside it, so charging it per operation counts it again at each link
+    /// of a chain. Credit one further register delay to the combinational, non-memory units, and
+-   /// never take more than CHAINING_OVERHEAD_FRACTION of the delay the unit is about to be credited
+-   /// with, so that a wide or deep unit -- whose time is real logic -- keeps its delay while the
+-   /// shallow bit-level operations stop paying the overhead over and over along a chain.
++   /// never take more than a bounded share of the delay the unit is about to be credited with, so
++   /// that a unit whose time is real logic keeps its delay while the shallow bit-level operations
++   /// stop paying the overhead over and over along a chain.
++   /// That share is the part of the measurement the overhead can plausibly account for, and it is
++   /// not the same at every width: the overhead is one register's clock-to-output delay, a fixed
++   /// absolute quantity that does not grow with the operand width, while the logic the unit is
++   /// built from does. So price the share by width instead of spending a flat half of the delay
++   /// everywhere: CHAINING_OVERHEAD_REFERENCE_PREC over the unit's own precision scales it, which
++   /// leaves a unit at the reference width exactly the flat share it had, hands a narrower one
++   /// more of its own tiny delay -- in a soft-float chain that is the one-bit flag and the
++   /// exponent-width operations, where the measurement is almost all overhead -- and leaves a
++   /// mantissa multiplier or any other wide unit, whose delay is a carry chain, with far less.
++   /// The bounds keep both ends honest: no unit gives back more than
++   /// CHAINING_OVERHEAD_FRACTION_MAX of its delay, and every unit keeps at least
++   /// CHAINING_OVERHEAD_FRACTION_MIN of it, so no amount of pricing can credit an operation down
++   /// to free and let a chain through a control step for nothing. The absolute cap of one register
++   /// delay still holds over the priced share, so the credit never returns more overhead than
++   /// there is.
+    if(memory_type.empty() && memory_ctrl_type.empty() && elmt_bitsize == 0 && !is_a_proxy && !is_single_variable &&
+       has_to_be_synthetized(fu))
+    {
+@@ -2766,10 +2794,18 @@ double AllocationInformation::get_correction_time(unsigned int fu, const std::st
+          const auto credited_delay = time_m_execution_time(op_timing) - res_value;
+          if(credited_delay > 0.0)
+          {
+-            const auto overhead_credit =
+-                std::min(get_setup_hold_time(), CHAINING_OVERHEAD_FRACTION * credited_delay);
++            const auto fu_prec = std::max(get_prec(fu), 1ULL);
++            const auto priced_fraction =
++                std::min(CHAINING_OVERHEAD_FRACTION_MAX,
++                         std::max(CHAINING_OVERHEAD_FRACTION_MIN,
++                                  CHAINING_OVERHEAD_FRACTION *
++                                      static_cast<double>(CHAINING_OVERHEAD_REFERENCE_PREC) /
++                                      static_cast<double>(fu_prec)));
++            const auto overhead_credit = std::min(get_setup_hold_time(), priced_fraction * credited_delay);
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+-                           "---Applying chained-operation register overhead credit " + STR(overhead_credit));
++                           "---Applying width-priced chained-operation register overhead credit " +
++                               STR(overhead_credit) + " (precision " + STR(fu_prec) + ", share " +
++                               STR(priced_fraction) + ")");
+             res_value = res_value + overhead_credit;
+          }
+       }

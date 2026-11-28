@@ -1,0 +1,79 @@
+# durbin, generation 60
+# commit 780bda250d8329c435e75e8f15208d472aa18eef
+
+experiment: polybench-lane-c__nangate45__durbin
+
+itr-count: 60
+
+summary: a call is credited half the clock budget in the control step its last cycle sits in, instead of the whole budget, so the step a call occupies is no longer full by construction
+
+hypothesis: on this pair the only bounded non-memory units are the four soft-float proxy callees, and add_library credits each call clock_budget times (minCycles - 1) plus estimate_call_delay, where estimate_call_delay returns the whole clock budget cprf times clock_period. The credited time is then exactly minCycles whole steps, get_execution_time returns n_cycles times clock_budget, and parametric_list_based can chain nothing after a call: a call fills its control step by construction at every clock, since the budget and the call delay scale together. That occupancy of 1 is a placeholder pinned at the extreme of its range, not a measurement, and the callee last state is one state of a schedule built against the same budget with nothing making it full. This tunes the occupancy to 0.5, the midpoint of the range, so a caller gets half a step of room to chain cheap logic after a call result while every call still costs the same minCycles cycles. Control steps, states and cycles should fall with the loop bodies; the exposure is the achieved period, since the chains the model now allows are real logic, bounded by the fact that the only operations cheap enough to fit are address arithmetic and compares. The knee of clock_scale should move down, because for the first time the room a caller has inside a call step scales with the clock while the call cycle count does not.
+
+suite fingerprint: e6db299bd98b6775f8756a094385c2d1f6df0c64fd64ee84b2863713a08d8962
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 41fab0796bb988a6c0dcc6dde6fa43db7c0be036
+
+parent commit: c2b77cd326a697f4c5091aa6fe8e71c7519d8a33
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.4,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.8,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.84925652694; best 0.759858808844
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the tune is live, it bought exactly the schedule it was built to buy, and it paid for that room in the achieved period. The attribution trial flags/t001, the candidate under the incumbent flags, scored 0.84925652694 against the incumbent bar of 0.759858808844, 11.8 percent worse, so this rejects; the tuned score is 0.783989652253, the winner flags/t005 at clock_scale 1.40, so the flag search recovered 0.065 of the loss and still stayed 3.2 percent above the bar. The mechanism fired as predicted. Against the incumbent run gen-50 flags/t004 at the same flags the schedule is reproduced exactly, 25 control steps, 30 states, 5258 cycles, 53 storage values, 52 muxes and iteration latency 4 on BB2, BB7 and BB9, where the parent branch carries none of that mechanism and scored 0.789145 on the stock 31 steps and 48 states. So half a step of blind room buys the same packing the measured spare buys, and the whole loss is the chain that room let the scheduler build inside those steps. The achieved period rose 3.418793 to 4.116323 ns, up 20.4 percent, latency 17976 to 21643.6 ns, and area 33227.656 to 33626.125, up 1.2 percent, at MUX2_GATE 59, register_SE 66, MUX2_X1 4876, DFF_X1 2115 and 19059 instances. The ten worst paths name the chain: on the incumbent every one starts at Controller present_state, here every one starts inside the float adder callee at fu_kernel_durbin_428704_428855 Datapath_i reg_6 and ends at the caller registers reg_12 and reg_13 at 4.05 to 4.08 ns, which is the callee output to caller logic chain the credited call delay used to forbid. The occupancy is therefore two-sided and 0.5 overshoots: a blind fraction of the budget does not know how much the callee last state really leaves, and at clock_scale 1.70 it hands out 3.4 ns of it. The flag search confirms the knee moved down from 1.70 to 1.40 exactly as the hypothesis said it would, and maps the whole curve on this compiler: 1.30 at 0.887493, 1.40 at 0.783990, 1.50 at 0.794770, 1.60 at 0.835284, 1.70 at 0.849257, 1.80 at 0.816855 and 1.85 at 0.816855. The 1.40 winner is not the patch working, it is the patch getting out of the way: 31 control steps, 48 states, 5480 cycles and 35607.023 area at a 3.277599 ns period, the stock schedule at a short clock. One knob is newly closed on this pair: registered_inputs=auto scored 0.8492565269401803 at t009, bit-identical to the attribution trial, and 0.8352841392780359 at t010, bit-identical to clock_scale 1.60 alone at t003, so it changes no RTL here at either clock. The reference trial on stock low-level values scored 0.923459. The next step on this seam has to bound the room rather than pick a fraction of the budget: the room is worth 0 cycles beyond what the first slice of it already bought and costs 20 percent of the period at 0.5, so the only occupancies worth measuring are the high ones, near 0.75, where what is handed out is one mux level and a register instead of half a step.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 81d981d85..394889a35 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2746,21 +2746,36 @@ double AllocationInformation::get_correction_time(unsigned int fu, const std::st
+    return res_value;
+ }
+ 
++/// The share of the clock budget a call is credited in the control step its last cycle sits in.
++///
++/// The credited call delay is the one parameter that decides whether a caller may chain anything after a
++/// call result. add_library credits a call clock_budget * (minCycles - 1) + estimate_call_delay(), so at an
++/// occupancy of 1 the credited time is exactly minCycles whole steps, get_execution_time returns
++/// n_cycles * clock_budget, and the call fills its step by construction at every clock: the budget and the
++/// call delay scale together, which is why a longer clock could never buy a caller room inside a call's
++/// step. That 1 is a placeholder at the extreme of its range, not a measurement. The callee's last state is
++/// one state of a schedule built against the same budget, and nothing makes that state full; the midpoint
++/// of the range is the value that assumes neither a full nor an empty last state. The cycle count the call
++/// is credited is untouched, so a call still costs the same cycles; only the room the scheduler may fill
++/// after it changes.
++static constexpr double call_step_occupancy = 0.5;
++
+ double AllocationInformation::estimate_call_delay() const
+ {
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Estimating call delay");
+    double clock_budget = HLS_C->get_clock_period_resource_fraction() * HLS_C->get_clock_period();
++   double credited_budget = call_step_occupancy * clock_budget;
+    double scheduling_mux_margins = parameters->getOption<double>(OPT_scheduling_mux_margins) * mux_time_unit(32);
+    auto dfp_P =
+        parameters->isOption(OPT_disable_function_proxy) && parameters->getOption<bool>(OPT_disable_function_proxy);
+    double call_delay;
+    if(!dfp_P)
+    {
+-      call_delay = clock_budget;
++      call_delay = credited_budget;
+    }
+    else
+    {
+-      call_delay = clock_budget;
++      call_delay = credited_budget;
+       INDENT_DBG_MEX(
+           DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+           "---Minimum slack " +

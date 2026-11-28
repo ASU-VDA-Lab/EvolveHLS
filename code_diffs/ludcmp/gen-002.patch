@@ -1,0 +1,57 @@
+# ludcmp, generation 2
+# commit 6d752e82a80774e9877b1499d702dd36c8377b3f
+
+experiment: polybench-lane-a__nangate45__ludcmp
+
+itr-count: 02
+
+summary: charge a bounded callee the registered hand-over, not the whole clock budget, so a call no longer fills its last control step
+
+hypothesis: estimate_call_delay charges every call the whole clock budget, so add_library gives an HLS callee an execution time of one clock period times minCycles minus one, plus that budget, and get_execution_time then rounds it up to n_cycles whole periods. A call therefore ends exactly on a step boundary and nothing can chain with it, so every consumer of a call opens a fresh control step. ludcmp is single-precision soft float and its inner loops are chains of calls to __float_mul, 3 cycles, and __float_sub, 4 cycles, so this costs a control step per call. A bounded callee latches its inputs and hands its result over through its own registers, so the real delay in the step of the caller is the register-to-interconnect path, not a whole period. Charging a bounded callee that hand-over path, floored at half the budget, should cut cycles by opening the last step of each call to chaining, with the cycle count of the call itself unchanged because get_cycles is set explicitly to minCycles, and with area unchanged.
+
+suite fingerprint: 32ed6bc127d8bc0235a81306b0ec940456e2865e26797def4a5b2cb09941a31d
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 093779123210c61901d1b0adb396a32b0de182c6
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.6208712345198513,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.645658901221; best 0.624189724308
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The mechanism fires in the intended direction but does not clear the incumbent. Under the incumbent flags the attribution trial cuts cycles from 73075 to 71707 and control steps from 49 to 45, for an attribution score of 0.645659 against the 0.654075 the same flags gave on the parent compiler; the four inner loops keep II 3 at iteration latency 5. Area moves the wrong way, from 22784.8 to 22863.0, because the freed steps keep more values live, with storage values up from 81 to 97 and estimated mux area up. The bar is the incumbent under its own flags, 0.624190, and the attribution score 0.645659 is above it, so this rejects. The flag search did clear the bar: the winner was proposal 6, registered_inputs=no, at a tuned score of 0.599114, with cycles 54169, area 21930.6 and II 2 at iteration latency 4; proposals 2 and 5 at clock_scale 2.0 both reached 0.609190. The chaining this patch opens therefore pays off most once the input registers in front of the callees are dropped. The reference trial at stock low-level values scored 0.751609. No trial failed and the critical path stayed at 2.98 ns with 5.09 ns of slack, so the half-budget charge is far from the timing limit and has room to be tuned further down.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..695359657 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2785,6 +2785,17 @@ double AllocationInformation::estimate_call_delay() const
+       /// first clock cycle and the registered input used in the following cycles
+       call_delay += EstimateControllerDelay();
+    }
++   else
++   {
++      /// A bounded callee latches its inputs and hands its result over through its own registers, so a call does not
++      /// consume the whole budget of the caller's last control step: only the path from those registers through the
++      /// caller's interconnect does. Charging the whole budget closes that step to chaining, so every consumer of a
++      /// call starts a fresh control step and a chain of calls costs one control step per call. Charge the registered
++      /// hand-over instead, floored at half the budget so that a callee whose last state is nearly full keeps a
++      /// margin, and never more than the budget already computed above.
++      const double handover_delay = get_setup_hold_time() + mux_time_unit(32) + EstimateControllerDelay();
++      call_delay = std::min(call_delay, std::max(handover_delay, 0.5 * clock_budget));
++   }
+    if(call_delay >= clock_budget - scheduling_mux_margins)
+    {
+       call_delay = clock_budget - scheduling_mux_margins;

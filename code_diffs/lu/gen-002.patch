@@ -1,0 +1,83 @@
+# lu, generation 2
+# commit 79b2bbf11b07513a6b68e885a8bc35f67634147c
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 02
+
+summary: estimate_call_delay prices a call by the callee's own measured longest path instead of the caller's whole clock budget
+
+hypothesis: add_library gives every synthesized function its WORK_LIBRARY execution time from estimate_call_delay, and with the function proxy enabled that function discards the measurement scheduling just made and charges the caller a whole clock budget for the cycle the result appears in. parametric_list_based has already recorded the module's minimum slack, so clock period minus minimum slack is an upper bound on the longest combinational path any state of that module needs; the incumbent hls.log puts it at 6.28 ns for the float multiplier and 7.12 ns for the SRT4 divider against an 8.295 ns budget. Charging the measured bound instead of the budget should leave 1.2 to 2.0 ns free in the cycle a float result lands, which kernel_lu, scheduled with zero minimum slack, should spend by chaining the address arithmetic or the store behind the call and dropping control steps. The metric to move is latency; area should be neutral because nothing is replicated. The proxy's shared input multiplexer is not part of this path: it sits in front of the module and buildFSM already registers a constrained module's inputs when it does not fit in the same slack.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.659048430921938,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.632732636809; best 0.632732636809
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.632732636809 against an incumbent of 0.632732636809, equal to the last digit, so the compiler change is inert on this pair: same 89816 cycles, same 16272.018 area, same 25 states, same 124 modules, and rtl.diff holds nothing but two swapped start-signal suffixes on the proxy instances. The reason sits in that same RTL, where both start ports are driven by selector_IN_UNBOUNDED_kernel_lu_N_N, so kernel_lu sees the soft float proxies as unbounded operations. add_library then takes its unbounded branch, set_execution_time of the call delay with zero cycles, where the measured tail never becomes the last cycle of a multi-cycle call, and CanBeChained refuses outright to chain anything behind an unbounded first operation. The measured bound is therefore sound and unreachable here; it moved only kernel_lu's reported minimum slack, from 5e-10 to 0. A later generation in this component has to make these calls bounded, or price the state the caller spends waiting on done_port, rather than price the call's tail. The flag search did find a win on top. The tuned score is 0.611232007769 from the proposal enable_fsmx=true, flags/t010, which holds 89816 cycles and 25 states while cutting area from 16272.018 to 16173.864 and the critical path from 3.02 to 2.85 ns, against a reference trial of 0.957323232353. That win rides on the flags, not on this patch, and acceptance rests on the attribution trial, which did not beat the bar.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..dad27642a 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2748,28 +2748,33 @@ double AllocationInformation::estimate_call_delay() const
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Estimating call delay");
+    double clock_budget = HLS_C->get_clock_period_resource_fraction() * HLS_C->get_clock_period();
+    double scheduling_mux_margins = parameters->getOption<double>(OPT_scheduling_mux_margins) * mux_time_unit(32);
+-   auto dfp_P =
+-       parameters->isOption(OPT_disable_function_proxy) && parameters->getOption<bool>(OPT_disable_function_proxy);
++   /// Price the call with what scheduling measured on this very module, not with the caller's whole clock budget.
++   /// The minimum slack left by scheduling makes (clock period - minimum slack) the longest combinational path any
++   /// state of this module needs, so it is an upper bound on the path a call site has to absorb in the cycle the
++   /// result appears. Charging the whole budget instead discards that measurement and leaves no room at all after a
++   /// call, so nothing can ever be chained behind one. The bound is used whichever way the function proxy is set:
++   /// the proxy's shared input multiplexer is not part of this path, because it sits in front of the module and
++   /// buildFSM already registers a constrained module's inputs when that multiplexer does not fit in the same slack.
++   const auto measured_slack = minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max();
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                  "---Minimum slack " + STR(measured_slack ? minimumSlack : 0));
++   auto ctrl_delay = EstimateControllerDelay();
+    double call_delay;
+-   if(!dfp_P)
++   if(measured_slack)
+    {
+-      call_delay = clock_budget;
++      /// the done/start handshake is decoded in the same cycle as the module's output path
++      call_delay = HLS_C->get_clock_period() - minimumSlack + ctrl_delay;
+    }
+    else
+    {
++      /// scheduling left no measurement for this module: keep the conservative whole budget
+       call_delay = clock_budget;
+-      INDENT_DBG_MEX(
+-          DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+-          "---Minimum slack " +
+-              STR(minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0));
+-      call_delay -= minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0;
+    }
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Call delay without slack " + STR(call_delay));
+    if(call_delay < 0.0)
+    {
+       call_delay = get_setup_hold_time();
+    }
+-   auto ctrl_delay = EstimateControllerDelay();
+    if(call_delay < ctrl_delay)
+    {
+       call_delay = ctrl_delay;

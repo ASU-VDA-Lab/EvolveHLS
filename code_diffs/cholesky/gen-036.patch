@@ -1,0 +1,147 @@
+# cholesky, generation 36
+# commit 7fad6f814f081e6fc9835d9c3b7d12bfea150078
+
+experiment: polybench-lane-c__nangate45__cholesky
+
+itr-count: 36
+
+summary: the input multiplexer tree is built in the order its sources arrive, so the latest-arriving source crosses the fewest multiplexer levels
+
+hypothesis: in mux_connection_binding input_logic the tree is FIFO-paired -- the loop pops the front two entries of to_allocate, pairs them into one 2:1 mux and pushes that mux to the back -- so the entries popped first sit deepest and the entry popped last feeds the root: position in that list is mux depth, reversed. Stock orders it two ways only, REGISTER to the front and everything else to the back. That is right about registers and wrong about data ports: conn_binding::get_constant_obj builds every constant as a dataport_obj, so a constant and a top-level input port both carry DATA_PORT and were pushed to the back, taking the shallowest slot from the source that needs it, while both are driven before the control step begins. The source that needs it is the FUNCTIONAL_UNIT one: a value crossing a state boundary is read back out of a register, so a funit_obj is a source exactly when the producing unit was chained into this same control step and its output settles last. So rank the inputs by arrival -- data ports deepest, then registers, then the connection elements, then the functional-unit outputs shallowest, those ordered among themselves by the characterized worst execution time of the unit itself -- with a stable sort over GenericObjSorter name order, so the tree stays reproducible. The same muxes, the same selectors, the same states and the same cycles are built; only which input reaches the root first changes. The metric it should move is the achieved period, and through it latency, which is scored at the achieved period. That is the parent failure mode: gen-12 cut the select credit, the list scheduler packed longer select chains into the same 28 states, cycles did not move and the synthesized path grew 5.4 percent. More chaining means more FUNCTIONAL_UNIT-typed mux sources with less slack, and neither module binding nor register binding can reach them; the shape of the mux tree can.
+
+suite fingerprint: 260acf2d92ac68bf3667aff87dc9c14d6d01b9cfc753a51ffbd2dc0a6ed9e964
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: a1ebe08ede8e1c8d7ff654421be66d5ed3bae4e8
+
+parent commit: c4b131ef8fca91f13f0c8cabfda1a32457de7260
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.05,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":2048,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.648849194674; best 0.628215344486
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch reached the netlist exactly as designed and the design did not want it. The rtl.diff in flags/t001 against the incumbent is made of input-order swaps inside existing MUX2_GATE instances with the selector assignments following them -- MUX_22_reg_0_0_0_0 now takes the conv_out_ui_or_node connection element where it took out_ui_gep_node_FU, and MUX_73 puts out_reg_0_reg_0 ahead of out_conv_out_reg_2 -- and no mux is added or removed by it. The incumbent run in gen-34/flags/on-incumbent carries the identical configuration to the attribution trial, so the two compare directly: cycles 51776, control steps 27, states 28, registers 33 and flip-flops 711 are all unchanged, area moves only 22957.129 to 23084.811, up 0.56 percent, and the whole of the loss is the period, 2.582515 to 2.736658 ns, up 5.97 percent, at slack 2.667485 falling to 2.513342. Attribution 0.648849 against the bar of 0.628215 is 3.3 percent worse and this rejects. The finding is where the paths start. All ten of the worst paths in the incumbent, and four of the ten in the candidate, start at the controller present_state register bit 4 and end at a datapath register; the rest start and end inside fu_internal_sqrtf. The multiplexer paths on cholesky are launched by the FSM state register through the selector decode and not by a data source, and a select-launched path crosses every level of the tree whatever the data order is: the selector of the mux nearest the root is decoded from that same present_state and its output still has to cross the levels above it. Reordering the data inputs cannot shorten that, which is why a 6 percent period loss came out of a change that only permuted inputs -- the permutation moved which signals share the deep levels and handed the placer a worse net set, HA_X1 721 to 746 and instances 15416 to 15485, while buying nothing on the launching edge. Data-arrival depth is the wrong axis for this component on this kernel; the axis that matters is the selector decode and the depth of the tree itself, so a later step here should cut levels or the selector cone rather than permute inputs. The sibling evidence agrees: gen-10 won in this component by changing which compatibility edges exist, while gen-20 and gen-26 lost by refining a choice inside a structure that was already fixed. The flag search recovered most of the loss and not all of it. Proposal 6, shared_input_registers and enable_fsmx together in flags/t008, won at 0.639387, pulling the period back to 2.640359 at the same 51776 cycles and area 23257.711, and it is still above the 0.628215 bar, so no adoption follows; enable_fsmx alone in flags/t004 scored 0.639947 and shared_input_registers alone in flags/t006 scored 0.640961, so the two combine almost additively. clock_scale is closed outward, and that is the same evidence again: 1.1 in flags/t003 scored 0.769282, 1.15 with enable_fsmx in flags/t005 scored 0.767106 and 1.1 with shared_input_registers in flags/t007 scored 0.781064, so a shorter mux data path bought no extra scheduling budget at all. Two knobs close for later generations: constmul_kcm_enable=false in flags/t009 reproduced the attribution score 0.6488491946736185 to every digit and is inert on this kernel, and constmul_enable=false in flags/t010 scored 0.653507, 0.7 percent worse, so it is live but adverse. The reference trial scored 0.889639.
+
+targeted files: src/HLS/binding/interconnection/mux_connection_binding.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/interconnection/mux_connection_binding.cpp b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+index bcaf78c71..abb8362dd 100644
+--- a/src/HLS/binding/interconnection/mux_connection_binding.cpp
++++ b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+@@ -68,6 +68,9 @@
+ #include "technology_node.hpp"
+ #include "utility.hpp"
+ 
++#include <algorithm>
++#include <tuple>
++
+ #define USE_ALIGNMENT_INFO 1
+ 
+ namespace
+@@ -1423,6 +1426,63 @@ unsigned int mux_connection_binding::input_logic(const conn_binding::ConnectionS
+ #endif
+ 
+    std::list<generic_objRef> to_allocate;
++
++   /// How many multiplexer levels a source's data crosses is decided by this list's
++   /// order. The loop below pops the front two entries, pairs them into one 2:1 mux
++   /// and pushes that mux to the back, so the entries popped first sit deepest in the
++   /// tree and the entry popped last feeds its root: position here is mux depth,
++   /// reversed.
++   ///
++   /// Stock ordered it two ways -- REGISTER to the front, everything else to the back
++   /// -- which is right about registers and wrong about data ports.
++   /// conn_binding::get_constant_obj builds every constant as a dataport_obj, so a
++   /// constant and a top-level input port both carry DATA_PORT and were pushed to the
++   /// back, taking the shallowest slot away from the source that needs it. They need
++   /// it least: both are driven before the control step begins.
++   ///
++   /// The source that needs it is the FUNCTIONAL_UNIT one. A value that crosses a
++   /// state boundary is read back out of a register, so a funit_obj appears as a
++   /// source exactly when the producing unit was chained into this same control step,
++   /// and its output is then the last signal in the step to settle. So order the
++   /// inputs by arrival: data ports deepest, then registers, then the combinational
++   /// sources shallowest, and among those the functional-unit outputs last, ordered
++   /// by the unit's own characterized worst execution time, so the slowest unit's
++   /// output crosses the fewest mux levels.
++   ///
++   /// A conversion, assignment or address-adder connection object is scored ahead of
++   /// the unit outputs at 0: its own contribution is a sign extension or a bit
++   /// assignment, while a unit output carries a characterized delay. Its true arrival
++   /// is its own source's plus that, which this pass cannot read -- and stock ordered
++   /// that whole group by name alone, so this is no worse informed than what it
++   /// replaces.
++   ///
++   /// The sort is stable over GenericObjSorter's name order, so the tree stays
++   /// reproducible run to run. Every mux and every selector the stock pass built is
++   /// still built with the same activations; only which input reaches the root first
++   /// changes.
++   const auto arrival_tier = [](const generic_objRef& src) -> unsigned int {
++      const auto src_type = src->get_type();
++      if(src_type == generic_obj::DATA_PORT)
++      {
++         return 0u;
++      }
++      if(src_type == generic_obj::REGISTER)
++      {
++         return 1u;
++      }
++      if(src_type == generic_obj::FUNCTIONAL_UNIT)
++      {
++         return 3u;
++      }
++      return 2u;
++   };
++   const auto arrival_delay = [&](const generic_objRef& src) -> double {
++      const auto* fu = GetPointer<funit_obj>(src);
++      return fu ? HLS->allocation_information->get_worst_execution_time(fu->get_fu()) : 0.0;
++   };
++   std::vector<std::tuple<unsigned int, double, generic_objRef>> arrival_order;
++   arrival_order.reserve(srcs.size());
++
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "  - Connection from: ");
+    for(const auto& src : srcs)
+    {
+@@ -1470,14 +1530,24 @@ unsigned int mux_connection_binding::input_logic(const conn_binding::ConnectionS
+          }
+ #endif
+       }
+-      if(src.first->get_type() != generic_obj::REGISTER)
+-      {
+-         to_allocate.push_back(src.first);
+-      }
+-      else
+-      {
+-         to_allocate.push_front(src.first);
+-      }
++      arrival_order.emplace_back(arrival_tier(src.first), arrival_delay(src.first), src.first);
++   }
++
++   using arrival_entry = std::tuple<unsigned int, double, generic_objRef>;
++   std::stable_sort(arrival_order.begin(), arrival_order.end(),
++                    [](const arrival_entry& a, const arrival_entry& b) -> bool {
++                       if(std::get<0>(a) != std::get<0>(b))
++                       {
++                          return std::get<0>(a) < std::get<0>(b);
++                       }
++                       return std::get<1>(a) < std::get<1>(b);
++                    });
++   for(const auto& entry : arrival_order)
++   {
++      PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                    "     * mux tree input " + std::get<2>(entry)->get_string() + " arrival tier " +
++                        STR(std::get<0>(entry)) + " delay " + STR(std::get<1>(entry)));
++      to_allocate.push_back(std::get<2>(entry));
+    }
+ 
+    std::string tgt_string = tgt->get_string() + "_" + STR(op);

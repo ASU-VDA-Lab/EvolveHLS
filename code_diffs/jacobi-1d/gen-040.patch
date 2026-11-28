@@ -1,0 +1,96 @@
+# jacobi-1d, generation 40
+# commit 01a27afa89d838fb56d9797a42544437024d75fe
+
+experiment: polybench-lane-b__nangate45__jacobi-1d
+
+itr-count: 40
+
+summary: share a callee inside its only caller through the proxy wrapper when that caller invokes it from more than one direct call point, instead of refusing to share it there
+
+hypothesis: this component decides which callees become one shared module and which are instantiated per caller, and its stock rule refuses sharing outright when a callee has exactly one using function and that function is also its allocation host, on the reading that a proxy wrapper only pays once a second caller has to reach the module from outside. That reading leaves out the caller that calls the callee more than once. For such a caller the wrapper should be the cheapest interface available: the call points get one instance of the callee between them instead of whatever the allocator sizes behind them, one registered input boundary at the module edge instead of a mux tree per call site, and one handshake the host FSM already knows how to drive. So a callee its single owner calls from more than one direct call point, and that nothing reaches indirectly, is shared inside that owner, while a callee called just once there keeps the stock refusal, where the wrapper would buy nothing and only add its own interface. The three earlier nodes in this component, gen-27, gen-30 and gen-33, all worked in the constraints block on whether the blanket single instance count is granted; none of them touched the sharing decision and none measured the wrapped single instance. Area should fall where several call points collapse onto one wrapped instance, at a cost in cycles wherever the schedule could really have run them at once. Under the incumbent configuration it must move nothing: inline_max_cost=400 leaves one function to synthesize and function_proxy=False gates the allocate block on io_proxies_only, so the prediction for the attribution trial is the parent number digit for digit, and the function_proxy=True proposals at a lowered inline_max_cost are what exercise the mechanism.
+
+suite fingerprint: d35d6f0a0d73c586fb19dafb22ae792460e9c82759986a7cdfbe412dec6fbea3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: d5f14d3267d684706996f034983e7ca109e103fd
+
+parent commit: 88b2b0316bcc4f4508d7c8c272bda073297597a3
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.75,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.85,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":400,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.34864924763; best 0.34864924763
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert under the incumbent flags and the generation is that reject, and the regime where the mechanism does fire says the stock refusal is right. The attribution trial flags/t001 costs 0.34864924763, equal to the bar 0.34864924763 digit for digit, at 1442 cycles, 22 control steps, both loops at II 1, 23380.336 um2, 2.430 ns effective period, 82 registers at the colouring lower bound of 82 and 160 muxes, so acceptance against a strictly lower bar is refused. Its hls.log carries neither a Sharing function line nor a Constraining function line: at inline_max_cost=400 one function is left to synthesize, the per-root loop exits on a one vertex call subgraph and the whole component is unreachable, as gen-27, gen-30 and gen-33 each found. flags/t006 shows the gate is the threshold and not the proxy knob: function_proxy=True at inline_max_cost=400 costs 0.34864924763, the attribution trial exactly. The mechanism fires in flags/t003 and flags/t004, function_proxy=True with inline_max_cost=200 and 250, whose hls.log carries Sharing function __float_adde8m23b_127nih inside its only caller: it is called 4 times from there. Both cost 0.834690014748 on the same netlist, so 200 and 250 are one regime. That is far worse than the control flags/t005, inline_max_cost=200 with proxies off and the stock wildcard constraint applied, which costs 0.644152739322 at 4722 cycles and 21266.168 um2 against my 6962 cycles and 30663.949 um2: 47 percent more cycles and 44 percent more area for the wrapper. The cleaner control is gen-27 flags/t004, these exact flags on a compiler whose function_allocation is stock: 2562 cycles at 30148.705 um2, cost 0.572283677359. Its area is within 515 um2 of mine while cycles go from 2562 to 6962, so the wrapper saved no area at all, because the stock path already ends up with one adder worth of logic, and it only serialized the four call points through its single instance and paid for its registered input boundary. That compiler differs from mine in scheduling and register binding, which makes the area half of the comparison indicative only, but the cycle count is fixed before register binding runs, so the 2.7x latency half is sound. The tuned score equals the attribution score: none of the six proposals beat flags/t001. fsm_encoding is now exhausted for this stage on this pair, binary flags/t008 being a dead tie with auto at 0.34864924763 and one-hot flags/t007 costing 0.363539972515, 4.3 percent more. 8 of 8 trials measured, none failed, and the reference trial 0.990165522639 shows the pair still rests on its tuned configuration. The lesson for this component: the refusal in the single user case is not an oversight but the right heuristic, a wrapped single instance is worth nothing where one caller owns the callee, and the component itself stays unreachable on this pair unless a generation first makes callees survive, which costs more than anything this component has been able to give back.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..5361387d8 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -278,6 +278,9 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       CustomMap<std::string, CustomOrderedSet<CallGraph::vertex_descriptor>> fun_dom_map;
+       CustomMap<std::string, CustomOrderedSet<unsigned int>> where_used;
+       CustomMap<std::string, bool> indirectlyCalled;
++      /// The largest number of direct call points any single caller has to a callee. Where a callee is used by just
++      /// one function, this is how many times that one function calls it.
++      CustomMap<std::string, unsigned int> caller_call_points;
+ 
+       std::list<CallGraph::vertex_descriptor> topology_sorted_vertex;
+       subgraph.TopologicalSort(topology_sorted_vertex);
+@@ -363,6 +366,11 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                   if(info.direct_call_points.size())
+                   {
+                      where_used[called_fu_name].insert(current_id);
++                     const auto n_call_points = static_cast<unsigned int>(info.direct_call_points.size());
++                     if(caller_call_points[called_fu_name] < n_call_points)
++                     {
++                        caller_call_points[called_fu_name] = n_call_points;
++                     }
+                   }
+                   else
+                   {
+@@ -517,9 +525,30 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                          fu_name + " not used anywhere");
+             if(where_used.at(fu_name).size() == 1 && funID == *where_used.at(fu_name).begin())
+             {
+-               INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
+-                              "---Skipped because called only by one other function");
+-               continue;
++               /// The callee is used by just one function and that function is its allocation host. The stock rule
++               /// refuses to share it here, because a proxy wrapper is read as something that only pays once a second
++               /// caller has to reach the module from outside. That reading leaves out the caller that calls the
++               /// callee more than once. For such a caller the wrapper is not a detour but the cheapest interface it
++               /// can have: the call points get one instance of the callee between them instead of whatever the
++               /// allocator sizes behind them, one registered input boundary at the module edge instead of a mux tree
++               /// per call site, and one handshake the host's FSM already knows how to drive. Sharing it costs
++               /// serialisation of the call points, which is only a loss while the schedule could really have run
++               /// them at once. So: a callee its single owner calls from more than one direct call point, and that
++               /// nothing reaches indirectly, is shared inside that owner. A callee called just once there keeps the
++               /// stock refusal, where the wrapper would buy nothing and only add its own interface.
++               if(caller_call_points.count(fu_name) && caller_call_points.at(fu_name) > 1 &&
++                  !indirectlyCalled.at(fu_name))
++               {
++                  INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                                 "Sharing function " + fu_name + " inside its only caller: it is called " +
++                                     STR(caller_call_points.at(fu_name)) + " times from there");
++               }
++               else
++               {
++                  INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                                 "---Skipped because called only by one other function");
++                  continue;
++               }
+             }
+             const auto fnode = HLSMgr->get_ir_manager()->GetFunction(fu_name);
+             if(fnode && HLSMgr->hasToBeInterfaced(fnode->index))

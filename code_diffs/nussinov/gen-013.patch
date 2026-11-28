@@ -1,0 +1,127 @@
+# nussinov, generation 13
+# commit 709c0206d471a155c2661f83fef5abdc59969fe2
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 13
+
+summary: let a register whose values each move on exactly one state transition load on every clock edge instead of carrying a write enable
+
+hypothesis: reg_binding::add_to_SM has compute_is_without_enable commented out behind a TO BE FIX note about pipelined components, so every register is instantiated as register_SE. nangate45 has no enable flip-flop, so each enabled bit becomes a DFF_X1 plus a MUX2_X1 feedback mux, and the incumbent run carries 704 flip-flops against 1007 MUX2_X1 cells, so most mux cells on this pair are register enable muxes rather than datapath muxes. A register whose storage values are each live-out of exactly one state and live-in of exactly one state carries one transfer and does not need the enable. Re-enable that selection with the two guards that make it sound here: refuse the whole optimization when any live value carries a non-zero pipeline step, which is the staged-value case the disabling note names, and require the single consuming state to have exactly one FSM predecessor, so the register cannot be entered along a path that did not write it. register_STD keeps the wenable port in the library cell and ignores it, so the datapath and the controller keep their shape while the enable mux and its FSM output logic become dead. Scheduling is untouched, so cycles should hold at 138765 and the whole move is area, plus one less mux delay in front of each converted register.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: dff6ad5734d6c2cc62741a2cc8852694e36f5670
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.75,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.81680169306; best 0.788508690645
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The mechanism fired, simulation passed, and the trade went the wrong way under the incumbent flags. Six registers inside the float_adde8m23b soft-float adder lost their enable, reg_0 and reg_1 at 1 bit, reg_2 at 32, reg_3 at 31, reg_4 at 5 and reg_5 at 43, so 113 enable muxes in all; fu_counts reads register_STD 6 against register_SE 33, and rtl.diff is 88 lines, six register_SE to register_STD swaps plus the library cell the netlist had not needed before. Cycles held at 138765 with 35 control steps and 34 states, exactly as the hypothesis claimed, and area fell from 14044.534 to 13860.196. But the achieved period rose from 1.35 to 1.45 ns and slack fell from 2.36563 to 2.26178, so the attribution score is 0.81680169306 against a bar of 0.788508690645 and this rejects. The cell counts say where it went: MUX2_X1 fell only from 1007 to 1004, so under enable_fsmx=true the synthesiser gave back nearly every mux the patch saved, and bought 207 more INV_X1 and 237 more AOI21_X1 doing it. The flag search then showed the mechanism is worth more than the bar on the other FSM form: proposal 6, enable_fsmx=false in flags/t008, tuned 0.779663455378, area 13708.044, period 1.34 ns, slack 2.36707 and MUX2_X1 948. Against the matching incumbent row, enable_fsmx=false on the stock compiler at area 13926.696, period 1.36 and MUX2_X1 1011, that is 218.7 less area, 63 fewer mux cells and 0.02 ns less path at identical cycles, which is the clean form of the effect this patch was built for. Acceptance rests on the attribution trial, so none of that is credited. The other five proposals lost: clock_scale 0.73 tied the attribution trial at 0.816801696576, 0.77 cost 0.82469129048, 1.0 cost 0.877150668291, shared_input_registers=true reproduced the attribution score exactly and is inert here as it was in gen-04 and gen-10, and inline_max_cost 150 cost 0.818440736915. The reference trial was 0.951723491383. Carry forward for this pair: the without-enable register is the first binding lever on nussinov that moves real cells instead of a solver tie-break; it is confined to the soft-float adder because the top function FSM is a loop nest whose states have several predecessors, and it pays only with the plain FSM. A later binding generation should either widen which registers qualify in the top function or build on this node, where enable_fsmx=false is already worth 0.779663455378.
+
+targeted files: src/HLS/binding/register/reg_binding.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/reg_binding.cpp b/src/HLS/binding/register/reg_binding.cpp
+index e243fdfe8..fe8b352b0 100644
+--- a/src/HLS/binding/register/reg_binding.cpp
++++ b/src/HLS/binding/register/reg_binding.cpp
+@@ -167,12 +167,22 @@ void reg_binding::compute_is_without_enable()
+ {
+    std::map<std::pair<unsigned int, unsigned int>, unsigned int> n_in;
+    std::map<std::pair<unsigned int, unsigned int>, unsigned int> n_out;
++   /// the one state a value is live-in of, kept only to be read when n_in says there is exactly one
++   std::map<std::pair<unsigned int, unsigned int>, FSMInfo::state_descriptor> single_in_state;
+    for(const auto v : HLS->fsm_info->vertices())
+    {
+       const auto dummy_offset = HLS->fsm_info->getState(v).isDummy ? 1U : 0U;
+       const auto& live_in = HLS->Rliv->getLiveInFsmVariables(v);
+       for(const auto& li : live_in)
+       {
++         /// a value with a pipeline stage is produced more than once by the same unit, so the
++         /// transfer it belongs to is not identified by the live sets alone: leave every register
++         /// with its enable in that case
++         if(li.second != 0)
++         {
++            is_without_enable.clear();
++            return;
++         }
+          if(n_in.find(li) == n_in.end())
+          {
+             n_in[li] = 1U + dummy_offset;
+@@ -181,10 +191,16 @@ void reg_binding::compute_is_without_enable()
+          {
+             n_in[li] = n_in[li] + 1U + dummy_offset;
+          }
++         single_in_state[li] = v;
+       }
+       const auto& live_out = HLS->Rliv->getLiveOutFsmVariables(v);
+       for(const auto& lo : live_out)
+       {
++         if(lo.second != 0)
++         {
++            is_without_enable.clear();
++            return;
++         }
+          if(!n_out.count(lo))
+          {
+             n_out[lo] = 1 + dummy_offset;
+@@ -200,6 +216,22 @@ void reg_binding::compute_is_without_enable()
+       }
+    }
+ 
++   /// a state entered from exactly one predecessor is entered only along the transition that
++   /// wrote the register, so a register loading on every edge still holds the right value there
++   const auto single_predecessor = [&](FSMInfo::state_descriptor s) {
++      auto seen = 0U;
++      for(const auto pred : HLS->fsm_info->predecessors(s))
++      {
++         static_cast<void>(pred);
++         ++seen;
++         if(seen > 1U)
++         {
++            return false;
++         }
++      }
++      return seen == 1U;
++   };
++
+    for(auto i = 0U; i < get_used_regs(); i++)
+    {
+       const auto all_woe = [&]() {
+@@ -211,6 +243,10 @@ void reg_binding::compute_is_without_enable()
+             {
+                return false;
+             }
++            if(!single_predecessor(single_in_state.at(sv)))
++            {
++               return false;
++            }
+          }
+          return true;
+       }();
+@@ -253,9 +289,9 @@ void reg_binding::add_to_SM(structural_objectRef clock_port, structural_objectRe
+ 
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug, "reg_binding::add_registers - Start");
+ 
+-   /// TO BE FIX
+-   /// this optimization when pipelined components are used since they may produce multiple values
+-   // compute_is_without_enable();
++   /// The pipelined case this optimization used to break on is now refused inside it: a value
++   /// carrying a pipeline stage leaves every register with its enable.
++   compute_is_without_enable();
+    compute_context_switch_registers();
+ 
+    /// define boolean type for command signals

@@ -1,0 +1,89 @@
+# trisolv, generation 99
+# commit 45d3c50932831b04a3bc4abf661c039a8d83231c
+
+experiment: polybench-lane-c__nangate45__trisolv
+
+itr-count: 99
+
+summary: the list scheduler gives a hop whose producer ends inside the same control step half of this library register boundary back, instead of charging one boundary per hop of a chain the netlist crosses a boundary once for
+
+hypothesis: the final schedule of this design is the list scheduler one, the SDC step only driving the code motion ahead of it, and compute_starting_ending_time_asap accumulates a chain hop by hop as connection time plus controller time plus the producer own ending time. Every delay it sums was characterized between registers, and this library prices that boundary by itself: ASSIGN_SINGLE, the one-bit wire of zero logic depth whose whole execution time is get_setup_hold_time, 0.14314146208305156 ns on nangate45 -- and every unit the characterizer could not resolve above the wire carries exactly that number, a 32-bit and_node and a one-bit shift alike. A chain of k fused units is therefore charged k boundaries while the hardware crosses one at the end of the step, which is why the scheduler reported 9.855 ns of a 10 ns step for a path static timing analysis measured at 1.92 ns. Half the boundary back per fused hop leaves every chained unit more than a gate level of this library, so a unit that holds real logic is still charged for it, and only a producer with no register at its output earns the credit, a bounded single-cycle operation that is not a memory access, not an external call and not the stage of a pipelined unit. It should move latency: the freed budget should let a control step hold more of the chain, so the design needs fewer steps and fewer cycles, and fewer step boundaries should also leave fewer registers behind.
+
+suite fingerprint: ce0513ef687833d8b17e3d6c015517e3d14dda96980bd9e1f0f031d4c8a657bc
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: b6a2bf257d62c58427ecbc4569391e8748fb1dd6
+
+parent commit: 8568c73611febfca282ae812b94560d11fcddf50
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.6,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"binary","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":600,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.616747072721; best 0.526410611138
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the credit was spent inside the control steps and not on their number, so the trade it bought was the wrong way round. The attribution trial, the candidate under the incumbent flags, kept the incumbent 14 control steps, 12 states and 2576 cycles exactly, while the achieved critical path grew 52 percent, from 1.955 to 2.980 ns, and the area fell 3.2 percent, from 13636.756 to 13201.314, with 720 modules against 724 and 33 registers against 29. Since latency is cycles times the achieved period, a longer path with no cycles back is a straight loss, and the attribution score is 0.616747 against the incumbent bar of 0.526411. So the chain budget is not what sets this design step count -- memory dependences are, which is also why clock_scale 1.9 and 2.0 both schedule in 14 to 15 steps -- and a cheaper accumulation only fuses deeper inside a step that was going to exist anyway. The flag search best answer was the clock_scale 1.6 proposal, trial t006, which gave most of the period back at 2.168 ns on the same 2576 cycles and 13593.398 area for a tuned score of 0.546293: still above the bar, so no proposal beat the incumbent and the tuned number measures only how much of the patch period loss a tighter budget can undo. The reference trial, stock low-level values under these high-level ones, scored 0.840488. The next step in this component should move a step boundary, not the price of a hop.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..e1ce6ba2f 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2373,9 +2373,46 @@ void parametric_list_based::compute_starting_ending_time_asap(
+       double connection_time = (isDfgEdge && schedule.get_cstep_end(from_vertex).second == cs) ?
+                                    HLS->allocation_information->GetConnectionTime(from_statement, v_statement, false) :
+                                    0.0;
++      /// A predecessor that ends inside this very control step is fused with this operation: the datum leaves
++      /// one gate network and enters the next with no register between them. Its characterized delay was
++      /// measured through a register boundary, and this library prices that boundary on its own: ASSIGN_SINGLE,
++      /// the one-bit wire of zero logic depth whose whole execution time is get_setup_hold_time(), and every
++      /// unit the characterizer could not resolve above it carries exactly that number -- a 32-bit and_node and
++      /// a one-bit shift are both the wire. Accumulating those delays hop by hop therefore charges one boundary
++      /// per hop while the netlist crosses one for the whole chain, which is what the chain budget is really
++      /// spent on. Give a fused hop half of that boundary back: half leaves every chained unit more than a gate
++      /// level of this library, so a unit that does hold logic is still charged for it. Only a producer that
++      /// really has no register at its output earns the credit -- a bounded, single-cycle operation that is not
++      /// a memory access, not an external call and not the stage of a pipelined unit -- because every one of
++      /// those does end at a boundary this chain does cross.
++      const double fusion_credit = [&]() -> double {
++         if(schedule.get_cstep_end(from_vertex).second != cs)
++         {
++            return 0.0;
++         }
++         if(from_info.node_type & (TYPE_LOAD | TYPE_STORE | TYPE_EXTERNAL | TYPE_RW))
++         {
++            return 0.0;
++         }
++         if(HLS->allocation_information->get_initiation_time(from_fu_type, from_vertex) > 0)
++         {
++            return 0.0;
++         }
++         if(HLS->allocation_information->get_cycles(from_fu_type, from_vertex, flow_graph) > 1)
++         {
++            return 0.0;
++         }
++         if(!HLS->allocation_information->is_operation_bounded(flow_graph, from_vertex, from_fu_type))
++         {
++            return 0.0;
++         }
++         return setup_hold_time / 2.0;
++      }();
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Fused hop credit=" + STR(fusion_credit));
+       /// ending time is equal to the connection time plus the controller time and
+-      /// the operation ending time
+-      double local_ending_time = connection_time + fsm_correction + ending_time.find(from_vertex)->second;
++      /// the operation ending time, less the boundary a fused hop does not cross
++      double local_ending_time =
++          connection_time + fsm_correction + ending_time.find(from_vertex)->second - fusion_credit;
+       current_starting_time = std::max(current_starting_time, local_ending_time);
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "---current_starting_time of " + op_info.vertex_name + " updated to " +

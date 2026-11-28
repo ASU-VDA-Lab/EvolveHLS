@@ -1,0 +1,100 @@
+# gemm, generation 10
+# commit e098023ce9690506249907b60ab1dc48706d73cd
+
+experiment: polybench-lane-b__nangate45__gemm
+
+itr-count: 10
+
+summary: binding: take a writer affinity merge only on a compatibility weight above 4, and reserve a register only for the peak write
+
+hypothesis: The parent gated the affinity re-colouring by how late each write lands in its control step, and the gate never ran: hls.log reported 0 of 44 values critical and 0 of 44 placed by affinity, two counts that can both read zero only on the path that resets them, so the re-colouring ran out of colours below the register count and was discarded whole. Two thresholds in the same direction should buy it back. First, get_compatibility_weight returns 5 when the same functional unit instance writes both storage values or when one is a phi reading the other, and a register whose values all come from one physical writer needs no input multiplexer at all; it returns 2, 3 or 4 when the writers are only of the same functional unit type, so merging that pair builds a multiplexer the stock pairing would not have built and buys no leaf while still moving the value off the colour the greedy picked. The acceptance bar moves from a weight above 1 to a weight above 4, so only a shared writer is taken. Second, the criticality bar moves from 0.75 of the peak write to the peak itself: below the peak it marks a whole band of writes, each asking for a register of its own out of a colour supply the greedy already spends in full, which is what exhausted it. Cycles are fixed by the schedule, so this is a period and area play: the multiplexer leaves should fall where a writer is shared, and the one write that sets the period should keep its own register, without the pass spreading the assignment far enough to be thrown away.
+
+suite fingerprint: 2a76a06cad7df436a6fa3213486fc9b0052c4a42c8a2411cafbcad58547e4a7a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: ba93e16857c83f0828984e268ca9d96cfd4d7c9f
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.65,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":150,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.670455810177; best 0.641412450879
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: Both tunes did exactly what they were meant to do, the pass now runs end to end, and it still loses. The attribution trial scores 0.670456 against a bar of 0.641412, 4.5 percent worse, and the tuned winner 0.652427 at flags/t005 does not reach the bar either, so no flag configuration rescues the patch; reference 0.939590. The gate is alive: hls.log reports 1 of 45 values on a near-critical write, 1 given a register of its own, bar 7.5594 of a 7.5594 ns peak, and 3 of 45 placed by affinity. Both counts are non-zero, so the stock-colouring reset never fired and the colour supply was never exhausted, which was the parents whole failure. The multiplexer win landed too. rtl.diff shows reg_0s input tree shrinking from eight leaves (MUX_73_reg_0_0_0_0 through _4, _0_1_0, _0_1_1, _0_2_0) to six (_0_0_0 through _3, _0_1_0, _0_1_1), paying one new leaf each on reg_2 and reg_3, and the netlist comes out at 716 MUX2_X1 and 13127.101 area, below the incumbents. The period gave it all back and more: 3.3607 ns effective against the incumbents 3.0785, with cycles unchanged at 64562 over 19 control steps, so every bit of the 4.5 percent is period, and 34 registers against a lower bound of 32 over 45 storage values. The finding is that the criticality metric ranks the wrong edge. writer_in_step measures when a registers data arrives, but all ten worst paths start at Controller_i.present_state bit 4 and run through a registers input multiplexer select to its D pin, 3.30 to 3.32 ns with 5.14 ns of slack, so what sets the period is the depth of the tree in front of the register, not the arrival of its writer. That is why cutting reg_0 from eight leaves to six left reg_0 still holding the period: six leaves is still three levels, and the six are a different and deeper set. The next step in this component is to work on the writer count of the worst register rather than on arrival times: cap how many distinct writers any one register may take, so the depth is levelled across the twenty multiplexers instead of one register collecting eight leaves, and score a merge by the tree depth it creates. On the flags, the winner was shared_input_registers with clock_scale 1.65; neither alone matches it, shared_input_registers alone scoring 0.676841, worse than the attribution trial, and clock_scale 1.65 alone 0.655869, and at 1.65 the schedule carries 44 storage values in 33 registers and the rule places 4 of 44 rather than 3 of 45. registered_inputs yes, measured here for the first time, is ruled out at 0.775880 at clock_scale 1.7, 0.718434 with 1.65 and 0.731838 with shared_input_registers. inline_max_cost 250 and constmultdiv_score area both score 0.670456, the attribution trial to the digit, so both are inert on this design.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 376b421e1..b8fde01c9 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -54,7 +54,21 @@
+ /// a near-critical combinational path. The scheduler's own delay model is pessimistic in absolute
+ /// terms, so the bar is relative: it ranks the writes against the one that consumes the most of
+ /// its control step, which is the write that sets the achieved period.
+-static const double criticality_share = 0.75;
++/// At the peak itself the bar marks only that write. A bar below the peak marks a whole band of
++/// writes, and each one marked asks for a register of its own out of a colour supply the stock
++/// greedy already spends in full, which is how the re-colouring ran out of colours and was
++/// discarded whole. Only the write that sets the period is worth a register.
++static const double criticality_share = 1.0;
++
++/// Compatibility weight a merge must beat for the affinity rule to take it. get_compatibility_weight
++/// returns 5 when the same functional unit instance writes both storage values, or when one is a phi
++/// reading the other; either way the two share one physical writer and a register holding both still
++/// needs no input multiplexer. It returns 2, 3 or 4 for values written by the same functional unit
++/// *type* through a different or unpinned instance: merging those two builds a multiplexer in front of
++/// the register that the stock pairing would not have built, so the merge buys no multiplexer leaf and
++/// only moves the value off the colour the greedy picked. The bar sits at 4 so that only a shared
++/// writer is taken.
++static const int affinity_weight_bar = 4;
+ 
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+                                                      unsigned int _funId, const DesignFlowManager& _design_flow_manager)
+@@ -252,11 +266,14 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    /// selectors are driven by the controller state.
+    /// Re-colour in the same chordal order at the same register count, taking
+    /// for each value the occupied register it is most compatible with by
+-   /// get_compatibility_weight: a weight of 5 means the same functional unit
++   /// get_compatibility_weight, and only when that weight beats
++   /// affinity_weight_bar: a weight of 5 means the same functional unit
+    /// instance already writes that register, so sharing it costs no new
+-   /// multiplexer leaf. Fall back to the stock lowest free index whenever no
+-   /// occupied register is compatible, and to the stock colouring as a whole
+-   /// should the order ever leave no colour below the count.
++   /// multiplexer leaf, while the weights below the bar only say the writers
++   /// are of the same kind and buy nothing. Fall back to the stock lowest free
++   /// index whenever no occupied register clears the bar, and to the stock
++   /// colouring as a whole should the order ever leave no colour below the
++   /// count.
+    /// Affinity only buys multiplexer leaves, and a leaf is worth buying only
+    /// where the schedule has the slack to pay for it. The values at or past
+    /// criticality_share of the latest write end the paths that set the period,
+@@ -298,7 +315,7 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+          unsigned int lowest_free = NO_ORDER;
+          unsigned int lowest_free_clean = NO_ORDER;
+          unsigned int lowest_empty = NO_ORDER;
+-         int best_weight = 1;
++         int best_weight = affinity_weight_bar;
+          for(unsigned int c = 0; c < num_regs; ++c)
+          {
+             if(blocked[c])
+@@ -426,7 +443,8 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                       (num_colors == register_lower_bound ? "" : ("(LB:" + STR(register_lower_bound) + ")")));
+    INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                   "---Storage values placed by writer affinity: " + STR(affinity_bound) + " of " +
+-                      STR(cg_num_vertices));
++                      STR(cg_num_vertices) + ", on a compatibility weight above " +
++                      STR(affinity_weight_bar));
+    INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                   "---Storage values on a near-critical write: " + STR(critical_values) + " of " +
+                       STR(cg_num_vertices) + ", " + STR(critical_alone) + " given a register of their own, bar " +

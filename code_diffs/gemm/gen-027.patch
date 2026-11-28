@@ -1,0 +1,133 @@
+# gemm, generation 27
+# commit 672ccbce4f1bfc3bb5fd1071268be6577e1acfcb
+
+experiment: polybench-lane-b__nangate45__gemm
+
+itr-count: 27
+
+summary: function_allocation: pin a callee to the callers that can be in flight at once instead of to the call points one caller has
+
+hypothesis: The parent pins a wildcard-constrained callee to the largest number of direct call points any one caller has, which is 3 for __float_mule8m23b_127nih here. gen-08 measured exactly what that buys and what it costs: the instance count did not move, because module binding collapses non-concurrent call points onto one multiplier whatever the cap is, the schedule shortened 19 to 18 control steps, and the period rose 6.4 percent -- the two serial BB9 call points were chained into one control step. Under the parent that was a cycles-against-period trade and a loss. Under gen-25 it should be a worse trade still, because BB9 is now modulo scheduled at II=3 over a four-step body: steady-state cycles are II times the trip count and no longer depend on the length of the body, so a control step given back costs almost nothing, while the period it buys back is paid on every one of the 49562 cycles. So add a second bound and pin to the smaller of the two. The first bound stays the parent idea: no schedule can fill more instances than one caller has call points, so an instance past that count is dead area and a dead resMII term. The second, and the tighter one, is how many callers can be in flight at once. A callee instance serves one call at a time, and two call points in the same caller are issued by one FSM, so the only way a second instance is ever used by them is if the scheduler packs both into one control step, chaining two callee delays into it; overlapping iterations does not need a second instance either, because the modulo reservation table already lets one instance serve consecutive iterations in different II slots. Two distinct callers are the one case that genuinely needs two instances, being separate FSMs that do run at the same time. Count the in-edges carrying a direct call point, an indirect one, or the callee address taken, and pin under the call point ceiling. This is read off the call graph alone, as gen-24 found it must be. The metric it should move is the period, with cycles held by the II. Prediction on this design: one caller, so the pin falls 3 to 1, resMII of the mul rises to ceil(2/1)=2 which is still under the recMII of 3 so II=3 survives, and the period falls back toward the origin 3.08 ns.
+
+suite fingerprint: 2a76a06cad7df436a6fa3213486fc9b0052c4a42c8a2411cafbcad58547e4a7a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 246cdfd41dc4c66611c90a98172a982b52e05128
+
+parent commit: 246cdfd41dc4c66611c90a98172a982b52e05128
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.9,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":150,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.581295999139; best 0.581295999139
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The heuristic decision is live, every premise about the cap held, and the netlist did not move one gate -- that is the finding, and it closes this component on this design. hls.log reads "Concurrent callers of __float_mule8m23b_127nih: 1 of 3 call points in one caller" and then "Constraining function __float_mule8m23b_127nih with 1 resources", so the pin fell from the parent 3 to 1 as predicted. BB9 is still pipelined, II=3 over a four-step body with minII=3 and maxII=4, the schedule is still 18 control steps and 19 states, cycles still 49562, area still 13531.951, effective period still 3.1456 ns, 30 registers at a lower bound of 30, 22 multiplexers, 438 flip-flops, 717 MUX2_X1. There is no rtl.diff beside flags/t001 and the attribution score is 0.5812959991389821 against the bar of 0.5812959991389821, the same sixteen digits: the candidate RTL is the incumbent RTL. The clock_scale sweep settles it at every period rather than just at the incumbent one -- 1.75 scores 0.583949, 1.8 0.589987, 1.85 and 1.9 0.581296, 1.95 and 2.0 0.592226, each reproducing gen-25 number for the same configuration to the nine digits this design ties at. So the wildcard resource pin, the one thing this component writes that reaches this netlist, is dead under a modulo-scheduled inner loop at every value from 1 to 3 and every period from 1.75 to 2.0. It was not always dead: it moved the schedule by a control step at gen-08 and the register binding at gen-24. What killed it is gen-25 itself. The 18 control steps the cap of 3 used to buy by chaining two callee delays into one step are now bought by the pipelining instead, and once the schedule reaches 18 steps the other way the cap has nothing left to do -- the two serial BB9 call points cannot be packed into one step of a body whose length the II already fixes. Three generations in this component, gen-08, gen-14 and gen-24, spent themselves on that integer; this one proves there is no value of it left to find, and the next generation pointed here should look for a different output of the pass, not a better bound. The flag search is where the value of this generation sits. enable_fsmx=True, this stage one knob that has shown a gain and had not been measured since gen-19, is the winner at tuned 0.578115 on flags/t008, 0.55 percent better than the incumbent: area 13531.951 to 13227.648, 2.25 percent, with 8539 instances down to 8272 and MUX2_X1 717 down to 632, against the period 3.1456 to 3.1980 ns, 1.67 percent, and cycles unchanged at 49562. flags/t009 pairs it with clock_scale 1.85 and ties it at 0.578115. That configuration cannot be adopted here, because the decision rests on the attribution trial and an inert patch ties the bar rather than beating it, so the next generation should propose enable_fsmx=True again on its own compiler. reference 0.789279.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index 1a4fbb3ac..fe29f2a7e 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -58,6 +58,7 @@
+ #include <boost/range/adaptor/reversed.hpp>
+ 
+ #include <algorithm>
++#include <utility>
+ 
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+@@ -156,29 +157,53 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       auto tmp_string = parameters->getOption<std::string>(OPT_function_constraints);
+       const auto funcs_values = string_to_container<std::vector<std::string>>(tmp_string, ",");
+       /// The number of instances of a callee the code could ever use at once.
+-      /// A wildcard entry carries no count of its own and the default below pins
+-      /// the callee to a single instance. One instance is the right guard on
+-      /// area, but a finite count is also a bound on the schedule: only a unit
+-      /// with a finite count enters resMII, and the list scheduler caps how many
+-      /// of that unit's operations one control step may hold, so a callee pinned
+-      /// to one instance can never have two of its call points in flight even
+-      /// where its caller has the parallelism for it. The pin is not what keeps
++      /// A wildcard entry carries no count of its own, and the count written here
++      /// is both the guard on area and a bound on the schedule: only a unit with a
++      /// finite count enters resMII, and the scheduler caps how many of that
++      /// unit's operations one control step may hold. The pin is not what keeps
+       /// the instance count down -- module binding colours non-concurrent call
+-      /// points onto one instance whatever the cap is -- so what the pin of one
+-      /// really bounds is the schedule. The largest number of direct call points
+-      /// in any single caller is how far that concurrency can go: no schedule can
+-      /// ever need more instances than one caller has call points, and no caller
+-      /// can run another caller's call points at the same time. Pin to that
+-      /// bound, so the guard still holds against the call graph and the scheduler
+-      /// is free up to the design's own concurrency.
++      /// points onto one instance whatever the cap is -- so what the pin really
++      /// bounds is the schedule, and it should be the concurrency the call graph
++      /// can actually deliver.
++      ///
++      /// Two bounds on that concurrency, and the pin is the smaller of them.
++      ///
++      /// The first is the largest number of direct call points in any one caller:
++      /// no schedule can fill more instances than one caller has call points, so
++      /// an instance past that count is dead area and a dead resMII term.
++      ///
++      /// The second, and the tighter one, is how many callers can be in flight at
++      /// once. A callee instance serves one call at a time, and two call points
++      /// sitting in the same caller are issued by one FSM: the only way a second
++      /// instance is ever used by them is if the scheduler packs both into one
++      /// control step, which chains two callee delays into that step and lengthens
++      /// it -- a longer period paid on every cycle of the run, bought with at most
++      /// one control step of the body. Overlapping iterations does not need a
++      /// second instance either, now that the inner loop is modulo scheduled: the
++      /// modulo reservation table already lets one instance serve consecutive
++      /// iterations in different II slots, and steady-state cycles are II times
++      /// the trip count, independent of how long the body is. Two distinct callers
++      /// are the one case that genuinely needs two instances, because they are
++      /// separate FSMs that do run at the same time. So count the in-edges that
++      /// carry a call point at all -- a direct one, an indirect one, or the
++      /// callee's address taken, since an instance must be there for a call this
++      /// pass cannot see -- and pin to that, under the call point ceiling above.
+       const auto& call_graph = CGM.GetCallGraph();
+-      const auto call_point_bound = [&](unsigned int callee_id) -> unsigned {
+-         unsigned bound = 1;
++      /// the pin, and the call point ceiling the pin used to be, kept for the log
++      /// so the two can be read apart
++      const auto call_point_bound = [&](unsigned int callee_id) -> std::pair<unsigned, unsigned> {
++         unsigned call_points = 1;
++         unsigned callers = 0;
+          for(const auto& ie : call_graph.in_edges(CGM.GetVertex(callee_id)))
+          {
+-            bound = std::max(bound, static_cast<unsigned>(call_graph.CGetEdgeInfo(ie).direct_call_points.size()));
++            const auto& info = call_graph.CGetEdgeInfo(ie);
++            call_points = std::max(call_points, static_cast<unsigned>(info.direct_call_points.size()));
++            if(info.direct_call_points.size() || info.indirect_call_points.size() || info.function_addresses.size())
++            {
++               ++callers;
++            }
+          }
+-         return bound;
++         return std::make_pair(std::min(call_points, std::max(1u, callers)), call_points);
+       };
+       for(auto fun_resources : funcs_values)
+       {
+@@ -205,7 +230,11 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = call_point_bound(funid);
++                  const auto& [concurrent_callers, call_points] = call_point_bound(funid);
++                  num_resources = concurrent_callers;
++                  INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                                 "Concurrent callers of " + fu_name + ": " + STR(concurrent_callers) + " of " +
++                                     STR(call_points) + " call points in one caller");
+                }
+                else if(splitted.size() == 2)
+                {

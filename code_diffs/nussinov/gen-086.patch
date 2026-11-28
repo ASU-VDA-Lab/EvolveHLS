@@ -1,0 +1,107 @@
+# nussinov, generation 86
+# commit 8256e58c3bd93c4a638af6ca8f0fc8e1151cf0fb
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 86
+
+summary: credit the part of a path that is chained inside one control step by 0.65 in the list scheduler chaining gates, which are the gates that decide this design schedule
+
+hypothesis: with -s the SDC step runs only as a dependence of parametric_list_based, which re-schedules afterwards and is what prints the 25 control steps, so the gates that decide this schedule are CheckSchedulabilityConditions in parametric_list_based.cpp and not the SDC timing constraints the path has been tuning since gen-06. Those gates compare the delay accumulated inside the control step against the end of the step. That sum over-states what the chain really realizes, for the usual two reasons: no input vector drives every module on the chain through its own worst case, and logic synthesis flattens the chain and optimizes it as a whole. The size of the over-statement is measured here and it is about 3.5x: the schedule fills 8.658 ns of its 8.667 ns budget while static timing analysis of the netlist built from that schedule reports 2.445 ns, and the design closes its clock with 4.05 ns to spare. Every control step whose real content sits below 2.445 ns can therefore absorb more work without moving the clock at all. Crediting the chained part by 0.65 lets a step hold about 1.54x more modelled delay, and should stretch the realized path by at most 1/0.65, from 2.445 ns to about 3.8 ns, inside both the 5.0 ns nominal clock and the 6.5 ns period the design is synthesized against. The metric it should move is latency: the 25 control steps are paid on every one of the innermost trips, so steps merged into one are cycles.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 4151e1a35aaad417932b3d85d409aee0c7a4ff24
+
+parent commit: 268bac50f1ce4a63c762f5d96a8876c769eb3c1b
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.3,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":250,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.714385692709; best 0.694030812524
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial flags/t001, the candidate under the incumbent flags, scores 0.714385692708754 against the bar 0.694030812524, so this rejects. The tuned score is the same number: the attribution trial won the search outright and none of the eight proposals beat it, so the incumbent configuration is unchanged. The reference trial flags/t002 died inside bambu as it has since gen-30, so the reference is n/a. The patch is not inert, and it is the first scheduling-timing change on this pair that is not: rtl.diff in flags/t001 shows registers 41 to 39 and flip-flops 807 to 787, values merged away by the extra chaining, with control steps still 25, states still 24, cycles still 55689 and the measured path up from 2.445 ns to 2.522 ns. Latency is cycles times the measured path, so a path 3.1 per cent longer with the cycles unmoved is 3.1 per cent more latency, and area moved the wrong way too, 15781.779 to 15798.006. The flag search makes that general rather than one sample. Taking budget away under the credit is bad in both directions: cprf 0.8 costs 1.074 with 27 control steps, 69836 cycles and a 4.328 ns path, cprf 0.65 costs 1.233, clock_scale 1.0 costs 1.104 and 1.1 costs 1.138 where the same knob on the parent compiler gave 0.725. clock_scale 0.87, the best configuration ever measured on this pair at 0.694 with a 2.28 ns path, now FAILS outright: 4.401 ns against its 4.35 ns constraint, slack -0.051. clock_scale 1.45 costs 0.863 with 55689 cycles and a 3.711 ns path. Two things follow. First, the bound in the hypothesis is wrong: the credit is applied to the whole accumulated chain at every gate, so successive admissions compound, and the realized stretch reached 1.93x rather than the 1.54x a 0.65 credit was supposed to cap it at, which is how a design holding 2.5 ns of margin came to miss its clock. Second, and this is the part worth carrying: the cycle count never fell. 55689 cycles and 25 control steps come back at clock_scale 1.0, 1.1, 1.3 and 1.45 on this compiler, exactly as they did at every clock_scale from 0.7 to 1.45 on the parent compiler, and the only configurations that moved the cycle count moved it up, by taking budget away. Chaining is not what sets this schedule. Taken with gen-06, gen-64 and gen-73, which tuned the same kind of credit in sdc_scheduling2.cpp and came back bit-identical because that step only feeds code motion while parametric_list_based writes the final schedule, the question is now closed at both ends: in the scheduler that does not decide, the credit changes nothing, and in the one that does, it buys path and no cycles. Carry forward: 55689 is a floor set by the dependence structure and by the single BMEMORY_CTRLN with two channels and three-cycle pipelined loads, not by any timing budget. A scheduling generation that wants cycles on this pair has to change which constraints exist, the memory resource window or the loop pipelining the scheduler refuses at BB11 because its estimated maxII of 3 is not above its minII of 3, and not what any path is priced at.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..512a4e6a0 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -364,6 +364,39 @@ static bool has_element_in_common(const std::set<std::string>& set1, const std::
+    return false;
+ }
+ 
++/// Credit given to the part of a path that is chained inside one control step, when the chaining gates below ask
++/// whether one more operation still fits in the step.
++///
++/// The quantity those gates compare against the end of the control step is the accumulated worst case of every
++/// module the path crosses after the step started. That sum over-states what the chain really realizes, for the
++/// usual two reasons: no input vector drives every module on the chain through its own worst case, and logic
++/// synthesis flattens the chain and optimizes it as a whole rather than module by module. The size of the
++/// over-statement is measured on this design and it is large: the schedule fills 8.658 ns of its 8.667 ns step
++/// budget, while static timing analysis of the netlist built from that schedule reports a critical path of
++/// 2.445 ns -- a factor of about 3.5. Every control step whose real content sits below that critical path can
++/// therefore absorb more work without moving the clock at all, and the gates refuse it.
++///
++/// The credit is set from the margin that was measured, not from taste. Crediting the chained part by a factor
++/// CHAINED_STEP_CREDIT lets a step keep chaining until the model reads full again, which stretches the realized
++/// path by at most 1 / CHAINED_STEP_CREDIT. At 0.65 that bound is 1.54x: the 2.445 ns path grows to at most
++/// about 3.8 ns, inside both the 5.0 ns nominal clock the result has to close and the 6.5 ns period the design
++/// is synthesized against. What it buys is control steps, and the cycles are what this design pays on every one
++/// of its innermost trips.
++static const double CHAINED_STEP_CREDIT = 0.65;
++
++/// The end of a chained path as the gates below weigh it: the step's own start plus the credited part of what
++/// the path accumulated after that start. A path that does not reach past the start of the step is returned
++/// unchanged, so an operation that starts a step is still charged its full delay.
++static double CreditedChainEnd(double path_ending_time, double cycle_starting_time)
++{
++   const auto chained = path_ending_time - cycle_starting_time;
++   if(chained <= 0.0)
++   {
++      return path_ending_time;
++   }
++   return cycle_starting_time + CHAINED_STEP_CREDIT * chained;
++}
++
+ void parametric_list_based::CheckSchedulabilityConditions(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor& current_vertex,
+     unsigned int current_cycle, double& current_starting_time, double& current_ending_time,
+@@ -390,11 +423,12 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    const auto complex_op = (current_ending_time - current_starting_time) > setup_hold_time;
+    const auto is_pipelined = HLS->allocation_information->get_initiation_time(fu_type, current_vertex) != 0;
+    const auto n_cycles = HLS->allocation_information->get_cycles(fu_type, current_vertex, flow_graph);
+-   pipeliningCond = is_pipelined && (current_starting_time > ccst) &&
+-                    ((current_stage_period + current_starting_time + setup_hold_time + phi_extra_time +
+-                              (complex_op ? scheduling_mux_margins : 0) >
+-                          (current_cycle_ending_time) ||
+-                      unbounded_chaining));
++   pipeliningCond =
++       is_pipelined && (current_starting_time > ccst) &&
++       ((CreditedChainEnd(current_stage_period + current_starting_time, current_cycle_starting_time) +
++                 setup_hold_time + phi_extra_time + (complex_op ? scheduling_mux_margins : 0) >
++             (current_cycle_ending_time) ||
++         unbounded_chaining));
+    if(pipeliningCond)
+    {
+       return;
+@@ -404,7 +438,8 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    cannotBeChained0 =
+        (current_starting_time >= current_cycle_ending_time) ||
+        ((!is_pipelined && !(curr_vertex_type & TYPE_RET) && n_cycles == 0 && (current_starting_time > ccst)) &&
+-        (current_ending_time + setup_hold_time + phi_extra_time + (complex_op ? scheduling_mux_margins : 0) >
++        (CreditedChainEnd(current_ending_time, current_cycle_starting_time) + setup_hold_time + phi_extra_time +
++             (complex_op ? scheduling_mux_margins : 0) >
+          current_cycle_ending_time) &&
+         (current_ending_time - current_starting_time) > (10 * EPSILON));
+    if(cannotBeChained0)

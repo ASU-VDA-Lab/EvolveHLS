@@ -1,0 +1,108 @@
+# doitgen, generation 8
+# commit 4d44196f192afc4d28a300178cfdd0e0981376c9
+
+experiment: polybench-lane-f__nangate45__doitgen
+
+itr-count: 08
+
+summary: function allocation widens the scheduling budget of a leaf callee to 1.5 times the budget of its caller, because the control step count of a callee is what its caller is charged per call
+
+hypothesis: the path from the origin to the parent rewards one thing on this pair, and it is cycles. The incumbent is the origin compiler under clock_scale=1.36, which cut cycles 24842 to 17282 at an unchanged 2.69 to 2.71 ns effective period and so scored 0.768486 against the origin, while every compiler patch so far (gen-04 0.875, gen-06 0.930, gen-07 0.836) left cycles exactly where they were and traded real period for multiplexer cells. The real period is not even a constraint here, only a score term: the critical path is 2.71 ns against a 5.0 ns clock, 2.29 ns of slack, so latency = cycles x path is dominated by the cycle count. Where the cycles come from: doitgen is float, so soft-float gives kernel_doitgen two called helpers, __float_mule8m23b_127nih and __float_adde8m23b_127nih, each synthesized as its own module, together 264 of the 501 flip-flops. add_library records the control step count of a callee as the cycles of the call operation, AllocationInformation::get_cycles hands that number back unchanged, and parametric_list_based takes the minimum initiation interval of a loop containing the call straight from it: at the stock clock the adder is 3 states and the inner loop BB12 runs at II=3. So a leaf callee pays for every control step it was given once per invocation, 11520 times here, while the combinational depth it packs into one step is paid once, by the physical period, and only if it is the deepest path on the device. The uniform budget every function inherits from the clock period spends that asymmetry the wrong way round. Give a leaf callee (out-degree 0 in the call subgraph, never a root) a budget 1.5 times the one its caller has, enough for a three-state body to fit in two, taken from the HLS_constraints of the caller and only ever widened so the walk order cannot change the result; leave the budget of every caller alone, so the design still schedules and still has to close the period it was given. Fewer callee states should cut the II of the inner loop and with it the cycle count, and fewer state boundaries inside the callee should cut its registers too.
+
+suite fingerprint: 1885dba8ecddb1abf15ae28ad9bbfc5cf9e1bc0879ae88b3d015d2f8d66532ea
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 1c5c8036275ea4103fb9cafbce179008d5acaf7d
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.5,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"UNIQUE","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.89856360758; best 0.768486063072
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: attribution 0.898564 against a bar of 0.768486, so under the incumbent flags the compiler change hurt by 16.9 percent and this is a reject; tuned 0.694684 from proposal 6, clock_scale=1.5 alone, trial t008, which is the lowest cost anything has reached on this pair, with the reference trial at 0.866004. The mechanism fired and the RTL changed, but it is quantised, and the two numbers say exactly where the quantisation falls. In the attribution trial, at clock_scale=1.36, the widened budget took the multiplier from 2 states to 1 and the adder from 3 to 2, which is what the stock compiler already got at 1.36, so BB12 still ran at II=2 and the cycle count did not move at all: 17282, identical to the incumbent, at an unchanged 17 registers and 482 flip-flops and an area of 13659.632 against 13641.278. All that was left was the cost: the effective period rose from 2.71 to 3.58 ns, the whole 16.9 percent, and the path still starts at present_state bit 0 and ends inside the callee module, now at its reg_0. In the winning trial, at clock_scale=1.5, the same mechanism crossed the next whole state boundary: the adder fell to 1 state, no multi-cycle operation was left to bound the loop, BB12 went to II=1, and cycles fell 17282 to 10352, 40 percent, at a flat 13661.229 area, 17 registers, 482 flip-flops, MUX2_X1 529 to 514 and storage values 35 to 29, with the critical path finally leaving the controller for a reg_15 self-recurrence in the datapath at 3.75 ns. So the lever is real and it is the cycle lever this pair wanted, but it only pays when it pushes a callee across an integer state boundary, and 1.5 times a 1.36 caller budget was not enough to do that while 1.5 times a 1.5 caller budget was. The flag rows confirm the direction against the alternative: inline_max_cost=250, the best row in every earlier generation, dissolves these callees instead of shrinking them and now scores only 0.813723 alone and 0.786689 at clock_scale=1.5, both beaten by leaving the helpers as modules at 0.694684; function_proxy=true, the structural knob of this stage, was the worst proposal at 0.951726; clock_scale 1.15 and 1.25 sat at 0.899607 and 0.903146, and one-hot encoding at 0.912354. The next step from this node is to make the widening adaptive instead of a fixed 1.5, so that a callee is given the budget that actually removes one of its states at whatever period the caller was handed, rather than a constant that only lands on the boundary at one clock_scale.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..698acd105 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,12 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// How much wider than its caller's the scheduling budget of a leaf callee is. Its
++/// control step count is what its callers are charged per call, so one step saved in it
++/// is one cycle saved on every invocation; the depth it packs into a step is paid once,
++/// by the physical period. 1.5 is the factor that lets a three-step body fit in two.
++static constexpr double LEAF_CALLEE_CLOCK_BUDGET = 1.5;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -301,7 +307,8 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+             const auto HLS_C = HLSMgr->get_HLS(current_id)->HLS_C;
+             for(const auto& eo : subgraph.out_edges(current_vertex))
+             {
+-               const auto called_fu_id = CGM.get_function(subgraph.target(eo));
++               const auto called_vertex = subgraph.target(eo);
++               const auto called_fu_id = CGM.get_function(called_vertex);
+                const auto called_fu_name = functions::GetFUName(called_fu_id, HLSMgr);
+                unsigned multiplicity = 1;
+                // check if global constraints are actually propagated. It may happen in case this class add them
+@@ -384,6 +391,45 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                                       ->CGetBehavioralHelper()
+                                       ->GetFunctionName() +
+                                   " => " + called_fu_name);
++
++               /// Spread the clock budget over the call graph instead of giving every
++               /// function the same one. A called function is scheduled against its own
++               /// clock constraint, and the number of control steps that scheduling
++               /// produces is exactly the number of cycles its callers are charged for
++               /// the call: add_library records that state count as the cycles of the
++               /// call operation, allocation_information hands it back unchanged, and the
++               /// list scheduler takes the initiation interval of a loop that contains
++               /// the call straight from it. So a leaf callee pays for every control step
++               /// it was given once per invocation, while the combinational depth it
++               /// packs into one step is paid once, by the physical period, and only if
++               /// it happens to be the deepest path on the device. A leaf callee called
++               /// from a loop is the extreme of that asymmetry: its invocations are the
++               /// trip count, and its body sits inside its own module where its depth
++               /// competes with nothing. The uniform budget spends the asymmetry the
++               /// wrong way round, buying the callee short control steps nobody measures
++               /// and charging its caller an extra cycle on every iteration. Widen the
++               /// budget of a leaf callee past its caller's, by enough for a three-step
++               /// body to fit in two, and leave every caller's own budget alone: the
++               /// caller still schedules, and the design still has to close, against the
++               /// period it was given. Only ever widened, never narrowed, so a callee
++               /// reached from several callers keeps the widest budget they imply and the
++               /// order the call graph is walked in cannot change the result.
++               if(subgraph.out_degree(called_vertex) == 0 && called_fu_id != current_id &&
++                  !root_functions.count(called_fu_id))
++               {
++                  const auto called_HLS = HLSMgr->get_HLS(called_fu_id);
++                  if(called_HLS && called_HLS->HLS_C)
++                  {
++                     const auto budget = HLS_C->get_clock_period() * LEAF_CALLEE_CLOCK_BUDGET;
++                     if(budget > called_HLS->HLS_C->get_clock_period())
++                     {
++                        called_HLS->HLS_C->set_clock_period(budget);
++                        INDENT_OUT_MEX(OUTPUT_LEVEL_VERBOSE, output_level,
++                                       "---Scheduling budget of leaf function " + called_fu_name + " widened to " +
++                                           STR(budget) + " ns");
++                     }
++                  }
++               }
+             }
+          }
+       }

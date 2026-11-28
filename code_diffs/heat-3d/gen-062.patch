@@ -1,0 +1,79 @@
+# heat-3d, generation 62
+# commit 4fe47f37fca00b1df5f15d4cffb9556c79102751
+
+experiment: polybench-lane-c__nangate45__heat-3d
+
+itr-count: 62
+
+summary: the blanket instance budget gives a replicable leaf one module per two overlapping call points, rounded up, and stops at three, instead of one per three call points stopping at two
+
+hypothesis: Both pipelined inner loops of the stencil sit at an initiation interval of 6 while the scheduler's own lower bound is minII=4, and the float add and sub helper modules are 2-state, non-pipelined calls. A stencil body holds 6 add, 3 sub and 4 mul call points in one basic block, so under gen-08's parameters, one instance per three overlapping calls capped at two, the budget is 2 adders, 1 subtractor, 1 multiplier, and the add bound is 6 calls times 2 cycles over 2 instances = 6 while the sub bound is 3 times 2 over 1 = 6: two helpers tie at exactly the interval the scheduler settled on, so relaxing either one alone moves nothing. Halve the divisor to two, round the division up with a bias of one so that an odd call count is served by a whole instance rather than by the remainder of one, and lift the cap to three: the budget becomes 3 adders, 2 subtractors, 2 multipliers, every helper bound lands on 4, and the interval should fall to the reported minII of 4. Cycles should fall from 42642 toward 27000 at the measured slope of about 5000 cycles per unit of interval, for about 3000 square micrometres per extra add or sub module and 1300 per multiplier, which at latency 0.6 and area 0.4 is a trade the latency side should win.
+
+suite fingerprint: a620ab047ce83d55db7247ee97fffb166b92d1d40e969bca044d44b0fe286139
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: e2ab1bc787f2ed27da59caf927c0728fcf03d376
+
+parent commit: 79a3385ad530b7a7924ca3a81a1aa75e8eb666fa
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.15,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.507004652624; best 0.493063253346
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the candidate under the incumbent flags, costs 0.507005 against the incumbent 0.493063, so the compiler change is 2.8 percent worse and the generation is rejected. The tuned score is the same 0.507005: no proposal beat the attribution trial, so the flag search added nothing. The budget moved exactly as designed, hls.log reading Constraining function __float_adde8m23b_127nih with 3 resources and 2 resources for both __float_sub and __float_mul, and the resource tie did break: both loops fell from an initiation interval of 6 to 5, iteration latency 16 to 15, control steps 48 to 46, FSM states 90 to 84, cycles 42642 to 37642, a factor 0.883. It stopped one short of the hypothesis. minII is still reported as 4 and the interval search still settled on 5 with every helper bound at 4, so the last cycle of the interval is not the helper queue. Two thirds of the cycle win was then eaten by the schedule's own period, 2.9779 to 3.1059 nanoseconds, a factor 1.043, leaving latency at a factor 0.921; area rose 26667.3 to 30258.0 square micrometres, a factor 1.135, with registers unchanged at 36, flip-flops unchanged at 1001, muxes 132 to 117 and estimated mux area 71877 to 60819, so the two extra float modules are the whole area loss and the looser sharing gave some muxing back. Against the origin that is 0.0194 of cost recovered on latency for 0.0334 spent on area. The break-even is about 3100 square micrometres per unit of initiation interval at these weights and this patch paid 3591 for one, so the trade is close but on the wrong side of it. The function_proxy=true proposal, t007, settles the direction: with the wildcard constraint dropped altogether and instances allocated per call site the interval does reach 4, 34642 cycles, but at 35619.0 square micrometres and a cost of 0.565325, so the whole replication ladder, 2 adders 1 subtractor 1 multiplier at 0.493063, 3 and 2 and 2 at 0.507005, unbounded at 0.565325, is monotonically worse: the instance budget in this component is already spent at gen-08's parameters and a further module costs more area than the cycles it returns. Of the other proposals, constmultdiv_score=area, t003, left the RTL unchanged and tied at 0.507005, clock_scale=1.2, t004, and its pair with constmultdiv_score=area, t006, cost 0.529176, and clock_scale=1.1, t005, 0.609678, so 1.15 stays the local optimum through a schedule change as well. The reference trial, stock low-level values under the incumbent high-level ones, scored 0.721656.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index d5788588c..34cdca6bb 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -198,19 +198,32 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+    /// anything is known about where the calls are: every call to a multi-cycle leaf helper
+    /// then queues through one module, and the operands of the expression around it stay live
+    /// across that queue. Grant a second instance only where the calls can actually overlap,
+-   /// one instance per CALLS_PER_INSTANCE call points in the same basic block, and stop at
+-   /// MAX_LEAF_INSTANCES: a further module is bought with area that the shorter live ranges
+-   /// no longer give back. An explicit per-function constraint still gets exactly what it
+-   /// asked for.
+-   constexpr unsigned int CALLS_PER_INSTANCE = 3;
+-   constexpr unsigned int MAX_LEAF_INSTANCES = 2;
++   /// one instance per CALLS_PER_INSTANCE call points in the same basic block, rounded up by
++   /// CALLS_ROUNDING_BIAS, and stop at MAX_LEAF_INSTANCES: a further module is bought with
++   /// area that the shorter live ranges no longer give back. An explicit per-function
++   /// constraint still gets exactly what it asked for.
++   ///
++   /// The three numbers decide where the queue through a helper stops being the initiation
++   /// interval of the loop that calls it, and a divisor of three with a cap of two is one
++   /// instance for every three overlapping calls: it leaves the heaviest helper of a loop
++   /// body serving three calls and the next one serving all of its own. Two helpers then
++   /// carry the same queue length, and relaxing either alone moves nothing, because the
++   /// initiation interval the scheduler settles on is the longer of the two. Halve the
++   /// divisor, round the division up instead of down so that an odd call count is served by
++   /// a whole instance rather than by the remainder of one, and lift the cap by one: each
++   /// helper of a body then queues at most two calls per instance, so the helpers come off
++   /// the critical resource together instead of one at a time. The cap stops at three
++   /// because a fourth module is area spent on a queue that is already one call deep.
++   constexpr unsigned int CALLS_PER_INSTANCE = 2;
++   constexpr unsigned int CALLS_ROUNDING_BIAS = 1;
++   constexpr unsigned int MAX_LEAF_INSTANCES = 3;
+    const auto blanket_instance_budget = [&](unsigned int f_id) -> unsigned int {
+       if(!replicable_functions.count(f_id))
+       {
+          return 1;
+       }
+       const auto overlapping = max_overlapping_calls.count(f_id) ? max_overlapping_calls.at(f_id) : 0u;
+-      const auto budget = overlapping / CALLS_PER_INSTANCE;
++      const auto budget = (overlapping + CALLS_ROUNDING_BIAS) / CALLS_PER_INSTANCE;
+       if(budget < 1)
+       {
+          return 1;

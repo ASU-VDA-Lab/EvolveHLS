@@ -1,0 +1,89 @@
+# fdtd-2d, generation 10
+# commit 3541451eba56993b2fe2e2f2e0508e6ffab4f475
+
+experiment: polybench-lane-c__nangate45__fdtd-2d
+
+itr-count: 10
+
+summary: raise the minimum compatibility weight that counts in the chordal register affinity search from 2 to 5, so only same-producing-instance pairs drive a move
+
+hypothesis: the parent cut multiplexers and lost on period. It maximised the excess of get_compatibility_weight over 1, so weights 2, 3 and 4 drive moves as well as 5. Only weight 5 means the two values come from the same functional-unit instance, the one case where sharing a register removes a multiplexer input. Weights 2, 3 and 4 sit inside same unit type with different instance, so such a register still takes two writes from two unit outputs and still needs a two-input multiplexer at its data input: the move buys no multiplexer. It still costs, because a nangate45 flip-flop has no enable pin, so an enabled register is a multiplexer on its own D input whose select is the disjunction of the states that write it, and every value added widens that disjunction and deepens the path from the present state into the D input. That is the path the parent ended on, period 3.0114 to 3.2126 ns. Raising the floor to 5 keeps the mux-removing moves and drops the rest, so fewer registers gain write states. It cannot move the cycle count, since register binding runs after scheduling; it should hold the parent multiplexer saving at a period near the colouring own.
+
+suite fingerprint: d2429c20903fd1d29dd2ccc0b9c122ab01b4773088c26510b6e3ae0ed5531402
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: d474ad7ae5924d08e682230c9e72088e03ac0a55
+
+parent commit: 400329d6879d7f461f32d57f866c58c8ede46c8b
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.3,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":1000,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.661532959519; best 0.631807211325
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the tune is inert under the incumbent configuration, provably, and that is the finding. Attribution 0.661532959519 against the bar of 0.631807211325, and it is the parent number to every digit: area 21719.432, allocated multiplexers 94, MUX2_X1 1525, registers 39 against a lower bound of 36, flip flops 682, cycles 59582, control steps 47, period 3.212587 ns, and the same critical path from present_state bit 5 into reg_9 of the float subtractor at 3.18 ns. conflict_based_register initialises the storage value information again at register binding time, after module binding, so a real fu_unit_index is captured for every operation and get_compatibility_weight takes the index branch, returning 5 for the same unit instance and 1 for the same unit type on a different instance. Weights 2, 3 and 4 are unreachable from any register allocator: they need the instance indices still unassigned, which is module binding view of the function, not register binding one. With shared_input_registers off the objective therefore sees only 1 and 5, so the new floor merely rescales a qualifying pair from 4 to 1, every move gain scales by a quarter, and a strictly positive gain test is invariant under a positive scale. The same move sequence runs and the same partition comes out. The premise was wrong, not the physics: there are no weight 2 to 4 moves here to drop. Not inert everywhere: weights 6, 7 and 8, two values piloting the same port of a complex operation, do occur with shared_input_registers on, and there the re-credit moved the partition, flags/t005 scoring 0.657216000631 where the parent same configuration scored 0.654731415324, slightly worse, since demoting the same-instance case lets a port-affinity pair outvote the pair that removes a multiplexer input. The tuned score 0.631683008889 came from flags/t004, proposal 2, inline_max_cost=1000 with shared_input_registers on, again the parent winning number to every digit, so none of it is credited to this patch; proposal 1, the inlining alone, scored 0.632198912882. No proposal beat the attribution trial. Among the new probes clock_scale 1.35 at inline 1000 scored 0.645862414257 and 1.2 scored 0.688933453198, so 1.3 is the peak; clock_scale 1.2 at the incumbent inlining scored 0.650074713543 and registered_inputs yes 0.720405633783, the worst of the ten. The reference trial scored 0.909866559537. The lesson is that get_compatibility_weight carries no gradient for a register allocator, being two-valued after module binding, so no tuning of its credit can act; the parent local search needs its own affinity measure, one that charges the states in which a register is written against the multiplexer inputs it saves.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 49a6dd0ee..49e95671c 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -52,6 +52,26 @@ static const unsigned int MAX_VALUES_FOR_AFFINITY_SEARCH = 4096;
+ static const unsigned int MAX_VALUES_FOR_AFFINITY_SWAPS = 1024;
+ static const unsigned int AFFINITY_SEARCH_PASSES = 8;
+ 
++/// The smallest compatibility weight that counts towards the affinity objective below. A pair of
++/// values weighing less than this counts zero and cannot drive a move; a pair weighing w counts
++/// w - AFFINITY_MIN_WEIGHT + 1.
++///
++/// get_compatibility_weight returns 1 for nothing in common, then 2 for the same unit type, 3 for a
++/// producer-consumer pair, 4 for common inputs -- and all three of those live inside
++/// fu_unit1 == fu_unit2 with different fu_unit_index, that is the same unit *type* on different
++/// instances. A register holding such a pair still takes its two writes from two different unit
++/// outputs, so it still needs a two-input multiplexer at its data input and the move removes no
++/// multiplexer. Weight 5, the same unit instance or a phi reading the other value, is the one that
++/// removes a multiplexer input outright. Weights 6, 7 and 8, live only with shared_input_registers,
++/// are the two values piloting the same port of one complex operation, which narrows that unit's
++/// input multiplexer instead of concentrating a producer's writes, and they stay ordered above 5.
++///
++/// Counting from 2 charges the whole cost of a move for nothing on the weight 2 to 4 pairs: a
++/// nangate45 flip-flop has no enable pin, so an enabled register is a multiplexer on its own D
++/// input whose select is the disjunction of the states that write it, and every value added to a
++/// register widens that disjunction and deepens the path from the present state into the D input.
++static const int AFFINITY_MIN_WEIGHT = 5;
++
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+                                                      unsigned int _funId, const DesignFlowManager& _design_flow_manager)
+     : conflict_based_register(_Param, _HLSMgr, _funId, _design_flow_manager,
+@@ -202,8 +222,8 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    /// that cannot open a register: relocate a value into another register that is already occupied
+    /// and conflicts with none of its members, or swap two values between their registers when both
+    /// land conflict-free. A move is taken only when it raises the total affinity, measured as the
+-   /// excess of the compatibility weight over 1, the weight of two values with nothing in common, so
+-   /// that a pair with no affinity counts zero and cannot drive a move by itself. Every accepted
++   /// excess of the compatibility weight over AFFINITY_MIN_WEIGHT - 1, so that a pair below that
++   /// weight counts zero and cannot drive a move by itself. Every accepted
+    /// move raises a bounded objective, so the sweeps terminate; the register count is pinned by
+    /// construction and falls when a relocation empties a register.
+    if(cg_num_vertices > 1 && num_colors > 1 && cg_num_vertices <= MAX_VALUES_FOR_AFFINITY_SEARCH)
+@@ -244,9 +264,9 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                continue;
+             }
+             const auto weight = HLS->storage_value_information->get_compatibility_weight(member, value);
+-            if(weight > 1)
++            if(weight >= AFFINITY_MIN_WEIGHT)
+             {
+-               total += weight - 1;
++               total += weight - (AFFINITY_MIN_WEIGHT - 1);
+             }
+          }
+          return total;

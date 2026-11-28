@@ -1,0 +1,68 @@
+# nussinov, generation 14
+# commit e29008ad9374b4cfa8a0ca5dc30c12c78cf7d3ab
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 14
+
+summary: raise the instance cap the wildcard function constraint puts on every called function from one to two
+
+hypothesis: the default experimental setup passes a wildcard function constraint, and this step turns a count-less constraint into exactly one instance of every called function. That number is the only numeric parameter the stock heuristic in this component has, and it is the cap the rest of the flow sees: it replaces INFINITE_UINT in the caller constraints, it bounds how many calls of one function the scheduler may have in flight in a control step, and it bounds how many cliques module binding may open for that function. Raising it to two is a cap, not a request, so it should cost nothing where the schedule has no concurrency to give away. On nussinov it opens a second slot for the 45-operation float comparator, whose five call sites each feed a 5-to-1 operand multiplexer that the incumbent netlists ten worst paths run through, and for the 205-operation float adder. Cycles should fall where two calls become concurrent and the realized period should fall with the thinner multiplexer; area should rise only by whatever second unit the binder actually builds.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: dff6ad5734d6c2cc62741a2cc8852694e36f5670
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.75,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.796761632185; best 0.788508690645
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the cap reached the allocator, the binder ignored it, and the scheduler did not. The attribution trial log grants both functions 2 resources where the incumbent grants 1, "Upgraded function constraints for kernel_nussinov with 2 resources of __float_gee8m23b_127nih, before was INF", yet the candidate netlist still instantiates exactly one of each, __float_adde8m23b_127nih_106_i0 and __float_gee8m23b_127nih_107_i0, and bambus own estimates are unchanged at 98912 resource area and 25802 mux area. gen-01 already showed why: every float call sits on the loop-carried chain that updates the score table, so no two are ready in the same control step. What is new is that gen-01 capped the comparator at 2 and the adder at 1 and the RTL did not move at all, while giving the adder the second slot too does move it, because the adder is the one multi-cycle unit in BB11 and its resource bound is what the SDC scheduler packs against. Control steps fall 35 to 34, states 34 to 33, and cycles 138765 to 137862, a 0.65 percent saving. The denser schedule is paid for in timing: it allocates one more multiplexer, 37 against 36, and the new one is selector_MUX_85_reg_2_0_1_0 on reg_2, which is the start of all ten worst paths, so the realized period rises 1.384370 to 1.431556 ns, 3.41 percent. Latency is cycles times period, 192103 to 197345 ns, up 2.73 percent, against an area that falls 14044.534 to 13894.511, down 1.07 percent, with 98 fewer MUX2 cells at an unchanged 613 flip-flops. At weights 0.6 and 0.4 the attribution score is 0.796761632185 against the bar 0.788508690645, so the compiler change loses. No proposal beat the attribution trial, so the tuned score is the same 0.796761632185 at the incumbent configuration, flags/t001, and the reference trial was 0.921807022166. The search did map the ladder this parameter sits on: cap 1 is the incumbent 0.788509, cap 2 is this patch 0.796762, and uncapped is 0.882299 in flags/t004, function_proxy=true, which sets OPT_disable_function_proxy explicitly so BambuParameter never installs the wildcard constraint at all and therefore measures no cap plus the proxy machinery rather than a pure INF point. Cap 1 is the optimum and the ladder is monotone away from it, so no further function_allocation generation should move this parameter. The other proposals all lost: enable_fsmx=false 0.810688 in flags/t003, which beat the bar on gen-13 and does not here; function_proxy with enable_fsmx=false 0.860495 in flags/t005; clock_scale 0.9 0.868628 in flags/t006, 1.0 0.849763 in flags/t007, 0.9 with enable_fsmx=false 0.895520 in flags/t008, 1.0 with enable_fsmx=false 0.825441 in flags/t009. constmultdiv_score=area scored 0.796761632185 in flags/t010, identical to the attribution trial, so that knob has no effect on this design and need not be proposed again.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..ccf1bf193 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,19 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// Number of instances allowed for a function whose constraint names no count.
++///
++/// The default experimental setups constrain every reached function with the wildcard "*", which carries no
++/// count, so this number is the cap that the whole flow sees for every called function: it replaces the
++/// unconstrained INFINITE_UINT in the caller's constraints, it bounds how many calls of one function the
++/// scheduler may have in flight in a control step, and it bounds how many cliques module binding may open for
++/// that function's operations.
++///
++/// It is a cap, not a request. A function whose call sites are never concurrent still gets one instance, so
++/// raising the cap only pays where the schedule already had concurrency to give away, and it costs area only
++/// there. One instance is the smallest cap that can be expressed, so two is the only step this parameter has.
++static const unsigned int DEFAULT_FUNCTION_INSTANCES = 2;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -178,7 +191,7 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = 1;
++                  num_resources = DEFAULT_FUNCTION_INSTANCES;
+                }
+                else if(splitted.size() == 2)
+                {

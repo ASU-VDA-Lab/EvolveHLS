@@ -1,0 +1,78 @@
+# nussinov, generation 31
+# commit 1343dcfbe63e9d9d76878415c3ad60030c827133
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 31
+
+summary: credit every operation a second register setup and hold time, so a control step that chains stops paying for the registers its chain does not have
+
+hypothesis: a functional unit is characterized between two registers, so its execution time carries a launch overhead at its input end and a capture overhead at its output end. get_correction_time gives each operation one setup-and-hold time back for that and GetClockPeriodMargin keeps one aside for the register that closes the control step. Both are right for a step holding one operation and both are too small for a step holding a chain, because between two chained operations there is no register at all and the model still charges both ends. The reservation therefore over-states a step by about one more setup-and-hold time per operation past the first, and the error grows with chain depth. The gain from a larger per-operation correction is (depth - 1) of them, since the step margin grows by one at the same time, so a step holding one call or one memory access does not move and a deeply chained step gains most of a nanosecond. On this pair that asymmetry is exactly what the measurements ask for. The whole design is paced by its callee: hls.log line 261 reads "Minimum II=4 for (BB11) due to multi-cycles operations: __float_adde8m23b_127nih_106", the float adder holds 205 operations in 6 control steps and 4 states while the root holds 160 operations in 33 states of mostly one call or one BRAM load, and the clock ladder shows the adder falls to 3 states and the design to 83080 cycles from 125521 only once the device period reaches 4.5 ns, which relaxes the root with it and pushes the realized period 1.435 to 2.34 ns. Raising setup_multiplier from the device default 1.0 to 2.0, nangate45 setting none of its own, should buy the adder that step at the incumbent 3.9 ns period and leave the root where it is, so cycles fall by a quarter at a nearly unchanged period and latency falls with them.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 48f093e3e0e2a43733af7b9ec2edd3f8c684a45c
+
+parent commit: 48f093e3e0e2a43733af7b9ec2edd3f8c684a45c
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.85,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.882287660006; best 0.758468891707
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism did exactly what it was built to do and the design does not want it. In the attribution trial flags/t001, the candidate under the incumbent flags, hls.log line 261 reads "Minimum II=3 for (BB11) due to multi-cycles operations: __float_adde8m23b_127nih_106": the float adder falls from 4 states to 3 at the incumbent own 3.9 ns device period, which no flag has reached before on this pair without relaxing the callee, and cycles fall 125521 to 96324, 23.3 percent. The root compresses too, 33 states to 28, which the hypothesis said it would not, since its steps turn out to chain more than the one call or one load each that its 160 operations over 33 states suggested. The realized period then rises 1.435038 to 2.411502 ns, 68 percent, far more than the cycles fall, so latency rises 180129 to 232285 ns against the origin 262912, area rises 13935.740 to 14127.792 with MUX2_X1 964 to 1150 and muxes 35 to 37, and the attribution score is 0.882287660006 against the bar 0.758468891707. Slack is 1.4885 ns at the 3.9 ns target, so the result closes; it is simply worse. The flag search recovered most of the loss but not all of it: the winner is proposal 7, clock_scale 0.85 alone, flags/t009, where the device period is 4.25 ns, the adder keeps its 3 states, the root falls to 27, cycles reach 83080, the period is 2.242486 ns and area 14253.078, for a tuned score 0.780479361367, still above the bar. The ladder below the incumbent clock, which this patch was expected to favour, all loses: 0.74 gives 0.880695, 0.62 gives 0.893828, 0.52 gives 0.874936, 0.66 and 0.70 both give 0.946467, and 0.58 died inside bambu. inline_max_cost 150 at clock_scale 0.70 gives 0.957442. The reference trial was 0.886724. What this settles for the pair is the shape of its cost surface, and it is the opposite of what the cycle count suggested. Every II=3 point measured anywhere on this pair, by flag or by compiler, carries a realized period of at least 2.24 ns, and 83080 cycles at 2.242486 ns is 186306 ns of latency while the incumbent 125521 cycles at 1.435038 ns is 180129 ns. The cycle-minimal corner cannot beat the period-minimal corner here, so II=3 is now reachable and worthless, and the remaining room is in the period at II=4, not in the step count. The critical path says where that period now comes from: at 4 states all ten worst paths ran from the caller reg_2 through the operand multiplexer into the adder first internal register, while at 3 states every one of them starts at Controller_i.present_state and ends in the adder reg_8, so packing the adder puts the control decode on the datapath critical path. Carry forward for this component: do not buy control steps with chaining room on this pair, and look at what the FSM decode adds to a datapath path instead.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7897abc78..30acbce9c 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3421,11 +3421,37 @@ bool AllocationInformation::CanBeChained(const unsigned int first_statement_inde
+    return true;
+ }
+ 
++/// Default number of register setup-and-hold times credited back to one operation of a chain.
++///
++/// A functional unit's characterized execution time is measured between two registers, so it carries a launch
++/// overhead at its input end and a capture overhead at its output end. get_correction_time() gives every
++/// operation one setup-and-hold time back for that, and GetClockPeriodMargin() keeps one setup-and-hold time
++/// of the control step's budget aside for the register that closes the step. Both are right for a control step
++/// that holds a single operation, and both are too small for a step that holds a chain: between two chained
++/// operations there is no register at all, so the pair pays neither the capture overhead of the first nor the
++/// launch overhead of the second, and the model still charges both. The reservation of a step therefore
++/// over-states the logic it holds by roughly one more setup-and-hold time for every operation past the first,
++/// and the error grows with the depth of the chain.
++///
++/// Crediting each operation a second setup-and-hold time is worth (depth - 1) of them to a control step, since
++/// the step's own margin grows by one at the same time. A step holding one operation is left exactly where it
++/// was -- a call, a memory access, a long characterized operator alone in its step -- and only a step that
++/// chains gains. This is the one way the model can distinguish a body built out of many small operations from
++/// a body built out of few large ones, and it is the distinction that matters: the clock period is a single
++/// number for every function of a thread, so without it the only way to give a deeply chained body more room
++/// is to give a shallow one the same room, which lengthens the shallow body's own paths for nothing.
++///
++/// Two is the step the ladder is measured at: it is the smallest whole number of overheads that closes the
++/// measured gap for a ten-deep chain, and it cannot credit an operation more than the two register ends its
++/// characterization actually contains.
++static const double CHAINED_SETUP_MULTIPLIER = 2.0;
++
+ void AllocationInformation::Initialize()
+ {
+    controller_delay_multiplier =
+        hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("controller_delay_multiplier", HLS_D, 1.0);
+-   setup_multiplier = hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("setup_multiplier", HLS_D, 1.0);
++   setup_multiplier = hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("setup_multiplier", HLS_D,
++                                                                                      CHAINED_SETUP_MULTIPLIER);
+    time_multiplier = hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("time_multiplier", HLS_D, 1.0);
+    mux_time_multiplier =
+        hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("mux_time_multiplier", HLS_D, 1.0);

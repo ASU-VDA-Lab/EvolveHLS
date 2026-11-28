@@ -1,0 +1,215 @@
+# doitgen, generation 72
+# commit a24d08a676e72de43363afd4130cb9e68eaf938c
+
+experiment: polybench-lane-f__nangate45__doitgen
+
+itr-count: 72
+
+summary: a leaf callee whose result is an argument of another call in the same basic block is handed less than one caller control step instead of the widening its call site depth earns, because its steps cannot be taken out of the caller chain while its depth is charged to the caller in full
+
+hypothesis: the parent widens a leaf callee budget by its call site loop depth, so both soft-float helpers earn 1.8 times the caller 9.25 ns step. Two facts make that uniform spend wrong for one of them. add_library records a leaf own budget on the unit it generates (add_library.cpp:167-173) and estimate_call_delay returns that whole budget as the call execution time (allocation_information.cpp:2746-2793, the call delay is the product of cprf and the clock period, clamped at the clock budget less the mux margins), so a widening is charged back to the caller whether the leaf used it or not. The incumbent log says the multiplier uses 6.28 ns of its 16.65 ns (minimum slack 10.3717) and the adder 11.07 ns (minimum slack 5.5818), yet the caller is charged 16.65 ns, 1.8 of its own steps, for a multiply whose result immediately feeds the adder call in the same block. A producer like that can never buy its caller a control step: the consumer call starts a new step whatever depth the producer packed into its own, so only its depth is paid, once by the period and in full by the caller step. The new mechanism keeps hotness as what decides an edge is worth acting on and lets the block structure decide the direction: a hot leaf whose every call site feeds another call in its own block gets 0.875 of the caller step, the interconnect fraction bambu itself reserves when it sets a resource fraction of the clock period, and every other hot leaf keeps the parent widening. Claims are collected over every call site before any budget is written, so the walk order still cannot change the result. It should cut area and control steps: the multiply charge falls from 16.65 to 8.09 ns, below the caller 9.25 ns step, so the caller can chain the address logic and input muxes its consumer needs into the step that holds the call, and the multiplier unit admission tightens from 16.65 to 8.09 ns. Its 6.28 ns chain leaves 1.81 ns of margin, so it should stay at one state and both loops at II=1; the adder, the one leaf on the accumulation recurrence and the one that carries the measured critical path, is untouched.
+
+suite fingerprint: 1885dba8ecddb1abf15ae28ad9bbfc5cf9e1bc0879ae88b3d015d2f8d66532ea
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 37243dec84146c8e9f9af5e7541f1d496430dfed
+
+parent commit: ef9a50ad83872496a548708b05f3526d64832234
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"UNIQUE","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.644558318903; best 0.616291166991
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: attribution 0.644558318903 against a bar of 0.616291166991, so this is a reject, and the patch is inert: the attribution digest is the parent digest, area 12868.282, 9722 cycles, 16 control steps, 22 states, 15 registers, 418 flip-flops, 16 muxes, differing only in the eighth decimal of the measured period (3.678178615793878 against the parent 3.6781786435494546, cost 0.644558318903 against 0.644558321322), which is static timing noise on one netlist. The new branch never fired. Both callees report the incumbent minimum slack to thirteen digits, 10.371741570547751 for the multiplier and 5.5817920047273972 for the adder, so both still hold the parent 16.65 ns widening; had the narrowing fired the multiplier would have been scheduled against 8.09 ns and reported about 1.81 ns of slack. Everything the narrowing depends on except the use test is confirmed firing, since the widening itself needs a resolved call site at loop depth 4, so the call points and their block are found. What the test asks for and this IR does not give is a direct use: it requires the multiply result ssa to appear as an argument of a different call statement in the same block, and bambu soft-float lowering carries float values as bit patterns, with 63 UUdata_converter and 9 other converter units in this top, so the multiply result almost certainly reaches the adder call through an intervening conversion assignment rather than as a direct argument. That is the one unverified step, and the fix for a successor is to follow the use chain through bit-pattern conversion and copy assignments instead of demanding a call-to-call use, not to change the budget arithmetic. The flag search confirms the compiler is where the room is not: the winner is proposal 1, clock_scale 2.0, trial flags/t003 at tuned 0.644558311646, the same netlist as the attribution trial to seven decimals, and 1.95 and 1.85 land in the same place, so clock_scale is saturated from 1.85 upwards on this compiler. Below it the clock buys nothing either: 1.55 costs 0.651566. Proposal 6, constmultdiv_score=atp, is exactly the attribution score, no effect. The fsm_encoding=auto with enable_fsmx=false pair that beat its own attribution trial in gen-70 and gen-71 loses here, 0.672943 alone and at both ends of the ladder, so it belongs to those compilers and not to this flag baseline. The reference trial is 0.795428.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index 7a262d1b6..74c26d91d 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -58,6 +58,9 @@
+ #include "technology_manager.hpp"
+ #include "technology_node.hpp"
+ #include "utility.hpp"
++#include <algorithm>
++#include <limits>
++
+ #include <boost/range/adaptor/reversed.hpp>
+ 
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+@@ -140,6 +143,66 @@ static double leaf_budget_factor(unsigned int hotness)
+    return 1.0 + LEAF_BUDGET_HOT_GAIN * h / (h + 1.0);
+ }
+ 
++/// The share of one caller control step a hot leaf callee keeps when its result feeds
++/// another call in the same basic block. Such a callee cannot buy its caller a control
++/// step with a wider budget, however hot its call site is -- its consumer call starts a
++/// new step whatever the producer's depth -- so what it is handed should fit inside one
++/// caller step with room left in it, rather than overrun it. The fraction left over is
++/// the one bambu itself reserves for interconnect when it sets a resource fraction of
++/// the clock period, an eighth.
++static constexpr double LEAF_SERIAL_STEP_FRACTION = 0.875;
++
++/// Whether this call statement's result is an argument of a different call in the same
++/// basic block: the callee is then a producer sitting in series with another callee
++/// inside one iteration of whatever loop the block belongs to. Only a value-returning
++/// call can be one, and a result that reaches the same call statement again -- an
++/// accumulation closed through the loop header -- is not one, because the use is the
++/// statement itself and the recurrence runs through another block.
++static bool call_feeds_another_call(const HLS_managerRef& HLSMgr, unsigned int call_id)
++{
++   const auto node = HLSMgr->get_ir_manager()->GetIRNode(call_id);
++   const auto stmt = GetPointer<const node_stmt>(node);
++   const auto assign = GetPointer<const assign_stmt>(node);
++   if(!stmt || !assign || !GetPointer<const call_node>(assign->op1))
++   {
++      return false;
++   }
++   const auto result = GetPointer<const ssa_node>(assign->op0);
++   if(!result)
++   {
++      return false;
++   }
++   for(const auto& use : result->CGetUseStmts())
++   {
++      const auto use_stmt = GetPointer<const node_stmt>(use.first);
++      if(!use_stmt || use_stmt->index == call_id || use_stmt->bb_index != stmt->bb_index)
++      {
++         continue;
++      }
++      const auto use_assign = GetPointer<const assign_stmt>(use.first);
++      if(GetPointer<const call_stmt>(use.first) || (use_assign && GetPointer<const call_node>(use_assign->op1)))
++      {
++         return true;
++      }
++   }
++   return false;
++}
++
++/// What the call sites of one leaf callee claim for its scheduling budget. Every claim is
++/// collected over every call site before any budget is written, so the order the call
++/// graph is walked in cannot change the result.
++struct leaf_budget_claim
++{
++   /// the widest budget the hotness of a call site earns this callee
++   double widened{0.0};
++   /// the tightest budget the serial-producer rule asks for, over the call sites
++   double serial{std::numeric_limits<double>::max()};
++   /// the deepest loop nest any of its call sites sits in
++   unsigned int hotness{0};
++   /// true while every call site of this callee feeds another call in its own block
++   bool every_call_serial{true};
++};
++
+ /// The deepest loop nest any of these call statements sits in, inside the caller. This is
+ /// how often the callee is entered per entry of the caller, as a structural count rather
+ /// than a profile: every loop level around a call site multiplies the number of times the
+@@ -360,6 +423,9 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       CustomMap<std::string, CustomOrderedSet<unsigned int>> where_used;
+       CustomMap<std::string, bool> indirectlyCalled;
+ 
++      /// what the call sites of each leaf callee claim for its scheduling budget
++      CustomMap<unsigned int, leaf_budget_claim> leaf_claims;
++
+       std::list<CallGraph::vertex_descriptor> topology_sorted_vertex;
+       subgraph.TopologicalSort(topology_sorted_vertex);
+       for(const auto& current_vertex : topology_sorted_vertex)
+@@ -493,28 +559,74 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                /// ever widened, never narrowed, so a callee reached from several call sites
+                /// keeps the widest budget any of them implies and the order the call graph
+                /// is walked in cannot change the result.
++               ///
++               /// What decides whether the widening buys the caller anything at all is
++               /// where the call sits in its own basic block, and that is the second thing
++               /// the call graph says here. The budget a leaf is handed is not only what it
++               /// schedules against: add_library records it on the unit it generates for
++               /// the callee, and estimate_call_delay hands the caller that whole budget as
++               /// the execution time of the call, used or not. So a widened leaf is charged
++               /// to its caller as more than one of the caller's own steps. For a leaf whose
++               /// result is an argument of another call in the same block that charge buys
++               /// nothing: the consumer call starts a new control step whatever depth the
++               /// producer packed into its own, so the producer's steps cannot be taken out
++               /// of the caller's chain, while its depth is still paid once by the period
++               /// and in full by the caller's step. Hand such a producer less than one
++               /// caller step instead of more, so the call fits a step with room behind it
++               /// for the interconnect and the address logic its consumer needs, and keep
++               /// the widening for the leaves whose steps the caller really does pay per
++               /// invocation. Hotness still decides that an edge is worth acting on; it no
++               /// longer decides the direction on its own.
+                if(subgraph.out_degree(called_vertex) == 0 && called_fu_id != current_id &&
+                   !root_functions.count(called_fu_id))
+                {
+-                  const auto called_HLS = HLSMgr->get_HLS(called_fu_id);
+-                  if(called_HLS && called_HLS->HLS_C)
++                  const auto& call_points = subgraph.CGetEdgeInfo(eo).direct_call_points;
++                  const auto hotness = hottest_call_depth(HLSMgr, current_id, call_points);
++                  auto& claim = leaf_claims[called_fu_id];
++                  claim.hotness = std::max(claim.hotness, hotness);
++                  claim.widened =
++                      std::max(claim.widened, HLS_C->get_clock_period() * leaf_budget_factor(hotness));
++                  claim.serial = std::min(claim.serial, HLS_C->get_clock_period() * LEAF_SERIAL_STEP_FRACTION);
++                  if(call_points.empty() ||
++                     !std::all_of(call_points.begin(), call_points.end(),
++                                  [&](unsigned int call_id) { return call_feeds_another_call(HLSMgr, call_id); }))
+                   {
+-                     const auto hotness =
+-                         hottest_call_depth(HLSMgr, current_id, subgraph.CGetEdgeInfo(eo).direct_call_points);
+-                     const auto factor = leaf_budget_factor(hotness);
+-                     const auto budget = HLS_C->get_clock_period() * factor;
+-                     if(factor > 1.0 && budget > called_HLS->HLS_C->get_clock_period())
+-                     {
+-                        called_HLS->HLS_C->set_clock_period(budget);
+-                        INDENT_OUT_MEX(OUTPUT_LEVEL_VERBOSE, output_level,
+-                                       "---Scheduling budget of leaf function " + called_fu_name + " widened to " +
+-                                           STR(budget) + " ns by call site loop depth " + STR(hotness));
+-                     }
++                     claim.every_call_serial = false;
+                   }
+                }
+             }
+          }
+       }
++
++      /// Write the budgets once every call site has been seen.
++      for(const auto& claimed : leaf_claims)
++      {
++         const auto leaf_HLS = HLSMgr->get_HLS(claimed.first);
++         if(!leaf_HLS || !leaf_HLS->HLS_C)
++         {
++            continue;
++         }
++         const auto leaf_name = functions::GetFUName(claimed.first, HLSMgr);
++         const auto& claim = claimed.second;
++         const auto current_budget = leaf_HLS->HLS_C->get_clock_period();
++         if(claim.hotness > 0 && claim.every_call_serial)
++         {
++            if(claim.serial < current_budget)
++            {
++               leaf_HLS->HLS_C->set_clock_period(claim.serial);
++               INDENT_OUT_MEX(OUTPUT_LEVEL_VERBOSE, output_level,
++                              "---Scheduling budget of serial leaf function " + leaf_name + " narrowed to " +
++                                  STR(claim.serial) + " ns: its result feeds another call in its own block");
++            }
++         }
++         else if(claim.widened > current_budget)
++         {
++            leaf_HLS->HLS_C->set_clock_period(claim.widened);
++            INDENT_OUT_MEX(OUTPUT_LEVEL_VERBOSE, output_level,
++                           "---Scheduling budget of leaf function " + leaf_name + " widened to " +
++                               STR(claim.widened) + " ns by call site loop depth " + STR(claim.hotness));
++         }
++      }
+       /// compute the number of instances for each function
+       CustomMap<std::string, unsigned int> num_instances;
+       num_instances[functions::GetFUName(top_fid, HLSMgr)] = 1;

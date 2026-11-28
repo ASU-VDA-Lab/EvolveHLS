@@ -1,0 +1,132 @@
+# correlation, generation 34
+# commit a59dfb64c5a9dbe9d3559589f45970884325a3e7
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 34
+
+summary: charge the chained-operation register overhead credit back at every link of a chain the scheduler holds in one control step, so the overhead is paid once by the step and not once by every operation inside it
+
+hypothesis: gen-02, the only accepted node on this path and the one that moved the score most, credits one register overhead back to every combinational non-memory unit on the ground that a unit characterized execution time is a register-to-register measurement and that overhead is paid once by the control step, not by every operation chained inside it. It then charged the credit once per operation, so a chain of k operations inside one step collects k credits where its own reason allows one: the step pays the launching register once and every further link starts from combinational logic. The measurements since say that is where the period now lives. gen-31 cut the operand multiplexer network nine percent and moved the effective period 0.26 percent, and found the ten worst paths to be a register-to-register chain inside the shared sqrt operator module at 4.22 to 4.25 ns on unlimited-instance units with no multiplexer in them, while the schedule reports the step that holds them as nearly full on a budget the netlist beats by half. GetConnectionTime is asked for a delay only between two operations held in the same control step, so it is the one place a link of such a chain can be seen: charge the second operation credit back there, under every timing model, and a chain is modelled as the first operation credited delay plus the full characterized delay of everything after it, which is exactly one register overhead for the whole step. The claw-back is the credit itself, recovered from the delay left after it, so a chain is never modelled as longer than its own uncredited delay, and a step holding a single operation keeps the credit in full. The long chains should then split, which should cut the 0.6-weighted effective period where the real path is, and cost cycles only in the few modules whose chains are long.
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+parent commit: ccf20d426ab62a04982f153fdf789e97ac02f780
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.9,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.741816823531; best 0.59560305933
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the patched compiler under the incumbent flags, scores 0.741817 against the bar of 0.595603, so this rejects, and the tuned score is 0.723059 from trial t004, clock_scale 1.9, the one proposal that beat the attribution trial. The claw-back fired exactly where it was aimed and the measurement refutes the accounting it rests on: gen-02 credit is not one register overhead counted too often, it is the whole chaining gain. Not one operator module split. Each keeps its control step count to the digit against the parent -- __ieee754_sqrtf 5, the SRT4 divider 5, le 3, sub and add 3, mul 3, the internal sqrt wrapper 4 -- and only their reported slack falls, sqrt 3.2765 to 2.5364 ns, add and sub 2.4004 to 0.0533, mul 5.5132 to 4.3229, the divider 4.6665 to 3.3937, le 9.4734 to 9.2100, the wrapper 3.4197 to 2.6795. What split is the top function, where the long chains of index and address arithmetic live: 37 control steps become 45 and cycles rise 39 percent, 30402 to 42193, which is the same 42193 cycles on the same 45 control steps that gen-02 recorded for the unpatched compiler it was measured against, so charging the credit back at each link leaves the schedule the stock one. It bought no period for them: the effective period rises from 4.288 to 4.3545 ns and the worst path from 4.25 to 4.32, area rises 2.8 percent to 33559.359, MUX2_X1 to 1840 and latency 41 percent to 183712. The ten worst paths are still register to register inside __internal_sqrtf, reg_1 bit 4 into reg_0, at 4.30 to 4.32 ns with 5.65 ns of slack, in the one module whose four control steps this charge never touched. The flag search adds four readings and no recovery, the incumbent clock_scale already sitting at the ceiling of its domain: 1.9 and 1.85 produce one netlist, 45 steps, 42193 cycles, 4.2186 ns and 33032.941 area for 0.723059, while 1.95 overshoots into 49 steps and 53880 cycles for 0.833432 and timing_model EC into 48 steps and 53126 cycles for 0.848731. The reference trial scores 0.907665. The lesson for the tree is that the chained-operation credit has to compound along a chain to be worth anything, so its per-operation form is not an accounting error to correct, and that the 4.2 to 4.35 ns floor is one register-to-register path inside the sqrt operator module that no chaining price in this component can reach, because that module steps hold too few links to split. What is left of module_allocation on this pair is its other half, which unit is admitted for that path operation and what area and delay it is credited with, not the delay model of chaining.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 40fb92c80..252daf4d4 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2987,9 +2987,79 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+       return cached_connection->second;
+    }
+ 
++   /// Chained-operation register overhead claw-back.
++   ///
++   /// get_correction_time credits one register overhead back to every combinational non-memory
++   /// unit, because a unit's characterized execution time is a register-to-register measurement
++   /// and that overhead is paid once by the control step, not by every operation chained inside
++   /// it. The credit is granted per operation, so a chain of k operations inside one step collects
++   /// k credits where its own reason allows one: the step pays the launching register once, and
++   /// every further link of the chain starts from combinational logic, not from a register.
++   ///
++   /// This method is asked for a delay only between two operations the scheduler is holding in the
++   /// same control step, so it is the place where a link of such a chain can be seen. Charge the
++   /// second operation's credit back here: the chain is then modelled as the first operation's
++   /// credited delay plus the full characterized delay of every operation after it, which is
++   /// exactly one register overhead for the whole step. A step that holds a single operation keeps
++   /// the credit in full, so the shallow units the credit was written for still chain into one
++   /// step; only the long chains, whose real delay the step was compounding the credit against,
++   /// grow in the model and get split.
++   ///
++   /// The claw-back is the credit itself, recovered from the delay the unit is charged with after
++   /// the credit: the credit is min(S, F * D) on the delay D before it, so with X = D - credit it
++   /// is min(S, X * F / (1 - F)), and it is never more than X, so a chain is never modelled as
++   /// longer than its own uncredited delay. Units and operations the credit never reached -- the
++   /// memory units, the proxies, the multi-cycle and pipelined units -- pay nothing, and lut
++   /// operations are left out because their correction is a function of an input count this
++   /// method does not carry.
++   const auto chained_overhead_claw_back = [&]() -> double {
++      if(second_operation == 0 || first_operation == ENTRY_ID || first_operation == EXIT_ID ||
++         second_operation == ENTRY_ID || second_operation == EXIT_ID)
++      {
++         return 0.0;
++      }
++      if(behavioral_helper->IsLut(first_operation) || behavioral_helper->IsLut(second_operation))
++      {
++         return 0.0;
++      }
++      if(!CanImplementSetNotEmpty(second_operation))
++      {
++         return 0.0;
++      }
++      const auto fu_type = GetFuType(second_operation);
++      if(!has_to_be_synthetized(fu_type))
++      {
++         return 0.0;
++      }
++      const auto second_fu = get_fu(fu_type);
++      if(!GetPointerS<functional_unit>(second_fu)->memory_type.empty() ||
++         !GetPointerS<functional_unit>(second_fu)->memory_ctrl_type.empty())
++      {
++         return 0.0;
++      }
++      if(get_cycles(fu_type, second_operation) != 0 || get_initiation_time(fu_type, second_operation) != 0)
++      {
++         return 0.0;
++      }
++      const auto& second_operation_name = GetPointerS<const node_stmt>(IRM->GetIRNode(second_operation))->operation;
++      const auto credited_delay =
++          get_execution_time(fu_type, second_operation) - get_correction_time(fu_type, second_operation_name, 1);
++      if(credited_delay <= 0.0)
++      {
++         return 0.0;
++      }
++      const auto claw_back =
++          std::min(get_setup_hold_time(),
++                   credited_delay * CHAINING_OVERHEAD_FRACTION / (1.0 - CHAINING_OVERHEAD_FRACTION));
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Chained-operation register overhead claw-back " + STR(first_operation) + "-->" +
++                         STR(second_operation) + ": " + STR(claw_back));
++      return std::min(claw_back, credited_delay);
++   };
++
+    if(!parameters->getOption<bool>(OPT_estimate_logic_and_connections))
+    {
+-      return 0;
++      return store_connection_time(chained_overhead_claw_back());
+    }
+    if(second_operation == 0)
+    {
+@@ -3200,6 +3270,10 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+       {
+          connection_time = std::max(connection_time, connection_offset);
+       }
++      /// The claw-back is register overhead accounting and not an estimate of connection logic, so
++      /// it is charged on top of whichever connection estimate this model produced, and under every
++      /// timing model, just as the credit it takes back is granted under every timing model.
++      connection_time += chained_overhead_claw_back();
+ 
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "<--Computed overall connection time " + STR(first_operation) + "-->" + STR(second_operation) +

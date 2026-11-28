@@ -1,0 +1,92 @@
+# heat-3d, generation 2
+# commit c0df7b37f007af8a14d21c18d378006a94533fc0
+
+experiment: polybench-lane-c__nangate45__heat-3d
+
+itr-count: 02
+
+summary: module allocation drops the constant from a functional unit key when the unit is large next to the mux that would feed that constant, so binding may share operations differing only in their constant
+
+hypothesis: a constant-operand unit is keyed by the constant itself, so the same operator at the same precision with two different constants becomes two functional unit types, and module binding partitions by type and can never place them on one instance. heat-3d has four FP32 multiplies over two constants plus constant-operand address arithmetic, so the netlist carries one unit per distinct constant even where a shared instance plus a 2-to-1 input mux is far cheaper. Dropping the constant from the key once the library unit area exceeds twice that mux area should cut instances and so area; the library node, hence the credited area and delay, and the INFINITE_UINT instance budget are untouched, so cycles were expected to hold.
+
+suite fingerprint: a620ab047ce83d55db7247ee97fffb166b92d1d40e969bca044d44b0fe286139
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: fb2656815ed6f0821f1bbeea2f93e6be1e0775a5
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.1201482875357027,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.669677854432; best 0.655743939572
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the area half of the hypothesis held and the delay half did not. The attribution trial cut area from the 36959.6 of the incumbent to 25036.7, a 32 percent drop, with muxes down 154 to 144, so sharing across constants did remove instances. But the period rose 2.57 to 3.204 ns and cycles 66642 to 70642, pushing latency 171270 to 226329, a 32 percent rise that the 0.6 latency weight turns into more than the 0.4 area weight gives back: attribution 0.669678 against the incumbent 0.655744, short by 2.1 percent. The ten critical paths all start at the controller state register and end inside p_float_sube8m23b or p_float_adde8m23b, which names the cause: a shared instance now takes its constant through an input mux that module allocation never credited, so the delay model stayed unchanged while the real path grew, and scheduler_slack_ns near zero shows the scheduler still packing to the full 5.6 ns target it believed in. Cycles rose with 196 performance conflicts from the same cause. The tuned score equals the attribution score, 0.669678: no proposal beat it, best_trial is flags/t001. All eight proposals walked clock_scale down from 1.12 or added BRAM latency, reading the gradient from gen-01 where 1.12 to 1.45 cost 0.014; that gradient does not extend below 1.12 on this compiler, and one trial failed outright. The direction is worth a successor that credits the constant mux delay, or raises the area ratio so only the largest units merge, since a 32 percent area cut needs only the period held near 2.6 ns to win.
+
+targeted files: src/HLS/module_allocation/allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation.cpp b/src/HLS/module_allocation/allocation.cpp
+index d4464fd7d..46df3affe 100644
+--- a/src/HLS/module_allocation/allocation.cpp
++++ b/src/HLS/module_allocation/allocation.cpp
+@@ -34,6 +34,7 @@
+ #include "Parameter.hpp"
+ #include "allocation_information.hpp"
+ #include "application_frontend_flow_step.hpp"
++#include "area_estimation.hpp"
+ #include "area_info.hpp"
+ #include "behavioral_helper.hpp"
+ #include "call_graph_manager.hpp"
+@@ -83,6 +84,13 @@
+ #define VAL(str) #str
+ #define TOSTRING(str) VAL(str)
+ 
++/// A constant-operand functional unit keeps its own functional unit type, one per distinct
++/// constant, only while the unit is small with respect to the multiplexer that would feed the
++/// constant input of a shared instance. Above this ratio of unit area to that multiplexer's area
++/// the constant is dropped from the functional unit key, so module binding may put operations
++/// that differ only in their constant on one instance.
++#define CONSTANT_SHARING_AREA_RATIO 2.0
++
+ static bool is_other_port(const structural_objectRef& port)
+ {
+    const auto p = GetPointer<port_o>(port);
+@@ -2111,6 +2119,30 @@ DesignFlowStep_Status allocation::InternalExec()
+                   constant_id = HLS_manager::io_binding_type(0, 0);
+                   max_prec = 0U;
+                }
++               /// Two operations that differ only in their constant operand get two functional unit
++               /// types, because the constant is part of the key, and module binding partitions by
++               /// type: it can never put them on one instance. For a unit that is large with
++               /// respect to the multiplexer needed to feed the constant input of a shared
++               /// instance, that instance plus the multiplexer costs less than a second unit, so
++               /// drop the constant from the key and leave the choice to binding. A small unit
++               /// keeps its constant-specialized type, where a second instance is the cheaper one.
++               /// Only the key changes: the library node, hence the credited area and delay, and
++               /// the instance budget stay as they were, so scheduling sees no difference.
++               else if(constant_id != HLS_manager::io_binding_type(0, 0) && max_prec && !has_to_be_generated)
++               {
++                  const auto candidate_fu = GetPointer<functional_unit>(current_fu);
++                  const auto unit_area =
++                      candidate_fu ? area_estimation::get_lut_equivalent_area(HLS_D, candidate_fu->area_m) : 0.0;
++                  const auto constant_mux_area = allocation_information->estimate_muxNto1_area(max_prec, 2);
++                  if(constant_mux_area > 0.0 && unit_area > CONSTANT_SHARING_AREA_RATIO * constant_mux_area)
++                  {
++                     INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                                    "---Sharing across constants for " + current_fu->get_name() + ": unit area " +
++                                        STR(unit_area) + " over " + STR(CONSTANT_SHARING_AREA_RATIO) +
++                                        " times constant mux area " + STR(constant_mux_area));
++                     constant_id = HLS_manager::io_binding_type(0, 0);
++                  }
++               }
+ 
+                decltype(fu_list)::iterator techMap;
+                std::string functionalUnitName = "";

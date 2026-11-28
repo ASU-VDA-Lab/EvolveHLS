@@ -1,0 +1,72 @@
+# nussinov, generation 6
+# commit 5965deab0c38197edaa84763bcfd688921ad8524
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 06
+
+summary: discount the accumulated cross-operation delay of a chained path when the SDC timing constraint counts the control steps between its ends
+
+hypothesis: in sdc_scheduling2.cpp the chaining budget of a control step is del plus the target operations own delay plus setupDelay, and w = ceil of localDelay over clock_period, minus one, turns it into the number of control steps the two ends of the path must be apart. del is the longest accumulated delay across every operation the path crosses: for each of them it sums that modules independently characterized worst-case delay plus the connection delay of the edge leaving it. Logic synthesis flattens a chained path and optimizes it as a whole, and no single input vector drives every module on the path through its own worst case, so a chains realized delay is sub-additive and the models error grows with the number of operations chained, which is exactly what del counts. The target operations own delay and the register setup and hold time do not accumulate, so they stay at full credit. Weighting del by 0.85 is the one direction no flag reaches: clock_scale moves the scheduler budget and the constraint the backend synthesizes against together, and cprf, the scheduler-only budget knob, is capped at 1.0 and can only tighten. Holding the synthesis target at the incumbent 0.725 while loosening the scheduler alone should buy the step reduction that clock_scale 0.78 bought at a 1.93 ns path, but at a shorter path, so cycles and state registers fall at a nearly unchanged period.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 08abf74b88c5c4c9253d8f9e1dd8503c7416091e
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.7253384539244017,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.788508703418; best 0.788508703418
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The weight did not move the schedule. The attribution trial flags/t001 scores 0.788508703418 against best 0.788508703418, equal to twelve digits, with 138765 cycles, 35 control steps, 34 states, area 14044.534, critical path 1.35 ns and slack 2.2423 ns, every number identical to the incumbent run. The whole rtl.diff is 43 lines and three hunks that swap the suffixes i00 and i01 between the start ports of the two unbounded soft-float calls, a renaming with no electrical content, so the 15 percent discount never crossed a ceil boundary on any path that sets a control step. That is the finding. Combined with gen-03, which showed the resource constraints are dead here because allocation gives nussinov one vertex-bounded unit per operation, both quantitative terms of the SDC formulation are now known to be slack on this pair: the step count is set by the boolean CanBeChained in module_allocation and by the dependence constraints, not by how much delay the scheduler reserves. The plateau the flag trace showed around the incumbent is the same fact seen from the flag side, since clock_scale 0.76 reproduces the incumbent exactly and the jump at 0.78 is a batch of CanBeChained booleans flipping rather than a margin being consumed. The flag search added nothing: the attribution trial won outright, so the tuned score is also 0.788508703418 and no proposal beat it. The eight proposals mapped the trade and all lost. Tightening the backend against the loosened scheduler failed in every form: clock_scale 0.70 cost 0.872484, 0.65 cost 1.099581, 0.62 cost 1.208702, 0.62 with fsm_encoding one-hot cost 1.332721, and 0.58 in flags/t006 failed outright, the first trial failure on this pair. inline_max_cost 150 came closest at 0.795322, fsm_encoding one-hot cost 0.843206, and enable_fsmx false reproduced 0.788916784081, the gen-02 number, confirming the patch is inert under that flag too. The reference trial was 0.857562091840. Reject on the strict bar: the candidate ties the incumbent and is not below it. For later scheduling generations on this pair, a tune of any delay the SDC formulation reserves is inert; a scheduling change that is to move anything must change which edges CanBeChained admits or which dependence constraints exist, not what they cost.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..14a20a7f5 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -60,6 +60,23 @@
+ 
+ CONSTREF_FORWARD_DECL(Schedule);
+ 
++/// Weight applied to the accumulated cross-operation delay of a chained path when the SDC timing constraint
++/// decides how many control steps must separate the two ends of that path.
++///
++/// The accumulated term sums, for every operation the path crosses, that module's independently characterized
++/// worst-case delay plus the connection delay of the edge leaving it. Each of those numbers is the worst case of
++/// one module taken alone. Logic synthesis flattens a chained path and optimizes it as a whole, and no single
++/// input vector drives every module on the path through its own worst case, so the realized delay of a chain is
++/// sub-additive: the error grows with the number of operations chained, which is exactly what the accumulated
++/// term counts. Reserving the full sum cuts the data path into more control steps than the logic needs, and
++/// every extra step is paid on every execution.
++///
++/// The weight corrects that growth where it happens. The target operation's own delay and the register setup and
++/// hold time are left at full credit below, because neither accumulates: they are paid once at the end of the
++/// path whatever its length. Scaling the clock period cannot play this role, since the clock period is also the
++/// constraint the backend synthesizes against, while this weight changes only what the scheduler reserves.
++static const double CHAINED_PATH_DELAY_WEIGHT = 0.85;
++
+ SDCScheduling2::SDCScheduling2(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                unsigned int _function_id, const DesignFlowManager& _design_flow_manager,
+                                const HLSFlowStepSpecializationConstRef _hls_flow_step_specialization)
+@@ -316,7 +333,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+          auto del = -v;
+          if(del > 0.0)
+          {
+-            auto localDelay = del + op_timing.at(val_index) + setupDelay;
++            auto localDelay = CHAINED_PATH_DELAY_WEIGHT * del + op_timing.at(val_index) + setupDelay;
+             int w = static_cast<int>(std::ceil((localDelay) / clock_period)) - 1;
+             max_delay = std::max(max_delay, localDelay);
+             solver.add_constraint(op_varindex, val_index, -w);

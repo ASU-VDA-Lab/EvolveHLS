@@ -1,0 +1,78 @@
+# trmm, generation 2
+# commit 9be349d84de574c9c1d8aa3f03cc890b61ff4455
+
+experiment: polybench-lane-b__nangate45__trmm
+
+itr-count: 02
+
+summary: module_allocation: charge the sharing decision its operand mux marginal area instead of a whole mux instance
+
+hypothesis: cdfc_module_binding decides whether folding two operations onto one functional unit is worth the operand mux it needs from compute_normalized_area, the unit area over the mux area, and compute_condition2 refuses the fold below a ratio of 2. Both sides are whole characterized instance areas, and on this standard-cell characterization every instance carries a large fixed per-instance overhead: a one-bit 2:1 mux reports 1064 and a one-bit adder 1056, while the 32-bit pair report 1844 and 2020. The overhead sits on both sides of the ratio and pulls it towards one, so trmm 32-bit units score 0.97 for xor, 1.04 for eq, 1.10 for add and 1.15 for select, and only the multiplier at 2.72 is ever shared. But folding removes a whole unit instance, overhead included, while the added mux goes inside a module boundary that already exists and so costs its own logic only. Charging the mux its marginal area, the full mux area less what a one-bit mux of the same family reports, gives 2.29, 2.45, 2.59 and 2.72 for those units and lets binding fold them, while the condition one slack test still protects any operation with less than one mux delay of timing slack. Module binding runs after scheduling, so the cycle count cannot move: this should cut area by removing duplicated units and may lengthen the realized critical path through the added muxes, with 2.34 ns of margin to the 5.0 ns nominal clock.
+
+suite fingerprint: 879363efb887b0e02e28542a02a57098f14c0693758d4edb148f999f347a2dd2
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.616718414088906,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":300,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.756459275619; best 0.714871518823
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, flags t001, the candidate under the incumbent flags, cost 0.756459275619 against the incumbent 0.714871518823, so the patch loses by 5.8 percent and rejects. The mechanism fired and the sign was wrong. Cycles are identical, 18020 on both, exactly as the hypothesis predicted, because module binding runs after scheduling. Binding did fold more operations, modules 624 to 620, and paid for them: muxes 12 to 18, MUX2_X1 cells 575 to 611, estimated mux area 5529 to 16587, area 15865.037 to 16176.790 or plus 2.0 percent, and the extra mux levels lengthened the realized critical path from 2.6635 to 2.9651 ns, plus 11.3 percent, which at constant cycles is an 11.3 percent latency loss. Four units saved against six muxes added is the whole result, and it says the test I relaxed was calling it right: the units condition two was blocking are precisely the cheap ones, normalized area 0.97 to 1.15 at 32 bits, so on this standard-cell library a narrow unit really does cost about what the mux in front of it costs, and trading one for the other buys mux delay for nothing. The per-instance overhead I treated as a characterization artefact is matched by a real effect in the area metric. The condition one slack test stayed active and blocked nearly all the newly permitted sharing, which is why the patch is almost all mux cost and almost no unit saving; this ratio is not worth retrying, and a later generation wanting more sharing has to create schedule slack for that test to spend first. The flag search won with enable_fsmx true, flags t009, tuned 0.725011289303: it recovers the path the new muxes cost, 2.9651 back to 2.6876 ns at the same 18020 cycles and area 16146.999, but still misses the bar, so that knob is worth carrying into a generation whose patch is not paying for it. The reference trial scored 1.058169308473, so the incumbent tuned low-level values are worth about 31 percent over stock. inline_max_cost 180, 500 and 1000 and fsm_encoding binary each scored exactly the attribution trial, so trmm inlining is saturated anywhere above 300 and auto already picks binary; timing_model SIMPLE and clock_scale 1.75 each scored 0.751874.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..cf0214546 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2796,8 +2796,8 @@ double AllocationInformation::estimate_call_delay() const
+ double AllocationInformation::compute_normalized_area(unsigned int fu_s1) const
+ {
+    double mux_area = estimate_mux_area(fu_s1);
+-   double resource_area =
+-       is_single_bool_test_select_node_units(fu_s1) ? (mux_area > 1 ? (mux_area - 1) : 0) : get_area(fu_s1);
++   const bool unit_is_a_mux = is_single_bool_test_select_node_units(fu_s1);
++   double resource_area = unit_is_a_mux ? (mux_area > 1 ? (mux_area - 1) : 0) : get_area(fu_s1);
+    if(resource_area > mux_area && resource_area - mux_area < 4)
+    {
+       resource_area = mux_area;
+@@ -2808,6 +2808,27 @@ double AllocationInformation::compute_normalized_area(unsigned int fu_s1) const
+    {
+       resource_area = 0.0;
+    }
++   /// Charge the operand mux its marginal area, not a whole instance of one.
++   /// The caller folds two operations onto one unit, which takes a whole unit
++   /// instance out of the netlist -- its per-instance overhead included, so
++   /// the numerator is right as it stands -- and adds an operand mux inside a
++   /// module boundary that already exists, so the mux costs its own logic and
++   /// not a second per-instance overhead. A characterization that reports a
++   /// large fixed overhead for every instance, however narrow, carries that
++   /// overhead on both sides of this ratio and drives it towards one for all
++   /// but the widest units, which makes the caller's "too small to be worth a
++   /// mux" test refuse every sharing. What a one-bit mux of the same family
++   /// reports is that overhead; the rest is the mux's logic. A unit that is
++   /// itself a mux keeps the uncorrected ratio: replacing one mux by another
++   /// saves nothing whatever the two areas are.
++   if(!unit_is_a_mux)
++   {
++      const double mux_logic_area = mux_area - estimate_muxNto1_area(1, 2);
++      if(mux_logic_area > 0.0)
++      {
++         mux_area = mux_logic_area;
++      }
++   }
+    return (resource_area / mux_area);
+ }
+ 

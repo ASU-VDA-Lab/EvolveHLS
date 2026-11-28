@@ -1,0 +1,90 @@
+# floyd-warshall, generation 6
+# commit 479ac4384b1b27c04b59a8c105a7e23fe13b5b62
+
+experiment: polybench-lane-b__nangate45__floyd-warshall
+
+itr-count: 06
+
+summary: raise the chained path delay law reference period from one scheduling clock period to two
+
+hypothesis: gen-03 charges a chain of operations that share one control step R times ln(1 + d / R) instead of their standalone sum d, with the reference period R fixed at the scheduling clock period T. R is the one parameter in that law and it sets how much standalone delay a control step may hold: 1.72 budgets at R = T, 1.30 budgets at R = 2T, and one budget in the limit of large R, where the law degenerates into the stock linear sum. This pair own trials say which way to move it. On the gen-03 compiler every clock_scale from 0.8 to 2.0 returns one netlist, 11 control steps and 82862 cycles at area 7268.184 and a 1.36ns path, so a 2.5 times range of step capacity changes nothing and the charge is not what binds that schedule; lowering R, which only adds capacity, therefore cannot change anything, while raising it must, because at large R the law is the stock sum and the stock compiler needs 13 control steps at the same budget. R = 2T charges the longest chain that fitted before, 1.72T of standalone delay, as 1.24T, so it no longer fits and chains are cut back to about 1.30T. The inner body is pinned at 3 cycles by the BMEMORY_CTRLN load latency and not by its compute, so the cut levels should land in control steps the memory already pays for: cycles should hold at 82862 while the realized critical path, the only latency lever left once cycles are pinned, gets shorter. Latency carries 0.6 of the cost and 82862 cycles at 1.3991ns is 0.306 of the origin latency, so every 1 percent off the path is worth 0.0018 of score.
+
+suite fingerprint: 9ddfca34be52c259dd3b8e697a568854536d20e18c8bf49638956a8504bbaf2b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: bfaf7e93f3c713c9e6c50a2cc54590b73cf9ac6b
+
+parent commit: bfaf7e93f3c713c9e6c50a2cc54590b73cf9ac6b
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":1000,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.524139651996; best 0.524139651996
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the tune is inert where it is judged and harmful where it binds, so R = T is already the best value of this parameter. The attribution trial, the patch under the incumbent flags, reproduces the incumbent netlist exactly: 11 control steps, 9 states, 82862 cycles, 13 storage values, 10 registers, 289 flip-flops, 4 muxes, area 7268.184 and period 1.3990931031944562, score 0.524139651996 against the bar 0.524139651996, not strictly below, reject. That confirms what the clock_scale sweep implied, that at inline_max_cost 1000 the chain charge binds nothing, and a 24 percent cut in the capacity of a control step changes no scheduling decision. The tuned score 0.524139651996 is the attribution trial itself; no proposal beat it. inline_max_cost 200, registered_inputs no and cprf 0.7 each return the identical netlist, and clock_scale 1.6 and 1.3, at 0.524139739396 and 0.524139761246, differ from it only in the eighth decimal of the measured period. Where the parameter does bind it loses, and the reference trial measures the price: at inline_max_cost 60, fsm_encoding auto and clock_scale 1.0 it holds the same 11 control steps and 82862 cycles but has to register what it may no longer chain, so storage values rise from 13 to 21, registers from 10 to 18, flip-flops from 289 to 421 and area from 7250.1 to 7697.5, and it scores 0.542568223654 where the same configuration reached 0.523443743109 on the parent. That is the finding to carry forward: cutting chains buys 0.9 percent of the realized period, 1.3991ns to 1.3862ns, and pays 5.9 percent of area for it, so the critical path on this pair is set by the register to register path through the memory and not by the length of chain the scheduler allows, and charging a chain closer to its standalone sum can only trade registers away at a loss. inline_max_cost 60 under the incumbent one-hot encoding says the same at 0.524514637606, area 7294.252 and period 1.3926, as does the same with clock_scale 1.6 at 0.524514666740. No value of R improves this pair, so the next step in scheduling has to change which values may be chained at all, not what a chain is charged. Timing is nowhere at risk: slack is 8.60ns on the attribution trial and 3.61ns on the reference.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp, src/HLS/scheduling/parametric_list_based.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index 0d08c2473..97fdf67a5 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2307,13 +2307,21 @@ unsigned parametric_list_based::computeLatestStep(
+    return latest_cs;
+ }
+ 
++/// Multiple of the scheduling clock period used as the reference period of the chained path delay law.
++/// It is the curvature of that law: the charged delay reaches one clock period when the standalone sum
++/// reaches CHAIN_DISCOUNT_PERIOD_FACTOR * (exp(1 / CHAIN_DISCOUNT_PERIOD_FACTOR) - 1) clock periods, so
++/// 1.0 lets a control step hold 1.72 budgets of standalone delay, 2.0 lets it hold 1.30 of them, and the
++/// limit of large factors is the stock linear sum, one budget.
++static const double CHAIN_DISCOUNT_PERIOD_FACTOR = 2.0;
++
+ double parametric_list_based::ChainedPathDelay(double standalone_sum) const
+ {
+    if(standalone_sum <= 0.0 || clock_cycle <= 0.0)
+    {
+       return standalone_sum;
+    }
+-   return clock_cycle * log1p(standalone_sum / clock_cycle);
++   const auto reference_period = CHAIN_DISCOUNT_PERIOD_FACTOR * clock_cycle;
++   return reference_period * log1p(standalone_sum / reference_period);
+ }
+ 
+ void parametric_list_based::compute_starting_ending_time_asap(
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index 13ec13e3f..627c605a4 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -161,11 +161,19 @@ class parametric_list_based : public SchedulingStep
+     * shorter than the sum of the worst case paths of its parts. The chain delay is therefore sub-additive in
+     * the standalone sum, and the scheduler, which only ever adds, over-estimates it the more it chains.
+     *
+-    * The law charged here is T * ln(1 + d / T), with d the standalone sum and T the scheduling clock period:
++    * The law charged here is R * ln(1 + d / R), with d the standalone sum and R the reference period,
++    * CHAIN_DISCOUNT_PERIOD_FACTOR times the scheduling clock period T:
+     * - its slope at the origin is one, so a single unit in a step is charged exactly what it costs;
+     * - it is concave, so each further unit in the same step is discounted more than the one before it;
+-    * - it is unbounded, and crosses T at d = (e - 1) * T, so one control step can still hold no more than
+-    *   about 1.72 budgets worth of standalone delay and the schedule cannot collapse without limit.
++    * - it is unbounded, and crosses T at d = R * (exp(T / R) - 1), so one control step can still hold only
++    *   a bounded amount of standalone delay and the schedule cannot collapse without limit.
++    *
++    * The reference period is the curvature of the law and the one parameter in it. A larger factor discounts
++    * a chain less and lets a step hold less standalone delay before it saturates: the bound is 1.72 budgets
++    * at a factor of 1.0, 1.30 budgets at 2.0, and one budget in the limit of large factors, where the law
++    * degenerates into the stock linear sum. The factor therefore trades the length of the combinational
++    * network inside a control step, and so the critical path logic synthesis realizes, against the number of
++    * control steps the schedule needs.
+     *
+     * @param standalone_sum is the delay accumulated inside the control step by the chain of predecessors
+     * @return the delay charged for that chain

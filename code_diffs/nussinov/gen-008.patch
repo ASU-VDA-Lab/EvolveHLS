@@ -1,0 +1,112 @@
+# nussinov, generation 8
+# commit 2f1448d141aaf4f5498c7f19ae8f2d65e58a5216
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 08
+
+summary: schedule a call graph leaf against a budget twice its caller s so its states merge and the hot loop s initiation interval falls
+
+hypothesis: add_library credits a call the callee s own number of states, and parametric_list_based sets minIIBC to the largest of those latencies, so on nussinov __float_adde8m23b_127nih sets Minimum II=4 for BB11, the k loop that runs 34220 times, and 4 times 34220 is essentially the whole 138765 cycle count. That 4 is not a property of the adder, it is the number of states its body needs at the one budget every function in the design is given. A call graph leaf calls nothing: none of what sizes the caller s budget, the call handshake, the memory access and the control around them, is inside it, and what is inside it is the shifts, compares and muxes whose characterized delay gen-02 showed the netlist does not pay. The design closes its nominal 5.0 ns clock on a 1.3843 ns path, a 2.7x margin over the 3.6267 ns the model reserves per state, so the reserved delay is there to be taken. Widening the budget of the leaves alone, by a factor of two, and leaving every caller on the unwidened budget, should merge the leaf s states, cut the hot loop s II one state for one state, and leave the caller s paths, which are the ones that set the achieved period, untouched. Latency is cycles times the achieved period, so this should move latency through cycles at a nearly unchanged period, and should also cut area, since a leaf with fewer states carries fewer state registers.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 08abf74b88c5c4c9253d8f9e1dd8503c7416091e
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.75,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 1.0251151444; best 0.788508690645
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The mechanism fired exactly as designed and the design paid for it in the one place the hypothesis assumed was safe. The leaf budgets went from 3.75 ns to 7.5 ns, __float_adde8m23b_127nih fell from 4 states to 2, Minimum II for BB11 fell from 4 to 2, and the attribution trial flags/t001 measured cycles 138765 to 110471 (-20.4 percent), control steps 35 to 31, states 34 to 30, flip flops 704 to 613 and area 14044.534 to 13274.73 (-5.5 percent). Every one of those moved the right way. The achieved period did not: it went from 1.3843 ns to 2.7536 ns, plus 99 percent, and all ten of the digest s critical paths now end inside p_float_adde8m23b_127nih_106_i0.Datapath_i.reg_8, the adder s own pipeline register. Latency is cycles times the achieved period, so 110471 times 2.7536 is 304181 against the incumbent s 138765 times 1.3843, 192096, and the attribution score rises from 0.788509 to 1.025115. That is the finding, and it is the opposite of what the path predicted: the model s over estimate is not concentrated in the soft float leaf, it is concentrated in the caller. At four states the adder already held about 1.37 ns of real logic per state, the same as the kernel s own critical path, so the incumbent is period balanced between the two functions and there is no reserved delay to move from one to the other in either direction. The flag search confirmed it from the other side and added nothing: no proposal beat the bar, and the four clock_scale probes, which under this patch tighten only the caller, got worse the tighter they went (0.70 cost 1.123389, 0.65 cost 1.271714) and then failed outright at 0.62 and 0.60, flags/t005 closing at -0.12 ns of slack against its 3.1 ns constraint because the widened leaf, not the caller, now owns the path. inline_max_cost 150 cost 1.053092, registered_inputs yes cost 1.407581, and enable_fsmx false won the search at 0.998411 with the same 110471 cycles and a 2.6459 ns period, still above the bar. The reference trial was 1.030841. Carry forward for this pair: moving scheduling budget between the top function and its soft float leaves is a wash at best, because both already fill the same real delay per state; the five percent of area and the thirteen percent of flip flops the leaf gave up for one state are real and cheap, so a generation that wants area alone can take fewer leaf states, but any further latency win has to cut cycles without deepening any state s logic.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..09cbc869b 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,11 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// Factor by which the scheduling budget of a call graph leaf is widened over its caller's.
++/// A leaf is scheduled on its own, so its budget only sizes its own datapath; the caller keeps
++/// the unwidened budget, so the paths that set the achieved period are left alone.
++static const double LEAF_SCHEDULING_BUDGET_RELAXATION = 2.0;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -252,6 +257,7 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level, "");
+    }
+ 
++   CustomOrderedSet<unsigned int> budget_relaxed;
+    for(const auto& top_fid : root_functions)
+    {
+       INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
+@@ -273,6 +279,52 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+          continue;
+       }
+ 
++      /// Widen the scheduling budget of the call graph leaves of this thread.
++      /// A leaf calls nothing, so it is synthesized as a self-contained datapath: none of
++      /// what sizes its caller's budget -- the call handshake, the memory access and the
++      /// control around them -- is inside it, and what is inside it is the plain arithmetic
++      /// whose characterized delay the netlist pays the least of. The caller does not pay
++      /// that budget in nanoseconds, it pays it as an integer: add_library credits the call
++      /// the leaf's own number of states, and a loop calling the leaf pays one control step
++      /// per state on every iteration. Give the leaf a budget wide enough for its states to
++      /// merge, and leave every other function on the unwidened one.
++      for(const auto& leaf_id : reached_from_top)
++      {
++         if(root_functions.count(leaf_id) || budget_relaxed.count(leaf_id))
++         {
++            continue;
++         }
++         if(subgraph.out_degree(CGM.GetVertex(leaf_id)))
++         {
++            continue;
++         }
++         const auto leaf_BH = HLSMgr->CGetFunctionBehavior(leaf_id)->CGetBehavioralHelper();
++         if(!leaf_BH->has_implementation() || HLSMgr->hasToBeInterfaced(leaf_id))
++         {
++            continue;
++         }
++         if(functions::GetFUName(leaf_id, HLSMgr).find(STR_CST_interface_parameter_keyword) != std::string::npos)
++         {
++            continue;
++         }
++         const auto leaf_hls = HLSMgr->get_HLS(leaf_id);
++         if(!leaf_hls || !leaf_hls->HLS_C)
++         {
++            continue;
++         }
++         const auto leaf_budget = leaf_hls->HLS_C->get_clock_period();
++         if(leaf_budget <= 0.0)
++         {
++            continue;
++         }
++         const auto widened_budget = leaf_budget * LEAF_SCHEDULING_BUDGET_RELAXATION;
++         leaf_hls->HLS_C->set_clock_period(widened_budget);
++         budget_relaxed.insert(leaf_id);
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                        "---Widened the scheduling budget of call graph leaf " + leaf_BH->GetFunctionName() + " from " +
++                            STR(leaf_budget) + " ns to " + STR(widened_budget) + " ns");
++      }
++
+       /// we do not need the exit vertex since the post-dominator graph is not used
+       dominance<CallGraph> cg_dominators(subgraph, top_vertex, CallGraph::null_vertex());
+       CustomMap<std::string, CustomOrderedSet<CallGraph::vertex_descriptor>> fun_dom_map;

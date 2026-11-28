@@ -1,0 +1,176 @@
+# symm, generation 13
+# commit a57f08b83e665e8086695c9d167460088f8aaee8
+
+experiment: polybench-lane-b__nangate45__symm
+
+itr-count: 13
+
+summary: a storage value prefers the register whose write multiplexer already carries its producing instance, and a new input is charged one unit per input that multiplexer already has
+
+hypothesis: gen-10 closed the consumer-side mux width lever and said to attack the 3.28 ns path itself, which runs from Controller_i.present_state bit 0 through the select logic into Datapath_i.reg_18, with 42 mux instances and 964 MUX2_X1 cells in the datapath. Under register_allocation=BIPARTITE_MATCHING the register pass adds no compatibility edges at all, so the one live lever is register_filter_clique::sharing_cost, and that cost is a pairwise sum: it charges a value the same amount for joining a register whose write multiplexer already has that value own producer as an input as for joining one that must grow a new input. The register actually pays one input per distinct producer instance bound to it, so the two cases are not alike. This patch keeps the parent congested fan-in band untouched and adds a write multiplexer term on the producer side: zero when the value producing instance already drives the candidate register, and (1 + max_weight) times the number of distinct sources already there when it does not, so joining an empty register is free, reuse is free, and each further distinct source is dearer than the last. It should cut MUX2_X1 cells and shorten the select-to-register path together, unlike gen-04 which bought 172 units of area with 0.394 ns of path.
+
+suite fingerprint: c21da0913407fd8c7ef96af92e5c6f0e50598b06246ce4c0b3abce5919b8b08b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 9e124dd99fc608d96c76841c19f4fa6a928312c1
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.65,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.733884846273; best 0.690523073693
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism did shrink the multiplexers and the period paid for it anyway. The attribution trial scores 0.733884846273 against the bar 0.690523073693. The interconnect moved the intended way: 40 mux instances against 42, 932 MUX2_X1 cells against 964, and 610 flip flops against 633, with the same 21 registers and 56 storage values, so narrower registers were allocated and 32 multiplexer cells were removed. The period went the other way, 3.3145238 to 3.6910857 effective, path 3.28 to 3.65 ns, and area rose 15991.921 to 15999.367 with 9890 instances against 9798 and 11623 nets against 11500: the 92 extra cells are what the synthesizer spent buffering the longer path, and they cost more than the 32 muxes saved. At 0.114795 per ns of period and 1.9388e-5 per unit of area the loss is 0.3766 x 0.114795 plus 7.446 x 1.9388e-5, that is 0.04324 plus 0.00014, the whole 0.043362 gap, so this reject is period and nothing else. The path also moved: from present_state bit 0 into reg_18 it is now present_state bit 4 into reg_7 bits 9 to 20, at the same 26993 cycles and 26 control steps. That is the finding. gen-04 attacked consumer-side mux width and paid 0.394 ns; this generation attacked producer-side mux width, in the opposite direction, removed muxes rather than adding them, and still paid 0.377 ns. Two opposite moves on the same quantity both lose, so multiplexer population is not what owns the period on symm: what owns it is the arrival time of the value a register must accept, and packing values of one producer into one register puts that register behind that producer whole combinational depth whatever the mux costs. A later binding generation should bind by arrival time, keeping a late producer out of a register whose other writers are early, rather than by how many inputs a multiplexer has; or leave the datapath and attack the cycle count, 26993 at an achieved ii of 5 against min_ii 3. The flag search added nothing: the attribution trial won, so tuned 0.733884846273 equals it, against reference 0.966442520336, and no proposal beat it. clock_scale 1.65 is still the optimum on this new datapath, so the notch did not move with the path after all: 1.70 and 1.72 share one plateau at 0.736408, 2.00 scores 0.743759, 1.80 0.748643 and 1.90 0.756695. Two more knobs are now closed. shared_input_registers=true scored 0.7338848462730853, inert to every digit of the attribution trial, so the weight 6 to 8 pilot branch of get_compatibility_weight never fires on symm and no later generation should spend a trial on it. registered_inputs=yes scored 0.871005, which with auto at 1.225 relative in gen-01 closes that knob at its incumbent value no. enable_fsmx=false scored 0.739021, worse, so the controller output logic is not where the 3.65 ns starts being spent.
+
+targeted files: src/HLS/binding/register/algorithms/weighted_clique_register.cpp, src/HLS/binding/storage_value_insertion/storage_value_information.cpp, src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+index 573ff2f64..133d5b1ca 100644
+--- a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
++++ b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+@@ -68,6 +68,11 @@ struct register_filter_clique : public filter_clique<vertex_type>
+          THROW_ASSERT(deltaCost > 0, "unexpected value");
+          acc_cost += static_cast<size_t>(deltaCost);
+       }
++      /// the sum above is pairwise, so it charges a value the same amount whether or not the
++      /// register it joins is already written by that value's own producer. What the register
++      /// actually pays is one write multiplexer input per distinct producer instance bound to
++      /// it, so the two cases are not alike: add the input the register does not have yet
++      acc_cost += write_mux_cost(vv1, candidate_clique, static_cast<size_t>(max_weight));
+       return acc_cost;
+    }
+    bool is_filtering() const override
+@@ -81,6 +86,52 @@ struct register_filter_clique : public filter_clique<vertex_type>
+  private:
+    /// HLS data structure of the function to be analyzed
+    const hlsRef HLS;
++
++   /**
++    * what one more input on a register's write multiplexer costs, in the units of the pairwise
++    * term above. A storage value whose producer instance already drives this register needs no
++    * new input: the merge is free in area and in delay, and this returns zero. Otherwise the
++    * multiplexer grows by one input, and what that costs in delay grows with the width it
++    * already has, because the new input joins a deeper tree. So the charge is one unit per
++    * input already there: joining an empty register is free, since a single source needs no
++    * multiplexer at all, and each further distinct source is dearer than the last. One unit is
++    * the full span of the pairwise term for one clique member, 1 + max_weight, so a new input
++    * outranks the loss of all pairwise affinity with one of the values already bound
++    */
++   size_t write_mux_cost(unsigned int sv, const CustomUnorderedSet<C_vertex>& candidate_clique,
++                         size_t max_weight) const
++   {
++      const auto key = HLS->storage_value_information->get_producer_instance(sv);
++      /// the distinct sources already feeding this register, and whether sv is one of them
++      CustomOrderedSet<unsigned long long> known;
++      size_t sources = 0;
++      for(const auto v2 : candidate_clique)
++      {
++         const auto key2 =
++             HLS->storage_value_information->get_producer_instance(static_cast<unsigned int>(v2));
++         if(key2 == 0)
++         {
++            /// a value with no definite writing instance is a source of its own: it can never
++            /// be the input another value reuses
++            ++sources;
++         }
++         else if(known.insert(key2).second)
++         {
++            ++sources;
++         }
++      }
++      /// an empty register: sv is its only source and no multiplexer stands in front of it
++      if(sources == 0)
++      {
++         return 0;
++      }
++      /// sv rides an input the register already has
++      if(key != 0 && known.count(key))
++      {
++         return 0;
++      }
++      return (max_weight + 1) * sources;
++   }
+ };
+ 
+ WeightedCliqueRegisterBindingSpecialization::WeightedCliqueRegisterBindingSpecialization(
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+index 53a6491d0..f23b7047f 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+@@ -115,6 +115,35 @@ unsigned long long StorageValueInformation::fan_in_unit(unsigned long long key)
+    return key >> 8;
+ }
+ 
++unsigned long long StorageValueInformation::producer_instance_key(unsigned int fu_unit, unsigned int fu_unit_index)
++{
++   /// both halves biased by one, so no valid key collides with the zero returned for a value
++   /// with no definite writing instance. fu_unit_index is never INFINITE_UINT here, so the
++   /// bias cannot overflow its half
++   return ((static_cast<unsigned long long>(fu_unit) + 1ULL) << 32) |
++          (static_cast<unsigned long long>(fu_unit_index) + 1ULL);
++}
++
++unsigned long long StorageValueInformation::get_producer_instance(unsigned int storage_value_index) const
++{
++   const auto var = get_variable(storage_value_index).first;
++   const auto var_it = vw2info.find(var);
++   /// a parameter enters the datapath from the interface, not from a unit instance, and an
++   /// untracked value has no known writer at all
++   if(var_it == vw2info.end() || var_it->second.is_parameter)
++   {
++      return 0;
++   }
++   const auto& varInfo = var_it->second;
++   /// the writing operation is bound to a unit but not to one of its instances, so which
++   /// output drives the value is not decided yet
++   if(varInfo.fu_unit_index == INFINITE_UINT)
++   {
++      return 0;
++   }
++   return producer_instance_key(varInfo.fu_unit, varInfo.fu_unit_index);
++}
++
+ void StorageValueInformation::compute_fan_in_ports()
+ {
+    var2fanin.clear();
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.hpp b/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+index b1b503c7c..0a36a6a17 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+@@ -92,6 +92,10 @@ class StorageValueInformation
+    /// pack a (functional unit, unit instance, port index) triple into one fan-in key
+    static unsigned long long fan_in_key(unsigned int fu_unit, unsigned int fu_unit_index, size_t port);
+ 
++   /// pack a (functional unit, unit instance) pair into one producer key. Both halves are
++   /// stored biased by one, so a valid key is never zero
++   static unsigned long long producer_instance_key(unsigned int fu_unit, unsigned int fu_unit_index);
++
+    /// the unit instance part of a fan-in key, with the port index dropped
+    static unsigned long long fan_in_unit(unsigned long long key);
+ 
+@@ -171,6 +175,16 @@ class StorageValueInformation
+     */
+    int get_max_weight() const;
+ 
++   /**
++    * return the unit instance that writes this storage value, as one key. Every storage value
++    * bound to a register needs one input on that register's write multiplexer per distinct
++    * writing instance, so two storage values with the same key share an input and cost the
++    * multiplexer nothing extra. Zero means no definite writing instance: a parameter, a value
++    * whose definition is not tracked, or an operation left unbound. Such a value is a source
++    * of its own and is never the same source as another
++    */
++   unsigned long long get_producer_instance(unsigned int storage_value_index) const;
++
+    /**
+     * assign a storage value to a couple state-variable
+     * @param curr_state is the current state

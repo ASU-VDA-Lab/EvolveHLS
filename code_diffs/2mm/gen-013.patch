@@ -1,0 +1,131 @@
+# 2mm, generation 13
+# commit 31aa6f41a1f480d717b5e0eaaf412533dfe651af
+
+experiment: polybench-lane-a__nangate45__2mm
+
+itr-count: 13
+
+summary: price a shared unit grouping by the multiplexer inputs it creates, where the constrained-resource path prices every grouping the same
+
+hypothesis: a unit whose instance count is already fixed, a memory by its channels or a WORK or PROXY module by the functional units allocated to it, takes the disabling_slack_based_binding path, and disabling_slack_cond0 forces BIPARTITE_MATCHING for any unit with channels. That solver builds a min-cost assignment of operations to instances whose arc cost is filter_clique::sharing_cost, and the path runs it with no_filter_clique, whose sharing_cost inserts the empty range from begin to begin of the clique it is asked about. Every candidate is therefore priced as a singleton, a singleton needs no multiplexer, so every arc costs zero and which load or store lands on which memory port is arbitrary. The grouping cannot change the instance count or the area of the memory controller here, which is what makes it safe to touch. What it changes is how many distinct sources each port of that instance has to select between, and gen-09 measured the two-channel memory as one of the three units whose input multiplexers carry this netlist worst paths. The new mechanism is a filter for that path which never refuses a merge, because is_filtering returns false and the resource count stays exactly where the stock flow puts it, and which only prices a candidate grouping by estimate_muxes over the clique the operation would join. It should move area through the multiplexer cells the synthesiser no longer has to build, and the effective period through the controller-driven select in front of the memory port.
+
+suite fingerprint: 9c7291e79716ac1bec89bba38caedeefd11943ae901710fbceae71626e75737e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 818a0ba371fa21e6682dd02b6d916f321eae3425
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.75,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.8,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.588626937749; best 0.591185930058
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: The attribution trial scores 0.5886269377492073 against a bar of 0.5911859300583713, so the compiler change earns the whole 0.00256, and the tuned score is 0.5886269377492073 from t001, the attribution trial itself, so no proposal beat it and the incumbent configuration is unchanged. The mechanism fired where it was aimed and nowhere else. Everything the scheduler decides is identical to the incumbent: 31250 cycles, 25 control steps, 33 states, BB14 at ii 2 over min_ii 2 with iteration latency 6, BB15 at ii 2 over min_ii 2, scheduler_slack_ns 2.1483601276959092. So is everything the instance count decides: 155 modules, the same fu_counts to the entry, 20 registers, 547 flip-flops, 48 storage values, 15 performance conflicts, 44 allocated 2-to-1 equivalent multiplexers, sequential_area 2700.432 and DFF_X1 596 unchanged. What moved is the interconnect. MUX2_X1 falls from 777 to 680, which is 97 cells, area from 17526.738 to 17419.277, instances from 11378 to 11335, the effective period from 3.4282692377508255 to 3.420407970335728 ns, and the ten worst paths now start at Controller_i.present_state bit 1 rather than bit 0, at 3.38 ns. That splits as 0.00194 of the 0.00256 from area and 0.00064 from the period, which is the whole difference. The rtl.diff confirms the cause: the four memory selector signals move from three on BMEMORY_CTRLN_58_i0 and one on i1 to four on i1 and none on i0, so one channel now needs no input multiplexer at all, while the soft-float adder and multiplier selectors are identical except for a plus one shift in the global MUX numbering, which is the renumbering the removed memory multiplexer causes. The patch therefore changed the binding of the two-channel memory only, which is what is expected, because the two WORK-library float units are covered by TS_CLIQUE_COVERING and that solver never reads sharing_cost. 10 trials measured, 1 failed, 0 dropped. The failure is the reference trial again, at the stock 5.0 ns clock with cprf 1.0, the same one gen-09 recorded, and it does not belong to this patch, which touches no scheduling decision. Of the eight proposals four are inert at the entry, shared_input_registers=True, constmultdiv_score=area, fsm_encoding=binary and the two together, so auto already means binary here and neither knob reaches this netlist. Four are worse: constmultdiv_score=delay and atp both 0.5965711799610782, enable_fsmx=False 0.5932084055592279, clock_scale=1.7 0.5971273574725362, which confirms 1.75 sits on its plateau edge. The finding this component should carry forward is that the price is still unread on the two paths that matter most. The soft-float adder and multiplier reach the clique covering through TS_CLIQUE_COVERING, the unweighted variant, which ignores both edge weights and sharing_cost, so their grouping is still arbitrary. And slack_based_filtering::sharing_cost, the filter of the unconstrained path, carries the same empty-range defect and is dead under the incumbent module_binding. The next binding node should fix that one and spend a flip on module_binding=BIPARTITE_MATCHING, which the pre-run measured as no effect on the stock compiler at t011 and which would then read a real price.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..2c63ab5e1 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -676,6 +676,72 @@ struct slack_based_filtering : public filter_clique<gc_vertex_descriptor>
+    const connection_relation& con_rel;
+ };
+ 
++/// Filter for the constrained-resource path, where the number of instances is
++/// already fixed -- by the channels of a memory, or by the number of functional
++/// units allocated to a WORK or PROXY module -- and only the grouping is still
++/// open. That path runs the clique covering with no_filter_clique, whose
++/// sharing_cost prices a candidate by inserting the empty range [begin, begin)
++/// of the clique it is asked about: every candidate is priced as a singleton,
++/// and a singleton needs no multiplexer, so every arc of the BIPARTITE_MATCHING
++/// assignment costs the same and which operation lands on which instance is
++/// arbitrary. The grouping cannot change the area of the shared unit here, but
++/// it decides how many distinct sources each of its operand ports has to select
++/// between, and that multiplexer is driven by the controller and sits in front
++/// of the unit. This filter leaves the resource count exactly where the stock
++/// flow puts it -- it never refuses a merge -- and only prices a grouping by
++/// the multiplexer inputs it really creates.
++struct mux_aware_sharing : public filter_clique<gc_vertex_descriptor>
++{
++   mux_aware_sharing(const unsigned long long _mux_prec, const hlsRef _HLS, const HLS_managerRef _HLSMgr,
++                     const connection_relation& _con_rel)
++       : mux_prec(_mux_prec), HLS(_HLS), HLSMgr(_HLSMgr), con_rel(_con_rel)
++   {
++   }
++
++   /// The instance count is bounded elsewhere on this path, so never remove a
++   /// candidate: this filter only prices, it does not refuse.
++   bool select_candidate_to_remove(const CustomOrderedSet<C_vertex>&, C_vertex&,
++                                   const CustomUnorderedMap<C_vertex, gc_vertex_descriptor>&,
++                                   const cc_compatibility_graph&) const override
++   {
++      return false;
++   }
++
++   size_t clique_cost(const CustomOrderedSet<C_vertex>& candidate_clique,
++                      const CustomUnorderedMap<C_vertex, gc_vertex_descriptor>& converter) const override
++   {
++      unsigned int total_muxes;
++      unsigned int n_shared;
++      double mux_area_estimation, mux_time_estimation;
++      estimate_muxes<false, true, C_vertex>(con_rel, mux_prec, mux_time_estimation, mux_area_estimation,
++                                            candidate_clique, total_muxes, n_shared, converter, HLSMgr, HLS,
++                                            HLS->debug_level);
++      return static_cast<size_t>(total_muxes);
++   }
++
++   /// What it costs to put v1 on the instance this clique is already bound to:
++   /// the multiplexer inputs of the clique v1 would join, v1 included.
++   size_t sharing_cost(C_vertex v1, const CustomUnorderedSet<C_vertex>& candidate_clique,
++                       const CustomUnorderedMap<C_vertex, OpGraph::vertex_descriptor>& converter) const override
++   {
++      CustomOrderedSet<C_vertex> current_clique;
++      current_clique.insert(v1);
++      current_clique.insert(candidate_clique.begin(), candidate_clique.end());
++      return clique_cost(current_clique, converter);
++   }
++
++   bool is_filtering() const override
++   {
++      return false;
++   }
++
++ private:
++   const unsigned long long mux_prec;
++   const hlsRef HLS;
++   const HLS_managerRef HLSMgr;
++   const connection_relation& con_rel;
++};
++
+ cdfc_module_binding::cdfc_module_binding(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                          unsigned int _funId, const DesignFlowManager& _design_flow_manager,
+                                          const HLSFlowStepSpecializationConstRef _hls_flow_step_specialization)
+@@ -1944,7 +2010,7 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                               "---Disabled slack based clique covering for: " + res_name);
+                {
+-                  module_clique->exec(no_filter_clique<OpGraph::vertex_descriptor>());
++                  module_clique->exec(mux_aware_sharing(fu_prec, HLS, HLSMgr, con_rel));
+                }
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level,
+                               "---Number of cliques covering the graph: " + STR(module_clique->num_vertices()) +
+@@ -2054,7 +2120,7 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+                      module_clique->min_resources(allocation_information->get_number_channels(partition.first));
+                   }
+                   {
+-                     module_clique->exec(no_filter_clique<OpGraph::vertex_descriptor>());
++                     module_clique->exec(mux_aware_sharing(fu_prec, HLS, HLSMgr, con_rel));
+                   }
+                   INDENT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level,
+                                  "---Number of cliques covering the graph now are: " +

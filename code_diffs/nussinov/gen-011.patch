@@ -1,0 +1,123 @@
+# nussinov, generation 11
+# commit d91bce3c2a4285a88b228554b1c6952704fdb6a2
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 11
+
+summary: charge the uncut call boundary to the called functions scheduling budget instead of leaving it reserved by neither side
+
+hypothesis: every function of a thread is scheduled against the same clock period and each ones formulation assumes its first control step starts at a register it owns. A call breaks that when the callee has no registered inputs: the callers register drives the operand multiplexer, the multiplexer drives the callees input port, and the callees first stage of logic follows, all inside one cycle. The caller charges the call only the characterized connection time of the edge leaving it, and nangate45.xml sets no ConnectionOffset so that term is zero, while the callee charges the crossing nothing. The one path two functions physically share is reserved by neither of them, and the incumbent netlist shows the cost: all ten worst paths start at kernel_nussinov Datapath_i.reg_2 and end at p_float_adde8m23b_127nih_106_i0 Datapath_i.reg_1 or reg_3. This is gen-06 with the sign reversed, a delay term reserved by nobody rather than over reserved. Charging a quarter of the period on the callees side, where budget is spent in whole control steps, should shorten the callees first stage, cut the realized period below 1.3843 ns and pay about 14147 cycles per added state, the slope gen-08 measured in the widening direction. Latency should fall and area should rise slightly with the extra state registers.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: ffaf5d951e18eb43c98a8023a244123b86fa8633
+
+operator: e2 5965deab0c38197edaa84763bcfd688921ad8524
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.882375925588; best 0.788508690645
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired and the half of the prediction that depended on the delay model failed. hls.log shows both callees charged, __float_gee8m23b_127nih and __float_adde8m23b_127nih, 3.75 ns to 2.8125 ns, and the adder split from 4 states to 5. The cycle half of the prediction was exact: the attribution trial flags/t001 measured 138765 to 152912 cycles, plus 14147, the gen-08 slope to the digit, with control steps 35 to 37 and states 34 to 36. The period half was wrong in sign. The realized period went 1.3843 to 1.5228 ns, and the worst path is still the same crossing, kernel_nussinov Datapath_i.reg_2 to the adders first internal register, now 1.48 ns rather than 1.35. Area barely moved, 14044.534 to 14078.848 at an unchanged 613 flip flops. Latency is cycles times period, so the attribution score rises from 0.788509 to 0.882376. That is the finding: a finer split of the callee does not shorten the realized stage that owns the crossing, because the scheduler packs against modeled delay and the modeled delay does not predict which stage the netlist makes longest. The clock_scale ladder, which under this patch slides the caller and the callee together while holding their 4 to 3 ratio, is monotone in the other direction and maps the lever completely: callee 2.625 ns cost 0.917397 (t007), 2.8125 ns 0.882376 (t001), 3.00 ns 0.882376 (t006), 3.1875 ns 0.892322 (t005), 3.375 ns 0.827772 (t004), 3.75 ns 0.788403 (t003). The winner is proposal 1, clock_scale 1.0 in flags/t003, which returns the callee to exactly the incumbents 3.75 ns budget and loosens only the caller to 5.0 ns: 125521 cycles, 34 control steps, area 13647.928, period 1.5646, tuned 0.788403293425 against the bar 0.788508690645. That win is 0.0001, it is area and not latency (latency 196392 ns against the incumbents 192129), and it belongs to the flag that cancels the patchs reservation, not to the patch. The other proposals lost: fsm_encoding one-hot 0.869509 (t009), enable_fsmx false 0.888920 (t008), and 0.9 with enable_fsmx false 0.818798 (t010). The reference trial was 0.857562. Reject on the attribution trial. Carry forward for this pair: with gen-08 widening the leaf budget by 2.0 and gen-05 and gen-10 sweeping the global clock, the budget split between the top function and its soft float callees is now mapped in both directions and 3.75 ns on the callee is the optimum, so no further function_allocation generation should move it; the live question the ladder leaves open is the caller alone, which at 5.0 ns against a 3.75 ns callee is the only configuration measured below the bar.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..41e9911c3 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,24 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// Share of the clock period reserved, on the called function's side, for the crossing of a call boundary that
++/// no register cuts.
++///
++/// Every function of a thread is scheduled against the same period, and the formulation of each one assumes its
++/// first control step starts at a register it owns. A call does not work that way when the callee has no
++/// registered inputs: the caller's register drives the operand multiplexer, the multiplexer drives the callee's
++/// input port, and the callee's first stage of logic follows, all inside one cycle. The caller charges the call
++/// only the characterized connection time of the edge leaving it, which this device leaves at its default of
++/// zero, and the callee charges the crossing nothing at all. The one path that two functions physically share is
++/// therefore reserved by neither of them, and it is the path the netlist reports as critical.
++///
++/// The crossing can only be paid where budget is spent in whole control steps, so it is charged to the callee: a
++/// called function is scheduled against the period less this share. The share is a quarter rather than the bare
++/// multiplexer delay because a smaller reservation cannot be observed: a callee whose body packs into four
++/// control steps at the full period keeps four of them for any reservation below an eighth, and the generation
++/// would measure the incumbent again rather than the trade.
++static const double CALL_BOUNDARY_PERIOD_SHARE = 0.25;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -252,6 +270,12 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level, "");
+    }
+ 
++   /// A call boundary is cut by a register unless registered inputs are refused outright, and only an uncut
++   /// boundary leaves a path shared between two functions. Functions already charged are kept, since one of them
++   /// may be reached from more than one root.
++   const auto charge_call_boundary = parameters->getOption<std::string>(OPT_registered_inputs) == "no";
++   CustomOrderedSet<unsigned int> budget_charged;
++
+    for(const auto& top_fid : root_functions)
+    {
+       INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
+@@ -273,6 +297,45 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+          continue;
+       }
+ 
++      /// Charge the call boundary to every function this thread calls. The root is left alone: nothing drives it
++      /// across a boundary, and it owns the paths that the rest of the design is measured against.
++      if(charge_call_boundary)
++      {
++         for(const auto& called_id : reached_from_top)
++         {
++            if(root_functions.count(called_id) || budget_charged.count(called_id))
++            {
++               continue;
++            }
++            const auto called_BH = HLSMgr->CGetFunctionBehavior(called_id)->CGetBehavioralHelper();
++            if(!called_BH->has_implementation() || HLSMgr->hasToBeInterfaced(called_id))
++            {
++               continue;
++            }
++            if(functions::GetFUName(called_id, HLSMgr).find(STR_CST_interface_parameter_keyword) != std::string::npos)
++            {
++               continue;
++            }
++            const auto called_hls = HLSMgr->get_HLS(called_id);
++            if(!called_hls || !called_hls->HLS_C)
++            {
++               continue;
++            }
++            const auto called_budget = called_hls->HLS_C->get_clock_period();
++            if(called_budget <= 0.0)
++            {
++               continue;
++            }
++            const auto charged_budget = called_budget * (1.0 - CALL_BOUNDARY_PERIOD_SHARE);
++            called_hls->HLS_C->set_clock_period(charged_budget);
++            budget_charged.insert(called_id);
++            INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                           "---Charged the call boundary of " + called_BH->GetFunctionName() +
++                               " to its scheduling budget: " + STR(called_budget) + " ns to " + STR(charged_budget) +
++                               " ns");
++         }
++      }
++
+       /// we do not need the exit vertex since the post-dominator graph is not used
+       dominance<CallGraph> cg_dominators(subgraph, top_vertex, CallGraph::null_vertex());
+       CustomMap<std::string, CustomOrderedSet<CallGraph::vertex_descriptor>> fun_dom_map;

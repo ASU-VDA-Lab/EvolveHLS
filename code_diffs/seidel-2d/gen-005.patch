@@ -1,0 +1,122 @@
+# seidel-2d, generation 5
+# commit e2c51ec56bfaf06e5813dbe3fee0a1fae1ab6788
+
+experiment: polybench-lane-e__nangate45__seidel-2d
+
+itr-count: 05
+
+summary: the delay model charges every connection for the buffer tree the produced value needs to reach all of its readers
+
+hypothesis: bambu never charges for drive strength. In the incumbent timing report the worst path is 1.31 ns and nine of its twenty-five cells are buffers or inverters -- a BUF_X1/BUF_X2/BUF_X1 cascade and then BUF_X8 into BUF_X16 driving a sixteen-wide mux tree, about 0.45 ns of pure buffering -- because the library characterises every operation against a single unit load. The model is therefore not uniformly pessimistic: it runs about 2.4x pessimistic on logic (3.47 ns of budget buys 1.31 ns of silicon) and 100 per cent optimistic on buffering, so among the chains that fit its budget it picks the one whose real delay is worst. GetFanoutBufferDelay charges each connection ceil(log2(readers)) standard-cell stages, bounded to four, by the same tree law estimate_muxNto1_delay already uses for a sharing mux, and GetConnectionTime adds it for every producer except a conversion, which keeps its own fanout correction. This should cut the achieved critical path, the term the 0.6-weighted latency metric is decided by, because only the high-fanout chains are split while low-fanout dataflow stays chained, so control steps should move little.
+
+suite fingerprint: 364f892acbac615df15a3573e87481332829878a3c9f7e07e38c2c5342a7d72a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 59778e1e75f6ef2015a2781e528fa7b52bcc6668
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.78,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"yes","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.833227535469; best 0.756528314524
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism did exactly what it was built to do and the bill came in elsewhere. The achieved critical path falls 1.31 -> 1.00 ns, the shortest any trial in this pair has produced, and the worst path is now wholly inside the float adder, from its own in_port_a_REG to reg_4, at 1.00 ns with 2.45 ns of slack: the BUF_X8 into BUF_X16 stage that drove the sixteen-wide mux tree is gone from it, so the buffer reading of the old path was right. Effective period 1.3532 -> 1.0464 ns. But charging every multi-reader connection, with readers starting at two, split chains everywhere and not only on the worst one: control steps 53 -> 70, BB2 iteration latency 45 -> 62 with II 61, states 53 -> 133, and cycles 120759 -> 153915. The two cancel almost exactly -- the 0.6-weighted latency term improves only 1.4 per cent, 0.43370 -> 0.42744 -- while the splits price the 0.4-weighted term out of reach: storage values 53 -> 589, muxes 47 -> 93, MUX2_X1 974 -> 1921, BUF_X1 809 -> 1260, DFF_X1 978 -> 1071, area 16077.57 -> 20208.551, the area term 0.32283 -> 0.40577. Attribution 0.833227535469 against the bar 0.756528314524, with 93 per cent of the regression in area. Of the eight proposals none beat the attribution trial: clock_scale 0.78 came closest at 0.831830977959, flags/t006, 61 control steps, 1.33 ns and area 16810.668, and it is the tuned configuration only because it is the least bad. The rest all lost, 0.72 0.868874, 0.74 0.935009, 0.76 0.886981, 0.68 0.891457, 0.65 0.856478 and 0.60 0.896850, which is the second finding worth keeping: on this design clock_scale is not a smooth knob, 0.02 of it is worth up to 0.06 of cost in either direction, so the 0.72 and 0.74 dips gen-03 and gen-04 measured were specific to those compilers and do not transfer. rom_duplication=True, flags/t010, returned a score bit-identical to the attribution trial, confirming this kernel holds no read-only array. The reference trial says where the mechanism is worth having: at clock_scale 1.0 with stock low-level values it scores 0.827606051210 against the incumbent 0.918886 and gen-03 0.855737, the best reference in the pair, because a loose budget absorbs the extra splits while the path gain still lands. The next step in this component is the same mechanism with a reader threshold well above two, or charged only when the chain already fills most of the budget, so that it splits the worst path alone.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..cbdc3756d 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2897,6 +2897,46 @@ double AllocationInformation::GetClockPeriodMargin() const
+    return clock_period - ((clock_period * clock_period_resource_fraction) - scheduling_mux_margins - setup_hold_time);
+ }
+ 
++double AllocationInformation::GetFanoutBufferDelay(const unsigned int statement_index) const
++{
++   /// Beyond this many readers the tree is assumed to be balanced by the synthesizer with no further depth, so the
++   /// charge is bounded to four stages and cannot by itself consume a meaningful part of the clock budget.
++   static const size_t max_charged_load = 16;
++   if(statement_index == ENTRY_ID || statement_index == EXIT_ID)
++   {
++      return 0.0;
++   }
++   const auto tn = IRM->GetIRNode(statement_index);
++   if(tn->get_kind() != assign_stmt_K)
++   {
++      return 0.0;
++   }
++   const auto ga = GetPointerS<const assign_stmt>(tn);
++   /// A conversion already carries its own fanout correction below: do not charge it twice.
++   if(GetPointer<const nop_node>(ga->op1))
++   {
++      return 0.0;
++   }
++   const auto out_sn = GetPointer<const ssa_node>(ga->op0);
++   if(!out_sn)
++   {
++      return 0.0;
++   }
++   const auto n_readers = out_sn->CGetNumberUses();
++   if(n_readers < 2)
++   {
++      return 0.0;
++   }
++   const auto charged_load = static_cast<unsigned int>(n_readers < max_charged_load ? n_readers : max_charged_load);
++   const auto levels = computeMuxTreeLevels(charged_load);
++   const auto fu_prec = resize_1_8_pow2(ir_helper::Size(ga->op0));
++   const auto fanout_delay = static_cast<double>(levels) * mux_time_unit_raw(fu_prec);
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                  "---Fanout buffer tree of " + STR(statement_index) + ": " + STR(n_readers) + " readers, " +
++                      STR(levels) + " stages, " + STR(fanout_delay));
++   return fanout_delay;
++}
++
+ double AllocationInformation::GetConnectionTime(OpGraph::vertex_descriptor first_operation,
+                                                 OpGraph::vertex_descriptor second_operation, bool readP) const
+ {
+@@ -3161,6 +3201,14 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+             }
+          }
+       }
++      /// The buffer tree the produced value needs to reach all of its readers
++      const auto fanout_buffer_delay = GetFanoutBufferDelay(first_operation);
++      if(fanout_buffer_delay > 0.0)
++      {
++         connection_time += fanout_buffer_delay;
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---Connection time due to the fanout buffer tree " + STR(fanout_buffer_delay));
++      }
+       if(!CanBeMerged(first_operation, second_operation))
+       {
+          connection_time = std::max(connection_time, connection_offset);
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..b63a8ea9b 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -296,6 +296,16 @@ class AllocationInformation
+     */
+    double GetToDspRegisterDelay(const unsigned int statement_index) const;
+ 
++   /**
++    * Return the delay of the buffer tree the value produced by an operation needs to reach all of its readers.
++    * The library characterizes every operation against a single unit load, so the drive strength the synthesizer
++    * has to add for a value with many readers is missing from the model. It is charged here with the same tree
++    * law estimate_muxNto1_delay() uses for a sharing mux: one standard-cell stage per doubling of the load.
++    * @param statement_index is the index of the operation producing the value
++    * @return the delay of the buffer tree, zero when the value has at most one reader
++    */
++   double GetFanoutBufferDelay(const unsigned int statement_index) const;
++
+    /**
+     * Return the set of operations with zero time distance from source
+     * @param statement_index is the operation to be considered

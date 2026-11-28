@@ -1,0 +1,67 @@
+# doitgen, generation 10
+# commit e2a88f096111175f1587f00d6965f6a87060cf62
+
+experiment: polybench-lane-f__nangate45__doitgen
+
+itr-count: 10
+
+summary: the bipartite register allocator caps its lateness term below the cost of one more writer and doubles its convexity, so lateness can only break ties between equally crowded registers
+
+hypothesis: the two weights of the crowding penalty in register_filter_clique sharing_cost are mis-scaled against each other. At LATE_WRITE_PENALTY 8.0 the lateness term is eight times the first step of the convex term, so any value past an eighth of its control step outbids a whole extra writer: the lateness goes on reserving the thin columns and everything else piles into the columns nobody avoided. The measured period says the same from three points, 2.71 ns with both weights at zero, 3.40 ns with the lateness alone and 3.14 ns once the convexity was added, so the period is monotone in the ratio of the two weights. Setting LATE_WRITE_PENALTY to 0.5 and CROWD_CONVEXITY to 2.0 puts the whole range of the lateness term below the cost of one more writer, so it can only order columns that already hold the same number of writers, while the convex term holds the spread uniform and keeps every multiplexer tree shallow. At a fixed register count and a fixed schedule this should cut the effective period and the multiplexer cells together, which is what both earlier weightings failed to do.
+
+suite fingerprint: 1885dba8ecddb1abf15ae28ad9bbfc5cf9e1bc0879ae88b3d015d2f8d66532ea
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 1a86352aa00e2e42659d19bb4766b4bcc4fd2afd
+
+parent commit: ce76e6ca1bac896f3c3a25dc868f0970c5c86236
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":250,"memory_policy":"ALL_BRAM","module_binding":"UNIQUE","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.807882620664; best 0.648556055014
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: attribution 0.807883 against a bar of 0.648556, so the compiler change is 24.6 percent short of the incumbent and this is a reject; tuned 0.690319 from proposal 8, inline_max_cost=250 with clock_scale=2.0, trial t010, the only proposal to beat the attribution trial by more than 4 percent, with the reference trial at 0.963014. The re-tuning did what it was meant to do, and the reference trial measures it cleanly: its configuration is identical to the reference trial of the parent, so those two runs differ in nothing but the two weights. Against the parent there, at an identical 24842 cycles, 22 control steps, 36 states, 18 registers, 45 storage values and 514 flip-flops, the effective period fell from 3.084 to 2.609 ns, 15.4 percent, MUX2_X1 cells from 670 to 643, multiplexer instances from 25 to 24, area from 15258.559 to 15173.172 and the score from 1.070950 to 0.963014. So capping the lateness below one writer cuts the period and the multiplexer cells together, which neither the linear penalty of gen-04 nor the convexity of 1.0 of gen-07 managed, and the critical path has left the controller: all ten worst paths of the attribution trial now start at reg_13 in the datapath, not at present_state. It rejects because the bar is the scheduling patch of gen-09, which is not on this branch. Under the incumbent flags gen-09 runs the design in 10352 cycles and this branch needs 16022 at 17 control steps, so the 35 percent of cycles that the wider leaf step budget saves is the whole gap, and no register binding can earn it back. Of the eight proposals three were inert, fsm_encoding=binary, registered_inputs=no and constmultdiv_score=delay each scoring exactly the attribution 0.807883; clock_scale 1.9 and 2.0 render the same schedule and both scored 0.779298; enable_fsmx cost more than it saved, 0.788549 alone and 0.787243 with clock_scale 2.0. The winner points the next step from this node: the convex spread pays most where it has more columns to spread over, 26 registers and 39 storage values at inline_max_cost=250 against 15 and 30 at 60, and there it reaches a 2.502 ns period at 15392 cycles.
+
+targeted files: src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+index 50c13c7b2..5b7df15ed 100644
+--- a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
++++ b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+@@ -50,7 +50,13 @@
+ /// How much more a value produced late in its control step pays for joining a register
+ /// that is already written by somebody else. The crowding penalty of a candidate
+ /// register is multiplied by 1 + LATE_WRITE_PENALTY * lateness, with lateness in [0,1].
+-static constexpr double LATE_WRITE_PENALTY = 8.0;
++/// Kept strictly below CROWD_CONVEXITY, so the whole range of the lateness term is worth
++/// less than one more writer: the lateness can then only order the columns that already
++/// hold the same number of writers and can never buy a value its way out of a column.
++/// At a weight of 8 it outweighed a whole extra writer for any value past an eighth of
++/// its step, which is how the lateness went on reserving the thin columns and
++/// concentrating everything else into the few columns nobody avoided.
++static constexpr double LATE_WRITE_PENALTY = 0.5;
+ 
+ /// How much the crowding penalty bends upwards with the number of writers the candidate
+ /// register already has. The penalty is multiplied by 1 + CROWD_CONVEXITY * (writers - 1),
+@@ -61,7 +67,11 @@ static constexpr double LATE_WRITE_PENALTY = 8.0;
+ /// multiplexer tree costs more cells and a wider select decode than the several shallow
+ /// trees it replaces. A convex penalty leaves the lateness free to order the registers
+ /// that are still thin while keeping every tree shallow.
+-static constexpr double CROWD_CONVEXITY = 1.0;
++/// Raised to 2, so that each further writer costs twice the plain penalty more than the
++/// one before it and the spread force stays well above the whole range of the lateness
++/// term. The measured period fell when the convexity was added and rose when the
++/// lateness ran alone, so the period is monotone in the ratio of the two weights.
++static constexpr double CROWD_CONVEXITY = 2.0;
+ 
+ template <typename vertex_type>
+ struct register_filter_clique : public filter_clique<vertex_type>

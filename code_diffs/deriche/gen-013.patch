@@ -1,0 +1,110 @@
+# deriche, generation 13
+# commit 65e6a118f7063f4977eb5382c18dc9bbb49fea9d
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 13
+
+summary: chordal register coloring binds a value to the least loaded free register instead of the lowest numbered one
+
+hypothesis: chordal_coloring_register colours the conflict graph with boost::sequential_vertex_coloring, which hands every storage value the smallest colour its already coloured neighbours leave free. First fit is strongly skewed: colour 0 is offered to every value whose coloured neighbours have not taken it, so register 0 collects far more values than any other while the last registers hold one or two. mux_connection_binding puts one source on a register data input per producer bound to it, so the fullest register carries the deepest input mux, and that mux sits on the register input path the clock period has to cover. gen-04 measured exactly that on this pair: the critical path of both its run and the incumbent ended at reg_0.reg_out1, with 35 registers against a lower bound of 34, so the count is already tight and the colour choice decides only which values share a register. The new mechanism is load balancing: among the registers still free for a value take the one holding the fewest values, ties to the smallest index, and open a new register only when none is free, as first fit does. Flattening the occupancy should pull sources off reg_0 onto registers with spare input depth, so the worst register input mux gets shallower and the effective period falls; with cycles unchanged that is the whole latency term at weight 0.6. Total mux count may rise slightly, since fewer values per register means less chance two values share a producer, so area at weight 0.4 is the risk the measurement settles.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 417bc6c4d1e372baa625520169e65a3641dc70a0
+
+parent commit: 417bc6c4d1e372baa625520169e65a3641dc70a0
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.38,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.638240458779; best 0.555157783825
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.638240 against a bar of 0.555158, 15.0 percent worse, so it rejects. The mechanism reached the netlist, rtl.diff in flags/t001 is non-empty, and it failed on the one quantity the hypothesis assumed would not move: the register count. Registers go 35 to 50 against the incumbent run, the lower bound unmoved at 34 and storage values unmoved at 222, so the fifteen extra registers are pure duplication. Least loaded selection is not count preserving the way first fit is: spreading values thinly leaves every new value with its coloured neighbours sitting on distinct colours, so fewer of them are free and a register is opened more often. The area follows directly, 58229.793 to 77496.180, up 33.1 percent, with muxes 201 to 281 and MUX2_X1 3963 to 4993. That is the opposite of the intended effect, because fifteen more registers mean fifteen more write enable decodes and fifteen more input muxes rather than one shallower worst mux. The critical path did not pay for it either: 3.870 ns against 3.817 ns, up 1.4 percent, still starting at the controller present_state and still ending at a register input, reg_7.reg_out1 instead of reg_0.reg_out1, so flattening the occupancy moved the worst endpoint without shortening it. Cycles are identical at 60881, control steps 79 and states 93 both unmoved, performance conflicts 0. The hypothesis is refuted on its own terms and the direction is closed: any free register rule that drops first fit index bias pays for it in register count, so the next step in this component should keep the bias and spend only the ties, or change the conflict graph rather than the colour choice. The tuned score is 0.604796, from proposal 3, clock_scale 1.38 alone at flags/t005: 60890 cycles, 73071.000 area, path 3.680 ns, still 50 registers, still 8.9 percent above the bar, so no flag configuration rescues this compiler. Two results the search settled for later nodes. inline_max_cost 120 and 200 score exactly the same, 0.627749 at flags/t003 and flags/t004, so the inlining ladder has no step between them; with gen-09 finding 30 equal to 60, its only step is between 60 and 120. And the open knobs are not additive here: clock_scale 1.38 alone is 0.604796 but 1.38 with inline_max_cost 120 is 0.620084 at flags/t007, worse than either alone, and 1.52 with 120 is 0.620322. registered_inputs=auto is clearly wrong on this pair, 0.701622 at flags/t009. The reference trial is 0.901583.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..5dc8b9133 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -165,12 +165,63 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+       }
+    }
+ 
+-   /// sequential vertex coloring based on left edge sorting
+-   auto num_colors = boost::sequential_vertex_coloring(
+-       cg,
+-       boost::make_iterator_property_map(vertex_order.begin(), boost::identity_property_map(),
+-                                         boost::graph_traits<conflict_graph>::null_vertex()),
+-       color);
++   /// Sequential vertex coloring over the same left edge sorting, but the free
++   /// register is picked by occupancy instead of by the smallest index.
++   ///
++   /// boost::sequential_vertex_coloring gives every storage value the smallest
++   /// colour its already coloured neighbours leave free. First fit is strongly
++   /// skewed: colour 0 is offered to every value whose coloured neighbours have
++   /// not taken it, so register 0 collects far more values than any other while
++   /// the last registers hold one or two. mux_connection_binding puts one source
++   /// on a register's data input per producer bound to it, so the fullest
++   /// register carries the deepest input mux, and that mux sits on the register
++   /// input path the clock period has to cover.
++   ///
++   /// Among the registers still free for a value this takes the one holding the
++   /// fewest values, ties to the smallest index. A new register is opened only
++   /// when no existing one is free, exactly as first fit does, so a value whose
++   /// neighbours leave nothing free is bound exactly where first fit bound it
++   /// and the number of registers stays at what the same greedy walk reaches.
++   const auto UNCOLORED = std::numeric_limits<cg_vertices_size_type>::max();
++   for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
++   {
++      color[boost::vertex(vindex, cg)] = UNCOLORED;
++   }
++   cg_vertices_size_type num_colors = 0;
++   /// how many storage values each register already holds
++   std::vector<unsigned int> color_load;
++   std::vector<bool> taken_by_neighbour;
++   for(unsigned int i = 0; i < cg_num_vertices; ++i)
++   {
++      const auto vx = vertex_order[i];
++      taken_by_neighbour.assign(num_colors, false);
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         const auto adj_color = color[adj];
++         if(adj_color != UNCOLORED)
++         {
++            taken_by_neighbour[adj_color] = true;
++         }
++      }
++      /// the least loaded register still free for this value; num_colors means none is
++      auto chosen = num_colors;
++      auto lowest_load = std::numeric_limits<unsigned int>::max();
++      for(cg_vertices_size_type c = 0; c < num_colors; ++c)
++      {
++         if(!taken_by_neighbour[c] && color_load[c] < lowest_load)
++         {
++            lowest_load = color_load[c];
++            chosen = c;
++         }
++      }
++      if(chosen == num_colors)
++      {
++         ++num_colors;
++         color_load.push_back(0);
++      }
++      color[vx] = chosen;
++      ++color_load[chosen];
++   }
+ 
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));

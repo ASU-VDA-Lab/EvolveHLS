@@ -1,0 +1,197 @@
+# syrk, generation 4
+# commit 00eb2a620c173478c5c2ebcd52b0c042d003e436
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 04
+
+summary: vertex_coloring_register refines the DSATUR colouring by moving each storage value into the conflict-free register whose occupants it shares the highest compatibility weight with
+
+hypothesis: DSATUR fixes how many registers are needed and then keeps an arbitrary colouring among the many with that count, but a register's write port carries one mux input per distinct producer bound to it, and StorageValueInformation::get_compatibility_weight already scores exactly that affinity (5 when two values come from the same functional-unit instance, 4/3/2 for weaker ties, 1 for none) -- a score only the weighted-clique binder ever reads, never the colouring binder, which sees the conflict graph alone. A greedy affinity sweep that only ever moves a value into a colour already in use cannot add registers, so it should move area and not cycles: the schedule is already fixed when register binding runs.
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: fa8084003c96af2cd25ac4678a1edb6f67b7c72c
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.95,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.729849325416; best 0.670292710563
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial scores 0.729849 against the incumbent's 0.670293, so the candidate rejects: cut from the origin it keeps the origin's 37214 cycles over 17 control steps, where the incumbent reaches 30312 over 16, and the 0.6 latency weight decides it. The patch's own effect is area, and it is large. At the identical flags, cycles and control steps as gen-01's attribution trial, which synthesised 21346.5, this one synthesises 13405.336 -- a 37 percent cut, and within 1 percent of the incumbent's own 13279.253. The route is the hypothesis plus one step further than it claimed: register binding runs before module binding and estimate_muxes reads the register binding, so collecting same-producer values into one register also makes more operation pairs look mux-free to module binding, which then shares more functional units. Flip-flops barely move (DFF_X1 493) and MUX2_X1 even rises to 572, so the saving is in the datapath modules, not in the register file itself. Slack is 6.34 ns and verification passes. The flag search added 0.018 on top of the attribution trial: the winner is flags/t005, shared_input_registers=true with inline_max_cost=200, tuned 0.711626 at 30312 cycles and area 13627.18 -- the proposal aimed at the mechanism, since shared_input_registers enables the 6/7/8 operand-port weights the refinement reads, combined with the cycle cut inlining already gave the other origin-derived candidate. No proposal beat the attribution trial on the compiler change itself, and the reference trial, stock low-level values, scores 0.972928. The reading for the tree is that this direction and gen-02's module_allocation direction reach almost the same area by independent routes, so a crossover of the two is the move worth trying.
+
+targeted files: src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp b/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
+index aa191acdb..49be70fde 100644
+--- a/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
+@@ -40,8 +40,140 @@
+ #include "storage_value_information.hpp"
+ #include "utility.hpp"
+ 
++#include <algorithm>
+ #include <vector>
+ 
++/// Largest number of storage values for which the affinity refinement below is
++/// attempted: it asks StorageValueInformation for every pair of values, so the
++/// pass is quadratic and is skipped on large functions.
++#define REGISTER_AFFINITY_MAX_STORAGE_VALUES 1024u
++
++/**
++ * Affinity refinement of a register colouring.
++ *
++ * DSATUR fixes how many registers are needed; among the colourings with that
++ * same number it keeps an arbitrary one. The netlist cost of a register is not
++ * only its flip-flops: its write port carries one mux input per distinct
++ * producer bound to it, so two values written by the same functional-unit
++ * instance are much cheaper to put in one register than two values written by
++ * different instances. StorageValueInformation::get_compatibility_weight
++ * already scores exactly that affinity -- 5 when the two values come from the
++ * same unit instance or feed a phi, 4/3/2 for weaker ties, 1 for none -- but
++ * only the weighted-clique register binder ever reads it; the colouring binder
++ * sees the conflict graph alone.
++ *
++ * This pass therefore moves each storage value, in index order, into the
++ * conflict-free colour whose current occupants it matches best. A value is only
++ * ever moved into a colour that is already in use, so the number of registers
++ * can stay equal or drop but never grows; emptied colours are renumbered away
++ * so that the reported register count stays exact.
++ *
++ * @return the number of registers actually used after the refinement
++ */
++template <typename conflict_graph_type, typename color_type>
++static unsigned int refine_coloring_by_affinity(const conflict_graph_type& cg, std::vector<color_type>& color_vec,
++                                                const StorageValueInformation& svi, unsigned int n_values)
++{
++   if(n_values < 2 || n_values > REGISTER_AFFINITY_MAX_STORAGE_VALUES)
++   {
++      return 0;
++   }
++   size_t n_colors = 0;
++   for(unsigned int v = 0; v < n_values; ++v)
++   {
++      n_colors = std::max(n_colors, static_cast<size_t>(color_vec[v]) + 1);
++   }
++   if(n_colors < 2)
++   {
++      return static_cast<unsigned int>(n_colors);
++   }
++   /// the colour classes
++   std::vector<std::vector<unsigned int>> members(n_colors);
++   for(unsigned int v = 0; v < n_values; ++v)
++   {
++      members[static_cast<size_t>(color_vec[v])].push_back(v);
++   }
++   /// cached pairwise affinity: get_compatibility_weight walks the data flow
++   /// graph, so each pair is asked for exactly once
++   std::vector<int> affinity(static_cast<size_t>(n_values) * n_values, 0);
++   for(unsigned int v = 0; v < n_values; ++v)
++   {
++      for(unsigned int u = v + 1; u < n_values; ++u)
++      {
++         const auto w = svi.get_compatibility_weight(v, u);
++         affinity[static_cast<size_t>(v) * n_values + u] = w;
++         affinity[static_cast<size_t>(u) * n_values + v] = w;
++      }
++   }
++   /// a value may join a colour class only when it conflicts with none of its
++   /// members; the conflict graph already carries both the liveness conflicts
++   /// and the bitsize incompatibilities
++   const auto conflicts_with_class = [&](unsigned int v, const std::vector<unsigned int>& klass) {
++      for(const auto u : klass)
++      {
++         if(u != v && boost::edge(boost::vertex(v, cg), boost::vertex(u, cg), cg).second)
++         {
++            return true;
++         }
++      }
++      return false;
++   };
++   const auto class_affinity = [&](unsigned int v, const std::vector<unsigned int>& klass) {
++      int total = 0;
++      for(const auto u : klass)
++      {
++         if(u != v)
++         {
++            total += affinity[static_cast<size_t>(v) * n_values + u];
++         }
++      }
++      return total;
++   };
++   /// one sweep in index order, so the binding stays deterministic
++   for(unsigned int v = 0; v < n_values; ++v)
++   {
++      const auto from = static_cast<size_t>(color_vec[v]);
++      auto best_color = from;
++      auto best_affinity = class_affinity(v, members[from]);
++      for(size_t c = 0; c < n_colors; ++c)
++      {
++         if(c == from || members[c].empty() || conflicts_with_class(v, members[c]))
++         {
++            continue;
++         }
++         const auto candidate_affinity = class_affinity(v, members[c]);
++         if(candidate_affinity > best_affinity)
++         {
++            best_affinity = candidate_affinity;
++            best_color = c;
++         }
++      }
++      if(best_color != from)
++      {
++         auto& old_class = members[from];
++         old_class.erase(std::find(old_class.begin(), old_class.end(), v));
++         members[best_color].push_back(v);
++         color_vec[v] = static_cast<color_type>(best_color);
++      }
++   }
++   /// renumber so that the registers are contiguous
++   std::vector<size_t> remap(n_colors, 0);
++   unsigned int used_colors = 0;
++   for(size_t c = 0; c < n_colors; ++c)
++   {
++      if(!members[c].empty())
++      {
++         remap[c] = used_colors;
++         ++used_colors;
++      }
++   }
++   for(unsigned int v = 0; v < n_values; ++v)
++   {
++      color_vec[v] = static_cast<color_type>(remap[static_cast<size_t>(color_vec[v])]);
++   }
++   return used_colors;
++}
++
+ vertex_coloring_register::vertex_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+                                                    unsigned int _funId, const DesignFlowManager& _design_flow_manager)
+     : conflict_based_register(_Param, _HLSMgr, _funId, _design_flow_manager,
+@@ -62,7 +194,15 @@ DesignFlowStep_Status vertex_coloring_register::RegisterBinding()
+    create_conflict_graph(cg);
+ 
+    /// coloring based on DSATUR 2 heuristic
+-   const auto num_colors = dsatur2_coloring(cg, color);
++   auto num_colors = static_cast<unsigned int>(dsatur2_coloring(cg, color));
++
++   /// keep that number of registers and improve which values share each one
++   const auto refined_colors =
++       refine_coloring_by_affinity(cg, color_vec, *HLS->storage_value_information, cg_num_vertices);
++   if(refined_colors > 0)
++   {
++      num_colors = std::min(num_colors, refined_colors);
++   }
+ 
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));

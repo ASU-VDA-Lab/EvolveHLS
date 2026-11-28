@@ -1,0 +1,271 @@
+# 3mm, generation 38
+# commit c45d12e98a82a18eab5738cf0b97c64e061d418d
+
+experiment: polybench-lane-a__nangate45__3mm
+
+itr-count: 38
+
+summary: spread the operations of a shareable functional unit over the slack the ASAP schedule already has, keeping a separation only when the loop keeps its control-step count
+
+hypothesis: At clock_scale 2.0 the SDC chaining budget is 10 ns against a 5 ns nominal clock, and gen-06 showed the per-chain timing constraints never bind on 3mm: every separation w comes out 0, so sdc_scheduling2 returns the plain ASAP solution and packs each operation as early as its dependences allow. For a unit type the allocator left unconstrained (get_number_fu == INFINITE_UINT) the sorting constraints never fire either, so two of its operations can land in the same control step; cdfc_module_binding builds its compatibility graph from the schedule, and two operations that overlap in time can never be merged, so each extra operation packed into a step buys a whole functional unit of its own. Operations off the critical path have slack: moving one a step later costs no control step and hands the binder a pair it can merge. The new pass runs after the SDC system has settled, groups the operations of every unconstrained, non-vertex-bounded unit type whose own area beats the two operand multiplexers sharing it would build, and for each control step holding more than one of them tries a one-step separation on a copy of the constraint system. It keeps the separation only when the re-solve comes back feasible and the loop extent is unchanged, so area can fall while latency is protected by construction. Expected to move area through the functional-unit count, with cycles and the control-step count untouched.
+
+suite fingerprint: 97baef6aa35c5ace43ad547b8a12e709783f9f374dbbad8ccb2386d94659c873
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: c2a2b4535237ba4524b50f0430109ea42f6ba6cb
+
+parent commit: 60c7520e2f82deeff98ab698a4fe5c2f85f2a351
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.380964052386; best 0.361794164189
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.380964052386 against the incumbent 0.361794164189, 5.3 percent worse, so the generation rejects. The patch is inert: its digest matches the gen-37 attribution trial in every field and to the last digit -- area 14253.078, 17900 cycles, 30 control steps, 40 states, 39 muxes, 17 registers, 227 modules, 9257 instances, effective period 3.740988 ns -- and the gen-37 patch was in module_allocation on another parent, so both runs are the same netlist as the baseline these flags give. The distance from the incumbent is gen-01, the parent, not this patch. Two things left the pass nothing to do. The digest loops block says all three inner loops already run at ii 1 with iteration latency 3 and min_ii 1, so a three-step body at the initiation floor has no operation with a spare step to be moved into; and the worth gate, own area above two operand multiplexers, rejects the bitwise 32-bit units that make up most of this design, whose area is about one multiplexer each -- the design-wide estimated_mux_area is 33174 against estimated_area 131307. registers 17 already equals registers_lower_bound 17 and 96 of 262 operations are easy-bound, so the binder had already taken the sharing on offer. The flag search added 3.5 percent on top of the attribution trial: proposal 3, enable_fsmx=False (flags/t005), won at 0.367558, same 17900 cycles and 30 control steps, trading the pipelining FSM for 245.8 um2 of area (14253.078 to 14007.294) and 0.203 ns of effective period (3.741 to 3.537); it is still 1.6 percent above the incumbent, so nothing is adopted. Proposal 5 added registered_inputs=no to it and scored the same 0.367558, and proposals 1 and 6, registered_inputs=no and inline_max_cost=120 alone, were exactly inert at 0.380964052386; fsm_encoding=one-hot scored 0.370274 with or without registered_inputs=no. The reference trial scores 0.690948. The lesson for this component is that on 3mm the ASAP schedule has no reusable slack to sell: the inner loops sit at ii 1 and the binder is already at the register lower bound, so a scheduling step here has to change the recurrence or the units themselves, not the packing.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..b85e93de5 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -56,10 +56,91 @@
+ #include "string_manipulation.hpp"
+ 
+ #include <boost/range/adaptor/reversed.hpp>
++#include <algorithm>
++#include <iterator>
+ #include <list>
++#include <map>
++#include <utility>
++#include <vector>
+ 
+ CONSTREF_FORWARD_DECL(Schedule);
+ 
++/**
++ * Upper bound on the separations the resource spreading pass below may test in one loop.
++ *
++ * Every test is a full SDC re-solve, so the pass has to be paid for in compilation time. The bound keeps
++ * that payment proportional to the loop rather than to the square of it; a loop that runs out of tests
++ * simply keeps the packing it already has.
++ */
++static constexpr unsigned int MAX_RESOURCE_SPREAD_TRIALS = 128;
++
++/**
++ * Number of operand ports a shared functional unit has to multiplex.
++ *
++ * Sharing one unit between two operations builds one multiplexer on each operand port of that unit. A
++ * unit is therefore only worth spreading apart for when its own area beats the multiplexers the sharing
++ * will pay for, and that is what this factor prices.
++ */
++static constexpr double MUX_PORTS_PER_SHARED_UNIT = 2.0;
++
++namespace
++{
++   /**
++    * An sdc_solver that keeps the constraints it was given.
++    *
++    * sdc_solver owns its constraint set privately and has no way to withdraw a constraint, so a
++    * constraint can only be tried by solving a copy of the system. Holding the constraints here makes
++    * that copy cheap and leaves the add_constraint/solve_SDCNeg interface the scheduler already uses
++    * unchanged.
++    */
++   class recorded_sdc_solver
++   {
++    private:
++      std::map<std::pair<unsigned int, unsigned int>, int> constraints;
++
++      sdc_solver build() const
++      {
++         sdc_solver solver;
++         for(const auto& constraint : constraints)
++         {
++            solver.add_constraint(constraint.first.first, constraint.first.second, constraint.second);
++         }
++         return solver;
++      }
++
++    public:
++      /// add a constraint in the form V_j - V_i <= weight, keeping the tightest one seen for the pair
++      void add_constraint(unsigned int i, unsigned int j, int weight)
++      {
++         const auto key = std::make_pair(i, j);
++         const auto it = constraints.find(key);
++         if(it == constraints.end())
++         {
++            constraints.emplace(key, weight);
++         }
++         else if(it->second > weight)
++         {
++            it->second = weight;
++         }
++      }
++
++      /// solve the system as it stands
++      bool solve_SDCNeg(std::map<unsigned int, int>& vals) const
++      {
++         auto solver = build();
++         return solver.solve_SDCNeg(vals);
++      }
++
++      /// solve the system with one further constraint, without keeping that constraint
++      bool solve_with(unsigned int i, unsigned int j, int weight, std::map<unsigned int, int>& vals) const
++      {
++         auto solver = build();
++         solver.add_constraint(i, j, weight);
++         return solver.solve_SDCNeg(vals);
++      }
++   };
++} // namespace
++
+ SDCScheduling2::SDCScheduling2(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                unsigned int _function_id, const DesignFlowManager& _design_flow_manager,
+                                const HLSFlowStepSpecializationConstRef _hls_flow_step_specialization)
+@@ -142,7 +223,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                       CustomUnorderedSet<OpGraph::vertex_descriptor>(loop_operations.begin(), loop_operations.end()));
+    /// Create the solver for the scheduling problem.
+    /// In particular, we use the reverse constraint graph to obtain the ALAP version of the SDC scheduling problem.
+-   sdc_solver solver;
++   recorded_sdc_solver solver;
+    /// Map operation-stage to variable index
+    CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> operation_to_varindex;
+ 
+@@ -640,6 +721,130 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+       }
+ 
+    } while(restart_sdc_solver);
++
++   /// Spread the operations of a shareable functional unit over the slack the schedule already has.
++   ///
++   /// The solution above is the ASAP one: every operation sits as early as its constraints allow. Two
++   /// operations of the same functional unit type in the same control step overlap in time, so the
++   /// module binder's compatibility graph cannot join them and each one costs a functional unit of its
++   /// own. When one of the two has slack, moving it a step later costs no control step at all and hands
++   /// the binder a pair it can merge. Only the unit types the allocator left unconstrained are worth
++   /// considering: a type with a finite count already has its sorting constraints above, and a type
++   /// bound to a single vertex is never shared. A separation is kept only after it has been solved for
++   /// and the loop's extent, the number of control steps it occupies, has come back unchanged, so this
++   /// pass trades area without spending a cycle.
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Spreading shareable resources over the slack");
++   {
++      const auto schedule_extent = [&](const std::map<unsigned int, int>& solution) {
++         int extent = 0;
++         for(const auto operation : loop_operations)
++         {
++            const auto op_varindex = operation_to_varindex.at(operation);
++            const auto solution_it = solution.find(op_varindex);
++            const auto start = solution_it != solution.end() ? solution_it->second : 0;
++            extent = std::max(extent, start + static_cast<int>(allocation_information->GetCycleLatency(operation)));
++         }
++         return extent;
++      };
++      const auto baseline_extent = schedule_extent(vals);
++
++      /// The operations whose unit the binder is both free and willing to share.
++      CustomMap<unsigned int, std::vector<OpGraph::vertex_descriptor>> shareable_operations;
++      for(const auto operation : loop_operations)
++      {
++         const auto fu_type = allocation_information->GetFuType(operation);
++         if(allocation_information->get_number_fu(fu_type) != INFINITE_UINT ||
++            allocation_information->is_vertex_bounded(fu_type))
++         {
++            continue;
++         }
++         if(allocation_information->get_area(fu_type) <=
++            MUX_PORTS_PER_SHARED_UNIT * allocation_information->estimate_mux_area(fu_type))
++         {
++            continue;
++         }
++         if(vals.find(operation_to_varindex.at(operation)) == vals.end())
++         {
++            continue;
++         }
++         shareable_operations[fu_type].push_back(operation);
++      }
++
++      /// Program order inside the loop, so that the operation pushed later is the one the source already
++      /// put last; rel_position_map carries the SDCSorter's order over every operation of the loop.
++      const auto by_program_order = [&](OpGraph::vertex_descriptor a, OpGraph::vertex_descriptor b) {
++         const auto a_varindex = operation_to_varindex.at(a);
++         const auto b_varindex = operation_to_varindex.at(b);
++         const auto a_position = rel_position_map.count(a_varindex) ? rel_position_map.at(a_varindex) : a_varindex;
++         const auto b_position = rel_position_map.count(b_varindex) ? rel_position_map.at(b_varindex) : b_varindex;
++         return a_position != b_position ? a_position < b_position : a_varindex < b_varindex;
++      };
++
++      unsigned int spread_trials = 0;
++      for(auto& fu_operations : shareable_operations)
++      {
++         if(fu_operations.second.size() < 2)
++         {
++            continue;
++         }
++         std::sort(fu_operations.second.begin(), fu_operations.second.end(), by_program_order);
++         bool separated = true;
++         while(separated && spread_trials < MAX_RESOURCE_SPREAD_TRIALS)
++         {
++            separated = false;
++            std::map<int, std::vector<OpGraph::vertex_descriptor>> operations_per_step;
++            for(const auto operation : fu_operations.second)
++            {
++               const auto vals_it = vals.find(operation_to_varindex.at(operation));
++               if(vals_it != vals.end())
++               {
++                  operations_per_step[vals_it->second].push_back(operation);
++               }
++            }
++            for(const auto& step_operations : operations_per_step)
++            {
++               if(step_operations.second.size() < 2)
++               {
++                  continue;
++               }
++               const auto keeper = operation_to_varindex.at(step_operations.second.front());
++               for(auto later = std::next(step_operations.second.begin()); later != step_operations.second.end();
++                   ++later)
++               {
++                  if(spread_trials >= MAX_RESOURCE_SPREAD_TRIALS)
++                  {
++                     break;
++                  }
++                  ++spread_trials;
++                  const auto later_varindex = operation_to_varindex.at(*later);
++                  std::map<unsigned int, int> trial_vals;
++                  if(!solver.solve_with(keeper, later_varindex, -1, trial_vals))
++                  {
++                     continue;
++                  }
++                  if(schedule_extent(trial_vals) != baseline_extent)
++                  {
++                     continue;
++                  }
++                  solver.add_constraint(keeper, later_varindex, -1);
++                  vals = trial_vals;
++                  separated = true;
++                  INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                 "---separated " + filtered_op_graph.CGetNodeInfo(*later).vertex_name + " from " +
++                                     filtered_op_graph.CGetNodeInfo(step_operations.second.front()).vertex_name +
++                                     " on " + allocation_information->get_fu_name(fu_operations.first).first);
++                  break;
++               }
++               if(separated)
++               {
++                  break;
++               }
++            }
++         }
++      }
++   }
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Spread shareable resources over the slack");
++
+    for(const auto operation : loop_operations)
+    {
+       auto op_varindex = operation_to_varindex.at(operation);

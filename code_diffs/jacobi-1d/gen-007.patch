@@ -1,0 +1,148 @@
+# jacobi-1d, generation 7
+# commit 115fb037a0670150345484544ac4015ab9e92219
+
+experiment: polybench-lane-b__nangate45__jacobi-1d
+
+itr-count: 07
+
+summary: cap a register at two producer groups in chordal coloring and prefer the least diverse conflict free register over the most affine one
+
+hypothesis: the principle gen-01 earned its accept with, in function allocation, is that one shared instance held by every demand of its busiest caller is the resource bound and that replication bounded at two pays for itself. The register analogue of that shared instance is a register serving the values of many different producers, because its input mux carries one input per distinct producer. get_compatibility_weight pays 5 only for two values written by the same bound functional unit instance or a phi reading the other, and 1 once the producers differ, so the most affine rule of the parent falls back to the lowest conflict free colour whenever the producer of this value has no colour free, and that fallback is what widened the muxes to 130 at gen-04. Each colour now tracks its distinct producer groups, one representative value per group, and a value prefers a conflict free colour that already holds its own group, then the least diverse colour still under a cap of two groups. A new colour is still opened only under the first fit condition, so the register count is not inflated. That should cut the mux count and the mux area and shorten the critical path, with cycles unchanged because register binding runs after the schedule is fixed.
+
+suite fingerprint: d35d6f0a0d73c586fb19dafb22ae792460e9c82759986a7cdfbe412dec6fbea3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: cdecc46dd4cbdbae0e7e480bd95e6f2a2097669f
+
+parent commit: cdecc46dd4cbdbae0e7e480bd95e6f2a2097669f
+
+operator: e2 aff64fc2fc65b044016665c06ef898910dfa9541
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.7,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.7,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":400,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.549222418664; best 0.464299042558
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the carried principle does not transfer. The attribution trial flags/t001, the candidate under the incumbent flags, costs 0.549222 against the incumbent bar 0.464299, and the tuned score 0.547843 is only 0.0014 below it: the winner is flags/t007, clock_scale=1.7, while shared_input_registers costs 0.552523 at flags/t003 and t005, and registered_inputs=no at t004 and fsm_encoding=binary at t006 are dead ties with the attribution trial, inert as the trace predicted. All 8 trials were measured and none failed. The schedule is untouched, 22 control steps, 54 states, both loops at II 2 and cycles 2562, exactly the incumbent, so the whole difference is register binding, and it is a loss: muxes rise 130 to 140, flip flops rise 921 to 1205 at an unchanged 59 registers, area goes 25617 to 32563 um2, up 27.1 percent, and the achieved path even lengthens 2.75 to 2.87 ns. A register costs its own width, not its producer count: a colour is as wide as the widest value bound to it, and the most affine rule of the parent happened to pile the wide values of one producer into one wide colour, while preferring the least diverse colour scatters them over fresh colours and pays each in full bits. Bounded replication paid in function allocation because the single instance was the resource bound; here the bound is register bits, so the analogue is false. What is open at this node is the opposite tie break, among equally affine conflict free colours prefer the one whose widest member already covers this value, which attacks the 1205 flip flops directly. The reference trial at 1.043244 shows the pair still depends on its tuned configuration.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 53693556a..3dbc57a84 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -164,17 +164,33 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+       }
+    }
+ 
+-   /// Affinity driven sequential coloring over the maximum cardinality search order.
++   /// Affinity driven sequential coloring over the maximum cardinality search order, with a
++   /// bounded number of producer groups per register.
+    /// A plain first fit greedy takes the lowest conflict free color, so it decides how many
+    /// registers are used but not which values share one: values produced by the same
+    /// functional unit get scattered, and every register input and output then needs a wider
+-   /// mux. Here a value joins the conflict free register that already holds the value it is
+-   /// most compatible with, as scored by the storage value compatibility weight (same
+-   /// producing unit instance, common inputs, producer/consumer pair). A new register is
+-   /// opened under exactly the first fit condition: no existing color is conflict free.
++   /// mux. Affinity alone is a thin signal, because get_compatibility_weight pays 5 only for
++   /// two values written by the same bound functional unit instance (or a phi reading the
++   /// other) and 1 once the producers differ: a value whose own producer has no conflict free
++   /// register left falls into the lowest conflict free one whatever that register already
++   /// holds, and that register input mux gains yet another source.
++   /// A register serving the values of many different producers is the register analogue of
++   /// one shared instance held by every demand of its busiest user: its input mux carries one
++   /// input per distinct producer. So the producer set of a register is kept bounded. Each
++   /// color tracks its distinct producer groups, one representative value per group, and a
++   /// value prefers, among the conflict free colors, one already holding its own producer
++   /// group, then the least diverse color still under the group cap, and only then a color
++   /// that is already at the cap. The cap is a preference and never a reason to spend a
++   /// register: a new color is still opened under exactly the first fit condition, when no
++   /// existing color is conflict free.
+    const auto& svi = HLS->storage_value_information;
++   /// two values count as the same producer group from this compatibility weight up
++   const int same_producer_weight = 5;
++   /// how many distinct producer groups one register serves before it counts as full
++   const size_t producer_group_cap = 2;
+    cg_vertices_size_type num_colors = 0;
+-   std::vector<std::vector<unsigned int>> color_members;
++   /// one representative value per producer group of each color
++   std::vector<std::vector<unsigned int>> color_groups;
+    std::vector<bool> is_colored(cg_num_vertices, false);
+    std::vector<bool> conflicting_color;
+    for(unsigned int order_index = 0; order_index < cg_num_vertices; ++order_index)
+@@ -191,36 +207,59 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+             conflicting_color[color_vec[adj_index]] = true;
+          }
+       }
+-      /// among the colors left, the one holding the most compatible value
++      /// rank the colors left: this value's own producer group first, then a color under the
++      /// cap, then a full one; within a class the least diverse color wins, lowest index among
++      /// equals
+       bool color_found = false;
+       cg_vertices_size_type chosen_color = 0;
+-      int best_affinity = 0;
++      int best_class = -1;
++      size_t best_groups = 0;
+       for(cg_vertices_size_type c = 0; c < num_colors; ++c)
+       {
+          if(conflicting_color[c])
+          {
+             continue;
+          }
+-         int affinity = 0;
+-         for(const auto member : color_members[c])
++         bool same_group = false;
++         for(const auto rep : color_groups[c])
+          {
+-            affinity = std::max(affinity, svi->get_compatibility_weight(vx_index, member));
++            if(svi->get_compatibility_weight(vx_index, rep) >= same_producer_weight)
++            {
++               same_group = true;
++               break;
++            }
+          }
+-         if(!color_found || affinity > best_affinity)
++         const auto groups = color_groups[c].size();
++         const int color_class = same_group ? 2 : (groups < producer_group_cap ? 1 : 0);
++         if(!color_found || color_class > best_class || (color_class == best_class && groups < best_groups))
+          {
+             color_found = true;
+             chosen_color = c;
+-            best_affinity = affinity;
++            best_class = color_class;
++            best_groups = groups;
+          }
+       }
+       if(!color_found)
+       {
+          chosen_color = num_colors;
+          ++num_colors;
+-         color_members.resize(num_colors);
++         color_groups.resize(num_colors);
++      }
++      /// the value joins a producer group of the chosen color or starts a new one there
++      bool joins_group = false;
++      for(const auto rep : color_groups[chosen_color])
++      {
++         if(svi->get_compatibility_weight(vx_index, rep) >= same_producer_weight)
++         {
++            joins_group = true;
++            break;
++         }
++      }
++      if(!joins_group)
++      {
++         color_groups[chosen_color].push_back(vx_index);
+       }
+       color[vx] = chosen_color;
+-      color_members[chosen_color].push_back(vx_index);
+       is_colored[vx_index] = true;
+    }
+ 

@@ -1,0 +1,148 @@
+# gemver, generation 7
+# commit 6250b91f220a83d83dffa5b65827b69f511d80d6
+
+experiment: polybench-lane-a__nangate45__gemver
+
+itr-count: 07
+
+summary: bound how many storage values one register may absorb in the chordal coloring by a budget that scales with the storage values per register and is capped, instead of letting the affinity choice pack a register without limit
+
+hypothesis: the parent picks among the free colors by storage value compatibility weight, and the budget it spends on one register is flat and unbounded, so the values with affinity pile into a few registers while the rest stay scattered. The reference node replaces a flat budget of one function instance with one that scales with the static call site count and is capped. Carried into binding: a register may absorb only the storage values per register the chordal optimum needs, 73 over a lower bound of 16, so a budget of 5, floored at 2 and capped at 8. A full free color is passed over, ties go to the least loaded color, and when every free color is full the least loaded free one is taken, never a fresh color, so the perfect elimination argument should keep the register count at 17 and the schedule untouched. Bounding the deepest register write multiplexer instead of deepening a few should keep the parent mux saving with regular write select, moving area and the effective period together while cycles stay at 17244.
+
+suite fingerprint: b89906b735fa86d57ed221f869ccabf2e43efb127dfc9d4b85d512de9facfe6c
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 60ae1f162a01fd5bf6ae82fca46fb32925c5e6a4
+
+operator: e2 c284bafbedc682f444bf587a2f5c8f1ec9a0f974
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.4,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.642155462022; best 0.587762402016
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, flags/t001, the patch under the incumbent flags, scores 0.642155462022 against the incumbent 0.587762402016, a loss of 0.0544 or 9.3 percent. The safety argument is wrong and that is the finding: registers rose 17 to 20 against a lower bound of 16. The free color argument needs a perfect elimination order, so a chordal graph, but create_conflict_graph adds an edge between every pair of storage values that are not size compatible on top of the liveness clique edges, so the graph is not chordal, as the incumbent 17 against a lower bound of 16 already shows. A new color opens whenever every color in use is blocked, and the budget spreads values across colors, so a later vertex sees more distinct neighbour colors and that fires more often. The parent kept 17 because affinity concentrated values; the budget removes the concentration that protected it. The schedule is untouched: cycles 17244, control steps 36, states 52, storage values 73, loops BB15 and BB16 at ii 2. The three extra registers show end to end: flip flops 389 to 485, exactly 3 times 32 bits, sequential area 1995.0 to 2429.112, and the write muxing grew instead of shrinking, MUX2_X1 1096 to 1304 and RTL muxes 77 to 80 against the parent 920 and 74. Instances rise 11321 to 13465, nets 12903 to 15230, area 17106.461 to 20087.523 and the effective period 3.454566 to 3.560031. The gap is 0.0442 of area and 0.0102 of latency. The rule for this allocator: free color choice is safe only while it concentrates, and spreading pays in register count, about 0.018 of score per register here, more than any mux saving binding has found. The next binding step should leave the color choice alone and attack the controller to register enable path, since all ten critical paths start at Controller present_state and end at reg_1, reg_7 and reg_4 reg_out1 at 3.53 ns. The tuned score is 0.642155462022, the attribution trial itself: no proposal beat it, so the flag search added nothing. The clock sweep keeps 1.4 best, with 1.45 and 1.5 both 0.65020 and 1.55 and 1.6 both 0.65209. fsm_encoding binary, flags/t008, reproduced the attribution score exactly, so auto already picks binary on these 52 states and the knob is inert here. enable_fsmx true, flags/t007, costs 0.646226, and 0.652634 crossed with clock 1.55. The reference trial, flags/t002, stock low level values, scores 0.958615286168.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 424ab6c6b..bfe6d3bd5 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -41,8 +41,26 @@
+ 
+ #include <boost/graph/sequential_vertex_coloring.hpp>
+ 
++#include <algorithm>
+ #include <vector>
+ 
++/// Occupancy budget for one register in the chordal coloring.
++///
++/// Choosing among the free colors by sharing affinity is blind to how many
++/// values a register has already absorbed: that budget is flat and unbounded,
++/// so the values that carry affinity pile into a few registers while the rest
++/// stay scattered. Those few registers then grow a deep write multiplexer and
++/// the select logic around the scattered registers becomes irregular, which is
++/// where the gates saved on explicit muxes come back. These two parameters
++/// replace the unbounded budget with one that scales with the static demand the
++/// conflict graph shows, the storage values per register the chordal optimum
++/// needs, and is capped. REG_OCCUPANCY_FLOOR keeps sharing possible on a graph
++/// that is close to one clique, where the ratio rounds down to one value per
++/// register. REG_OCCUPANCY_CAP bounds the budget where storage values greatly
++/// outnumber registers and a demand-scaled budget would stop bounding anything.
++static constexpr unsigned REG_OCCUPANCY_FLOOR = 2;
++static constexpr unsigned REG_OCCUPANCY_CAP = 8;
++
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+                                                      unsigned int _funId, const DesignFlowManager& _design_flow_manager)
+     : conflict_based_register(_Param, _HLSMgr, _funId, _design_flow_manager,
+@@ -178,9 +196,21 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    /// or by a PHI and its source, 4 for the same unit type with common inputs,
+    /// 3 when one value feeds the other, 2 for the same unit type. Values with no
+    /// affinity score 0, so they fall back to the lowest free color as before.
++   /// That affinity choice is bounded by an occupancy budget: a register may
++   /// absorb only as many values as the static demand allows, the storage values
++   /// per register of the chordal optimum, so the affinity packing cannot grow a
++   /// deep write multiplexer on a few registers and leave the rest scattered.
++   /// When every free color is already at its budget the least loaded one is
++   /// taken, never a fresh color, so a new register is still opened only when no
++   /// color is free at all and the optimal register count is kept.
++   const auto register_demand = std::max(1u, register_lower_bound);
++   const auto occupancy_budget =
++       std::min(REG_OCCUPANCY_CAP,
++                std::max(REG_OCCUPANCY_FLOOR, (cg_num_vertices + register_demand - 1u) / register_demand));
+    cg_vertices_size_type num_colors = 0;
+    std::vector<bool> blocked;
+    std::vector<long long> affinity;
++   std::vector<unsigned> load;
+    for(unsigned int i = 0; i < cg_num_vertices; ++i)
+    {
+       const auto vx = vertex_order[i];
+@@ -210,27 +240,55 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+       }
+       cg_vertices_size_type chosen = num_colors;
+       long long best_affinity = 0;
++      unsigned best_load = 0;
+       bool reused = false;
++      /// the free colors still under the occupancy budget, best affinity first
++      /// and, on equal affinity, the one carrying the fewest values
+       for(cg_vertices_size_type c = 0; c < num_colors; ++c)
+       {
+-         if(blocked[static_cast<size_t>(c)])
++         const auto c_slot = static_cast<size_t>(c);
++         if(blocked[c_slot] || load[c_slot] >= occupancy_budget)
+          {
+             continue;
+          }
+-         const auto c_affinity = affinity[static_cast<size_t>(c)];
+-         if(!reused || c_affinity > best_affinity)
++         const auto c_affinity = affinity[c_slot];
++         const auto c_load = load[c_slot];
++         if(!reused || c_affinity > best_affinity || (c_affinity == best_affinity && c_load < best_load))
+          {
+             reused = true;
+             chosen = c;
+             best_affinity = c_affinity;
++            best_load = c_load;
++         }
++      }
++      /// every free color is at its budget: the least loaded of them still beats
++      /// opening a register the chordal bound does not ask for
++      if(!reused)
++      {
++         for(cg_vertices_size_type c = 0; c < num_colors; ++c)
++         {
++            const auto c_slot = static_cast<size_t>(c);
++            if(blocked[c_slot])
++            {
++               continue;
++            }
++            const auto c_load = load[c_slot];
++            if(!reused || c_load < best_load)
++            {
++               reused = true;
++               chosen = c;
++               best_load = c_load;
++            }
+          }
+       }
+       if(!reused)
+       {
+          chosen = num_colors;
+          ++num_colors;
++         load.push_back(0);
+       }
+       color[vx] = chosen;
++      ++load[static_cast<size_t>(chosen)];
+    }
+ 
+    /// finalize

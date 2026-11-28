@@ -1,0 +1,95 @@
+# jacobi-2d, generation 12
+# commit ec762c7ca41b8e69169901834048585e3e9802b5
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 12
+
+summary: price a candidate unit against the multiplexer tree its own sharing degree builds, instead of against a single 2:1 multiplexer
+
+hypothesis: the branch has reached the point where area, not latency, is the binding term: the parent costs 0.500120, of which area is 0.304 and latency 0.196, and its adder bound is exactly balanced at II=4, so a third and fourth adder would buy II=2 at the price of two more floating-point adders, about +0.016 net. The estimator says where the area is: 38703 of 129088 estimated area units, 30 percent, are multiplexers, with 76 muxes and the registers already pinned at their lower bound of 23. compute_normalized_area is the weight the module binder orders its resources with and gives every vertex of the compatibility graph, and it divides a unit area by one 2:1 multiplexer of the unit own width. That denominator does not depend on the unit sharing at all, so the ratio is the raw area in disguise: a shifter a hundred operations compete for and a floating-point adder four compete for are weighed on the same scale, and the extra multiplexer inputs a unit own sharing degree forces onto each of its input ports are charged to neither. Dividing instead by estimate_muxNto1_area(prec, max_number_of_operations(fu) / get_number_fu(fu)), the tree one instance really has to carry, should leave the float units, whose area is far above any multiplexer tree, at the weight they had and so leave the parent II=4 untouched, while cheap heavily contended integer units sink in the ordering and stop being folded together. The metric it should move is area, by trading small duplicated gate rows for the multiplexer trees that dominate the estimate.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 0fc32913b823678c93112f42b66a65d2a2fdbfd4
+
+parent commit: 4fcc3bfe5edd2a90ecbf923682dc5ffbac9c4b34
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.25,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.500119788328; best 0.471418935208
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert. The attribution trial, the candidate under the incumbent flags, costs 0.500119788328 against a bar of 0.471418935208, and that figure is bit-identical to the parent: flags/t001 reproduces gen-05 digest in every field, area 22251.434, cycles 24982.0, states 104, control steps 40, modules 143, muxes 76, MUX2_X1 2012, storage values 170, registers 23, estimated mux area 38703 of 129088, both loops at II=4 with min_II 2, critical path 3.34 ns with 2.23 ns of slack. The rtl.diff the score line reports is against the incumbent, not the parent, so the tree should mark this node same RTL as its parent. The cause is identifiable and is the trap the scope note names: compute_normalized_area feeds the clique covering a per-vertex area weight and an ordering key, but TTT_CLIQUE_COVERING2 does not act on that magnitude, and the one test that does decide whether a clique survives, slack_based_filtering, is handed the raw get_area at cdfc_module_binding.cpp:2101, not the normalized value. The patch therefore changed what sharing costs in a number nothing reads, rather than which sharing is possible. Every flag trial confirms the inertness by reproducing its gen-05 counterpart exactly: clock_scale=1.4 at flags/t003 gives 0.488909, the same as the parent own winner, and fsm_encoding=binary alone at flags/t010 gives 0.500120, the attribution figure unchanged. The flag search still added more than the parent: the winner was flags/t004, clock_scale=1.25 alone, tuned 0.484380 against the parent tuned 0.488909, cutting control steps 40 to 34, area 22251.434 to 21636.973 and MUX2_X1 2012 to 1835 at 2.86 ns of slack; binary paired with each clock_scale duplicated its partner exactly, flags/t006 equals t004 and t005 equals t003, so FSM encoding has no handle on this design, and timing_model=EC lost at every scale, 0.491365 at 1.4, 0.494122 at 1.25 and 0.495002 alone. The reference trial costs 0.729790, so the comparison is not a flag-baseline artifact. The lesson for this component is that the area a shared unit is credited with only reaches the netlist through slack_based_filtering raw get_area term; a node that wants to move interconnect area here has to change which compatibility edges exist or what that filter is fed, not the normalized weight.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..3438df8ec 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2795,9 +2795,52 @@ double AllocationInformation::estimate_call_delay() const
+ 
+ double AllocationInformation::compute_normalized_area(unsigned int fu_s1) const
+ {
+-   double mux_area = estimate_mux_area(fu_s1);
++   /// Measure a candidate unit against the multiplexer tree that sharing *it*
++   /// costs, not against a single 2:1 multiplexer.
++   ///
++   /// This number is the weight the module binder orders its resources with and
++   /// gives every vertex of the compatibility graph, so it is what decides which
++   /// operations get folded onto one instance. The stock normalization divides a
++   /// unit's area by one 2:1 multiplexer of the unit's own width. That
++   /// denominator does not depend on the unit's sharing at all, so the ratio is
++   /// the raw area in disguise: a shifter a hundred operations compete for and a
++   /// floating-point adder four compete for are weighed on the same scale, and
++   /// the extra multiplexer inputs that a unit's own sharing degree forces onto
++   /// every one of its input ports are charged to neither of them.
++   ///
++   /// The sharing degree is already known here. `max_number_of_operations(fu)`
++   /// operations can be mapped on `get_number_fu(fu)` instances, so one instance
++   /// faces a `d`-input multiplexer on each input port, with
++   /// `d = max_number_of_operations(fu) / get_number_fu(fu)`. Dividing by
++   /// `estimate_muxNto1_area(prec, d)` prices every unit in the interconnect its
++   /// own sharing builds: a unit whose area stays far above that tree, such as a
++   /// floating-point operator, keeps the weight it had and goes on being shared,
++   /// while a cheap unit many operations fight over sinks in the ordering,
++   /// because the multiplexer inputs it would need cost more than the gate row
++   /// that leaving it alone duplicates.
++   ///
++   /// The denominator is never allowed below the stock one, so a unit no
++   /// operation shares, and the degenerate degrees the estimator returns zero
++   /// for, keep exactly the stock value and the ratio stays finite.
++   const double unit_mux_area = estimate_mux_area(fu_s1);
++   double mux_area = unit_mux_area;
++   const auto fu_operations = fus_to_node_id.find(fu_s1);
++   if(fu_operations != fus_to_node_id.end())
++   {
++      const auto n_operations = static_cast<unsigned int>(fu_operations->second.size());
++      const auto n_instances = get_number_fu(fu_s1);
++      /// An unconstrained unit may still be folded onto a single instance by the
++      /// clique covering, and that is the interconnect it would have to carry.
++      const auto sharing_degree =
++          (n_instances == INFINITE_UINT || n_instances == 0) ? n_operations : (n_operations / n_instances);
++      const double shared_mux_area = estimate_muxNto1_area(get_prec(fu_s1), sharing_degree);
++      if(shared_mux_area > mux_area)
++      {
++         mux_area = shared_mux_area;
++      }
++   }
+    double resource_area =
+-       is_single_bool_test_select_node_units(fu_s1) ? (mux_area > 1 ? (mux_area - 1) : 0) : get_area(fu_s1);
++       is_single_bool_test_select_node_units(fu_s1) ? (unit_mux_area > 1 ? (unit_mux_area - 1) : 0) : get_area(fu_s1);
+    if(resource_area > mux_area && resource_area - mux_area < 4)
+    {
+       resource_area = mux_area;

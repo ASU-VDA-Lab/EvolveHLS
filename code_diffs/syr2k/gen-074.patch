@@ -1,0 +1,82 @@
+# syr2k, generation 74
+# commit 8bd14d90149fa6524520d0b8ceb41ce6afd28fce
+
+experiment: polybench-lane-e__nangate45__syr2k
+
+itr-count: 74
+
+summary: binding also refuses a shared register to a chain critical storage value and a co-tenant read more often than the average storage value, not only to two chain critical values
+
+hypothesis: the parent separates chain critical values from one another, so a register holds at most one of them, but it leaves a chain critical value free to share with any number of heavily read values; the register output then drives the union of those co-tenants readers, and the write path of the long chain charges a load that is not its own. That is the same output load argument the parent fan out gate already accepts, applied to the co-tenant side instead of to the value being protected, so the new mechanism adds a conflict edge between every chain critical value and every value read more often than the average. It should move latency: a shorter write path on the long chains lets the scheduler hold the same control step count at a tighter effective period, for a bounded number of extra registers charged to area.
+
+suite fingerprint: a53491eb0e96632d251d63f41ce99dd5978b53659b3a46724ea13aac2f21e66f
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9ccff91323fba137d66b77d6cdb0e5ed415bba1f
+
+parent commit: c414669e3beeb207ae334932f4d68e8533ed9bae
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.77,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.557475289253; best 0.557475289253
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.557475289253 against a bar of 0.557475289253, an exact tie, so the compiler change is rejected: acceptance needs a score strictly below the incumbent. The tie is not a near miss, it is evidence the mechanism never fired. The attribution run reproduces the incumbent netlist digit for digit: 21 registers against a lower bound of 20, 34 storage values, 28 muxes, 619 DFF_X1, 919 MUX2_X1, area 14401.772, 64822 cycles in 21 control steps, 3.14 ns path, 5.68 ns slack. So the new conflict edges added nothing to the graph the chordal colouring saw. The cause is the gate this path inherited from gen-13: a value must be chain critical AND read no more often than the average storage value, and on a 34 storage value kernel that intersection is empty or a singleton, which is also why gen-13 and every node after it sits at exactly this score. The new mechanism is inert for the same reason the mechanism it extends is: it is conditioned on the same empty critical set, and widening the co-tenant side cannot help while that set is empty. The next step in this component should loosen or replace the fan out gate rather than add another rule behind it. The tuned score is 0.557475289253, the same run: none of the eight proposals beat the attribution trial. clock_scale 1.72 tied it to nine digits at 0.557475291539; the two knobs the trace made look promising cost rather than paid here, shared_input_registers alone 0.579653, enable_fsmx with clock_scale 1.65 0.567044, the two together at 1.65 0.588603; clock_scale 1.85 and 1.9 gave 0.581146 and 0.592778, and fsm_encoding one-hot with shared input registers was worst at 0.608328. The reference trial, the incumbent high level values on stock low level ones, scores 0.814746, so the tuned low level configuration carries this pair and the compiler patch carries none of it.
+
+targeted files: src/HLS/binding/register/algorithms/conflict_based_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/conflict_based_register.cpp b/src/HLS/binding/register/algorithms/conflict_based_register.cpp
+index fc905bee9..0dba3818e 100644
+--- a/src/HLS/binding/register/algorithms/conflict_based_register.cpp
++++ b/src/HLS/binding/register/algorithms/conflict_based_register.cpp
+@@ -224,23 +224,36 @@ void conflict_based_register::create_conflict_graph(conflict_graph& cg)
+    /// a value is forced apart only when it is also read no more often than the average storage value of this
+    /// function, which keeps the separations that pay for themselves and drops the ones that only move the
+    /// multiplexing around.
++   ///
++   /// Separating the chain critical values from one another bounds each register to one of them, but it says
++   /// nothing about who else moves in. A chain critical value can still end up in a register it shares with any
++   /// number of heavily read values, and then the register output drives every reader of those co-tenants: the
++   /// load the write path of the critical value has to charge is the union of the co-tenants' fan outs, not its
++   /// own. That is the same output load argument the fan out gate above already accepts, applied to the co-tenant
++   /// side instead of to the value being protected. So a chain critical value also refuses a register to any value
++   /// that is read more often than the average storage value of this function. The two sets are disjoint by
++   /// construction, the heavily read values keep sharing among themselves where the load is already paid, and the
++   /// long chains are left in registers whose output load is their own.
+    const auto max_chain_height = ComputeStorageValueChainHeights(cg_num_vertices);
+    const auto total_readers = ComputeStorageValueReaderCounts(cg_num_vertices);
+    if(max_chain_height > 0u && cg_num_vertices > 0u)
+    {
++      const auto lightly_read = [&](const unsigned int sv) {
++         return sv_reader_count[sv] * cg_num_vertices <= total_readers;
++      };
+       const auto chain_critical = [&](const unsigned int sv) {
+          return sv_chain_height[sv] * CHAIN_CRITICAL_DEN >= max_chain_height * CHAIN_CRITICAL_NUM &&
+-                sv_reader_count[sv] * cg_num_vertices <= total_readers;
++                lightly_read(sv);
+       };
+       for(unsigned int vj = 1; vj < cg_num_vertices; ++vj)
+       {
+-         if(!chain_critical(vj))
+-         {
+-            continue;
+-         }
+          for(unsigned int vi = 0; vi < vj; ++vi)
+          {
+-            if(chain_critical(vi))
++            /// either both ends are chain critical, or one end is chain critical and the other is a heavily read
++            /// co-tenant whose readers would load the critical value's register output
++            const auto conflict = chain_critical(vj) ? (chain_critical(vi) || !lightly_read(vi)) :
++                                                       (chain_critical(vi) && !lightly_read(vj));
++            if(conflict)
+             {
+                boost::add_edge(boost::vertex(vi, cg), boost::vertex(vj, cg), cg);
+             }

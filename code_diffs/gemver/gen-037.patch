@@ -1,0 +1,96 @@
+# gemver, generation 37
+# commit 2dc62a3382510b647cc924b3d4d1eedf5b64160d
+
+experiment: polybench-lane-a__nangate45__gemver
+
+itr-count: 37
+
+summary: charge a call 0.90 of the called module clock budget for its last control step, instead of the whole budget
+
+hypothesis: on this branch the only term in the per-state arithmetic that is large next to the 8.5 ns budget is the call charge. estimate_call_delay returns the whole clock budget of the called module, and every other parameter in this component is under one percent of the budget on nangate45: the controller delay floors at 1.5 of a setup time, under 0.1 ns, the connection offset is 0.0 since the device gives neither ConnectionOffset nor RelativeConnectionOffset, and the memory corrections are fractions of the same setup time. The residue a call leaves at the end of its control step is the caller budget minus what the call is charged, and the parent won twice by moving the caller end of that difference: gen-30 took it to 0.15 of a period everywhere and gen-33 to 0.23 behind a shallow leaf, cycles 17244 to 15838 to 14469. The charge end has never been tuned here. Charging a fraction f of the called module own budget makes the residue 1.15 minus 0.92f behind a shallow leaf and 1.15 minus f behind the deepest; f of 0.90 gives 0.322 and 0.25 of a period, one step of the size of the step just accepted, applied to every call rather than only to the discounted ones. The charge stays a fraction of the called module own budget, so the ranking between a discounted call and a pinned one is preserved. The metric this should move is the control step count and with it the cycles, against a rise in the achieved period and the area as more of the caller own work chains into the widened state. No call cycle count can move whatever f is: add_library passes minCycles to set_execution_time separately and GetCycleLatency reads that stored count, so the initiation interval the calls bound is untouched.
+
+suite fingerprint: b89906b735fa86d57ed221f869ccabf2e43efb127dfc9d4b85d512de9facfe6c
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 7cecb044458a486ca2934de48b62d49d6fe43aa9
+
+parent commit: 7cecb044458a486ca2934de48b62d49d6fe43aa9
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.7,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.55597937437; best 0.55597937437
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, flags/t001, the patch under the incumbent flags, scores 0.55597937437 against the incumbent 0.55597937437, and the tuned score is that same number because no proposal beat it: the search winner is the attribution trial itself. At its own operating point the patch left the netlist untouched. t001 has no rtl.diff, and every digest number repeats the incumbent exactly: 14469 cycles, 33 control steps, 49 states, 68 storage values, 16 registers, 74 muxes, 357 flip-flops, area 17296.65, period 3.690810 ns, slack 4.809190 ns, II 2 with iteration latency 6 on BB15 and BB16, performance conflicts 0. Widening the residue by 0.09 of a period behind a shallow call and 0.10 behind the deepest is 0.78 ns at clock_scale 1.7, and no operation of the caller is small enough to chain into it, so the schedule did not move and the generation rejects. The mechanism is not inert, and the ladder says where it fires. At clock_scale 1.45, flags/t003, the patch reaches the 33 control step, 49 state, 14469 cycle schedule that the parent needed 1.55 to reach, at area 17455.188 and period 3.678491, costing 0.557330 against the parent 0.572687 at that same 1.45, a gain of 2.7 percent. At 1.8, flags/t007, and 1.9, flags/t008, it sheds a control step the pair has never shed: 32 control steps, 48 states, 14432 cycles, 67 storage values, 73 muxes, against the 33 and 49 standing since gen-33. Both pay in the path, 3.905338 ns at 1.8 for 0.572846 and 3.798137 ns at 1.9 for 0.566079, so neither beats 1.7, but 14432 cycles is a new low for this pair and the parent rungs at those scales, 0.568580 and 0.569064, were a different netlist. In between the patch changes nothing: 1.55 0.557759, 1.6 0.557759, 1.65 0.571642 and 1.7 0.555979 reproduce the parent rungs to every digit printed. The finding to carry is that 0.10 of a period is the wrong step at the top of this curve and the right one at its edges. The incumbent 1.7 sits on a plateau the extra residue cannot cross, while the same residue is worth a whole control step once the budget is wide enough to hold one more operation, which is why the gain moved to scales the incumbent does not use. A later generation in this component should either cut the fraction far enough to cross the plateau at 1.7, noting that gen-28 charged 0.75 without the parent caller relaxation and moved its attribution from 36 to 35 control steps, or keep 0.90 and spend itself on the period of the new 32 control step schedule, which is the only thing between 14432 cycles and the win. timing_model SIMPLE, the one non-clock knob tried, cost 0.5690638 at 1.7, flags/t009, and 0.574389 at 1.55, flags/t010, so it remains worse than EC here. The reference trial, flags/t002, stock low-level values, scores 0.785921190918.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..c2ff1e3c3 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -104,6 +104,38 @@ AllocationInformation::InitializeDSPDB(const AllocationInformation* allocation_i
+ 
+ static const double epsilon = 0.000000001;
+ 
++/// Fraction of the called module's clock budget that a caller must reserve for
++/// the call's last control step.
++///
++/// A call is charged, in the caller's control step, the budget the called
++/// module was scheduled against. That budget is an upper bound on the called
++/// module's last step, not its cost: the last step holds whatever operations
++/// were left over, and only the worst step of the worst function comes close to
++/// filling the budget. Charging the whole budget therefore states that no call
++/// ever leaves room behind it, which forbids every operation of the caller from
++/// sharing the call's step unconditionally.
++///
++/// What the caller sees is the residue at the end of a call's step: its own
++/// budget minus what the call is charged. Both ends of that difference are set
++/// in this compiler, and the caller's end has already been widened; this is the
++/// other end. The charge is a fraction of the called module's own budget, not a
++/// fixed time, so a called module that was given a smaller budget is still
++/// charged proportionally less and the ranking between calls is preserved.
++///
++/// The fraction is kept close to one. The residue is paid back once per
++/// iteration of every loop holding a call, so a small fraction buys states
++/// quickly, but the operations that chain into the widened step are computed in
++/// logic rather than held in registers, and the achieved path and the area grow
++/// with them. The cycle count of a call cannot move whatever this is set to:
++/// add_library passes minCycles to set_execution_time separately, and
++/// GetCycleLatency reads that stored count, so the initiation interval the
++/// calls bound is untouched.
++///
++/// The floor at the called module's controller delay and the cap at the clock
++/// budget less the scheduling mux margins, both applied in
++/// estimate_call_delay(), still bound the result.
++static const double call_delay_budget_fraction = 0.90;
++
+ namespace
+ {
+    unsigned int computeMuxTreeLevels(unsigned int mux_ins)
+@@ -2750,14 +2782,9 @@ double AllocationInformation::estimate_call_delay() const
+    double scheduling_mux_margins = parameters->getOption<double>(OPT_scheduling_mux_margins) * mux_time_unit(32);
+    auto dfp_P =
+        parameters->isOption(OPT_disable_function_proxy) && parameters->getOption<bool>(OPT_disable_function_proxy);
+-   double call_delay;
+-   if(!dfp_P)
+-   {
+-      call_delay = clock_budget;
+-   }
+-   else
++   double call_delay = call_delay_budget_fraction * clock_budget;
++   if(dfp_P)
+    {
+-      call_delay = clock_budget;
+       INDENT_DBG_MEX(
+           DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+           "---Minimum slack " +

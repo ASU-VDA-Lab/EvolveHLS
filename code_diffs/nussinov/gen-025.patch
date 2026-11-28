@@ -1,0 +1,151 @@
+# nussinov, generation 25
+# commit 610e3dcf59c2d0e2af4826e38467a740cfa47ca7
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 25
+
+summary: cut a loop control steps against a budget that grows with its nesting depth, so the model pessimism is given back where the steps are paid
+
+hypothesis: the SDC scheduler reserves about two and a half times the delay the netlist pays on this pair: the incumbent run closes its 3.75 ns target with 2.31 ns of slack at a 1.435 ns realized path, yet every control step of every basic block is cut against the full 3.75 ns. The paths whole gain came from gen-02 deleting one piece of that over reservation, the constant shift, and gen-06 showed a uniform 15 percent discount on the accumulated term is too small to cross a ceil boundary. The error is the same in every basic block but its price is not: a control step inside a loop at nesting depth d is executed once per iteration of that loop and of every loop enclosing it, a control step in straight line code once. SDCScheduling2 InternalExec already solves one SDC problem per loop of the loop forest, so the budget can be set per loop. Scale the scheduler only budget by min(1 + depth/3, 5/3) and leave depth zero code at the device period, so the soft float callees, whose first stage all ten worst paths end in, keep the tight budget their stages are cut against. The hot j and k bodies should pack their address arithmetic and multiplexers into fewer steps, so cycles fall, while the callee stage that sets the realized period is untouched and the period should rise far less than the 13 percent gen-17 paid for relaxing the whole root.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 48f093e3e0e2a43733af7b9ec2edd3f8c684a45c
+
+parent commit: d3691336b4040570e0072e3f0ad91635a3a7f012
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.75,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.788916771308; best 0.758468896477
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The mechanism fired and the schedule did not move, which is the finding. hls.log lines 239 to 241 of the attribution trial read Loop 11 is nested 3 deep 3.75 ns to 6.25 ns, Loop 2 is nested 2 deep 3.75 ns to 6.25 ns and Loop 4 is nested 1 deep 3.75 ns to 5 ns, so the three nested bodies of kernel_nussinov were cut against 1.33 and 1.67 of the device period while the depth zero code kept 3.75 ns. The attribution trial flags/t001 then reproduces this branchs baseline cell for cell: 138765 cycles, 35 control steps, 34 states, area 13926.696, effective period 1.394935 ns, 24 registers, 36 muxes, 39 storage values, 613 flip flops, 704 DFF and 1011 MUX2_X1, every number equal to gen-22 flags/t001, and the score 0.788916771308 equals gen-22s 0.788916771308 to twelve digits. The reported rtl.diff is against the incumbent run, which carries gen-17s compiler, not against the parent. So a 67 percent increase of the budget on the hottest body crosses no ceil boundary that binds, which settles from the other side what gen-06 left open: gen-06 showed a 15 percent discount on the accumulated term is inert, this shows the whole budget is inert upward. The step count of this function is set by the minus one dependence constraints, the no chaining ones CanBeChained returns for a store, an unbounded first operation or a load from a memory with more references than channels, and the control dependence ones, not by how much delay a step may hold. The budget is live downward only, and the flag search measured that asymmetry for the first time on this pair: cprf, the scheduler only budget knob, costs 0.955390 at 0.9, 1.151597 at 0.8 and 1.181571 at 0.7, and cprf 0.9 is not a small perturbation, it reaches 125521 cycles and 34 control steps but at 41 states, 68 storage values, 2.0586 ns and 14670.166 area. No proposal beat the attribution trial, so the tuned score is also 0.788916771308. clock_scale 0.70 cost 0.896943 and 0.65 cost 1.120244, both worse than on the stock compiler, fsm_encoding one-hot cost 0.816536 at 13716.557 area and 1.4987 ns, one-hot with clock_scale 0.65 cost 1.209006 and clock_scale 0.70 with cprf 0.85 cost 1.176501. The reference trial was 0.857562091840. Reject on the strict bar, 0.788917 against 0.758469. Carry forward, and it is about gen-17 rather than about this patch: gen-17 bought 138765 to 125521 cycles with the same 4/3 on the root, but it did so by setting the HLS_C clock period itself, and the SDC timing constraint is only one consumer of that number. Since the constraint alone is now measured inert at an even larger factor on the loops that hold the cycles, gen-17s gain cannot have come from it; it must come from another consumer of the period, and the one that changes the step count is the Schedule CanBeMoved gate that SDC code motion asks before it hoists a statement. That gate, not the SDC constraint matrix, is where the next scheduling generation on this pair should work, and gen-22 already left the correct way to read a basic blocks nesting depth there.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp, src/HLS/scheduling/sdc_scheduling2.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..a794e1740 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -56,10 +56,49 @@
+ #include "string_manipulation.hpp"
+ 
+ #include <boost/range/adaptor/reversed.hpp>
++#include <algorithm>
+ #include <list>
+ 
+ CONSTREF_FORWARD_DECL(Schedule);
+ 
++/// How much larger, per level of loop nesting, the budget a control step is cut against is made.
++///
++/// Every control step of every basic block is cut against the same number, the device period, and that number is
++/// a reservation the netlist does not pay: the delay of a chain is the sum of each module's independently
++/// characterized worst case plus the connection delay of the edge leaving it, no input vector drives every module
++/// of the chain through its own worst case, and synthesis flattens and optimizes the chain as a whole. On this
++/// flow the reservation runs around two and a half times the realized path, which is why the result closes its
++/// target with most of the period left over.
++///
++/// The error is the same in every basic block, but the price of it is not. A control step inside a loop at
++/// nesting depth d is executed once per iteration of that loop and of every loop enclosing it; a control step in
++/// straight line code is executed once. Cutting the deepest body against the same tight budget as the code around
++/// it therefore buys the same unneeded step at a cost that grows with the depth. Spend the known pessimism where
++/// the steps are paid: give each loop a budget that grows with its nesting depth, and leave depth zero code at the
++/// device period, so the straight line bodies -- among them the characterized operators a call graph's leaves are
++/// made of, whose single stage is usually what the netlist reports as its longest path -- keep the tight budget
++/// their stages are cut against.
++///
++/// This is a scheduler-only budget. The period the backend is constrained with does not move with it, and no
++/// option reaches the same place: scaling the clock drags the synthesis target along and applies to every loop
++/// alike, and the clock period resource fraction is capped at one and can only tighten.
++static const double LOOP_DEPTH_BUDGET_STEP = 1.0 / 3.0;
++
++/// The largest budget factor any loop is given, however deep it is nested. It bounds how much of the reservation
++/// is given back, so that the deepest body still ends inside the realized period with room to spare.
++static const double LOOP_DEPTH_BUDGET_CAP = 5.0 / 3.0;
++
++/**
++ * Return the factor the scheduling budget of a loop is scaled by
++ * @param loop_depth is the nesting depth of the loop in the loop forest, zero for the synthetic root loop that
++ * carries the basic blocks outside every loop
++ * @return the factor, 1.0 at depth zero
++ */
++static double loop_budget_factor(unsigned int loop_depth)
++{
++   return std::min(1.0 + LOOP_DEPTH_BUDGET_STEP * static_cast<double>(loop_depth), LOOP_DEPTH_BUDGET_CAP);
++}
++
+ SDCScheduling2::SDCScheduling2(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                unsigned int _function_id, const DesignFlowManager& _design_flow_manager,
+                                const HLSFlowStepSpecializationConstRef _hls_flow_step_specialization)
+@@ -132,9 +171,10 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                                   const std::set<BBGraph::vertex_descriptor, bb_vertex_order_by_map>& loop_bbs,
+                                   const BBGraph& basic_block_graph, const OpGraph& filtered_op_graph,
+                                   const AllocationInformationConstRef allocation_information,
+-                                  const ParameterConstRef parameters, int debug_level)
++                                  const ParameterConstRef parameters, int debug_level, double budget_factor)
+ {
+-   auto clock_period = HLS->HLS_C->get_clock_period() * HLS->HLS_C->get_clock_period_resource_fraction();
++   auto clock_period =
++       HLS->HLS_C->get_clock_period() * HLS->HLS_C->get_clock_period_resource_fraction() * budget_factor;
+    auto FB = HLSMgr->CGetFunctionBehavior(function_id);
+    auto behavioral_helper = FB->CGetBehavioralHelper();
+    const auto filtered_dfg_graph =
+@@ -683,9 +723,24 @@ DesignFlowStep_Status SDCScheduling2::InternalExec()
+       const auto filtered_op_graph = FB->GetOpGraph(
+           FunctionBehavior::FLSAODG,
+           CustomUnorderedSet<OpGraph::vertex_descriptor>(loop_operations.begin(), loop_operations.end()));
++      /// Cut this loop's control steps against a budget that grows with how often they are executed. See
++      /// LOOP_DEPTH_BUDGET_STEP: the reservation error is the same at every depth, the price of it is not.
++      const auto budget_factor = loop_budget_factor(loop->getLoopDepth());
++      if(budget_factor != 1.0)
++      {
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                        "---Loop " + STR(loop_id) + " is nested " + STR(loop->getLoopDepth()) +
++                            " deep, so its control steps are cut against " + STR(budget_factor) +
++                            " of the device period: " +
++                            STR(HLS->HLS_C->get_clock_period() * HLS->HLS_C->get_clock_period_resource_fraction()) +
++                            " ns to " +
++                            STR(HLS->HLS_C->get_clock_period() * HLS->HLS_C->get_clock_period_resource_fraction() *
++                                budget_factor) +
++                            " ns");
++      }
+       std::map<OpGraph::vertex_descriptor, int> vals;
+       sdc_schedule(vals, HLS, HLSMgr, funId, loop_operations, loop_bbs, basic_block_graph, filtered_op_graph,
+-                   allocation_information, parameters, debug_level);
++                   allocation_information, parameters, debug_level, budget_factor);
+ 
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Solution:");
+       auto last_relative_step = 0u;
+diff --git a/src/HLS/scheduling/sdc_scheduling2.hpp b/src/HLS/scheduling/sdc_scheduling2.hpp
+index 7e5e67db1..7cbbda1c1 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.hpp
++++ b/src/HLS/scheduling/sdc_scheduling2.hpp
+@@ -62,11 +62,17 @@ class SDCScheduling2 : public SDCScheduling_base
+ 
+    DesignFlowStep_Status InternalExec() override;
+ 
++   /**
++    * Solve the SDC scheduling problem of one loop
++    * @param budget_factor scales the budget a control step of this loop is cut against, and only that budget: it
++    * changes what the scheduler reserves, never the period the backend is constrained with. 1.0 is the stock
++    * behaviour, the device period for every loop. See LOOP_DEPTH_BUDGET_STEP in sdc_scheduling2.cpp.
++    */
+    static void sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& vals_vertex, const hlsRef HLS,
+                             const HLS_managerRef HLSMgr, unsigned function_id, const OpVertexSet& loop_operations,
+                             const std::set<BBGraph::vertex_descriptor, bb_vertex_order_by_map>& loop_bbs,
+                             const BBGraph& basic_block_graph, const OpGraph& filtered_op_graph,
+                             const AllocationInformationConstRef allocation_information,
+-                            const ParameterConstRef parameters, int debug_level);
++                            const ParameterConstRef parameters, int debug_level, double budget_factor = 1.0);
+ };
+ #endif

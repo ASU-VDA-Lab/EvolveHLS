@@ -1,0 +1,186 @@
+# doitgen, generation 87
+# commit 1aedeba986592b6f1b5d9806ed09618cd15c28ef
+
+experiment: polybench-lane-f__nangate45__doitgen
+
+itr-count: 87
+
+summary: the bipartite register allocator charges a value for closing a combinational loop around the candidate register, by the lateness of the chain that closes it
+
+hypothesis: the stock compatibility weight rewards putting a value in the same register as the value its producer reads, 3 or 5 against 1 and so deltaCost 4 or 6 against 8, for the mux input it saves when the two share a functional unit. That pairing closes a combinational loop around the register: its own output drives a chain whose result is written back into it. The multiplexer level in front of such a register sits inside the loop, and it is the one level nothing can absorb, because a level in front of a plain register can be paid for by chaining less into its step while a loop has to close from the register back to itself inside one period whatever the schedule does. The parent measured its critical path as exactly such a loop, reg_12 to reg_12 at 3.59 to 3.64 ns, and on this pair latency is cycles times that path, so the loop carries 0.299 of the incumbent 0.616. So charge the arriving value for closing one, by the lateness of the chain that closes it, which is the share of the period the loop already eats, on the same scale as a late write. Neither the schedule nor the column count moves, so cycles, control steps and registers should be unchanged and the gain should be the effective period and the mux cells.
+
+suite fingerprint: 1885dba8ecddb1abf15ae28ad9bbfc5cf9e1bc0879ae88b3d015d2f8d66532ea
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 37243dec84146c8e9f9af5e7541f1d496430dfed
+
+parent commit: 89387c48f9ca0de946c753f711031071cb7dede2
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.95,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"UNIQUE","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.648705402093; best 0.616291166991
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: attribution 0.648705402093 against a bar of 0.616291166991, so the compiler change costs 5.3 percent and this is a reject; tuned 0.648705397568 from proposal 6, clock_scale=1.95, trial flags/t008, which is the attribution netlist itself at a different slack, so no proposal moved the RTL at all, and the reference trial 0.630733498628, which beats the attribution by 2.8 percent. The mechanism fired and it backfired the way this lineage has been punished before. Everything the schedule owns is identical to the incumbent run: 9092 cycles, 15 control steps, 18 states, 14 registers, 24 storage values, 386 flip-flops, BB8 at iteration latency 3 and BB12 at 2, both at II=1. Everything the interconnect owns got worse: multiplexers 15 to 17, MUX2_X1 cells 309 to 419, area 12614.519 to 13170.457 and the effective period 3.664625900904 to 3.890585158605, which is 0.226 ns more; of the 0.0324 the score lost, 0.0140 is area and 0.0184 is latency. The critical path did not move an inch: it is still reg_12 to reg_12, reg_out1 bit 19 into bits 13, 30, 7 and the rest, now 3.85 ns against 3.66, with 5.36 ns of netlist slack behind it. rtl.diff says why, and it is the mirror image of gen-04. The penalty is a property of the pair and not of the register: a value with no feed relation to what a register already holds closes no loop and so pays nothing extra, which makes the loop-carrying register the cheapest column in the design for exactly those strangers, and the strangers moved in. reg_12 now has a two-level write tree, MUX_56_reg_12_0_0_1 fed by MUX_56_reg_12_0_0_0, where it had one level; reg_13 has a two-level tree over MUX_57_reg_13_0_0_0 and MUX_57_reg_13_0_0_1; and reg_11 went from carrying a one-bit value to carrying a 32-bit one, so the assignment reshuffled wholesale and the second mux level landed inside the very loop the term was pricing. Two things for a successor. The loop has to be charged on the clique and not on the pair: mark a register that already carries a feed between two of its own members and charge every arriving value that is not part of that feed, because a loop-carrying register has to repel strangers, and charging the loop-closing pair does the opposite, it evicts the pair and invites the strangers. And the clock_scale ladder on this compiler is flat where it matters, 0.648705 at 1.8, 1.85, 1.9 and 1.95 on one single netlist, against 0.655742 at 1.6 and 1.65, 0.658497 at 1.7 and 0.687251 at 2.0, so that four-point plateau is a property of this pair rather than of the patch; and the reference trial beating the tuned one says the incumbent low-level configuration is no longer the best one for a compiler whose register binding has moved.
+
+targeted files: src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+index 50c13c7b2..f72ca058c 100644
+--- a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
++++ b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+@@ -63,6 +63,20 @@ static constexpr double LATE_WRITE_PENALTY = 8.0;
+ /// that are still thin while keeping every tree shallow.
+ static constexpr double CROWD_CONVEXITY = 1.0;
+ 
++/// How much a value pays for closing a combinational loop around the candidate register.
++/// The crowding penalty gains LOOP_CLOSURE_PENALTY times the lateness of the chain that
++/// closes the loop. Two values in one register with a feed between them -- the arriving
++/// value's producer reads a value already in the register, or a value already in the
++/// register was produced from the arriving one -- make the register's own output drive a
++/// chain whose result is written back into it. The multiplexer level in front of that
++/// register is inside the loop, and that is the one mux level nothing can absorb: a mux in
++/// front of a plain register can be paid for by chaining less into the step, but a loop has
++/// to close from the register back to itself inside one clock period whatever the schedule
++/// does. The stock compatibility weight pulls the other way, since it rewards exactly that
++/// pairing (3 or 5 against 1) for the mux input it saves when the two share a functional
++/// unit, so the penalty is charged on the same scale as a late write.
++static constexpr double LOOP_CLOSURE_PENALTY = 8.0;
++
+ template <typename vertex_type>
+ struct register_filter_clique : public filter_clique<vertex_type>
+ {
+@@ -83,12 +97,27 @@ struct register_filter_clique : public filter_clique<vertex_type>
+       size_t acc_cost = 0;
+       auto max_weight = HLS->storage_value_information->get_max_weight();
+       auto vv1 = static_cast<unsigned>(v1);
++      /// the lateness of the longest chain the arriving value would close around this
++      /// register, 0 when it closes none; see LOOP_CLOSURE_PENALTY
++      double loop_lateness = 0.0;
+       for(auto v2 : candidate_clique)
+       {
+          auto vv2 = static_cast<unsigned>(v2);
+          auto deltaCost = 1 + max_weight - HLS->storage_value_information->get_compatibility_weight(vv1, vv2);
+          THROW_ASSERT(deltaCost > 0, "unexpected value");
+          acc_cost += static_cast<size_t>(deltaCost);
++         if(vv1 < sv_feeders.size() && sv_feeders[vv1].count(vv2))
++         {
++            /// the register already holds a value the arriving one is computed from: the
++            /// chain into the arriving value runs out of this register and back into it
++            loop_lateness = std::max(loop_lateness, vv1 < sv_lateness.size() ? sv_lateness[vv1] : 0.0);
++         }
++         if(vv2 < sv_feeders.size() && sv_feeders[vv2].count(vv1))
++         {
++            /// the same loop in the other direction: the register already holds a value
++            /// computed from the arriving one
++            loop_lateness = std::max(loop_lateness, vv2 < sv_lateness.size() ? sv_lateness[vv2] : 0.0);
++         }
+       }
+       /// Every writer a register already has costs the new value one more multiplexer
+       /// level in front of the register: mux_connection_binding gives a register port
+@@ -109,10 +138,19 @@ struct register_filter_clique : public filter_clique<vertex_type>
+       /// nobody avoided. The convex term is charged to every value, late or early, and
+       /// is what keeps the trees shallow; the lateness term only chooses among the
+       /// columns that are still thin.
++      ///
++      /// One of those mux levels is worse than the rest: the one inside a loop that leaves
++      /// the register and comes back. Both terms above price a mux level in series with the
++      /// chain that produced the value, and a schedule can always pay for such a level by
++      /// chaining less into the step the chain sits in. A loop around the register cannot be
++      /// paid for that way, because it has to close from the register back to itself inside
++      /// one clock period however the schedule is spread. So charge the arriving value for
++      /// closing one, by the lateness of the chain that closes it, which is the share of the
++      /// period that loop already eats.
+       const auto writers = candidate_clique.size();
+       const auto lateness = vv1 < sv_lateness.size() ? sv_lateness[vv1] : 0.0;
+       const auto crowding_weight = CROWD_CONVEXITY * static_cast<double>(writers > 0 ? writers - 1 : 0) +
+-                                   LATE_WRITE_PENALTY * lateness;
++                                   LATE_WRITE_PENALTY * lateness + LOOP_CLOSURE_PENALTY * loop_lateness;
+       const auto crowding_penalty = static_cast<double>(acc_cost) * crowding_weight;
+       return acc_cost + static_cast<size_t>(std::lround(crowding_penalty));
+    }
+@@ -120,8 +158,9 @@ struct register_filter_clique : public filter_clique<vertex_type>
+    {
+       return false;
+    }
+-   register_filter_clique(const hlsRef _HLS, const std::vector<double>& _sv_lateness)
+-       : HLS(_HLS), sv_lateness(_sv_lateness)
++   register_filter_clique(const hlsRef _HLS, const std::vector<double>& _sv_lateness,
++                          const std::vector<CustomUnorderedSet<unsigned int>>& _sv_feeders)
++       : HLS(_HLS), sv_lateness(_sv_lateness), sv_feeders(_sv_feeders)
+    {
+    }
+ 
+@@ -132,6 +171,9 @@ struct register_filter_clique : public filter_clique<vertex_type>
+    /// for each storage value, the fraction of its control step already spent when the
+    /// value is produced; 0 for a value that is available at the step boundary
+    const std::vector<double>& sv_lateness;
++
++   /// for each storage value, the storage values its producing operation reads
++   const std::vector<CustomUnorderedSet<unsigned int>>& sv_feeders;
+ };
+ 
+ WeightedCliqueRegisterBindingSpecialization::WeightedCliqueRegisterBindingSpecialization(
+@@ -190,19 +232,44 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+    /// that is available at the step boundary has the whole step. Taken from the schedule's
+    /// ending time, so chaining is accounted for.
+    std::vector<double> sv_lateness(number_of_storage_values, 0.0);
++   /// For each storage value, the storage values its producing operation reads. Two values
++   /// sharing a register with a feed between them close a combinational loop around that
++   /// register: its own output drives the chain and the chain is written back into it.
++   /// See LOOP_CLOSURE_PENALTY.
++   std::vector<CustomUnorderedSet<unsigned int>> sv_feeders(number_of_storage_values);
+    {
+       const auto clock_period = HLS->HLS_C->get_clock_period() * HLS->HLS_C->get_clock_period_resource_fraction();
+       if(HLS->Rsch && clock_period > 0.0)
+       {
+          const auto dfg = FB->GetOpGraph(FunctionBehavior::DFG);
++         /// the storage value each scalar value is held in
++         CustomUnorderedMap<unsigned int, unsigned int> var2sv;
++         for(auto vi = 0U; vi < number_of_storage_values; ++vi)
++         {
++            var2sv[HLS->storage_value_information->get_variable(vi).first] = vi;
++         }
+          /// the operation defining each scalar value
+          CustomUnorderedMap<unsigned int, unsigned int> var2def;
+          for(const auto op : dfg.vertices())
+          {
+             const auto statement_index = dfg.CGetNodeInfo(op).GetNodeId();
++            const auto& scalar_uses = getVariablesScalarUse(dfg, op);
+             for(const auto def : getVariablesScalarDef(dfg, op))
+             {
+                var2def[def] = statement_index;
++               const auto def_sv = var2sv.find(def);
++               if(def_sv == var2sv.end())
++               {
++                  continue;
++               }
++               for(const auto use : scalar_uses)
++               {
++                  const auto use_sv = var2sv.find(use);
++                  if(use_sv != var2sv.end() && use_sv->second != def_sv->second)
++                  {
++                     sv_feeders[def_sv->second].insert(use_sv->second);
++                  }
++               }
+             }
+          }
+          for(auto vi = 0U; vi < number_of_storage_values; ++vi)
+@@ -287,7 +354,7 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+          register_clique->writeDot(FB->GetDotPath() / "HLS_RegisterBinding.dot");
+       }
+       /// performing clique covering
+-      register_filter_clique<unsigned> fc(HLS, sv_lateness);
++      register_filter_clique<unsigned> fc(HLS, sv_lateness, sv_feeders);
+       register_clique->exec(fc);
+       /// vertex to clique map
+       CustomUnorderedMap<unsigned, unsigned int> v2c;

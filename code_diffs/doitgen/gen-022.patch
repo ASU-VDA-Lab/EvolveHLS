@@ -1,0 +1,173 @@
+# doitgen, generation 22
+# commit 9477f948a37fe0563be9f78bd68c29e37f190521
+
+experiment: polybench-lane-f__nangate45__doitgen
+
+itr-count: 22
+
+summary: a call is charged the share of a control step its callee own schedule says its module needs, instead of one whole step of whatever budget the callee was given
+
+hypothesis: the parent spends its budget on the leaf and the scheduler gives it all back to the leaf. add_library asks the callee for estimate_call_delay, that returns the callee clock budget, and the callee budget on this branch is the widened one: at clock_scale 1.8 a depth-4 leaf holds 12.6 ns where kernel_doitgen holds 9.0, so every call is charged 12.6 ns of a 9.0 ns step. The step a call sits in is therefore full by construction and over full, the caller reports Minimum slack 0 and Estimated max frequency exactly 111.111 MHz, which is 1000/9.0 and not a measurement, and no operation of the caller can ever be chained with a call however shallow the callee module really is. The callee has already measured that depth and left it in its own report: __float_mule8m23b_127nih leaves 6.32 ns of its 12.6 ns step unused and __float_adde8m23b_127nih leaves 1.53, so their chains fill 0.498 and 0.878 of a step. Charge that share of the caller step instead, in the scheduler and from the callee own schedule: a ratio and not a time, because the two functions hold different budgets on purpose and what carries across is the fraction of a step the callee depth occupies, not its nanoseconds. It can only lower the charge, never raise it, and a callee with no schedule, a pipelined call or a call of more than one cycle keeps what it always had, with a floor of a quarter step so a shallow callee cannot be treated as free. It should cut cycles the way the incumbent did one component away: the BB12 body is two loads, a multiply call and an add call, 4.5 ns of the multiply step is freed, the loads should chain into it and the iteration latency should fall from 3 to 2 for about 630 cycles, paying a little area and period for one longer register to register path.
+
+suite fingerprint: 1885dba8ecddb1abf15ae28ad9bbfc5cf9e1bc0879ae88b3d015d2f8d66532ea
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: e7eb2067df48127e9232efdf0a2786fa6dc3e529
+
+parent commit: 567c7ea12ab471508c16da7897e4a0be1a0b7f85
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.8,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"UNIQUE","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.667724228847; best 0.619784434043
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: attribution 0.667724228847 against a bar of 0.619784434043, so this is a reject and the gap is 7.7 percent; tuned 0.624855412748 from proposal 1, cprf=0.9, trial flags/t003, and the reference trial 0.804541122378. The mechanism fired, with exactly the numbers the hypothesis computed, and bought nothing. The log reads Call to __float_mule8m23b_127nih charged 0.49827447852795687 of a control step and Call to __float_adde8m23b_127nih charged 0.87842920597401586, from callee slacks of 6.3217415705 and 1.5317920047 ns against the 12.6 ns budget the parent gives a depth-4 leaf, and the caller stops being over full: Minimum slack 0 becomes 0.95099568315 ns and the estimated frequency 111.11111111 MHz becomes 124.23896927, so a call now ends inside the step it starts in, is no longer live into the next one and leaves 4.5 ns of the multiply step and 1.1 of the add step open. Not one operation moved into that room. BB12 keeps iteration latency 3 at II=1, BB8 keeps 3, and the attribution trial is 9722 cycles, 16 control steps, 22 states, 15 registers, 418 flip-flops, 26 storage values, 16 multiplexers, area 13001.813, 3.9054062200690804 ns and 8512 instances. Those are not merely the parent numbers, they are to the last digit the gen-19 attribution numbers, cost 0.6677242288470846 in both, same area, same period, same instances, same nets, and the only field of the digest that differs is the scheduler slack this patch set; the winning cprf=0.9 row is likewise the gen-19 flags/t008 netlist to thirteen digits, area 12632.074 at 3.5203462252 ns. So a third compiler reaches the 9722/16/22 fixed point gen-15, gen-16, gen-17 and gen-19 all reached, and this node measures why: on this design what pins the schedule is not the time a call is charged. The room is real and unusable, which narrows the suspects to the conditions in CheckSchedulabilityConditions that do not look at time at all -- FunctionLoadStoreConflict and LoadStoreFunctionConflict, which keep a memory operation and a memory-touching external call out of one step whatever the clock says, and proxyFunCond, which keeps two calls to the same proxy out of one step -- since the only operations that could use the freed multiply step are the two BRAM loads that feed it. For a successor: the leaf budget, the block budget and now the call charge have each been measured on this pair and each lands on the same netlist, so stop paying for step budget in any component. Test instead whether the loads are excluded from the call step structurally: that is one condition in this component, it is time-independent, and it would explain every budget result this tree has.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp, src/HLS/scheduling/parametric_list_based.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..7962731ef 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -341,6 +341,7 @@ void parametric_list_based::Initialize()
+    SchedulingStep::Initialize();
+    const auto FB = HLSMgr->CGetFunctionBehavior(funId);
+    ending_time = OpVertexMap<double>(&FB->GetOpGraphsCollection());
++   callee_step_shares.clear();
+ }
+ 
+ static bool has_element_in_common(const std::set<std::string>& set1, const std::set<std::string>& set2)
+@@ -2412,6 +2413,53 @@ void parametric_list_based::compute_starting_ending_time_asap(
+                       STR(stage_period) + " phi_extra_time " + STR(phi_extra_time));
+ }
+ 
++/// The least share of one control step a call may be charged. A callee reports its depth as a sum
++/// of worst-case library delays, so the share it reports already overstates the fraction of the
++/// period the netlist delivers; the floor is here only so that a callee whose schedule reports
++/// almost no chain cannot be treated as nearly free, because the call still costs the connection
++/// to the callee's ports and the state transition that enters it.
++static constexpr double MIN_CALL_STEP_SHARE = 0.25;
++
++double parametric_list_based::callee_step_share(const OpGraph::vertex_descriptor v, const unsigned int fu_type)
++{
++   const auto& op_info = flow_graph.CGetNodeInfo(v);
++   if(!(op_info.node_type & TYPE_EXTERNAL) || op_info.called.size() != 1)
++   {
++      return 1.0;
++   }
++   /// Only a bounded call that holds one control step. A pipelined call is charged by its stage
++   /// period and a call of several cycles by whole steps plus its last one, and neither of those
++   /// is the single chain the share below measures.
++   if(HLS->allocation_information->get_initiation_time(fu_type, v) != 0 ||
++      !HLS->allocation_information->is_operation_bounded(flow_graph, v, fu_type) ||
++      HLS->allocation_information->get_cycles(fu_type, v, flow_graph) > 1)
++   {
++      return 1.0;
++   }
++   const auto called_id = *op_info.called.begin();
++   if(called_id == 0 || called_id == funId)
++   {
++      return 1.0;
++   }
++   const auto called_HLS = HLSMgr->get_HLS(called_id);
++   if(!called_HLS || !called_HLS->Rsch || !called_HLS->HLS_C || !called_HLS->allocation_information ||
++      called_HLS->Rsch->get_csteps() == 0)
++   {
++      return 1.0;
++   }
++   /// The slack the callee's own scheduling left in its step, against the budget it was scheduled
++   /// with: the part of its step its chain does not use.
++   const auto budget = called_HLS->HLS_C->get_clock_period();
++   const auto slack = called_HLS->allocation_information->getMinimumSlack();
++   if(budget <= 0.0 || slack <= 0.0 || slack >= budget || slack == std::numeric_limits<double>::max())
++   {
++      return 1.0;
++   }
++   const auto share = std::max(MIN_CALL_STEP_SHARE, (budget - slack) / budget);
++   callee_step_shares[called_id] = share;
++   return share;
++}
++
+ void parametric_list_based::compute_exec_stage_time(const unsigned int fu_type, double& stage_period,
+                                                     const unsigned int cs, const OpGraph& op_graph,
+                                                     OpGraph::vertex_descriptor v, double& op_execution_time,
+@@ -2422,6 +2470,27 @@ void parametric_list_based::compute_exec_stage_time(const unsigned int fu_type,
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Computing exec stage time of " + op_info.vertex_name);
+    std::tie(op_execution_time, stage_period) = HLS->allocation_information->GetTimeLatency(v, fu_type);
+ 
++   /// A call is charged one whole step budget per cycle it takes, and the budget it is charged is
++   /// the callee's own: add_library asks the callee for estimate_call_delay and that returns the
++   /// clock budget the callee was scheduled against. Where the callee holds a wider budget than
++   /// this function does -- a leaf is given one on purpose, so that its chain fits in one step --
++   /// the call is charged more than a whole step of this function, which is why the step a call
++   /// sits in is full by construction, nothing of this function can ever be chained with it, and
++   /// the slack this function reports is zero however shallow the callee's module really is.
++   ///
++   /// What the callee's schedule knows is the share of its step its chain actually fills, and the
++   /// slack it left in that step is the rest. The charge here is that share of *this* function's
++   /// step: a ratio and not a time, because the two functions hold different budgets and what
++   /// carries across is the fraction of a step the callee's depth occupies, not its nanoseconds.
++   /// So a callee that fills its step keeps the whole step and a callee that leaves a third of it
++   /// unused leaves a third of this step for this function to chain into. It can only lower the
++   /// charge, never raise it, and it is measured and not assumed: see callee_step_share.
++   const auto call_share = callee_step_share(v, fu_type);
++   if(call_share < 1.0)
++   {
++      op_execution_time = std::min(op_execution_time, call_share * clock_cycle);
++   }
++
+    /// check for PHIs attached to the output. They may require one or more muxes.
+    phi_extra_time = HLS->allocation_information->GetConnectionTime(op_info.GetNodeId(), 0, false);
+ 
+@@ -2814,6 +2883,13 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+       min_slack = std::min(min_slack, slack);
+    }
+    HLS->allocation_information->setMinimumSlack(min_slack);
++   for(const auto& callee_share : callee_step_shares)
++   {
++      INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                     "---Call to " +
++                         HLSMgr->CGetFunctionBehavior(callee_share.first)->CGetBehavioralHelper()->GetFunctionName() +
++                         " charged " + STR(callee_share.second) + " of a control step");
++   }
+    INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level, "---Number of control steps: " + STR(ctrl_steps));
+ 
+    if(output_level >= OUTPUT_LEVEL_VERY_PEDANTIC)
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..abcd6939f 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -144,6 +144,24 @@ class parametric_list_based : public SchedulingStep
+    /// The clock cycle
+    double clock_cycle;
+ 
++   /// The share of one control step of this function each called function is charged, by callee
++   /// function id, as callee_step_share measured it. Only callees charged less than a whole step
++   /// are in here; it is filled while this function is scheduled and printed once per function,
++   /// so the log says which call was given room and how much.
++   std::map<unsigned int, double> callee_step_shares;
++
++   /**
++    * The share of one control step of this function a call to v costs, read from the schedule of
++    * the function it calls: (that function's step budget minus the slack its own schedule left in
++    * it) over that budget. 1.0 -- the whole step, which is what a call has always been charged --
++    * for anything this cannot be measured on: an operation that is not a bounded one-step call, a
++    * pipelined call, or a callee with no schedule of its own.
++    * @param v is the vertex of the call operation
++    * @param fu_type is the functional unit type the call is bound to
++    * @return the share of one control step the call is charged, in (0, 1]
++    */
++   double callee_step_share(OpGraph::vertex_descriptor v, const unsigned int fu_type);
++
+    /// memoization table used for connection estimation
+    CustomUnorderedMapUnstable<std::pair<OpGraph::vertex_descriptor, unsigned int>, bool> is_complex;
+ 

@@ -1,0 +1,394 @@
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..99b69e2cd 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -39,8 +39,7 @@
+ #include "storage_value_information.hpp"
+ #include "utility.hpp"
+ 
+-#include <boost/graph/sequential_vertex_coloring.hpp>
+-
++#include <algorithm>
+ #include <vector>
+ 
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+@@ -98,6 +97,65 @@ bool chordal_coloring_register::lex_compare_gt(const std::vector<unsigned int>&
+    }
+ }
+ 
++unsigned int chordal_coloring_register::affinity_aware_coloring(const conflict_graph& cg,
++                                                                const std::vector<cg_vertex_descriptor>& vertex_order)
++{
++   /// the members of every colour opened so far, in the order they were coloured
++   std::vector<std::vector<unsigned int>> color_members;
++   std::vector<bool> is_colored(vertex_order.size(), false);
++   /// the colours held by an already coloured neighbour of the vertex being coloured
++   std::vector<bool> forbidden;
++   for(const auto vx : vertex_order)
++   {
++      const auto vx_index = static_cast<unsigned int>(boost::get(boost::vertex_index, cg, vx));
++      forbidden.assign(color_members.size(), false);
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         const auto adj_index = static_cast<unsigned int>(boost::get(boost::vertex_index, cg, adj));
++         if(is_colored[adj_index])
++         {
++            forbidden[color_vec[adj_index]] = true;
++         }
++      }
++      /// Among the colours this vertex is free to take, the one holding the value it is most compatible with. The
++      /// register's input multiplexer grows by one input unless the register already holds a value the same unit
++      /// instance wrote, so the marginal cost of a register is decided by its single best member and not by the sum
++      /// over all of them: a register already holding three values of one unit is no cheaper to join than a
++      /// register holding one of them. A weight of 1 is what get_compatibility_weight returns for two values with
++      /// nothing in common, so a colour of only such values scores 1 and loses to any colour with a real relation.
++      /// Ties keep the lowest colour, which is the colour the stock smallest-free-colour choice would have taken.
++      auto best_color = color_members.size();
++      int best_weight = 0;
++      for(size_t c = 0; c < color_members.size(); ++c)
++      {
++         if(forbidden[c])
++         {
++            continue;
++         }
++         int weight = 0;
++         for(const auto member : color_members[c])
++         {
++            weight = std::max(weight, HLS->storage_value_information->get_compatibility_weight(vx_index, member));
++         }
++         if(best_color == color_members.size() || weight > best_weight)
++         {
++            best_color = c;
++            best_weight = weight;
++         }
++      }
++      if(best_color == color_members.size())
++      {
++         /// every colour opened so far is held by a neighbour: this vertex needs a register of its own, which is
++         /// the one case in which smallest-free-colour opens a colour too
++         color_members.emplace_back();
++      }
++      color_members[best_color].push_back(vx_index);
++      color_vec[vx_index] = best_color;
++      is_colored[vx_index] = true;
++   }
++   return static_cast<unsigned int>(color_members.size());
++}
++
+ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+ {
+    long step_time = 0;
+@@ -165,12 +223,9 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+       }
+    }
+ 
+-   /// sequential vertex coloring based on left edge sorting
+-   auto num_colors = boost::sequential_vertex_coloring(
+-       cg,
+-       boost::make_iterator_property_map(vertex_order.begin(), boost::identity_property_map(),
+-                                         boost::graph_traits<conflict_graph>::null_vertex()),
+-       color);
++   /// sequential vertex coloring over that order, spending the freedom the conflict graph leaves on the affinity
++   /// between the storage values instead of on their numbering
++   auto num_colors = affinity_aware_coloring(cg, vertex_order);
+ 
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.hpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.hpp
+index 4da4a03a8..1879efc8d 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.hpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.hpp
+@@ -42,6 +42,30 @@ class chordal_coloring_register : public conflict_based_register
+    /// compare lexically two vectors
+    bool lex_compare_gt(const std::vector<unsigned int>& v1, const std::vector<unsigned int>& v2) const;
+ 
++   /**
++    * Greedy colouring of the conflict graph that spends its freedom on the affinity between storage values.
++    *
++    * The conflict graph says only which values may not share a register. Which register a value lands in, among
++    * the ones its liveness permits, is still free, and it is not free of consequence: the connection binding
++    * collects the set of distinct sources of every register, so a register holding two values written by the same
++    * functional unit instance needs one multiplexer input for both, where two values written by different units
++    * need two. StorageValueInformation::get_compatibility_weight already measures that relation, and the stock
++    * smallest-free-colour choice ignores it, leaving the decision to the storage value numbering.
++    *
++    * So this colours the vertices in the order given -- the maximum cardinality search order, which is what makes
++    * the number of registers optimal on a chordal graph -- and gives each vertex, among the colours already opened
++    * that no coloured neighbour of it holds, the one holding the value it is most compatible with. A new colour is
++    * opened only when no opened colour is free, which is exactly when smallest-free-colour would open one, so the
++    * bound on the number of colours is unchanged. Ties keep the lowest colour, so where no affinity can be
++    * exploited the result is the stock one.
++    *
++    * @param cg is the conflict graph
++    * @param vertex_order is the order the vertices are coloured in
++    * @return the number of colours used, which is the number of registers
++    */
++   unsigned int affinity_aware_coloring(const conflict_graph& cg,
++                                        const std::vector<cg_vertex_descriptor>& vertex_order);
++
+    /**
+     * Chordal coloring algorithm algorithm.
+     * Stores the output registers in result_regs and the input storage values in regs.
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..5993b537f 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -64,6 +64,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <limits>
++#include <map>
+ #include <tuple>
+ 
+ const std::tuple<const std::vector<unsigned int>&, const std::vector<unsigned int>&>
+@@ -1080,15 +1081,19 @@ bool AllocationInformation::is_return(const unsigned int fu_name) const
+ double AllocationInformation::get_execution_time_dsp_modified(const unsigned int fu_name,
+                                                               const technology_nodeRef& node_op) const
+ {
+-   if(get_DSPs(fu_name) > 0)
+-   {
+-      THROW_ASSERT(GetPointer<operation>(node_op), "");
+-      return DSPs_margin * time_m_execution_time(GetPointerS<operation>(node_op));
+-   }
+-   else
++   THROW_ASSERT(GetPointer<operation>(node_op), "");
++   const auto raw_time = get_DSPs(fu_name) > 0 ?
++                             DSPs_margin * time_m_execution_time(GetPointerS<operation>(node_op)) :
++                             time_m_execution_time(GetPointerS<operation>(node_op));
++   /// The unit's own name and precision say whether the library credited it a ripple carry; without either of them
++   /// there is nothing to check the characterization against.
++   const auto unit_names = id_to_fu_names.find(fu_name);
++   const auto prec = precision_map.find(fu_name);
++   if(unit_names == id_to_fu_names.end() || prec == precision_map.end())
+    {
+-      return time_m_execution_time(GetPointerS<operation>(node_op));
++      return raw_time;
+    }
++   return carry_chain_calibrated_time(unit_names->second.first, node_op->get_name(), prec->second, raw_time);
+ }
+ 
+ double AllocationInformation::get_stage_period_dsp_modified(const unsigned int fu_name,
+@@ -1699,13 +1704,37 @@ double AllocationInformation::mux_time_unit_raw(unsigned long long fu_prec) cons
+    }
+ 
+    const technology_managerRef TM = HLS_D->get_technology_manager();
+-   technology_nodeRef f_unit_mux =
+-       TM->get_fu(MUX2_GATE_STD + STR("_1_") + STR(fu_prec) + "_" + STR(fu_prec) + "_" + STR(fu_prec), LIBRARY_STD_FU);
+-   THROW_ASSERT(f_unit_mux, "Library miss component: " + std::string(MUX2_GATE_STD) + STR("_1_") + STR(fu_prec) + "_" +
+-                                STR(fu_prec) + "_" + STR(fu_prec));
++   const auto mux_unit_name = [](unsigned long long prec) -> std::string {
++      return std::string(MUX2_GATE_STD) + "_1_" + STR(prec) + "_" + STR(prec) + "_" + STR(prec);
++   };
++   technology_nodeRef f_unit_mux = TM->get_fu(mux_unit_name(fu_prec), LIBRARY_STD_FU);
++   THROW_ASSERT(f_unit_mux, "Library miss component: " + mux_unit_name(fu_prec));
+    auto* fu_br = GetPointerS<functional_unit>(f_unit_mux);
+    auto* op_mux = GetPointerS<operation>(fu_br->get_operation(MUX2_GATE_STD));
+    double mux_delay = time_m_execution_time(op_mux) - get_setup_hold_time();
++   /// The data path through a 2:1 multiplexer is one gate deep at every width: each output bit is one select cell
++   /// and all the bits switch in parallel, so the width of the word cannot add a level to it. What the width does
++   /// add is load on the select line, and the select comes from the state register, on the controller path this
++   /// model already charges apart as the controller delay, so paying for it again inside the data path charges it
++   /// twice. The same series says as much: it credits this library's one bit multiplexer 0.0611 ns of logic, which
++   /// is one real gate level and sits just under the 0.071 to 0.085 ns a level of the comparison prefix tree costs
++   /// here, while crediting the 32 bit one 0.3208 ns, 5.3 such levels, and it is not even monotone in the width it
++   /// claims to measure, 0.3343 ns at 16 bits against that 0.3208 ns at 32. So read the price of one multiplexer
++   /// level off the one bit unit of the same series, which is the member of it whose number a gate level explains,
++   /// and keep the width's own number whenever it is already the smaller of the two.
++   const auto f_unit_mux_bit = TM->get_fu(mux_unit_name(1), LIBRARY_STD_FU);
++   if(f_unit_mux_bit)
++   {
++      const auto op_mux_bit = GetPointerS<functional_unit>(f_unit_mux_bit)->get_operation(MUX2_GATE_STD);
++      if(op_mux_bit)
++      {
++         const auto bit_delay = time_m_execution_time(GetPointerS<operation>(op_mux_bit)) - get_setup_hold_time();
++         if(bit_delay > 0.0 && bit_delay < mux_delay)
++         {
++            mux_delay = bit_delay;
++         }
++      }
++   }
+    if(mux_delay <= 0.0)
+    {
+       mux_delay = get_setup_hold_time() / 2;
+@@ -1713,6 +1742,73 @@ double AllocationInformation::mux_time_unit_raw(unsigned long long fu_prec) cons
+    return mux_delay;
+ }
+ 
++/// The library operation whose characterization measures a bare width-W carry propagation and nothing else: a
++/// comparison is a subtraction of which only the carry out is kept, so its delay is the carry chain's delay.
++#define CARRY_CHAIN_REFERENCE_OPERATION "lt_node"
++
++/// Operations whose critical path is one width-W carry propagation, each with the number of gate levels it needs
++/// around that chain: a sum output costs one XOR level over the carry it is given, and a three-input add costs one
++/// more for the 3:2 compressor that feeds the chain.
++static const std::map<std::string, unsigned int> carry_chain_operations = {
++    {"add_node", 1},         {"sub_node", 1},         {"gep_node", 1},        {"ternary_add_node", 2},
++    {"ternary_as_node", 2},  {"ternary_sa_node", 2},  {"ternary_ss_node", 2}};
++
++double AllocationInformation::carry_chain_calibrated_time(const std::string& unit_name,
++                                                          const std::string& operation_name,
++                                                          unsigned long long fu_prec, double raw_time) const
++{
++   /// A characterized delay is only ever lowered here, so an operation that carries no chain, or a unit whose name
++   /// does not name its own operation, is left exactly as the library describes it.
++   const auto levels = carry_chain_operations.find(operation_name);
++   if(levels == carry_chain_operations.end() || raw_time <= 0.0 || fu_prec == 0)
++   {
++      return raw_time;
++   }
++   const auto operation_pos = unit_name.find(operation_name);
++   if(operation_pos == std::string::npos)
++   {
++      return raw_time;
++   }
++   /// The reference has to be the same width and the same signedness, and the unit's name carries both: everything
++   /// before the operation name is the signedness prefix ("ui_" or nothing).
++   const auto prec = resize_1_8_pow2(fu_prec);
++   const auto reference_name = unit_name.substr(0, operation_pos) + CARRY_CHAIN_REFERENCE_OPERATION + "_FU_" +
++                               STR(prec) + "_" + STR(prec) + "_" + STR(prec);
++   const auto reference_unit = HLS_D->get_technology_manager()->get_fu(reference_name, LIBRARY_STD_FU);
++   if(!reference_unit)
++   {
++      return raw_time;
++   }
++   const auto reference_op =
++       GetPointerS<functional_unit>(reference_unit)->get_operation(CARRY_CHAIN_REFERENCE_OPERATION);
++   if(!reference_op)
++   {
++      return raw_time;
++   }
++   /// Both characterizations are measured register to register, so the reference's own setup and hold has to come
++   /// off before its logic can be scaled and go back on once, to leave a number of the same kind as raw_time.
++   const auto setup_hold = get_setup_hold_time();
++   const auto carry_logic = time_m_execution_time(GetPointerS<operation>(reference_op)) - setup_hold;
++   if(carry_logic <= 0.0)
++   {
++      return raw_time;
++   }
++   /// The comparison only needs the carry that leaves the chain, while a sum needs the carry that enters every bit:
++   /// in a parallel prefix structure that is the down sweep on top of the up sweep, so twice the chain the
++   /// comparison measures. Anything above that bound is the signature of a ripple carry the synthesis backend does
++   /// not build -- in this library a 32 bit add is credited 1.72 ns against 0.50 ns for the 32 bit comparison of the
++   /// same carry chain, and a three-input add less than a two-input one, which no real adder can do.
++   const auto bound = 2.0 * carry_logic + static_cast<double>(levels->second) * mux_time_unit_raw(1) + setup_hold;
++   if(bound >= raw_time)
++   {
++      return raw_time;
++   }
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                  "---Carry chain calibration of " + unit_name + ":" + operation_name + " from " + STR(raw_time) +
++                      " to " + STR(bound) + " against " + reference_name);
++   return bound;
++}
++
+ void AllocationInformation::print(std::ostream& os) const
+ {
+    auto fu_end = list_of_FU.end();
+@@ -2107,6 +2203,10 @@ std::pair<double, double> AllocationInformation::GetTimeLatency(const unsigned i
+          auto op_execution_time = time_m_execution_time(new_stmt_op);
+          INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                         "---Uncorrected execution time is " + STR(op_execution_time));
++         /// An operation with no unit allocated to it reads the same characterization as an allocated one, so it
++         /// has to be checked against the same carry chain reference before its setup and hold comes off.
++         op_execution_time =
++             carry_chain_calibrated_time(fu_name, ir_node::GetString(op1_kind), fu_prec, op_execution_time);
+          op_execution_time = op_execution_time - get_setup_hold_time();
+          INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Time is " + STR(op_execution_time) + ",0.0");
+          return std::make_pair(op_execution_time, 0.0);
+@@ -2229,12 +2329,64 @@ double AllocationInformation::mux_area_unit_raw(unsigned long long fu_prec) cons
+    }
+ 
+    const technology_managerRef TM = HLS_D->get_technology_manager();
++   /// The area this library credits its own W-bit 2:1 multiplexer, or 0 when the series has no member of width W.
++   const auto mux_series_area = [&](unsigned long long prec) -> double {
++      const auto unit =
++          TM->get_fu(MUX2_GATE_STD + STR("_1_") + STR(prec) + "_" + STR(prec) + "_" + STR(prec), LIBRARY_STD_FU);
++      return unit ? area_estimation::get_lut_equivalent_area(HLS_D, GetPointerS<functional_unit>(unit)->area_m) : 0.0;
++   };
+    technology_nodeRef f_unit_mux =
+        TM->get_fu(MUX2_GATE_STD + STR("_1_") + STR(fu_prec) + "_" + STR(fu_prec) + "_" + STR(fu_prec), LIBRARY_STD_FU);
+    THROW_ASSERT(f_unit_mux, "Library miss component: " + std::string(MUX2_GATE_STD) + STR("_1_") + STR(fu_prec) + "_" +
+                                 STR(fu_prec) + "_" + STR(fu_prec));
+    auto* fu_mux = GetPointerS<functional_unit>(f_unit_mux);
+    double area = area_estimation::get_lut_equivalent_area(HLS_D, fu_mux->area_m);
++   /// A 2:1 multiplexer of width W is W independent single bit select cells side by side, so its area has to be
++   /// proportional to W through the origin. This series is not: it is affine with a width-independent term of about
++   /// 1051 units -- 1248 at 8 bits less 8 times 24.6 is 1051, 2626 at 64 bits less 64 times 24.6 is 1052, 1844 at 32
++   /// bits less 32 times 24.6 is 1057 -- and the series itself says that term cannot belong to the multiplexer,
++   /// since 64 bits is 64 times the gates of 1 bit for 2.5 times the area. The library says what the term is: it
++   /// credits ui_add_node_FU_1_1_1 and ui_lt_node_FU_1_1_1 1056 units each and MUX2_GATE_1_1_1_1 1064, three
++   /// structures of three gates, one gate and one gate at one price, so about 1050 units is the harness every
++   /// characterization in this library was measured inside -- the area side twin of the setup and hold the delay
++   /// side of this same series already takes off. What is left once it is gone is the part that measures a
++   /// structure, the per bit slope of the series, and that is stable across it. So read the price of one
++   /// multiplexer bit off the slope the series' own widest and narrowest multi-bit members imply and charge W of
++   /// them. Like the carry chain bound and the controller bound beside it this only ever lowers an area: a library
++   /// whose multiplexer series is already proportional to the width is left exactly as it describes itself.
++   static const unsigned long long series_widths[] = {8, 16, 32, 64};
++   unsigned long long narrow_prec = 0;
++   unsigned long long wide_prec = 0;
++   double narrow_area = 0.0;
++   double wide_area = 0.0;
++   for(const auto prec : series_widths)
++   {
++      const auto prec_area = mux_series_area(prec);
++      if(prec_area <= 0.0)
++      {
++         continue;
++      }
++      if(narrow_prec == 0)
++      {
++         narrow_prec = prec;
++         narrow_area = prec_area;
++      }
++      wide_prec = prec;
++      wide_area = prec_area;
++   }
++   if(wide_prec > narrow_prec)
++   {
++      const auto area_per_bit = (wide_area - narrow_area) / static_cast<double>(wide_prec - narrow_prec);
++      const auto structural_area = area_per_bit * static_cast<double>(fu_prec);
++      if(area_per_bit > 0.0 && structural_area > 0.0 && structural_area < area)
++      {
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---Multiplexer area of width " + STR(fu_prec) + " priced by the series slope from " +
++                            STR(area) + " to " + STR(structural_area) + " (" + STR(area_per_bit) + " a bit between " +
++                            STR(narrow_prec) + " and " + STR(wide_prec) + " bits)");
++         area = structural_area;
++      }
++   }
+    if(area > 0.0)
+    {
+       area -= 1.0;
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..66789bba5 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -303,6 +303,27 @@ class AllocationInformation
+     */
+    CustomSet<unsigned int> GetZeroDistanceOperations(const unsigned int statement_index) const;
+ 
++   /**
++    * Lower a characterized execution time to what the same library says a carry chain of that width costs.
++    *
++    * An add, a subtract, an address computation and a three-input add all have one width-W carry propagation on
++    * their critical path, and so does a comparison of the same width, which is a subtraction of which only the
++    * carry out is kept. When a library credits the comparison far less than the add it characterized the add
++    * around a ripple carry that the synthesis backend does not build, and the schedule reserves time for a
++    * structure that never reaches the netlist. This returns the smaller of the characterized time and the bound
++    * the comparison of the same width and signedness implies; it never raises a time, and it leaves a library
++    * whose adders already agree with its comparisons untouched.
++    *
++    * @param unit_name is the name of the functional unit, which carries both the operation name and the
++    *        signedness prefix the reference has to match
++    * @param operation_name is the operation being credited
++    * @param fu_prec is the precision of the unit
++    * @param raw_time is the characterized execution time, setup and hold included
++    * @return the calibrated execution time, setup and hold included
++    */
++   double carry_chain_calibrated_time(const std::string& unit_name, const std::string& operation_name,
++                                      unsigned long long fu_prec, double raw_time) const;
++
+  public:
+    /**
+     * Constructor

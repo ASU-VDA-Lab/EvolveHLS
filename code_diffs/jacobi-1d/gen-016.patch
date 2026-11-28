@@ -1,0 +1,64 @@
+# jacobi-1d, generation 16
+# commit f3fc31133e3a13cdb42b104cb6b66571f873e0d1
+
+experiment: polybench-lane-b__nangate45__jacobi-1d
+
+itr-count: 16
+
+summary: charge the chained part of a control step its own tighter budget in list scheduling, so a chain of dependent operations is cut at 0.7 of the step while an operation that starts at the step boundary keeps the full budget
+
+hypothesis: the scored latency on this pair is cycles times the achieved critical path, and the path is what the path from the origin has been paid for: gen-04 earned its accept by cutting the real path 3.45 to 2.79 ns for 3.2 percent more cycles, and the cprf 1.0 to 0.7 move that followed bought another 17 percent of path for 3 percent of cycles at flat area. The parent critical path, in the gen-15 attribution timing report, is one 2.87 ns combinational chain: register, five carry groups of inlined float arithmetic, two MUX2, register, all inside a single control step that bambu own model calls 7.04 ns. So the list scheduler fills a step up to a budget it overestimates by 2.45 times, and the only thing that sets the real path is how much dependent logic it chains back to back. A control step that is merely wide costs its slowest operation; a step that is deep costs the sum. One budget prices both, so cutting it globally, as cprf and clock_scale do, splits the wide steps too and pays a control step and a register for each. Charging the chain separately should cut the deep chains and leave the wide steps alone: the achieved path should fall below 2.87 ns, control steps should rise from 22 while both loops hold II 2, so cycles should rise only by the pipeline fill, and area should rise a few percent.
+
+suite fingerprint: d35d6f0a0d73c586fb19dafb22ae792460e9c82759986a7cdfbe412dec6fbea3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: cdecc46dd4cbdbae0e7e480bd95e6f2a2097669f
+
+parent commit: 2de5948eba08b61f5c70b6d036364acebdb7a90e
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.85,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":400,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.554019117634; best 0.464299042558
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fires and the path half of the prediction lands, but on this pair every control step it buys costs more than the path it saves. The attribution trial flags/t001, the candidate under the incumbent flags, costs 0.554019 against the parent 0.549222 and the incumbent bar 0.464299: the achieved path falls 2.87 to 2.57 ns, 10.5 percent, exactly as predicted, and both loops hold II 2, but the iteration latency goes 7 to 10 and control steps 22 to 28, so cycles rise 2562 to 2682, 4.7 percent, and the FSM goes 54 to 92 states, registers 59 to 69, muxes 140 to 167, flip-flops 1068 to 1360 and area 32563 to 33992 um2, 4.4 percent. Latency does improve, 7353 to 6893 ns, 6.3 percent, which is 0.011 off the 0.6-weighted term, but the 0.4-weighted area term takes 0.016 back. The critical path also changed character: it now starts at the controller present_state, not at a datapath register, so the FSM decode the extra states bought is the new bound. The winner is flags/t005, cprf=0.85, at tuned 0.545360, the one point where the cap pays: 24 control steps, 2602 cycles, path 2.74 ns, area 32718 um2 and 129 muxes against the parent 140, just under the parent 0.549222 and still nowhere near the bar. The budget sweep is monotone in the path and in the area, and its optimum is shallow: chain 7.0 ns (flags/t003) path 2.97 cost 0.554042, 5.95 ns (t005) 2.74 and 0.545360, 5.6 ns (t006) 0.550857, 4.9 ns (t001) 2.57 and 0.554019, 4.2 ns (t007) 2.58 with 30 steps and 37274 um2 at 0.591634, and mux_margins=0.1 on top (t008) drives it to 48 steps, 372 states, 46586 um2 and 0.705538 for a 2.41 ns path. All 8 trials were measured and none failed; the reference trial is 0.948080, so the pair still rests on its tuned configuration. The finding that matters for the next step here is flags/t003: at cprf=1.0 the chain budget becomes 7.0 ns, the stock step budget, and the schedule comes back to the stock 22 steps, 2562 cycles, 59 registers and 54 states digit for digit, while the step budget rises to the full 10 ns and buys nothing. No control step on this design is held back by its width, only by its deepest chain, so splitting the budget in two has nothing to win on the wide side, and a later step in scheduling should stop trading control steps for path on a design whose FSM and registers are already the expensive half.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..aca244a2f 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -407,6 +407,24 @@ void parametric_list_based::CheckSchedulabilityConditions(
+         (current_ending_time + setup_hold_time + phi_extra_time + (complex_op ? scheduling_mux_margins : 0) >
+          current_cycle_ending_time) &&
+         (current_ending_time - current_starting_time) > (10 * EPSILON));
++   /// The condition above is the only thing that bounds a chain: an operation is admitted into this control step
++   /// whenever its estimated ending time still fits the step, so the step is filled up to the whole budget and a
++   /// chain of dependent operations is free to grow until that budget runs out. But the budget is one number for two
++   /// different things. A control step that is merely wide -- many independent operations in parallel -- has a real
++   /// delay equal to its slowest operation, while a step that is deep -- dependent operations chained back to back --
++   /// has a real delay equal to their sum, and it is only the deepest chain that becomes the design critical path.
++   /// Shrinking the budget shrinks both, so it buys a shorter path by also splitting the wide steps, paying a control
++   /// step and a register for each. Charge the chain separately instead: an operation that is being chained, i.e. one
++   /// that cannot start at the beginning of the step, must finish inside a fraction of the step, while an operation
++   /// that starts at the step beginning is left under the full budget as before. Deep chains are then cut and wide
++   /// steps are untouched, and the first operation of a step is never refused, so the step always makes progress.
++   constexpr double chained_delay_fraction = 0.7;
++   if(!cannotBeChained0 && !is_pipelined && !(curr_vertex_type & TYPE_RET) && n_cycles == 0 &&
++      (current_starting_time > ccst) && (current_ending_time - current_starting_time) > (10 * EPSILON) &&
++      (current_ending_time - current_cycle_starting_time) > (chained_delay_fraction * clock_cycle + (10 * EPSILON)))
++   {
++      cannotBeChained0 = true;
++   }
+    if(cannotBeChained0)
+    {
+       return;

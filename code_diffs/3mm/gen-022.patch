@@ -1,0 +1,124 @@
+# 3mm, generation 22
+# commit ec11d04f948fb32bceeacc23578c61813f282147
+
+experiment: polybench-lane-a__nangate45__3mm
+
+itr-count: 22
+
+summary: hold a basic blocks multi-way branch only behind the longest delay path that ends inside that same basic block, not behind the longest path leaving the operation anywhere in the loop
+
+hypothesis: sdc_schedule adds a last-statement constraint for every operation whose basic block ends in a multi_read_cond (TYPE_MULTIIF), forcing the branch at least w control steps after the operation, with w taken from max_delay. max_delay is the longest delay path leaving that operation in the DAG_SSSP graph, and that graph spans every basic block of the loop, so a chain that leaves the block and ends in a later one is charged to this blocks branch. The branch has no relationship with that chain: every operation of the later block carries its own dependence and timing constraints and is held by its own blocks branch. Split the bound the way gen-03 split a chained path from the whole clock periods it structurally needs, keep the structurally required part, the longest path from this operation ending inside its own basic block, and drop only the part that leaves it. The gen-07 rule puts it plainly: withhold a cost where the two sides have no relationship. The gen-04 rule makes it safe: the constraint is still added for every operation, its weight is only lowered and never below 0, no dependence and no timing constraint is touched, and every other operation of the block reaches this same point in its own turn, so the branch stays behind all of them. varindex_to_bb carries each SDC variables basic block so the two parts can be told apart. It should move latency, by letting a branch fire earlier and cutting control steps and states, at no cost in critical path.
+
+suite fingerprint: 97baef6aa35c5ace43ad547b8a12e709783f9f374dbbad8ccb2386d94659c873
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 60c7520e2f82deeff98ab698a4fe5c2f85f2a351
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: e1 b08e0cb3c31265077283ede4bfbacbfb75051261 648480688e9d9e1d955fa430407186e8a32d4f6c 38977b7037bbb9717ed7b979bbb6d6c470789a66
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.545983231019; best 0.3780796489
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.545983231019 against the incumbents 0.3780796489, 44.4 percent worse, so the compiler change loses the generation on its own. The whole loss is latency: 31760 cycles against 17900, with area 17169.236 against 14422.521 um2, 33 control steps against 30, 37 states against 40, muxes 51 to 63, MUX2_X1 365 to 563 and DFF_X1 301 to 398. The log says exactly where the cycles go. The incumbent reports minII=1, maxII=3 and II=1 for all three inner loops BB23, BB25 and BB26; the patched run reports Minimum II=2 for (BB23) due to multi-cycles operations: __float_adde8m23b_127nih_116, then minII=2, maxII=4 and II=2 for the same three. The soft-float adder became a multi-cycle operation and pinned the initiation interval at 2, doubling the inner loops. The patched run also prints Parameters are registered for that soft-float sub-function and the incumbent run does not, which is the cycle that made it multi-cycle. The route from the narrowed bound to that decision is not established: the three Minimum slack values are bit-identical between the two runs, 4.3229357112965801, 0.053305360148119263 and 0.053305359148112075, so buildFSMs getMinimumSlack test is not what flipped, and under scheduler=sdc setMinimumSlack is never called at all. What the generation does establish is worth more than the number. Proposal 2, registered_inputs=no (flags/t004), is the clean control: it forces that registration off, and the patched compiler then reproduces the incumbent bit for bit, 0.3780796489001757, 17900 cycles, 30 control steps, 40 states, 248 modules, 51 muxes, 327 flip-flops, 14422.521 um2, 3.634718 ns effective period, 6.365282 ns slack and identical fu_counts. So the narrowed last-statement bound moves no SDC decision by itself, exactly as gen-03s margin discount moved none; its entire measured effect on 3mm is the registered-parameter flip it trips downstream, and that flip costs 44 percent. The tuned score is 0.3780796489, equal to the incumbent and not strictly below it, and the winner is that same flags/t004, so nothing is adopted. The other proposals: fsm_encoding=one-hot 0.557475 and registered_inputs=no with one-hot 0.389029 both lost to their respective baselines, confirming binary again now that states fell to 37; inline_max_cost=150 and inline_max_cost=10 were byte-identical to the attribution trial at 0.545983, so the inline band around 60 is flat on this design from 10 to 150. The reference trial, the incumbent high-level values with stock low-level ones, scores 0.899095662521. Two lessons for this component. First, the last-statement bound is slack, not a binding constraint, so like the chaining margin it is not the lever on 3mm; a scheduling step here has to change which control step an operation lands in, not how much room the bound leaves. Second, any scheduling patch on this design must be checked against registered_inputs, because the soft-float sub-functions parameter registration sits one flip away and is worth more than the schedule.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..429fd324a 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -303,6 +303,16 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+    ssspSolver.init();
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Built the delay graph");
+ 
++   /// Basic block of every SDC variable. The delay graph above spans the whole loop, so a path
++   /// leaving an operation may end in any basic block of it; the last-statement constraint below
++   /// needs to tell those apart from the paths that stay in the operation's own basic block.
++   std::vector<unsigned int> varindex_to_bb(next_var_index, 0);
++   for(const auto loop_operation : loop_operations)
++   {
++      varindex_to_bb[operation_to_varindex.at(loop_operation)] =
++          filtered_dfg_graph.CGetNodeInfo(loop_operation).bb_index;
++   }
++
+    for(const auto operation : loop_operations)
+    {
+       std::vector<double> vals;
+@@ -310,6 +320,9 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+       auto op_varindex = operation_to_varindex.at(operation);
+       ssspSolver.exec(op_varindex, vals);
+       double max_delay = 0.0;
++      /// The part of max_delay that the operation's own basic block has to contain: the longest
++      /// path leaving the operation and ending in that same basic block.
++      double local_bb_max_delay = 0.0;
+       unsigned int val_index = 0;
+       for(auto v : vals)
+       {
+@@ -319,6 +332,10 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+             auto localDelay = del + op_timing.at(val_index) + setupDelay;
+             int w = static_cast<int>(std::ceil((localDelay) / clock_period)) - 1;
+             max_delay = std::max(max_delay, localDelay);
++            if(varindex_to_bb.at(val_index) == op_info.bb_index)
++            {
++               local_bb_max_delay = std::max(local_bb_max_delay, localDelay);
++            }
+             solver.add_constraint(op_varindex, val_index, -w);
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                            "---timing constraint " + op_info.vertex_name + "-" + STR(val_index) + " " + STR(w) + " " +
+@@ -334,11 +351,34 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+          auto laststmt_type = laststmt_info.node_type;
+          if((laststmt_type & TYPE_MULTIIF) != 0)
+          {
++            /**
++             * The multi-way branch closing this basic block must not fire before the work of this
++             * basic block is done, and that is all it has to wait for. max_delay is the longest
++             * delay path leaving the operation and ending anywhere in the loop, so when the
++             * operation feeds a chain that continues into a later basic block the branch of this
++             * one is charged for it. The branch has no relationship with that chain: every
++             * operation of the later basic block carries its own dependence and timing
++             * constraints, and its own basic block's branch holds it.
++             *
++             * Split the bound the same way the delay of a chained path is split from the whole
++             * clock periods it structurally needs: keep the part that is structurally required,
++             * the longest path that starts at this operation and ends inside this basic block,
++             * and drop only the part that leaves it. Every other operation of the basic block
++             * reaches this same point in its own turn of the enclosing loop, so the branch is
++             * still held behind all of them, and the bound of an operation with no in-block
++             * successor falls to 0, which is the same "at or before the branch" it had before.
++             *
++             * This is a budget that cannot regress: the constraint is still added for every
++             * operation, its weight is only ever lowered and never below 0, and no dependence
++             * constraint and no timing constraint above is touched, so no chained path can
++             * exceed the clock period that was not already able to.
++             */
+             int w = 0;
+-            if(max_delay != 0.0)
++            if(local_bb_max_delay != 0.0)
+             {
+-               w = static_cast<int>(std::ceil((max_delay) / clock_period)) - 1;
++               w = static_cast<int>(std::ceil((local_bb_max_delay) / clock_period)) - 1;
+             }
++            w = std::max(w, 0);
+             if(operation_to_varindex.count(laststmt) == 0)
+             {
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+@@ -352,7 +392,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+             solver.add_constraint(op_varindex, laststmt_index, -w);
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                            "---last statement constraint " + op_info.vertex_name + "-" + laststmt_info.vertex_name +
+-                               " " + STR(w) + " " + STR(max_delay));
++                               " " + STR(w) + " " + STR(local_bb_max_delay) + " (loop-wide " + STR(max_delay) + ")");
+          }
+       }
+    }

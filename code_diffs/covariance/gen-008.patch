@@ -1,0 +1,139 @@
+# covariance, generation 8
+# commit af7637f43f4a353200a55e1406f897f9b5025c8b
+
+experiment: polybench-lane-c__nangate45__covariance
+
+itr-count: 08
+
+summary: function_allocation tests a callee body size before granting it extra modules, so a cap is only raised where the schedule can hold two calls of the callee at once
+
+hypothesis: the path from the origin runs through gen-01, which granted the most reused callee a second module and did not move the netlist at all. The sources say why: a module count is a cap, not a request -- cdfc_module_binding only passes it to module_clique max_resources -- and parametric_list_based takes a pipelined loop minimum initiation interval from the callee own latency (minIIBC = max(latency), line 2685), not from a resource conflict. With II=2 and a two-cycle __float_adde8m23b_127nih, two adds are never in flight, so the covering serves all three call points from one module whatever the cap says. The next step in the direction the path rewards -- spend area only where it buys cycles -- is to make the pass test that before it spends: rank the single-module callees by sharing relief per unit of area as before, but admit only the ones whose body is small enough to retire inside one control step (SINGLE_STEP_OPERATIONS=32), give those one module per call point instead of a fixed second module, and bound the total duplicated body size (DUPLICATION_OPERATION_BUDGET=64 operations). On covariance this admits neither callee -- __float_add has 205 operations and __float_divSRT4 has 296 -- so both keep one module, and the expectation was area back at the origin level for the same 39241 cycles.
+
+suite fingerprint: 4788c5c85abead32be066eefdf253cacc9a3029ab62c95face76788733db8808
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: d06edb3cecc85f5f3c2ac01675f7c768a1e384b9
+
+parent commit: 976535c6bba0217d6075cc9dcd6426ef3a1d1bd9
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.9,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"SRT4","inline_max_cost":100,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.66652866267; best 0.659753144435
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the body-size test fired as designed -- the log now reads Not duplicating function __float_adde8m23b_127nih: 205 operations do not retire in one control step -- and this time the netlist did move, which closes a gap gen-01 left. The attribution trial scores 0.66652866267 against the incumbent bar 0.659753144435, so the change loses by 0.0068, and the tuned score is the same 0.66652866267 because the attribution trial won the search outright. That number is exactly the bar gen-07 was measured against, which confirms the patch puts function allocation back where the origin had it. The trade is visible and small: cycles stay at 39241, control steps at 29, states at 33, modules at 500, muxes at 52 and II at 2 on both BB16 and BB18, all identical to the incumbent, while the achieved period falls from 3.7824 to 3.7555 ns and the area rises from 19486.627 to 20184.348. That is 1056 ns of latency bought for 698 um2 of area, worth -0.0063 and +0.0096 of cost at this operating point. rtl.diff says where it went: every difference is a selector_MUX name, and the shape changed rather than the count -- selector_MUX_112_reg_0_0_3_0, _4_0 and _5_0 became _0_6, _0_7 and _1_3, and the same deep-chain-to-wide-tree swap happens on MUX_113, 116, 124, 129, 130, 131, the BMEMORY_CTRLN selector and the divider selector. So gen-01 permissive cap of 2 was inert against the origin compiler but is not inert under gen-07 arrival-time mux shaping: declaring the adder with two instances lets that heuristic build deeper, cheaper multiplexer chains in front of the registers, and withdrawing the second instance widens them. The limiter itself has not moved -- all ten worst paths still run from Controller_i.present_state bit 2 into p_float_adde8m23b_127nih_265_i0 registers at 3.62 to 3.72 ns. The flag search added nothing: of eight proposals none beat the attribution trial, and five were exactly inert -- constmul_kcm_enable false, constmultdiv_score area, constmultdiv_score delay, function_proxy true and the kcm-plus-delay pair all reproduce 0.66652866267 to the digit. constmul_enable false is the only constant-multiply knob with an effect and it is worse at 0.703076610229, clock_scale 1.85 is worse at 0.671814288039 and the two combined worse still at 0.698896882308, while the reference trial sits far back at 1.03471487581. For the next node in this component: module count in either direction cannot change the adder instance count, because with II=2 and a 2-cycle callee no two calls overlap, so the cap only perturbs the interconnection binding downstream; the area and period it trades there are real but the trade sits on the wrong side of the bar by 0.0068, and the 0.0096 of area it costs is the term to attack.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index bd6cfb103..c40c76742 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -114,11 +114,17 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
+-/// How many single-module called functions the reuse-pressure heuristic may grant a second module.
+-static const size_t DUPLICATION_BUDGET = 1;
++/// How large a called function's body may be, in operations, for a second module of it to be able
++/// to do any work. Two calls of a callee are in flight at once only when the callee retires inside
++/// a single control step; a larger callee is scheduled over several states, and then it is its own
++/// latency that sets the initiation interval of every loop calling it, which no number of modules
++/// changes.
++static const size_t SINGLE_STEP_OPERATIONS = 32;
+ 
+-/// The largest number of modules the reuse-pressure heuristic may grant one called function.
+-static const unsigned int MAX_MODULES_PER_FUNCTION = 2;
++/// The total body size, in operations, that the reuse-pressure heuristic may duplicate, summed over
++/// the extra modules it grants. A module count is paid for in area whether the schedule uses it or
++/// not, so sharing relief is bought in bounded amounts.
++static const size_t DUPLICATION_OPERATION_BUDGET = 64;
+ 
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+@@ -213,16 +219,22 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       }
+    }
+ 
+-   /// Reuse-pressure duplication. The constraint pass above pins every called function to a single
+-   /// module, so a callee reached from several call points is read through sharing multiplexers and
+-   /// serializes every loop that uses it. Spend a small, fixed duplication budget on the callees
+-   /// where a second module relieves the most sharing per unit of area, ranked by
+-   /// (call points - 1) / operations: a small, heavily reused callee gets one module per call point,
+-   /// while a large one -- a soft divider, say -- stays shared, so the area bill stays bounded.
++   /// Reuse-pressure duplication, bounded by what a second module can actually do. The constraint
++   /// pass above pins every called function to a single module, so a callee reached from several
++   /// call points is read through sharing multiplexers. A module count is a cap, though, not a
++   /// request: the binder takes a second module only when the schedule holds two calls of the
++   /// callee at once, and it holds two at once only when the callee retires inside one control
++   /// step. For a multi-cycle callee the loops calling it take their minimum initiation interval
++   /// from the callee's own latency, so a raised cap is area the schedule never uses and sharing
++   /// multiplexers the second module never removes. So test the callee's body size first: a callee
++   /// small enough to be single-step gets one module per call point, ordered by sharing relief per
++   /// unit of area -- (call points - 1) / operations -- and bounded by a total duplicated body
++   /// size; every larger callee keeps its single module.
+    {
+       struct duplication_candidate
+       {
+          double pressure;
++         size_t operations;
+          std::string fu_name;
+          unsigned int modules;
+       };
+@@ -248,24 +260,40 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+             /// one call point can never hold two concurrent calls, and an empty body has no area
+             continue;
+          }
+-         candidates.push_back({static_cast<double>(call_points - 1) / static_cast<double>(operations), fu_name,
+-                               std::min(call_points, MAX_MODULES_PER_FUNCTION)});
++         if(operations > SINGLE_STEP_OPERATIONS)
++         {
++            /// scheduled over several states: the callers' initiation interval is this callee's own
++            /// latency, and a second module of it would never be given a call to run
++            INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                           "Not duplicating function " + fu_name + ": " + STR(operations) +
++                               " operations do not retire in one control step");
++            continue;
++         }
++         candidates.push_back({static_cast<double>(call_points - 1) / static_cast<double>(operations), operations,
++                               fu_name, call_points});
+       }
+       std::sort(candidates.begin(), candidates.end(),
+                 [](const duplication_candidate& a, const duplication_candidate& b) {
+                    return a.pressure != b.pressure ? a.pressure > b.pressure : a.fu_name < b.fu_name;
+                 });
+-      if(candidates.size() > DUPLICATION_BUDGET)
+-      {
+-         candidates.resize(DUPLICATION_BUDGET);
+-      }
++      size_t duplicated_operations = 0;
+       for(const auto& candidate : candidates)
+       {
++         const auto extra_body = candidate.operations * (candidate.modules - 1);
++         if(duplicated_operations + extra_body > DUPLICATION_OPERATION_BUDGET)
++         {
++            INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                           "Not duplicating function " + candidate.fu_name + ": " + STR(extra_body) +
++                               " more operations exceed the duplication budget");
++            continue;
++         }
++         duplicated_operations += extra_body;
+          HLSMgr->global_resource_constraints[std::make_pair(candidate.fu_name, WORK_LIBRARY)] =
+              std::make_pair(candidate.modules, 1U);
+          INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
+                         "Duplicating function " + candidate.fu_name + " to " + STR(candidate.modules) +
+-                            " resources (reuse pressure " + STR(candidate.pressure) + ")");
++                            " resources (reuse pressure " + STR(candidate.pressure) + ", " + STR(extra_body) +
++                            " more operations)");
+       }
+    }
+ 

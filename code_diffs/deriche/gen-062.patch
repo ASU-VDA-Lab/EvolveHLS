@@ -1,0 +1,78 @@
+# deriche, generation 62
+# commit 07b318ccebb628d0fab47920d9a1842de4ed5d0f
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 62
+
+summary: the dominator allocation lets a caller reached from two call graph edges hold its own callees, instead of handing them to its immediate dominator one level up
+
+hypothesis: fun_dominator_allocation offers a callee to its caller as allocation scope only when that caller has exactly one incoming call graph edge; a caller reached from two places hands every callee to its own immediate dominator instead. Fan-in is not instance count, the same confusion the parent fixed one line below. A caller with two or more callers has two or more users, and a function with more than one user is never skipped by the rule at the end of Exec: it is wrapped once in a scope that dominates its users and reached by proxy, so it exists exactly once. One instance of the caller means one instance of any callee placed inside it, so lifting the callee out to the dominator buys no sharing and costs a wrapper, a proxy per user and the ride through the level it was lifted over. The threshold is raised from one to two, not removed, because the identity holds only while the caller really is shared: a caller excluded from the analysis by simple_functions or by an explicit constraints entry is instantiated once per user and would copy any callee left inside it. Area should fall by the plumbing of every callee that stops being lifted, cycles should not move because no unit count and no schedule changes.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f9298638d44c932576125046d040840707d11391
+
+parent commit: 1063f4f2209c0f07a0606a1a700e3148ae3eb897
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.33,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.549426145142; best 0.539392698421
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The patch is inert on deriche and the attribution trial proves it: area 57360.508, cycles 60885, period 3.789639, instances 38233, nets 43425, 192 muxes, 3440 MUX2_X1, 76 control steps, 90 states, 420 performance conflicts, every figure identical to the parent gen-27 at these same flags, so the compiled netlist is the one the parent produced. The threshold it raises is never reached here: the deriche call graph is a chain, kernel_deriche calls __internal_expf and __internal_exp2f, __internal_expf calls __ieee754_expf, __internal_exp2f calls __internal_powf which calls __ieee754_powf, and every one of those callers has fan-in one, so the rule already offered each of them its own callees. The only vertices with fan-in two are the four soft-float units, which have no callees, and the top, whose immediate dominator is itself. The change is right for a diamond call graph and has nothing to do on this one. Against the incumbent the 0.549426 attribution misses by 1.86 percent, and it misses on time, not area: it carries 1.66 percent less area than the incumbent 58330.609 but closes 3.789639 ns against 3.628038 ns at the same 60885 cycles, so execution time is 4.5 percent longer. The tuned score is 0.542493, 1.26 percent better than the attribution trial and still 0.57 percent above the bar; the winner is proposal 1, flags/t003, clock_scale 1.33 alone, area 57491.645 and period 3.701444, reproducing to the digit the 0.542493 gen-27 measured for that point. The flag search is the useful half of this generation. Three knobs got their first trial on this pair and all three are dead: constmultdiv_score=area in t008, constmultdiv_score=atp in t009 and fsm_encoding=binary in t010 each score exactly 0.542493, the same RTL as clock_scale 1.33 alone, so neither the constant multiply lowering nor the 90 state encoding responds to them. The clock_scale plateau is now bracketed on this compiler: 1.28 gives 0.558201 and 1.36 gives 0.565931, both worse than 0.542493 at 1.33, so 1.33 is a floor and not an edge. inline_max_cost 120 is worse at both ends of it, 0.563946 with 1.33 and 0.559721 with 1.44. The reference trial is 0.814008, the same number gen-27 recorded. For the tree: placement in function_allocation is exhausted for this pair. The four soft-float units have two real users each, the top and __ieee754_expf, so their scope is forced to the top, and un-sharing them is exactly what function_proxy=False already measures, 70611 area in gen-59 flags/t007 against 57360 here, so their proxy plumbing costs about 13000 area units less than the four copies it saves. What is left in this component is a mechanism and not a threshold: global_resource_constraints is populated here, and a shared unit is capped at one instance, which is what holds the top at 76 control steps.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index b58320b8c..6b643090d 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -133,6 +133,26 @@ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__bui
+ /// once is still counted more than once and still stops the climb.
+ static const unsigned int MAX_INSTANCES_PER_CALLER = 1;
+ 
++/// How many callers a function may have and still host its own callees, instead of handing them to its
++/// dominator.
++///
++/// The loop below picks the scope a callee is offered to: the caller itself when the caller has exactly one
++/// incoming call graph edge, the caller's immediate dominator otherwise. The threshold on the caller's
++/// fan-in is therefore one, and a caller reached from two places hands every callee one level up, where the
++/// callee pays a wrapper, a proxy per user and the ride through the level it was lifted over.
++///
++/// Fan-in is not instance count, the same confusion MAX_INSTANCES_PER_CALLER above is about. A caller with
++/// two or more callers is a caller with two or more users, and a function with more than one user is never
++/// skipped by the rule at the bottom of Exec: it is allocated once in a scope that dominates its users and
++/// reached by proxy, so it exists exactly once. One instance of the caller means one instance of any callee
++/// placed inside it, so lifting the callee out buys nothing and costs the plumbing.
++///
++/// Raising the threshold to two lets a callee stay inside a caller that two call sites reach. The step is
++/// kept at two rather than removed because the identity above holds only while the caller really is shared:
++/// a caller excluded from the sharing analysis, by `simple_functions` or by an explicit `--constraints`
++/// entry, is instantiated once per user, and a callee left inside it is copied with it.
++static const unsigned int MAX_CALLER_FANIN_FOR_LOCAL_SCOPE = 2;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -305,7 +325,9 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       for(const auto& current_vertex : topology_sorted_vertex)
+       {
+          CallGraph::vertex_descriptor vert_dominator;
+-         if(subgraph.in_degree(current_vertex) != 1)
++         /// a caller reached from at most MAX_CALLER_FANIN_FOR_LOCAL_SCOPE places is itself allocated once,
++         /// so it can hold its callees; above that the callees are offered to its immediate dominator
++         if(subgraph.in_degree(current_vertex) > MAX_CALLER_FANIN_FOR_LOCAL_SCOPE)
+          {
+             vert_dominator = cg_dominators.getImmediateDominator(current_vertex);
+          }

@@ -1,0 +1,156 @@
+# ludcmp, generation 7
+# commit 9966df8c4dba58b44ba031f147c68f158bcc8d12
+
+experiment: polybench-lane-a__nangate45__ludcmp
+
+itr-count: 07
+
+summary: binding: a chordal register color is charged by the distinct write sources it carries, so a value joins the register that already holds its own source
+
+hypothesis: the parent opened chaining across calls and paid for it in register input multiplexers; the reference showed that recoloring the chordal conflict graph by affinity can cut that area but lost the clock, because it scored a color by the largest pairwise compatibility weight and so packed values that merely share operands into one register. This brings the reference mechanism into the parent, recoloring over the same maximum-cardinality-search order with the plain coloring kept as a register-count floor, but changes what is optimised. A color costs the number of distinct write sources its members already carry, and a value joins a color for free only when some member is written by the same functional unit instance or is tied to it by a phi, that is get_compatibility_weight at 5 or above, which also covers the 6 to 8 shared input register port match; weight 4 for shared operands, 3 for a direct read and 2 for the same unit type save no multiplexer source and count as none. The free color with the lowest resulting source count wins, with the first free color as the tie break, so a matching register is always preferred and, with no match, the narrowest multiplexer grows rather than the widest. A new color is opened on exactly the plain greedy condition and the whole recoloring is discarded if it costs an extra register. This should cut register input multiplexer depth, moving the critical path down at an unchanged cycle count and an unchanged register count.
+
+suite fingerprint: 32ed6bc127d8bc0235a81306b0ec940456e2865e26797def4a5b2cb09941a31d
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 093779123210c61901d1b0adb396a32b0de182c6
+
+parent commit: 6d752e82a80774e9877b1499d702dd36c8377b3f
+
+operator: e2 915c3cfc9a7391a2edd69d750e5fefa60b283828
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.6208712345198513,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":true,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.582289942274; best 0.583078154944
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: The attribution trial, the patched compiler under the incumbent flags, costs 0.582290 against the incumbent bar of 0.583078, so the compiler change wins and the generation accepts, by a thin margin of 0.000788. The mechanism moved the path, not the register count. Registers stay at 20 against a lower bound of 20, so there was no register to save and the plain-coloring floor never fired; cycles stay at 59051 over 55 control steps and 87 states, and the four inner loops keep II 2 at iteration latency 6. What changed is which values share a register: the RTL differs from the incumbent, and the effective period falls from 3.034163 to 3.013180 ns, a 0.69 percent shorter path, at 2.98 ns with 5.09 ns of slack. Area moved the wrong way, from 23302.1 to 23438.3 um2 with instances up from 15078 to 15186 and the mux count flat at 85, so the 0.4 weighted area loss of 0.58 percent eats most of the 0.6 weighted latency gain. The flag search added much more than the compiler: the tuned score is 0.571596, from proposal 4, shared_input_registers=true alone at the incumbent clock scale, which is the knob that turns on the weight 6 to 8 port match this patch counts as a shared source; it cuts the mux count from 85 to 82 and the effective period to 2.917506 at 23408.5 um2. The clock_scale 2.0 family that won on earlier compilers did not win here, 0.595801 at best, because the incumbent now holds no_chain_memories. All 10 trials passed, none failed and none were dropped. The next step in this direction should charge the source count on the port the value feeds rather than on the register as a whole, since the gain came from multiplexer depth while total area grew.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..175c9529d 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -165,13 +165,115 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+       }
+    }
+ 
+-   /// sequential vertex coloring based on left edge sorting
++   /// sequential vertex coloring based on left edge sorting; its number of
++   /// colors is the register count the recoloring below may not lose to
+    auto num_colors = boost::sequential_vertex_coloring(
+        cg,
+        boost::make_iterator_property_map(vertex_order.begin(), boost::identity_property_map(),
+                                          boost::graph_traits<conflict_graph>::null_vertex()),
+        color);
+ 
++   /// Source driven recoloring over the same elimination order.
++   /// The plain coloring above takes the first free color, so the set of
++   /// functional unit outputs that drive a register is accidental, and every
++   /// distinct driver is one more source of the input multiplexer of that
++   /// register. Chaining across calls keeps more values live at once, which
++   /// makes those multiplexers, not the registers, the cost. So a color is
++   /// charged here by the number of distinct write sources its members
++   /// already carry, and a value joins a color for free only when a member of
++   /// it is written by the same functional unit instance or is tied to the
++   /// value by a phi: get_compatibility_weight scores 5 for exactly that, and
++   /// 6 to 8 for the shared input register port match, which saves a source
++   /// too. A lower weight, 4 for shared operands, 3 for a direct read, 2 for
++   /// the same unit type, saves no multiplexer source and counts as none
++   /// here. The free color with the lowest resulting source count is taken,
++   /// so a matching color is always preferred and, with no match, the
++   /// narrowest multiplexer grows rather than the widest one. A new color is
++   /// opened on exactly the plain greedy condition, that is only when a
++   /// conflicting value holds every color opened so far, and the whole
++   /// recoloring is discarded when it costs an extra register.
++   const std::vector<cg_vertices_size_type> plain_color_vec = color_vec;
++   const auto plain_colors = num_colors;
++
++   /// the lowest weight that means "this register already carries my source"
++   const int SAME_SOURCE_WEIGHT = 5;
++
++   std::vector<std::vector<unsigned int>> color_members;
++   std::vector<unsigned int> color_sources;
++   std::vector<bool> is_colored(cg_num_vertices, false);
++   std::vector<bool> forbidden;
++   for(unsigned int i = 0; i < cg_num_vertices; ++i)
++   {
++      const auto vx = vertex_order[i];
++      const auto vx_index = static_cast<unsigned int>(get(boost::vertex_index, cg, vx));
++      forbidden.assign(color_members.size(), false);
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         const long unsigned int adj_index = get(boost::vertex_index, cg, adj);
++         if(is_colored[adj_index])
++         {
++            forbidden[color_vec[adj_index]] = true;
++         }
++      }
++      auto chosen = color_members.size();
++      unsigned int best_sources = 0;
++      bool chosen_shares_source = false;
++      for(size_t c = 0; c < color_members.size(); ++c)
++      {
++         if(forbidden[c])
++         {
++            continue;
++         }
++         bool shares_source = false;
++         for(const auto member : color_members[c])
++         {
++            if(HLS->storage_value_information->get_compatibility_weight(vx_index, member) >= SAME_SOURCE_WEIGHT)
++            {
++               shares_source = true;
++               break;
++            }
++         }
++         /// what this register would cost in multiplexer sources once the
++         /// value is written into it
++         const unsigned int sources_after = color_sources[c] + (shares_source ? 0u : 1u);
++         /// the first free color is the plain greedy choice and stays the tie
++         /// break, so the coloring moves only on a strictly cheaper register
++         if(chosen == color_members.size() || sources_after < best_sources)
++         {
++            best_sources = sources_after;
++            chosen = c;
++            chosen_shares_source = shares_source;
++         }
++      }
++      if(chosen == color_members.size())
++      {
++         color_members.push_back(std::vector<unsigned int>());
++         color_sources.push_back(0);
++         chosen_shares_source = false;
++      }
++      color_members[chosen].push_back(vx_index);
++      if(!chosen_shares_source)
++      {
++         ++color_sources[chosen];
++      }
++      color_vec[vx_index] = static_cast<cg_vertices_size_type>(chosen);
++      is_colored[vx_index] = true;
++   }
++
++   if(color_members.size() <= plain_colors)
++   {
++      num_colors = color_members.size();
++   }
++   else
++   {
++      /// the recoloring asked for more registers than the plain one: keep the
++      /// plain one, a saved multiplexer source is never worth a register
++      for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
++      {
++         color_vec[vindex] = plain_color_vec[vindex];
++      }
++   }
++
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));
+    const auto states = HLS->fsm_info->vertices();

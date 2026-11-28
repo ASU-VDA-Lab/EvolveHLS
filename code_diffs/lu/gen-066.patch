@@ -1,0 +1,98 @@
+# lu, generation 66
+# commit cad5cce8fa8a11f4e6878becaf9b4a5ff76397f0
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 66
+
+summary: an operation reaching a unit the module binder may share is charged the one multiplexer level that share would build, so the schedule leaves the slack the binder asks for before it decides to replicate instead
+
+hypothesis: the schedule and the module binder contradict each other about what sharing costs. cdfc_module_binding::weight_computation drops the compatibility edge between two operations as soon as either has less leftover budget than one multiplexer level of their unit, and the budget it reads is 0.97 times the clock budget, less the ending time the schedule gives, less setup and hold. The scheduler builds that ending time believing a share is free, so at clock_scale 1.62 it chains to the edge of the 8.1 ns budget and leaves none; the binder reads the absence of slack as no multiplexer fitting there, and gives every operation its own instance. The model is self-consistent only in the direction of maximum area. kernel_lu ends with the inlined soft-float bodies spread over about 900 single-cycle operations, 115 on ui_shr_node_FU, 113 on ui_shl_node_FU and 114 on ui_and_node_FU, and the area term carries 0.273 of the incumbent score of 0.531 against latency 0.258, so area is the larger half. The parent charges the operand selection only where the instance budget is finite; where it is unbounded nothing is charged, and those are exactly the replicated units. This patch reserves what the hardware builds, by the argument the parent itself makes, that an operand port is one piece of wire whichever state drives it: one multiplexer level on the path into a unit the binder may share. The predicate is the admission test the binder uses, unbounded budget, no memory channels, single cycle, not a shared function or proxy, wider than eight bits and larger than the multiplexers a share would build, so a unit the binder would refuse anyway pays nothing. The metric to move is area through the module count, at the cost of the control steps the reserved levels push chains past.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: 7850f478fb33b8a50ba91fab6a6fea25576063f1
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.7,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":160,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.612592452268; best 0.530709203208
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.612592452268 against a bar of 0.530709203208 and the generation rejects. The reservation did exactly what it was built to do and the binder ignored it, which is the result. It worked: the kernel_lu scheduling slack rises from 0.069169925584589009 at the parent to 0.9784188522170467 here, more than the 0.5592 ns a 32-bit multiplexer level costs, so the slack cdfc_module_binding asks for is now there with room to spare. The binder did not use it. Modules stay at 416, the count the incumbent has; registers stay at 31 against a lower bound of 29; multiplexers go the wrong way, 48 to 50; and the operation census per functional unit is the one the incumbent has, unit for unit, 115 ui_shr_node_FU, 113 ui_shl_node_FU, 114 ui_and_node_FU, 81 ui_or_node_FU, 54 ui_select_node_FU, 52 ui_eq_node_FU, with only UUdata_converter_FU moving, 104 to 103. Nothing was shared. What the reservation did buy was the cost it was supposed to be worth paying: two more control steps, 24 to 26, 23 states to 25, and 14910 more cycles, 74276 to 89186, with area up 5.1 percent to 16743.637 and the path from 2.6925156089035003 to 2.8349199234967495 ns. The tuned score is 0.5606873555731617 at clock_scale 1.70, and that number is the gen-63 measurement of 1.70 to the last digit, 0.560687355573: at an 8.5 ns budget the reserved levels are absorbed whole and the compiler reproduces the RTL of the parent exactly, so the winner is the plateau and not a gain. 1.78 is 0.5648812227808142, and 1.86, 1.94 and 2.0 saturate together at 0.5678304907604358, 0.5678304865486463 and 0.5678304833898045, as does timing_model SIMPLE at 1.78, 0.5678305898132857. inline_max_cost 120, measured here for the first time, is a clear loss on its own at 0.6252064602337655 and 0.5862764797663631 with 1.78, which closes that direction as 200 was closed at gen-63. The reference trial is 0.8108875127925731. Co-simulation passes 1 of 1 and the design closes its 5.0 ns nominal clock at 5.26508007650325 ns of slack. The lesson for this component is that the roughly 900 replicated single-cycle units in kernel_lu are not a slack-limited binding outcome: giving the binder fourteen times the slack it had changed no module, no register and no share, so the compatibility edges it drops are dropped before the slack test, on conflict or on area, and the next move against the area term must change which operations conflict or what a share is scored, not how much budget is left over for one.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 800a26b0b..513165d0c 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3185,6 +3185,57 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+             }
+          }
+       }
++      /// The block above charges the operand selection of a shared unit only where the instance budget is finite.
++      /// Where it is unbounded the model charges nothing, and the module binder is then the one that decides whether
++      /// a multiplexer appears on that port. It takes that decision against the slack this schedule leaves:
++      /// cdfc_module_binding drops the compatibility edge between two operations as soon as either of them has less
++      /// leftover budget than one multiplexer level of their unit. So the two halves of the model contradict each
++      /// other. The scheduler chains up to the whole clock budget on the assumption that a share costs nothing,
++      /// which leaves no slack; the binder reads that absence of slack as "no multiplexer fits here" and hands every
++      /// operation its own instance. The model is self-consistent only in the direction of maximum area.
++      ///
++      /// Reserve what the hardware builds, which is the same argument the block above makes for the finite case: an
++      /// operation reaches a unit it shares through one multiplexer level, because the operand port is one piece of
++      /// wire whichever state drives it. Charged here, the level makes a chain stop one level short of the budget,
++      /// so the slack the binder asks for is the slack the schedule actually left, and the share can happen in place
++      /// of a replica. Unlike the block above this is not another term competing for the headroom on the critical
++      /// state: it is the headroom, put where the binder looks for it.
++      ///
++      /// The predicate is the binder's own admission test, so that the model and the binder agree on which units are
++      /// at stake: an unbounded instance budget (the finite case is charged above), no memory channels, a single
++      /// cycle, and not a shared function or one of its proxies -- cdfc_module_binding's cond1. Narrower than nine
++      /// bits, or cheaper than the multiplexers a share would build, and the binder refuses the share on area
++      /// grounds whatever the slack is -- its cond2 -- so a unit it would never share needs no reservation and pays
++      /// nothing here.
++      if(!is_load_store && second_operation != ENTRY_ID && second_operation != EXIT_ID &&
++         CanImplementSetNotEmpty(second_operation))
++      {
++         const auto shared_fu_type = GetFuType(second_operation);
++         if(get_number_fu(shared_fu_type) == INFINITE_UINT && get_number_channels(shared_fu_type) < 1 &&
++            get_worst_number_of_cycles(shared_fu_type) <= 1)
++         {
++            const auto shared_fu_library = get_fu_name(shared_fu_type).second;
++            if(shared_fu_library != WORK_LIBRARY && shared_fu_library != PROXY_LIBRARY)
++            {
++               const auto shared_fu_prec = get_prec(shared_fu_type);
++               const auto small_normalized_resource_area =
++                   parameters->IsParameter("small_normalized_resource_area") ?
++                       parameters->GetParameter<double>("small_normalized_resource_area") :
++                       2.0;
++               if(shared_fu_prec > 8 && compute_normalized_area(shared_fu_type) >= small_normalized_resource_area)
++               {
++                  const auto ret = estimate_muxNto1_delay(shared_fu_prec, 2);
++                  if(ret != 0.0)
++                  {
++                     INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                    "---Connection time reserved for the operand selection of a shareable unit " +
++                                        STR(ret));
++                     connection_time += ret;
++                  }
++               }
++            }
++         }
++      }
+       if(first_operation != ENTRY_ID && IRM->GetIRNode(first_operation)->get_kind() == assign_stmt_K)
+       {
+          const auto first_operation_tn = IRM->GetIRNode(first_operation);

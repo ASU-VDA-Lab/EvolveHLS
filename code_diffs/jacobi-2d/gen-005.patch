@@ -1,0 +1,171 @@
+# jacobi-2d, generation 5
+# commit 4fcc3bfe5edd2a90ecbf923682dc5ffbac9c4b34
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 05
+
+summary: size a shared multi-cycle unit from the busy time it has to absorb in one loop body, not from the count the function constraints asked for
+
+hypothesis: a constrained unit is the resource bound of every loop that uses it, and that bound is its busy time, not its operation count: a unit whose operations take L cycles each is held that long by every one of them, so a body issuing n of them on one instance cannot start an iteration more often than every n times L cycles. The resMII in parametric_list_based divides the operation count by the instance count and never multiplies by L, which is why the origin reports minII=4 for a body whose four 2-cycle __float_add calls really need 8, and why the modulo scheduler then settles at II=8. Measure each constrained unit busy time per loop body and grant the instances that bring it within SHARING_SLACK=2 times the floor its own operation latency sets, never fewer than the constraints already ask: the adder, busy 8 cycles, gets a second instance and the multiplier, busy 2, stays single. This should halve II and cycles, with area paying for one adder copy only, not for the uniform copy of every called leaf that the incumbent function-allocation rule makes.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 0fc32913b823678c93112f42b66a65d2a2fdbfd4
+
+parent commit: 757f33e8ced2b63edd84a1d4d23903a9bffa308b
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.4,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.500119788328; best 0.471418935208
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, costs 0.500120 against a bar of 0.471419, so the candidate is rejected, but it is the first node on this branch to move latency at all and it cuts the parent cost of 0.597965 by 16 percent. The mechanism fired exactly once and exactly where it was aimed. The hls.log of flags/t001 reports that unit __float_adde8m23b_127nih is busy 8 cycles in one loop body against a 2-cycle operation latency and its instances go from 1 to 2, while the multiplier, busy 2 cycles, is left single; minII falls from 4 to 2 and both pipelined loops settle at II=4 instead of 8. Cycles fall 43862 to 24982, 43 percent, against an area rise 19364.8 to 22251.4, 15 percent, at a 3.39 ns critical path with 2.23 ns of slack on the 5.0 ns nominal clock. The flag search added a little more: the winner was flags/t004, clock_scale=1.4 alone, tuned 0.488909, which trades 3.39 for 3.59 ns of period to cut the schedule from 104 states to 66 and cycles to 24022 while giving back 1106 um2 of area. clock_scale=1.25 at 0.493374, timing_model=EC at 0.494204 and the two together at 0.493632 all land within 0.006 of it, clock_scale=1.55 overshoots at 0.520821, and constmultdiv_score=area was a no-op at 0.500388. The reference trial costs 0.729790, so the comparison is not a flag-baseline artifact. The hypothesis holds on latency and fails on area: at the same 24982 cycles this candidate synthesizes to 22251.4 um2 while gen-01, which copies the multiplier as well, reached 22053.5, so the multiplier copy this rule saves is worth under one percent of the design and the saving is swallowed by the parent chordal-colouring change this branch carries. Area, at 0.304 of the 0.500 total, is now the term to attack, and the measured timing says where: all ten worst paths start at the controller present_state register and end in a datapath input register, so with 104 states it is the FSM decode, not the arithmetic, that sets the period.
+
+targeted files: src/HLS/module_allocation/allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation.cpp b/src/HLS/module_allocation/allocation.cpp
+index d4464fd7d..03fdbd395 100644
+--- a/src/HLS/module_allocation/allocation.cpp
++++ b/src/HLS/module_allocation/allocation.cpp
+@@ -35,6 +35,7 @@
+ #include "allocation_information.hpp"
+ #include "application_frontend_flow_step.hpp"
+ #include "area_info.hpp"
++#include "basic_block.hpp"
+ #include "behavioral_helper.hpp"
+ #include "call_graph_manager.hpp"
+ #include "cpu_time.hpp"
+@@ -2324,6 +2325,122 @@ DesignFlowStep_Status allocation::InternalExec()
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                      "---Number of complex operations: " + STR(allocation_information->n_complex_operations));
+    }
++
++   /// Size a constrained multi-cycle unit from the busy time it has to absorb
++   /// in one loop body, instead of leaving it at whatever count the function
++   /// constraints happened to ask for.
++   ///
++   /// A constrained unit is also the resource bound of every loop that uses it.
++   /// The bound is not the number of operations but their *busy time*: a unit
++   /// whose operations take `latency` cycles each is held for that long by every
++   /// one of them, so a body issuing `n` of them on one instance cannot start an
++   /// iteration more often than every `n * latency` cycles. The list scheduler's
++   /// own resMII divides the operation count by the instance count and never
++   /// multiplies by the latency, so a multi-cycle unit is the one place where
++   /// that estimate is optimistic and the real bound is hidden until the modulo
++   /// reservation table rejects one candidate II after another.
++   ///
++   /// A single operation already costs `latency` cycles, so no instance count can
++   /// take the body below that floor. Grant each unit the instances that bring
++   /// its busy time within SHARING_SLACK times that floor and stop there: the
++   /// first copies buy the largest share of the bound, and chasing the floor
++   /// itself pays a whole extra module for the last factor of SHARING_SLACK. The
++   /// target is absolute, so a unit the constraints already size generously is
++   /// left alone and never cut, and recomputing it changes nothing.
++   if(!allocation_information->node_id_to_fus.empty())
++   {
++      /// How close a unit's busy time may stay to the floor its own operation
++      /// latency sets before the unit counts as the body's bottleneck.
++      const unsigned int SHARING_SLACK = 2;
++      /// Operations outside a loop run once: sizing a unit for them buys area
++      /// and no initiation interval, so only loop bodies are measured.
++      const auto bb_graph = FB->GetBBGraph(FunctionBehavior::BB);
++      CustomUnorderedMap<unsigned int, unsigned int> node_id_to_loop_bb;
++      for(const auto bb : bb_graph.vertices())
++      {
++         const auto& bb_info = bb_graph.CGetNodeInfo(bb);
++         if(bb_info.loop_id == 0)
++         {
++            continue;
++         }
++         for(const auto stmt : bb_info.statements_list)
++         {
++            node_id_to_loop_bb[cfg.CGetNodeInfo(stmt).GetNodeId()] = bb_info.get_bb_index();
++         }
++      }
++      /// unit -> loop body -> cycles the unit is busy in it, and unit -> the
++      /// longest latency of a single one of its operations
++      std::map<unsigned int, std::map<unsigned int, unsigned int>> busy_cycles;
++      std::map<unsigned int, unsigned int> op_latency;
++      for(const auto& op : allocation_information->node_id_to_fus)
++      {
++         const auto node_id = op.first.first;
++         /// Only demand that cannot go anywhere else: an operation with more
++         /// than one candidate unit may be bound off this one.
++         if(node_id == ENTRY_ID || node_id == EXIT_ID || op.second.size() != 1)
++         {
++            continue;
++         }
++         const auto bb_it = node_id_to_loop_bb.find(node_id);
++         if(bb_it == node_id_to_loop_bb.end())
++         {
++            continue;
++         }
++         const auto fu = *(op.second.begin());
++         /// An unbounded operation has no cycle count to add up.
++         if(!allocation_information->is_operation_bounded(node_id, fu))
++         {
++            continue;
++         }
++         const auto cycles = allocation_information->get_cycles(fu, node_id);
++         busy_cycles[fu][bb_it->second] += std::max(cycles, 1u);
++         op_latency[fu] = std::max(op_latency[fu], cycles);
++      }
++      for(const auto& fu_bodies : busy_cycles)
++      {
++         const auto fu = fu_bodies.first;
++         const auto latency = op_latency.at(fu);
++         /// A single-cycle unit's busy time is its operation count, which is
++         /// exactly what resMII already sees: nothing is hidden there.
++         if(latency < 2)
++         {
++            continue;
++         }
++         const auto n_instances = allocation_information->tech_constraints[fu];
++         if(n_instances == INFINITE_UINT || n_instances == 0)
++         {
++            continue;
++         }
++         /// A memory or channel unit's count is the memory interface, and a
++         /// proxy wrapper has to stay unique; neither is a scheduling choice.
++         if(allocation_information->is_memory_unit(fu) || allocation_information->is_proxy_memory_unit(fu) ||
++            allocation_information->is_direct_access_memory_unit(fu) ||
++            allocation_information->is_indirect_access_memory_unit(fu) ||
++            allocation_information->is_proxy_wrapped_unit(fu) ||
++            allocation_information->get_number_channels(fu) >= 1 ||
++            allocation_information->get_fu_name(fu).second == PROXY_LIBRARY)
++         {
++            continue;
++         }
++         unsigned int peak = 0;
++         for(const auto& body : fu_bodies.second)
++         {
++            peak = std::max(peak, body.second);
++         }
++         const auto floor_cycles = SHARING_SLACK * latency;
++         const auto target = (peak + floor_cycles - 1) / floor_cycles;
++         if(target <= n_instances)
++         {
++            continue;
++         }
++         allocation_information->tech_constraints[fu] = target;
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                        "---Unit " + allocation_information->get_fu_name(fu).first + " is busy " + STR(peak) +
++                            " cycles in one loop body against a " + STR(latency) +
++                            "-cycle operation latency: instances " + STR(n_instances) + " -> " + STR(target));
++      }
++   }
++
+    if(!allocation_information->node_id_to_fus.empty() and bb_version == 0)
+    {
+       for(const auto& op : allocation_information->node_id_to_fus)

@@ -1,0 +1,120 @@
+# doitgen, generation 32
+# commit 42d7d2db42ef7a89970963024ee895a8d7185c10
+
+experiment: polybench-lane-f__nangate45__doitgen
+
+itr-count: 32
+
+summary: the list scheduler charges a chained memory edge the multiplexer that the real references of the array build over its channels, instead of a whole controller delay
+
+hypothesis: when a data edge is chained inside one control step and its producer reads an array reached by more references than the array has channels, the list scheduler adds a whole EstimateControllerDelay to the start time of the consumer, a 16-bit multiplier delay scaled by the number of states of the entire function. That flat charge stands in for the address and port selection the array has to drive, yet the multiplexer that selection drives is already charged separately by the load and store branch of GetConnectionTime, as estimate_muxNto1_delay over references divided by twice the channels. The merge of the three references is this. gen-01 and gen-02 both replaced a flat worst-case charge with the demand read off the real structure, and gen-02 found its fan-in term neutralised because it capped the result against the stock value. gen-03 found that the inner loop body of doitgen is timing-bound in the modelled load-multiply-add chain, and asked a later node to shorten that modelled chain at a fixed clock. MemoryPortSelectionDelay does that. The correction becomes the multiplexer levels that the references sharing one channel really build, the ceiling of log2 of the ceiling of references over channels, levels of mux_time_unit at the precision of the unit, and it is capped below the stock controller delay rather than against it, so the charge can only drop and a chaining the scheduler already allowed is never withdrawn. On doitgen both arrays are reached by more references than the four channels, so the charge is live on every load edge of BB12. It should move latency through cycles, by letting a load chain into the multiply inside one control step and removing a control step from the pipelined body, which is paid once per loop entry as prologue and epilogue. Area should be near unchanged, and the real path has room because the origin measures 2.71 ns against the 5 ns nominal clock.
+
+suite fingerprint: 1885dba8ecddb1abf15ae28ad9bbfc5cf9e1bc0879ae88b3d015d2f8d66532ea
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: e7eb2067df48127e9232efdf0a2786fa6dc3e529
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: e1 bda27b251c471967407832bf757d4d6d4dcc0550 e31de4c25bca26c6b73a83ca2364686d334c7b3b b8b83095d4d3513753a6268555145aecc1258323
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.95,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":250,"memory_policy":"ALL_BRAM","module_binding":"UNIQUE","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.827357683441; best 0.619784434043
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, scores 0.827357683441 against the incumbent bar 0.619784434043, so the compiler change is rejected. It is not inert. The RTL changed, and the mechanism is visible in the schedule as 17 control steps, 21 states and BB12 pipelined at II=2 with iteration latency 4 against maxII 4, where gen-03 measured iteration latency 6 against maxII 5 on the stock scheduler. The correction therefore did shorten the modelled load-multiply-add chain that gen-03 asked a later node to shorten, and it brought the modelled body down to the length of the plain schedule, which is what the cap in gen-03 could not find at the older clock. It did not pay. Cycles stay at 16022 and area is 12967.767 at a 3.45 ns path with 5.51 ns slack, so the budget the correction freed went into longer real paths instead of fewer cycles. Two findings for the tree. First, the mechanism sits on a live and valuable path. Proposal 8, no_chain_memories true, which switches memory chaining off at the source, costs 0.978098697799 against 0.827357683441, so chaining a memory producer into its consumer is worth 0.15 of cost on doitgen, and the next node should keep working here, on which edges are chained rather than on how the chain is charged. Second, the sign of the clock_scale gradient inverted under this patch. clock_scale 1.95 alone costs 0.899217490643 and 2.0 reaches the same netlist at 0.899217486656, both far worse than leaving it at 1.8, while on the incumbent compiler gen-30 measured 1.95 as its best row. A scheduler that already packs more work into a step does not want a wider step as well. The tuned score is 0.724691541701, so the flag search adds 0.103 on top of the attribution trial, with proposal 5, inline_max_cost 250 together with clock_scale 1.95, trial flags/t007, which reaches 15392 cycles, 16 control steps, 20 states, BB12 at II=2 with iteration latency 3, and area 13808.857 at a 2.69 ns path. inline_max_cost 250 needs the clock with it, since alone it is 0.881832693443, worse than the attribution trial. The reference trial is 0.965867602003, the same figure every earlier generation of this pair has reported, so the mechanism changes nothing under the stock low-level configuration. The reading is that the tighter 1.0 clock scale there leaves no chained memory edge for the correction to touch.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp, src/HLS/scheduling/parametric_list_based.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..6300db7fd 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -63,6 +63,7 @@
+ #include "utility.hpp"
+ #include "xml_document.hpp"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #if !HAVE_UNORDERED
+@@ -2306,6 +2307,42 @@ unsigned parametric_list_based::computeLatestStep(
+    return latest_cs;
+ }
+ 
++double parametric_list_based::MemoryPortSelectionDelay(const unsigned int from_fu_type) const
++{
++   /// The charge this replaces is a whole controller delay, a 16-bit multiplier delay scaled by the
++   /// number of states of the whole function. It stands in for the address and port selection that an
++   /// array reached by more references than it has channels has to drive before the access starts.
++   /// What that selection really builds is a multiplexer tree over the references that share one
++   /// channel, and nothing wider: ceil(references / channels) sources, so ceil(log2(.)) levels.
++   const auto controller_delay = HLS->allocation_information->EstimateControllerDelay();
++   const auto var = HLS->allocation_information->is_memory_unit(from_fu_type) ?
++                        HLS->allocation_information->get_memory_var(from_fu_type) :
++                        HLS->allocation_information->get_proxy_memory_var(from_fu_type);
++   const auto n_channels = HLS->allocation_information->get_number_channels(from_fu_type);
++   if(!var || n_channels == 0)
++   {
++      /// the demand is not countable here: keep the charge the scheduler always made
++      return controller_delay;
++   }
++   const auto references = HLSMgr->Rmem->get_maximum_references(var);
++   const auto port_sources = (references + n_channels - 1) / n_channels;
++   size_t n_levels = 0;
++   for(; port_sources > (static_cast<size_t>(1) << n_levels); ++n_levels)
++   {
++      ;
++   }
++   const auto demand_delay = static_cast<double>(n_levels) *
++                             HLS->allocation_information->mux_time_unit(
++                                 HLS->allocation_information->get_prec(from_fu_type));
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                  "---Memory port selection: " + STR(references) + " references over " + STR(n_channels) +
++                      " channels, " + STR(n_levels) + " multiplexer levels, demand delay " + STR(demand_delay) +
++                      " against controller delay " + STR(controller_delay));
++   /// Never charge more than the stock controller delay: the correction may only shrink, so a
++   /// chaining the scheduler already allowed is never withdrawn by this mechanism.
++   return std::min(controller_delay, demand_delay);
++}
++
+ void parametric_list_based::compute_starting_ending_time_asap(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor v,
+     const unsigned int fu_type, const unsigned int cs, double& current_starting_time, double& current_ending_time,
+@@ -2363,7 +2400,7 @@ void parametric_list_based::compute_starting_ending_time_asap(
+                                                      HLS->allocation_information->get_proxy_memory_var(from_fu_type)) >
+                 HLS->allocation_information->get_number_channels(from_fu_type))
+          {
+-            return HLS->allocation_information->EstimateControllerDelay();
++            return MemoryPortSelectionDelay(from_fu_type);
+          }
+          return 0.0;
+       }();
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..c697ef3d9 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -236,6 +236,15 @@ class parametric_list_based : public SchedulingStep
+     */
+    void compute_function_topological_order();
+ 
++   /**
++    * Delay charged on a data edge whose producer reads an array reached by more references than the
++    * array has channels. The stock charge is a whole controller delay; this is the multiplexer the
++    * references that share one channel really build, and it is never larger than the stock charge.
++    * @param from_fu_type is the functional unit of the producer
++    * @return the correction to charge on the edge
++    */
++   double MemoryPortSelectionDelay(const unsigned int from_fu_type) const;
++
+    bool compute_minmaxII(std::list<OpGraph::vertex_descriptor>& bb_operations, const OpVertexSet& Operations,
+                          const unsigned int& ctrl_steps, unsigned int bb_index, unsigned& minII, unsigned& maxII,
+                          std::vector<std::pair<OpGraph::vertex_descriptor, OpGraph::vertex_descriptor>>& toBeScheduled);

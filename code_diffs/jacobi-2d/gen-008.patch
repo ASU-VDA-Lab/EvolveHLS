@@ -1,0 +1,144 @@
+# jacobi-2d, generation 8
+# commit f0d60008d9710348547f78affe1bbcf5d0ddf227
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 08
+
+summary: size the catch-all function constraint from the square root of the calls one basic block issues, instead of granting every callee exactly one instance
+
+hypothesis: the path says the scores reward one thing, cutting the pipelined loop's initiation interval by giving the queueing soft-float leaf more copies, and that the opposite lever is dead: the parent changed interconnect detail at identical cycles and lost. The demand that sets the interval is per block, not per program: a call site in a block that never runs with another never queues on it, so the catch-all should read the largest number of calls to a function inside one basic block. The copies are not that demand itself. With k copies the block's queue is n/k deep, so the k-th copy shortens it by n/(k(k-1)) while every copy costs the same area, and granting copies while the marginal cycles still pay for one gives k(k+1) <= n, that is k = round(sqrt(n)). On jacobi-2d the body calls the adder four times and the multiplier once, so this asks for two adders and one multiplier where the incumbent buys two and two. Cycles should fall to the incumbent's and area should fall by one float multiplier, moving the 0.4 area term without touching the 0.6 latency term.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 0fc32913b823678c93112f42b66a65d2a2fdbfd4
+
+parent commit: 757f33e8ced2b63edd84a1d4d23903a9bffa308b
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.4,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.500119788328; best 0.471418935208
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the patch under the incumbent flags, costs 0.500120 against a bar of 0.471419, so the compiler change loses. The mechanism fired exactly as designed: the catch-all now grants 2 instances of __float_adde8m23b_127nih and 1 of __float_mule8m23b_127nih, against 1 and 1 at the parent and 2 and 2 at the incumbent, because BB2 and BB9 call the adder four times and the multiplier once. The two adders take all the latency the loop has to give, ii 8 to 4 and cycles 43862 to 24982, the incumbent's own cycle count, and ii cannot fall further: min_ii is 2, pinned by the four memory channels against the body's six accesses, and the scheduler settles at twice min_ii here as it does at the parent. The half that was meant to pay, withholding the second multiplier, did not. Area is 22251.4 against the incumbent's 22053.5, 198 higher rather than one unit lower, and the effective period rises 3.275 to 3.386 with the critical path ending inside the one remaining multiplier, p_float_mule8m23b_127nih_71_i0: a single multiplier absorbs every multiply, and the muxes and live values that grow around it cost more than the copy it saves. The flag search took the generation to 0.479920 with flags/t009, fsm_encoding=binary with clock_scale=1.4, cutting states 104 to 66, control steps 40 to 34, cycles to 24022 and area to 21178.1; the four clock_scale probes alone and both function_proxy probes lost to it, and the reference trial sits at 0.729790. This netlist is digest-identical to the attribution trial of gen-05, same area, instances, muxes, states and period, so a module_allocation patch and a function_allocation one converge on it: two adders and one multiplier is a fixed point of this design and it is worse than two and two. The next node in this component should leave the multiplier count alone, since the cycle count is pinned by the memory channels, and attack the proxy and mux layer around the shared units instead.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..12f2c6a08 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -57,6 +57,8 @@
+ #include "utility.hpp"
+ #include <boost/range/adaptor/reversed.hpp>
+ 
++#include <algorithm>
++
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+                                                    const HLSFlowStep_Type _hls_flow_step_type)
+@@ -112,6 +114,82 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// Hard ceiling on the copies of one called function, whatever the demand is.
++/// Past a handful of copies the call multiplexer tree in front of them, and the
++/// extra values that stay live across them, cost more than the freed issue slots
++/// give back.
++static const unsigned int MAX_REPLICAS = 8;
++
++/**
++ * How many instances the catch-all function constraint should grant.
++ *
++ * One instance of a called function is also the resource bound of every block
++ * that calls it. In a pipelined loop each call has to queue on that instance, so
++ * the initiation interval grows with the *sum* of the call latencies in the body
++ * instead of their maximum, and the block that calls the function most often is
++ * the one that sets it. The demand that matters is therefore the number of calls
++ * one basic block issues -- not how many call sites the whole program holds,
++ * since call sites in blocks that never run together never queue on each other.
++ *
++ * The copies are not that demand itself. With k copies the block's queue is n/k
++ * deep, so the k-th copy shortens it by n/(k(k-1)) while every copy costs the
++ * same area: the first copy carries nearly all of the gain and the rest fall off
++ * as 1/k^2. Granting copies while the marginal cycles still pay for one copy's
++ * area gives k(k+1) <= n, that is k = round(sqrt(n)). A function called once per
++ * block keeps the single instance the stock heuristic gives it, a function called
++ * four times in one block gets two copies, and a block has to ask nine times
++ * before a third copy is opened.
++ */
++static unsigned int ReplicationFactor(const HLS_managerRef& HLSMgr, const CallGraphManager& CGM, unsigned int fun_id)
++{
++   const auto& CG = CGM.GetCallGraph();
++   const auto v = CGM.GetVertex(fun_id);
++   /// Only leaves: a caller carries its whole callee subtree into every copy,
++   /// and a recursive or self-calling vertex must stay unique.
++   if(CG.out_degree(v) != 0)
++   {
++      return 1;
++   }
++   unsigned int peak = 0;
++   for(const auto& ie : CG.in_edges(v))
++   {
++      const auto& info = CG.CGetEdgeInfo(ie);
++      /// A call that is not resolved statically cannot be steered to one copy.
++      if(info.indirect_call_points.size() || info.function_addresses.size())
++      {
++         return 1;
++      }
++      if(info.direct_call_points.empty())
++      {
++         continue;
++      }
++      const auto caller_id = CGM.get_function(CG.source(ie));
++      const auto FB = HLSMgr->CGetFunctionBehavior(caller_id);
++      if(!FB || !FB->CGetBehavioralHelper()->has_implementation())
++      {
++         continue;
++      }
++      /// count the call operations of this caller per basic block
++      const auto cfg = FB->GetOpGraph(FunctionBehavior::CFG);
++      CustomMap<unsigned int, unsigned int> calls_in_block;
++      for(const auto& op : cfg.vertices())
++      {
++         const auto& op_info = cfg.CGetNodeInfo(op);
++         if(op_info.called.find(fun_id) != op_info.called.end())
++         {
++            peak = std::max(peak, ++calls_in_block[op_info.bb_index]);
++         }
++      }
++   }
++   /// copies = round(sqrt(peak)): the smallest k with peak <= k*k + k
++   unsigned int copies = 1;
++   while(copies < MAX_REPLICAS && peak > copies * copies + copies)
++   {
++      ++copies;
++   }
++   return copies;
++}
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -178,7 +256,11 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = 1;
++                  /// The bare catch-all is the setup's own default, not a request
++                  /// for exactly one instance: size it from the demand one basic
++                  /// block puts on the function. A pattern naming a function stays
++                  /// exact.
++                  num_resources = splitted.at(0) == "*" ? ReplicationFactor(HLSMgr, CGM, funid) : 1;
+                }
+                else if(splitted.size() == 2)
+                {

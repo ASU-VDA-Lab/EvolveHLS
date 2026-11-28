@@ -1,0 +1,250 @@
+# fdtd-2d, generation 7
+# commit 400329d6879d7f461f32d57f866c58c8ede46c8b
+
+experiment: polybench-lane-c__nangate45__fdtd-2d
+
+itr-count: 07
+
+summary: chordal register colouring holds its register count and improves affinity by relocating and swapping values between the registers the colouring already opened
+
+hypothesis: gen-04 brought the affinity signal into this allocator and proved it is real, allocated multiplexers falling 98 to 76 and MUX2_X1 cells 2087 to 1233, but it chose the affine register while colouring and the register count went 24 to 40, and the enable decode of the extra registers cost more period than the saved multiplexer levels paid for. Choosing during the colouring cannot be made safe here: this conflict graph is not chordal, because create_conflict_graph adds an incompatibility edge for every pair of values of different type or size on top of the liveness edges, so the perfect elimination order carries no guarantee that a free register below the colouring count is left, and taking the affine register instead of the smallest free one opens registers. This patch keeps the colouring as the feasible starting partition and improves it only with moves that cannot open a register: relocate a value into another register that is already occupied and conflicts with none of its occupants, or swap two values between their registers when both land conflict-free. A move is taken only when it raises the total affinity, measured as the excess of StorageValueInformation::get_compatibility_weight over 1, the weight of two values with nothing in common, so a pair with no affinity counts zero and cannot drive a move by itself, and the weight 5 case, the same functional-unit instance, is the one that removes a multiplexer input outright and so dominates the objective. Every accepted move raises a bounded objective, so the sweeps terminate, and the count is pinned by construction: it can only fall, when a relocation empties a register. It cannot move the cycle count, since register binding runs after scheduling. It should cut multiplexers and MUX2 cells at an unchanged register and flip-flop count, which moves area, and shorten the path from a register output to a functional-unit input, which moves the achieved period.
+
+suite fingerprint: d2429c20903fd1d29dd2ccc0b9c122ab01b4773088c26510b6e3ae0ed5531402
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 815da6f3ce7cacafea85afa9bdaca25fb08533fc
+
+parent commit: 815da6f3ce7cacafea85afa9bdaca25fb08533fc
+
+operator: e2 7e59a793902fedc3cfcc4bac0a631c2c81bb6cbf
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.3,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":1000,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.661532959519; best 0.636289848658
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism did exactly what it was built to do and the design still lost. Attribution 0.661532959519 against the bar of 0.636289848658, the incumbent compiler under the same flags, 4.0 percent worse. The count-preserving part held: registers stay at 39 against a lower bound of 36, flip flops at 682, cycles at 59582 and control steps at 47, every one of them identical to the incumbent, so this is a pure repartition of the same registers and the failure gen-04 recorded, 24 registers becoming 40, is gone. The affinity it bought is visible: allocated multiplexers 103 to 94 and MUX2_X1 cells 2012 to 1525, a quarter of the multiplexer hardware. None of it reached the cost. Area is 21719.43 against 21649.74, slightly worse, because synthesis gave the saved multiplexers back as random logic: AOI21_X1 947 to 1089, OAI21_X1 846 to 1013, XNOR2_X1 592 to 678, INV_X1 1272 to 1318, NAND2_X1 1105 to 1173, at an unchanged sequential area of 3075.76. The period is worse, 3.0114 to 3.2126 ns, and that is the whole latency loss; the critical path runs from Controller_i.present_state bit 5 into the input register of the float subtractor at 3.18 ns. That is the lesson of this generation: packing by producer affinity concentrates the writes of one functional unit into one register, so that register is written in more states and its write-enable and select decode grows wider and deeper from the state bits. The data multiplexer in front of a register is paid for twice, once in the select network it saves and once in the control decode it adds, and on this design the control decode is the critical path, the same path gen-04 ended on reached by a different route. A next step in this component has to enter the objective explicitly: count the states in which a register is written, or the state bits its enable depends on, and charge that against the affinity gained, instead of maximising affinity alone. The tuned score 0.631683008889 came from flags/t005, proposal 3, inline_max_cost=1000 with shared_input_registers True, and does beat the bar: at 226 storage values instead of 96 the search has room to pack, 46 registers against a lower bound of 38, and shared_input_registers feeds the weight 6 to 8 cases of get_compatibility_weight into the objective this patch maximises. Proposal 1, inline_max_cost=1000 alone, scored 0.632198912882, so almost all of that is the inlining and about 0.0005 the sharpened affinity signal. No proposal beat the attribution trial on the compiler change itself, and clock_scale 1.45 at 0.647226765274, one-hot encoding at 0.698198997789 and shared_input_registers alone at 0.654731415324 were all worse than the winner. The reference trial scored 0.909866559537.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..49a6dd0ee 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -41,8 +41,17 @@
+ 
+ #include <boost/graph/sequential_vertex_coloring.hpp>
+ 
++#include <algorithm>
+ #include <vector>
+ 
++/// Bounds of the affinity-improving local search that follows the colouring. The relocation sweep
++/// costs one compatibility weight per value and register, the swap sweep one per pair of values, so
++/// both are capped by the number of storage values of the function; above the caps the colouring is
++/// left exactly as it is.
++static const unsigned int MAX_VALUES_FOR_AFFINITY_SEARCH = 4096;
++static const unsigned int MAX_VALUES_FOR_AFFINITY_SWAPS = 1024;
++static const unsigned int AFFINITY_SEARCH_PASSES = 8;
++
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+                                                      unsigned int _funId, const DesignFlowManager& _design_flow_manager)
+     : conflict_based_register(_Param, _HLSMgr, _funId, _design_flow_manager,
+@@ -172,6 +181,192 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                                          boost::graph_traits<conflict_graph>::null_vertex()),
+        color);
+ 
++   /// Affinity-improving local search over the colouring above, at a register count that cannot grow.
++   ///
++   /// Smallest-free-register is blind to where a value comes from. Two values that land in the same
++   /// register but are produced by different functional units need a multiplexer in front of that
++   /// register, and every reader of the register then sees a wider input multiplexer.
++   /// StorageValueInformation::get_compatibility_weight already measures that affinity -- 5 for the
++   /// same unit instance, which is the case that removes a multiplexer input outright, 4 for common
++   /// inputs, 3 for a producer-consumer pair, 2 for the same unit type, 1 for nothing in common --
++   /// but only the WEIGHTED_ allocators read it, so here it is dead code.
++   ///
++   /// Choosing the affine register while colouring does not work: this conflict graph is not chordal,
++   /// because incompatibility edges are added on top of the liveness edges, so the perfect
++   /// elimination order carries no guarantee that a free register below the colouring's count is
++   /// always left, and taking the affine register instead of the smallest free one opens new
++   /// registers. The enable decode of the extra registers then costs more period than the saved
++   /// multiplexer levels pay for.
++   ///
++   /// So keep the colouring above as the feasible starting partition and improve it only with moves
++   /// that cannot open a register: relocate a value into another register that is already occupied
++   /// and conflicts with none of its members, or swap two values between their registers when both
++   /// land conflict-free. A move is taken only when it raises the total affinity, measured as the
++   /// excess of the compatibility weight over 1, the weight of two values with nothing in common, so
++   /// that a pair with no affinity counts zero and cannot drive a move by itself. Every accepted
++   /// move raises a bounded objective, so the sweeps terminate; the register count is pinned by
++   /// construction and falls when a relocation empties a register.
++   if(cg_num_vertices > 1 && num_colors > 1 && cg_num_vertices <= MAX_VALUES_FOR_AFFINITY_SEARCH)
++   {
++      const auto budget = static_cast<unsigned int>(num_colors);
++
++      /// sorted conflict adjacency, so that a conflict test is a binary search; the conflict graph
++      /// is built with add_edge and may carry the same pair twice
++      std::vector<std::vector<unsigned int>> conflicts(cg_num_vertices);
++      for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
++      {
++         auto& list = conflicts[vindex];
++         for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(boost::vertex(vindex, cg), cg)))
++         {
++            list.push_back(static_cast<unsigned int>(get(boost::vertex_index, cg, adj)));
++         }
++         std::sort(list.begin(), list.end());
++         list.erase(std::unique(list.begin(), list.end()), list.end());
++      }
++
++      std::vector<unsigned int> reg_of(cg_num_vertices, 0);
++      std::vector<std::vector<unsigned int>> members(budget);
++      for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
++      {
++         const auto c = static_cast<unsigned int>(color_vec[vindex]);
++         THROW_ASSERT(c < budget, "colour outside the register count the colouring reported");
++         reg_of[vindex] = c;
++         members[c].push_back(vindex);
++      }
++
++      /// the affinity a value carries towards the other occupants of a register
++      const auto affinity_to = [&](unsigned int value, unsigned int reg) -> int {
++         int total = 0;
++         for(const auto member : members[reg])
++         {
++            if(member == value)
++            {
++               continue;
++            }
++            const auto weight = HLS->storage_value_information->get_compatibility_weight(member, value);
++            if(weight > 1)
++            {
++               total += weight - 1;
++            }
++         }
++         return total;
++      };
++      /// can this value sit in this register without conflicting with its occupants
++      const auto fits_in = [&](unsigned int value, unsigned int reg, unsigned int ignored) -> bool {
++         const auto& list = conflicts[value];
++         for(const auto member : members[reg])
++         {
++            if(member == value || member == ignored)
++            {
++               continue;
++            }
++            if(std::binary_search(list.begin(), list.end(), member))
++            {
++               return false;
++            }
++         }
++         return true;
++      };
++      const auto erase_member = [&](unsigned int value, unsigned int reg) {
++         auto& list = members[reg];
++         const auto it = std::find(list.begin(), list.end(), value);
++         THROW_ASSERT(it != list.end(), "the value is not an occupant of the register it is bound to");
++         list.erase(it);
++      };
++
++      for(unsigned int pass = 0; pass < AFFINITY_SEARCH_PASSES; ++pass)
++      {
++         bool moved = false;
++         /// relocation: one value into another occupied register
++         for(unsigned int value = 0; value < cg_num_vertices; ++value)
++         {
++            const auto from = reg_of[value];
++            const auto stay = affinity_to(value, from);
++            auto target = from;
++            int best_gain = 0;
++            for(unsigned int reg = 0; reg < budget; ++reg)
++            {
++               if(reg == from || members[reg].empty())
++               {
++                  continue;
++               }
++               if(!fits_in(value, reg, value))
++               {
++                  continue;
++               }
++               const auto gain = affinity_to(value, reg) - stay;
++               if(gain > best_gain)
++               {
++                  best_gain = gain;
++                  target = reg;
++               }
++            }
++            if(best_gain > 0)
++            {
++               erase_member(value, from);
++               members[target].push_back(value);
++               reg_of[value] = target;
++               moved = true;
++            }
++         }
++         /// swap: two values exchange their registers, so neither register changes its occupancy
++         if(cg_num_vertices <= MAX_VALUES_FOR_AFFINITY_SWAPS)
++         {
++            for(unsigned int first = 0; first < cg_num_vertices; ++first)
++            {
++               for(unsigned int second = first + 1; second < cg_num_vertices; ++second)
++               {
++                  const auto reg_first = reg_of[first];
++                  const auto reg_second = reg_of[second];
++                  if(reg_first == reg_second)
++                  {
++                     continue;
++                  }
++                  if(!fits_in(first, reg_second, second) || !fits_in(second, reg_first, first))
++                  {
++                     continue;
++                  }
++                  const auto gain = affinity_to(first, reg_second) + affinity_to(second, reg_first) -
++                                    affinity_to(first, reg_first) - affinity_to(second, reg_second);
++                  if(gain > 0)
++                  {
++                     erase_member(first, reg_first);
++                     erase_member(second, reg_second);
++                     members[reg_second].push_back(first);
++                     members[reg_first].push_back(second);
++                     reg_of[first] = reg_second;
++                     reg_of[second] = reg_first;
++                     moved = true;
++                  }
++               }
++            }
++         }
++         if(!moved)
++         {
++            break;
++         }
++      }
++
++      /// write the partition back, dropping the registers a relocation emptied so that the colours
++      /// stay contiguous below the count handed to reg_binding
++      std::vector<unsigned int> compacted(budget, budget);
++      unsigned int used_colors = 0;
++      for(unsigned int reg = 0; reg < budget; ++reg)
++      {
++         if(!members[reg].empty())
++         {
++            compacted[reg] = used_colors;
++            ++used_colors;
++         }
++      }
++      for(unsigned int value = 0; value < cg_num_vertices; ++value)
++      {
++         color_vec[value] = compacted[reg_of[value]];
++      }
++      THROW_ASSERT(used_colors <= budget, "the affinity search grew the register count");
++      num_colors = used_colors;
++   }
++
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));
+    const auto states = HLS->fsm_info->vertices();

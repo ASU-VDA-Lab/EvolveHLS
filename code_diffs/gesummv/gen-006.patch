@@ -1,0 +1,69 @@
+# gesummv, generation 6
+# commit 95d8b3cd2db73a944c92e56790f163fe2d159d3f
+
+experiment: polybench-lane-a__nangate45__gesummv
+
+itr-count: 06
+
+summary: reserve one and a half multiplexer trees in front of a value's register during list scheduling instead of one, because register binding merges storage values after the schedule is fixed and builds a wider multiplexer than the PHI in-degree predicts
+
+hypothesis: phi_extra_time is the list scheduler's only model of the multiplexer that will sit in front of the register holding a value, and GetConnectionTime sizes it from GetPhiConnectionLatency, which counts the PHI in-degree alone and caps it at four inputs. Register binding runs after scheduling: on the parent it merged 54 registers into 33 and raised the allocated 2-to-1 multiplexers from 15 to 36, so the multiplexer really built in front of a merged register is about 2.4 times what the PHI in-degree predicted. The parent lost on exactly that term, its ten reported critical paths all ending at three merged registers and its effective period rising 4.73153 to 4.87962 nanoseconds. Scale the reservation by 1.5, well under the 2.4 the mux counts suggest because the scheduler model already reports zero slack at the scheduled period. The reservation feeds a chaining test that only blocks an operation starting after its control step has begun, so it should break chains that end at a multiplexed register and leave the initiation interval alone. Should cut the effective period at unchanged cycles and area; 0.88 percent off the period accepts.
+
+suite fingerprint: 88e682cbd7cd09ac0fd50d614c79a0d98678d2ec66c92c07df3c05a65d23c682
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 00a073ee877da41802a8f911248c9cd39f182c7c
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"G","inline_max_cost":300,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"WEIGHTED_TS","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.655815465754; best 0.65372967307
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the tune is inert. The attribution trial is bit-identical to the parent, 0.655815 against the incumbent at 0.653730, the same number the parent and gen-05 scored, with the same rtl fingerprint behaviour: area 18077.891, cycles 15396, effective period 4.879623, 13 control steps, 33 registers, 36 muxes, 631 flip-flops, estimated mux area 18430 and scheduler slack 5e-10 all unchanged. The tuned score is the same 0.655815 because the attribution trial won the search outright and none of the eight proposals beat it. Scaling the reservation by 1.5 therefore moved no operation across a control step boundary. The chaining test it feeds, cannotBeChained0, is only consulted for an operation whose starting time is past the beginning of its control step, so an operation anchored at a step boundary never sees it; this run does not separate that from the term being zero on this design, which it would be if no assign_stmt here has its ssa used by a phi_stmt and the design has no DSPs, and a debug build reading phi_extra_time would settle which. Either way the lesson for the tree is that phi_extra_time is not a live lever on gesummv and the next scheduling step should not scale it. Three facts the trials bought at a high price. The pair is 0.120 nanoseconds under the 5.0 nanosecond nominal clock, and that wall is now measured, not inferred: three of eight proposals failed, all for the same reason and all by less than a tenth of a nanosecond, fsm_encoding one-hot at 5.0415, enable_fsmx at 5.0478 and constmultdiv_score delay with one-hot at 5.0800, each with healthy slack against the scheduled 10 nanosecond period but over the nominal one eval.py checks. One-hot is not dead, it is 0.042 nanoseconds too slow: paired with cprf 0.97 it closed timing and scored 0.776303. Second, the cprf cliff is far steeper than the 0.85 probe suggested, 0.97 scoring 0.787322 and 0.93 scoring 0.769423, so even a 3 percent tightening costs 20 percent of the score and the whole timing axis is exhausted in both directions. Third, inline_max_cost 350 scores 0.889844, which with 250 at 0.699843 and 600 at 0.906645 closes the bracket around 300 on the high side as tightly as gen-04 closed it on the low side. The loop structure is now pinned down and is the lever worth having: BB6 pipelines at II=2 with iteration latency 4, minII 2 and maxII 4, and minII 2 is resMII from two multiplies per iteration against the single float multiplier instance that fun_dominator_allocation constrains to 1, so the cycle count cannot fall until that constraint does.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..7dafec7af 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2423,7 +2423,27 @@ void parametric_list_based::compute_exec_stage_time(const unsigned int fu_type,
+    std::tie(op_execution_time, stage_period) = HLS->allocation_information->GetTimeLatency(v, fu_type);
+ 
+    /// check for PHIs attached to the output. They may require one or more muxes.
+-   phi_extra_time = HLS->allocation_information->GetConnectionTime(op_info.GetNodeId(), 0, false);
++   ///
++   /// This reservation is the scheduler's only model of the multiplexer that will sit in
++   /// front of the register holding this value, and GetConnectionTime sizes it from the
++   /// PHI in-degree alone, capped at four inputs. Register binding runs after scheduling
++   /// and merges storage values into shared registers, so the multiplexer that is really
++   /// built is wider than the PHI in-degree predicts: one merged register carries the
++   /// select logic of every value that shares it, not just the ones a PHI joins. Reserving
++   /// a single PHI mux tree therefore under-charges exactly the place where the measured
++   /// critical path ends, and the schedule fills the clock period up to that short
++   /// reservation.
++   ///
++   /// Charge one and a half mux trees instead of one. The factor is deliberately well
++   /// below the ratio by which merging widens the multiplexer, because the reservation is
++   /// taken from every multiplexed output and the model already has no slack left in the
++   /// scheduled clock period. It also costs nothing where it cannot help: the chaining
++   /// test it feeds only blocks an operation that would start after the control step has
++   /// begun, so an operation sitting at a step boundary is never pushed by it, and only
++   /// chains that end at a multiplexed register are broken.
++   constexpr double PHI_MUX_RESERVATION_FACTOR = 1.5;
++   phi_extra_time =
++       PHI_MUX_RESERVATION_FACTOR * HLS->allocation_information->GetConnectionTime(op_info.GetNodeId(), 0, false);
+ 
+    double scheduling_mux_margins =
+        parameters->getOption<double>(OPT_scheduling_mux_margins) * HLS->allocation_information->mux_time_unit(32);

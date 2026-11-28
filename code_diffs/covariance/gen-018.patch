@@ -1,0 +1,70 @@
+# covariance, generation 18
+# commit 3f57731d5b8cc865f8a9cc90e173e298cb5d4081
+
+experiment: polybench-lane-c__nangate45__covariance
+
+itr-count: 18
+
+summary: module_allocation sizes the input multiplexer of a shared functional unit for the clique the covering really builds, four operations rather than a pair, when it credits that multiplexer a delay
+
+hypothesis: estimate_mux_time is the whole margin cdfc_module_binding demands before it will share a small, unconstrained, single-cycle functional unit: compute_condition1 holds for exactly that population, and weight_computation then drops the compatibility edge of any pair in which either operation has less slack than this. It credits one 2:1 level, the cost of a pair, but the covering does not stop at pairs -- three or four operations on one unit is the usual outcome for the address arithmetic and the loop bookkeeping of a nested loop, and such a clique carries a two-level tree on every input, built by mux_connection_binding after the slack the first level was weighed against has already been spent. Charging the two levels the clique will really carry should refuse the edges whose operations have no room for them and leave the slack-rich edges shareable, which is the only thing TS_WEIGHTED_CLIQUE_COVERING reads: whether the edge is there at all. Expected: the MUX2_X1 cell count and the allocated multiplexer count fall, the achieved period falls below 3.12 ns, the small-unit instance count rises, and cycles cannot move because module binding runs after scheduling.
+
+suite fingerprint: 4788c5c85abead32be066eefdf253cacc9a3029ab62c95face76788733db8808
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9d5404bcd922726ecde0f27c2a0fb548b9cacb22
+
+parent commit: 9d5404bcd922726ecde0f27c2a0fb548b9cacb22
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.88,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"SRT4","inline_max_cost":100,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.612548943331; best 0.612548943331
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.612548943331 against a bar of 0.612548943331, the same number to every digit, and the trial wrote no rtl.diff, so the patch is inert: the candidate compiler emits the incumbent netlist bit for bit. Every digest column agrees -- area 20755.713, cycles 39213, 28 control steps, 32 states, 500 modules, 54 allocated multiplexers, 1151 MUX2_X1 cells, 72 performance conflicts, 29 registers, 514 flip-flops, achieved period 3.1621 ns, slack 6.2379 ns -- and the ten worst paths still run from Controller_i.present_state bit 4 into the adder reg_9 at 3.10 to 3.12 ns. Simulation passes, so this is a scored reject and not a FAIL. The reason it had to be inert is arithmetic, and it rules out a family of moves. estimate_mux_time is read in only two live places, cdfc_module_binding 1349 and 1786, since 1212 and 1277 sit inside the HC_APPROACH ifdef that is never defined, and the only use made of it is the slack comparison above. One 2:1 multiplexer level at these widths is a small fraction of a nanosecond on nangate45, while clock_scale 1.88 hands the scheduler a 9.4 ns step on which it reports 1.8666 ns of slack at the top; moving the bar by one more mux level cannot flip a comparison that far the wrong side. The weight magnitude was never the lever either, because the covering reads only edge existence. The wider finding for this component is that the incumbent configuration switches off both delay models that would have been worth tuning: --timing-model=SIMPLE sets OPT_estimate_logic_and_connections false, so GetConnectionTime at allocation_information.cpp 2955 and EstimateControllerDelay at 2262 both return 0, which kills connection_offset, fanout_coefficient, output_DSP_connection_time, output_carry_connection_time, controller_delay_multiplier and StatesNumberNormalization together, and explains why mux_margins 0.1 reproduced the attribution trial to the digit in gen-16. What survives is measured against that same loose step: get_compliant_pipelined_unit admits the shallowest variant of every templated unit because the whole 9.4 ns fits it, and is_ram_not_timing_compliant returns false unless the variable-mem-lat parameter is set. So every delay-valued threshold in module_allocation is dead under this configuration, and the live routes left here are the area-valued ones: compute_normalized_area at 2796, whose ratio feeds compute_condition2, the one route to a zero weight that reads no delay, with mux_area_unit_raw underneath it; and the per-variable n_ports in allocation.cpp, which is what sets resMII. The flag search added nothing on top -- the winner is the attribution trial and all six proposals lost -- but four of them close questions. timing_model EC had never been measured on any compiler in this pair and is now settled as worse: 0.623800867533 at the incumbent clock and 0.621943225549 at clock_scale 2.0, the looser clock helping, which is the signature of EC charging more per chain; the reference trial, EC with every other low-level knob at stock, is 0.729870867439. inline_max_cost 150 reproduces the attribution trial to every digit, so the kernel is already fully inlined at 100 and that knob has no headroom upward. clock_scale 1.88 is confirmed a sharp optimum: 1.84 costs 0.650045069227 and 1.92 costs 0.675306987572, both worse than the 1.82 and 1.94 measured earlier. enable_fsmx true is 0.615991010381, worse by 0.0034, so false stays.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..5965c811a 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -977,11 +977,28 @@ double AllocationInformation::get_stage_period(const unsigned int fu_name, const
+    }
+ }
+ 
++/// How many operations one shared functional unit's input multiplexer is sized for when the
++/// delay of that multiplexer is credited to sharing.
++///
++/// estimate_mux_time is the whole margin cdfc_module_binding demands before it will share a
++/// small, unconstrained, single-cycle unit: compute_condition1 holds for such a unit, and
++/// weight_computation then drops the compatibility edge of any pair in which either operation
++/// has less slack than this. Two inputs is the cheapest sharing there is -- one 2:1 level, the
++/// cost of a pair -- but the clique covering does not stop at pairs: three or four operations on
++/// one unit is the usual outcome for the address arithmetic and the loop bookkeeping of a nested
++/// loop, and such a clique carries a two-level tree on every input of the unit. That second
++/// level is built by mux_connection_binding, after the slack the first level was weighed against
++/// has already been spent. Sizing the multiplexer for the clique the covering really produces
++/// refuses the edges whose operations have no room for it and leaves the slack-rich edges
++/// shareable, which is the only thing TS_WEIGHTED_CLIQUE_COVERING reads: whether the edge is
++/// there at all.
++#define ALLOCATION_SHARED_MUX_INPUTS 4
++
+ double AllocationInformation::estimate_mux_time(unsigned int fu_name) const
+ {
+    auto fu_prec = get_prec(fu_name);
+    fu_prec = resize_1_8_pow2(fu_prec);
+-   return mux_time_unit(fu_prec);
++   return estimate_muxNto1_delay(fu_prec, ALLOCATION_SHARED_MUX_INPUTS);
+ }
+ 
+ double AllocationInformation::estimate_muxNto1_delay(unsigned long long fu_prec, unsigned int mux_ins) const

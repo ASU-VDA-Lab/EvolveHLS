@@ -1,0 +1,173 @@
+# nussinov, generation 24
+# commit bee47a725748e7f0590a10d32a671361d6708e04
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 24
+
+summary: set the root function scheduling budget from its measured dependence chain against the shallowest chain among the functions it calls, instead of a fixed 4/3
+
+hypothesis: gen-17 gave the root of the call graph a budget 4/3 of the device period and left its called functions at the period, and its own carry forward says the live question is now the ratio, not either side. "The root" is only a positional guess at the thing the ratio should follow: the scheduler spends a budget by summing the independently characterized worst case of every module it chains inside one control step, no input vector drives all of them through their worst case at once and synthesis flattens the chain and optimizes it as a whole, so the over reservation grows with the length of the chain, not with a place in the call graph. gen-07 built the key for exactly this on the operation graph, the dependence height, the longest path from a vertex to a sink. Measure that chain per function here and let the ratio of the root chain to the shallowest called chain set the relaxation, through a saturating map 1 + r/(r+2) that returns gen-17 measured 4/3 when the root is no deeper than its shallowest callee and caps at double the period when it is far deeper. The root should pack more of its chain into each control step, control steps and cycles should fall below gen-17 34 steps and 125521 cycles, area should fall with the states, and the realized period should rise more slowly than the cycles fall because the callees, which own the path the netlist reports, keep the device period.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 48f093e3e0e2a43733af7b9ec2edd3f8c684a45c
+
+parent commit: d3691336b4040570e0072e3f0ad91635a3a7f012
+
+operator: e2 48f093e3e0e2a43733af7b9ec2edd3f8c684a45c
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.75,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: FAIL
+
+verification: FAIL nussinov, nangate45: bambu exited 1 during creation of the FSM, hls.log line 272 "error -> unexpected condition (sch->get_cstep_end(op) >= sch->get_cstep(op))", the assertion at src/HLS/fsm/buildFSM.cpp:383, so the attribution trial produced no RTL and no result.json
+
+decision: reject
+
+reason: The mechanism fired and measured what it was built to measure: hls.log line 101 of every trial reads "Relaxed the scheduling budget of the root function kernel_nussinov, which keeps its called functions at the device period: 3.75 ns to 6.4556962025316453 ns, from a dependence chain of 57 operations against 11 in the shallowest function it calls", so r is 57/11 = 5.18 and the saturating map returns 1.7215, well past gen-17 1.3333. The attribution trial, flags/t001, then aborted inside bambu: scheduling finished at 34 control steps with minimum slack 0 and an estimated 154.90 MHz, and FSM creation immediately hit THROW_ASSERT(sch->get_cstep_end(op) >= sch->get_cstep(op)) at buildFSM.cpp:383, an operation whose end control step fell before its start. The float add is the only multi cycle operation in the function, "Minimum II=4 for (BB11) due to multi-cycles operations: __float_adde8m23b_127nih_106", and its latency is still cut against the callee 3.75 ns period while the root control step is now 6.46 ns long, so the two budgets no longer agree on how many steps one call occupies. There is no score to record and nothing to run again. The failure is not monotone in the budget, which is what makes it an interaction and not simply too large a number: of the ten trials six died the same way and four survived, and the survivors are the ones whose device period is not 3.75 or 4.0 ns, flags/t003 at clock_scale 0.7 (root 6.03 ns) cost 0.792639, flags/t005 at 0.9 (root 7.75 ns) cost 0.883548, the reference flags/t002 at 1.0 (root 8.61 ns) cost 0.861108, plus flags/t009 with function_proxy true at the same 3.75 ns cost 0.797765. None of them beats the bar 0.788403 and all of them are far above the incumbent tuned 0.758469, so the flag search found nothing and no winner was recorded. Carry forward, and this is the useful half: flags/t009 is the first measurement of a root budget above 4/3 that survived, and it answers gen-17 open question against more relaxation. At 6.46 ns the root does lose a control step, 34 to 33 and 33 states to 32, but the cycles barely follow, 125521 to 124618, 0.7 percent, while the realized period rises 1.435038 to 1.601147, 11.6 percent, and slack stays wide at 2.1489 ns; area falls 13935.740 to 13735.708 but nowhere near enough to pay for the latency. The step from 3.75 to 5.0 ns bought 9.5 percent of the cycles for 3.7 percent of the period; the step from 5.0 to 6.46 buys 0.7 percent for 11.6 percent. The ladder is exhausted at 4/3 and the root budget is not where the remaining gain on this pair is. A later node that wants this mechanism must also cap the ratio at or near 4/3 and reconcile the call operation latency with the caller control step, or bambu will not build the FSM.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..486c2c8d3 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -57,6 +57,10 @@
+ #include "utility.hpp"
+ #include <boost/range/adaptor/reversed.hpp>
+ 
++#include <algorithm>
++#include <unordered_map>
++#include <vector>
++
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+                                                    const HLSFlowStep_Type _hls_flow_step_type)
+@@ -112,6 +116,62 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// Every function of a thread is scheduled against one and the same clock period, whatever its place in the
++/// call graph, and the scheduler spends that budget by summing the independently characterized worst case of
++/// each module it chains inside a control step plus the connection delay of the edge leaving it. No single
++/// input vector drives every module of such a chain through its own worst case, and synthesis flattens the
++/// chain and optimizes it as a whole, so the sum over-reserves -- and it over-reserves the more modules the
++/// chain holds. A function whose body is a short chain is reserved about what it realizes; a function whose
++/// body is a long chain of small operations, address arithmetic, memory reads and multiplexers, is reserved
++/// far more than it realizes, and the budget it is given is the one number that decides how much of its chain
++/// fits in a control step.
++///
++/// The root of a call graph is normally the long chain and its called functions the short ones, so relaxing
++/// the root alone lets it pack more operations per control step -- fewer control steps and fewer cycles on
++/// every iteration -- while the callees keep the tight budget their stages, which own the realized period,
++/// are cut against. How much to relax it by is the open question, and "the root" is only a positional guess
++/// at the length of the chain. Measure the chain instead: the ratio of the root's own longest dependence
++/// chain to the shortest chain among the functions it calls is how much more the root over-reserves than
++/// they do, and the relaxation follows that ratio.
++///
++/// The map is saturating, ROOT_BUDGET_MAX_RELAX * r / (r + ROOT_BUDGET_HALF_RATIO) with r the chain ratio
++/// held at 1 or above. A root no deeper than its shallowest callee carries no evidence of extra
++/// over-reservation and lands at 4/3, the one step on this ladder already measured safe; a root that is
++/// twice as deep lands at 3/2; a root of unbounded depth is capped at double the period, past which its own
++/// chains, not the callees' stages, would set the realized period.
++static const double ROOT_BUDGET_MAX_RELAX = 1.0;
++static const double ROOT_BUDGET_HALF_RATIO = 2.0;
++
++/// Length, in operations, of the longest data dependence chain of a function's data flow graph. The graph
++/// carries no feedback edge, so it is a directed acyclic graph and one pass in reverse topological order is
++/// enough: every successor of an operation is measured before the operation is reached. The artificial entry
++/// and exit vertices are not operations and do not lengthen the chain.
++static unsigned int longest_operation_chain(const OpGraph& dfg)
++{
++   std::vector<gc_vertex_descriptor> reverse_sorted_vertices;
++   dfg.ReverseTopologicalSort(reverse_sorted_vertices);
++   std::unordered_map<gc_vertex_descriptor, unsigned int> chain;
++   unsigned int longest = 0;
++   for(const auto v : reverse_sorted_vertices)
++   {
++      unsigned int from_successors = 0;
++      for(const auto& oe : dfg.out_edges(v))
++      {
++         const auto successor = chain.find(dfg.target(oe));
++         if(successor != chain.end())
++         {
++            from_successors = std::max(from_successors, successor->second);
++         }
++      }
++      const auto node_id = dfg.CGetNodeInfo(v).GetNodeId();
++      const auto is_an_operation = node_id != ENTRY_ID && node_id != EXIT_ID;
++      const auto length = is_an_operation ? from_successors + 1u : from_successors;
++      chain[v] = length;
++      longest = std::max(longest, length);
++   }
++   return longest;
++}
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -273,6 +333,59 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+          continue;
+       }
+ 
++      /// Relax the root's own scheduling budget, and only the root's, by the length of the chain it has to
++      /// reserve for. The mechanism is the difference between two budgets, so it is applied only to a thread
++      /// that has called functions to differ from: the check above has just established that this one has.
++      /// See ROOT_BUDGET_MAX_RELAX.
++      const auto top_hls = HLSMgr->get_HLS(top_fid);
++      if(top_hls && top_hls->HLS_C && top_hls->HLS_C->get_clock_period() > 0.0)
++      {
++         const auto top_behavior = HLSMgr->CGetFunctionBehavior(top_fid);
++         const auto root_chain =
++             top_behavior->CGetBehavioralHelper()->has_implementation() ?
++                 longest_operation_chain(top_behavior->GetOpGraph(FunctionBehavior::DFG)) :
++                 0u;
++         unsigned int shallowest_called_chain = 0;
++         for(const auto called_fid : reached_from_top)
++         {
++            if(called_fid == top_fid)
++            {
++               continue;
++            }
++            const auto called_behavior = HLSMgr->CGetFunctionBehavior(called_fid);
++            if(!called_behavior->CGetBehavioralHelper()->has_implementation())
++            {
++               continue;
++            }
++            const auto called_chain = longest_operation_chain(called_behavior->GetOpGraph(FunctionBehavior::DFG));
++            if(called_chain > 0 && (shallowest_called_chain == 0 || called_chain < shallowest_called_chain))
++            {
++               shallowest_called_chain = called_chain;
++            }
++         }
++         if(root_chain > 0)
++         {
++            /// With no callee chain to compare against there is no evidence of extra over-reservation, and
++            /// the ratio held at 1 is what says so.
++            const auto chain_ratio =
++                shallowest_called_chain > 0 ?
++                    std::max(1.0, static_cast<double>(root_chain) / static_cast<double>(shallowest_called_chain)) :
++                    1.0;
++            const auto budget_factor =
++                1.0 + ROOT_BUDGET_MAX_RELAX * chain_ratio / (chain_ratio + ROOT_BUDGET_HALF_RATIO);
++            const auto top_budget = top_hls->HLS_C->get_clock_period();
++            const auto relaxed_budget = top_budget * budget_factor;
++            top_hls->HLS_C->set_clock_period(relaxed_budget);
++            INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                           "---Relaxed the scheduling budget of the root function " +
++                               HLSMgr->CGetFunctionBehavior(top_fid)->CGetBehavioralHelper()->GetFunctionName() +
++                               ", which keeps its called functions at the device period: " + STR(top_budget) +
++                               " ns to " + STR(relaxed_budget) + " ns, from a dependence chain of " +
++                               STR(root_chain) + " operations against " + STR(shallowest_called_chain) +
++                               " in the shallowest function it calls");
++         }
++      }
++
+       /// we do not need the exit vertex since the post-dominator graph is not used
+       dominance<CallGraph> cg_dominators(subgraph, top_vertex, CallGraph::null_vertex());
+       CustomMap<std::string, CustomOrderedSet<CallGraph::vertex_descriptor>> fun_dom_map;

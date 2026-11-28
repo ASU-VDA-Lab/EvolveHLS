@@ -1,0 +1,52 @@
+# symm, generation 23
+# commit e67cef1b613816c1fb714c75fb0c4980376a8772
+
+experiment: polybench-lane-b__nangate45__symm
+
+itr-count: 23
+
+summary: the module binding slack veto charges a merge half of one estimated multiplexer tree delay instead of a whole one
+
+hypothesis: weight_computation in cdfc_module_binding.cpp deletes a compatibility edge, setting _w to 0, when cond1 holds, _w is at most threshold1, and either operation has slack below mux_time, where mux_time is MODULE_BINDING_MUX_MARGIN times estimate_mux_time of the unit. The pre-run measured all eight clique solvers as bit-identical on symm, every one of them marked no effect, so the solver decides nothing on this kernel and the edge set decides everything. The same pre-run prices sharing: register UNIQUE_BINDING costs 1.265 while CHORDAL_COLORING buys 0.955, so an edge this veto removes is expensive. What the veto charges is the delay of a whole multiplexer tree, but the merge it refuses only widens a tree that is already there by one input, about one 2 to 1 level, which is the cheap case gen-10 identified. Halving the margin to 0.5 charges half a tree, so a pair whose slack covers half an estimated multiplexer delay may share a module. On the parent datapath, where the open callee count gave list scheduling 20 control steps and one module per call point, the operations cond1 governs are the single-cycle unbounded library units of the caller, because cond1 excludes WORK_LIBRARY and PROXY_LIBRARY. It should trade a few of those units for multiplexer inputs and cut area, which is the whole problem on this node at 42788 area units against the incumbent 15959.
+
+suite fingerprint: c21da0913407fd8c7ef96af92e5c6f0e50598b06246ce4c0b3abce5919b8b08b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 44dec8e27a9f31ca51b81b8d819d50d688fe5152
+
+parent commit: b70d31fe066fae709dec702ac95842c3e43ea481
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.7,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 1.19185017024; best 0.623018722441
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the margin is inert on symm and the veto it scales is a dead lever here. The attribution trial scores 1.1918501702362443 against the bar 0.6230187224413372, and its netlist is the parent netlist to every figure: area 42788.496, cycles 20945, effective period 4.06588155207851, path 4.03 ns, 21 control steps, 23 states, 24 muxes, 1434 MUX2_X1, 847 flip-flop cells, 25997 instances, 31632 nets, ui_mul_node_FU 6, storage values 46, the same row gen-22 measured from the same parent. So no pair of operations on this kernel has slack in the band between half an estimated multiplexer tree delay and a whole one, and halving the charge moved no edge. The reason is structural and not a matter of the fraction. cond1 requires a library unit outside WORK_LIBRARY and PROXY_LIBRARY with an unbounded instance count, so the duplicated soft-float call modules the parent created, which are the entire 26829 units of excess area, are exempt from this veto by construction and binding cannot reach them through it. What decides module binding on symm is conflict and not weight: the FSM state overlap test, which forbids merging two operations that run in a common state, and the execution frames test, which fired twice here as performance_conflicts 2. A later generation in this component should change which operations conflict or what the register binding does, and should not spend a patch on cond1, cond2, threshold1, threshold2 or the margins that feed them. The flag search took back 0.157 and no more: the winner is proposal 5, clock_scale=1.70, at 1.0347272242942838 with area 34829.242, cycles 20459, period 4.130571501750988 and ui_mul_node_FU down to 4, against reference 1.3604047982409715, and all ten trials passed. Three facts for later generations. First, the clock_scale curve on this wide datapath at cprf=0.9 is 1.25 1.222375062328621, 1.55 1.1918501702362443, 1.58 1.1918501687532048, 1.62 1.0549299672464474, 1.65 1.0399803240608472 and 1.70 1.0347272242942838, a step between 1.58 and 1.62 and still falling at the top of what I sampled. gen-22 already measured 1.75 at 1.013 on this same netlist and the same cprf, better than every value here, so the optimum is at or above 1.75 and I sampled below it by mistake. The mistake is worth naming: the 0.9764 that gen-17 reported at 1.65 was measured at cprf=1.0, before gen-19 moved the incumbent to cprf=0.9, and the two curves must never be read together. Second, shared_input_registers is closed. True is bit-identical to False at clock_scale 1.55, 1.1918501702362443 both, and at 1.65, 1.0399803240608472 both, so the preliminary register binding it runs changes nothing on symm and no later generation should spend a trial on it. Third, registered_inputs=yes is closed. At clock_scale 1.65 it costs 1.3527302409012227 against 1.0399803240608472, plus 0.31, so registering unit inputs does not pay for itself even on a datapath whose period is 4.1 ns.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..eb486ffb5 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -85,7 +85,11 @@ struct spec_hierarchical_clustering : public hierarchical_clustering<>
+ #endif
+ 
+ #define DEFAULT_SMALL_NORMALIZED_RESOURCE_AREA 2.0
+-#define MODULE_BINDING_MUX_MARGIN 1.0
++/// the share of one estimated multiplexer tree delay that a merge is charged against the
++/// slack of the two operations it would share. The estimate is the delay of a whole tree,
++/// but the merge it gates only widens a tree that is already there by one input, about one
++/// 2 to 1 level, so charging a whole tree refuses merges whose slack does cover their cost
++#define MODULE_BINDING_MUX_MARGIN 0.5
+ #define DSP_MARGIN 1.0
+ #define CLOCK_MARGIN 0.97
+ #define OP_THRESHOLD 1000

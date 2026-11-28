@@ -1,0 +1,136 @@
+# correlation, generation 64
+# commit 3be58b10e2e93a7e0ab97eb2cebbd9a8fcc6a1e6
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 64
+
+summary: cap the instances of a functional unit type the list scheduler may start in one control step at the operations of that type in the basic block divided by the ASAP levels they occupy
+
+hypothesis: the three reference nodes all answer one question from the function allocation side: how many copies of a unit a design should build. gen-56 capped a type at the operations one basic block of it holds and won the incumbent with it, gen-49 measured the same cap on carry-propagate units from the origin, and gen-01 sized its instance budget by per-basic-block call concurrency. The scheduler decides the same question one level down and with a sharper measure in hand, because module binding builds an instance for every pair of operations the schedule puts in one control step: the ASAP levels of a block give the depth of its work for a unit type and the count of its operations gives the width, so spreading the width over the depth takes ceil(width / depth) instances, and that many were claimed to finish the type in exactly the depth the dependences already force. The scheduler therefore refuses to start more than ceil(width / depth) operations of a type in one control step, on the types where sharing pays, unit area at or above the operand multiplexer network sharing builds, and never on a memory port or a type carrying an unbounded operation. It should cut the clique cover and so the instance count and the area term, 0.4 of the cost, at no cost in control steps and so none in the latency term.
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 29470f68aecaf5acf126b10aa5383fada0f9b43d
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: e1 29470f68aecaf5acf126b10aa5383fada0f9b43d daba575eb5aecd68abd5e6886d5d501fc92b6549 269deade1f27af65958cd4950ea7238c3e24684b
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list2","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.87354384779; best 0.569659947974
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, scores 0.873544 against the bar of 0.569660, so this rejects, and it is the worst node in the origin own subtree: every other direction tried from the origin scores 0.714 to 0.740. The tuned score is 0.867110, so the flag search bought 0.7 per cent on a patch that had already lost; the winner is t008, registered_inputs no together with cprf 0.9, and no other proposal beat the attribution trial. The hypothesis is refuted on the one number it rested on, that ceil(width / depth) instances cost no control step. Control steps rise 36 to 47, states 53 to 57 and cycles 29648 to 56090, 89 per cent, where every other node measured on this pair under these flags sits at 36 to 39 control steps and 29648 to 32066 cycles. ASAP levels are not evenly loaded: a type with eight operations on level 0 and one on level 7 is capped at 2 by this rule, and the list scheduler cannot move the level 0 operations into the empty levels because their successors are not ready there, so every operation the cap refuses costs a whole control step instead of filling a hole. Area does not pay for the steps either: 33678.523 against the incumbent 28792.371 and against a measured range of 28534 to 33780 on this pair, so the cap landed at the top of the range it was meant to lower. The fu counts say why. The filter admits a type when get_area is at least estimate_mux_area, and gen-56 proved on this exact design that estimate_mux_area overstates its silicon by about an order of magnitude, 66348 of estimated mux area for 265 realised MUX2_X1 cells, so the filter admitted the narrow shift, bitwise and select types the gen-56 reason says must never be folded, and refused nothing worth refusing: ui_shl_node_FU 151, ui_shr_node_FU 164, ui_and_node_FU 166, ui_or_node_FU 105, ui_select_node_FU 85 and modules 185 are all still their stock counts, while MUX2_X1 1924 and nets 25904 are above the incumbent. The result closes the nominal clock with 5.791 ns of slack and verification passes, so this is a scored reject and not a FAIL. The reference trial scores 1.048653. The lesson for this component is that the per-basic-block concurrency idea does not survive the move into the scheduler: the allocation-side cap of gen-56 removes copies no schedule uses and leaves the schedule alone, while a per-control-step issue cap pays a control step for every operation it refuses, and the 0.6 latency weight makes that trade unwinnable here. A next node in scheduling should not price a type against estimate_mux_area, and should look for width the schedule is not using rather than refuse width it is.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..4d102195c 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -1038,6 +1038,86 @@ bool parametric_list_based::exec(
+          THROW_UNREACHABLE("");
+    }
+ 
++   /// Per-basic-block concurrency cap on each functional unit type.
++   ///
++   /// An instance of a unit that no control step of this basic block can keep busy is an
++   /// instance the module binding is forced to build and the netlist pays for with nothing
++   /// to show. The ASAP levels of this block measure how deep its work for a unit type is,
++   /// and the number of operations of that type how wide it is. Spreading the width over
++   /// the depth takes ceil(width / depth) instances, and that many finish the type's
++   /// operations in exactly the depth the dependences already force, so the cap is meant to
++   /// cost no control step. A type is capped only where sharing pays: its own area must
++   /// cover the operand multiplexer network that sharing builds, and a memory port or a
++   /// type carrying an unbounded operation is left alone.
++   CustomMap<unsigned int, unsigned int> bb_concurrency_cap;
++   {
++      CustomMap<unsigned int, unsigned int> type_width;
++      CustomMap<unsigned int, CustomUnorderedSet<unsigned int>> type_levels;
++      CustomUnorderedSet<unsigned int> exempt_types;
++      const auto cap_aslap = get_aslap();
++      const auto& cap_asap = cap_aslap.CGetASAP();
++      const auto account = [&](const unsigned int fu_type, const OpGraph::vertex_descriptor v) {
++         if(!HLS->allocation_information->is_operation_bounded(flow_graph, v, fu_type) ||
++            HLS->allocation_information->is_memory_unit(fu_type) ||
++            HLS->allocation_information->is_direct_access_memory_unit(fu_type) ||
++            HLS->allocation_information->is_indirect_access_memory_unit(fu_type) ||
++            HLS->allocation_information->get_area(fu_type) <
++                HLS->allocation_information->estimate_mux_area(fu_type))
++         {
++            exempt_types.insert(fu_type);
++            return;
++         }
++         ++type_width[fu_type];
++         type_levels[fu_type].insert(cap_asap.is_scheduled(v) ? cap_asap.get_cstep(v).second : 0u);
++      };
++      for(const auto operation : Operations)
++      {
++         if(schedule.is_scheduled(operation))
++         {
++            continue;
++         }
++         unsigned int bounded_fu_type;
++         if(HLS->allocation_information->is_vertex_bounded_with(operation, bounded_fu_type))
++         {
++            account(bounded_fu_type, operation);
++         }
++         else
++         {
++            for(const auto candidate_fu_type : HLS->allocation_information->can_implement_set(operation))
++            {
++               account(candidate_fu_type, operation);
++            }
++         }
++      }
++      for(const auto& [fu_type, width] : type_width)
++      {
++         if(exempt_types.find(fu_type) != exempt_types.end())
++         {
++            continue;
++         }
++         const auto depth = static_cast<unsigned int>(type_levels.at(fu_type).size());
++         /// a single operation, or a single level, leaves nothing to spread
++         if(width < 2 || depth < 2)
++         {
++            continue;
++         }
++         bb_concurrency_cap[fu_type] = (width + depth - 1) / depth;
++         PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                       "      unit type " + STR(fu_type) + " capped at " + STR(bb_concurrency_cap.at(fu_type)) +
++                           " instances in this basic block (width " + STR(width) + ", depth " + STR(depth) + ")");
++      }
++   }
++   /// instances of a unit type this basic block may start in one control step
++   const auto bb_fu_available = [&](const unsigned int fu_type) -> unsigned int {
++      const auto available = HLS->allocation_information->get_number_fu(fu_type);
++      const auto cap = bb_concurrency_cap.find(fu_type);
++      if(cap == bb_concurrency_cap.end() || available < cap->second)
++      {
++         return available;
++      }
++      return cap->second;
++   };
++
+    /// priory queues set up
+    unsigned int n_resources = HLS->allocation_information->get_number_fu_types();
+ #if HAVE_UNORDERED
+@@ -1251,8 +1331,7 @@ bool parametric_list_based::exec(
+                {
+                   used_resources.initResource(fu_type, 0);
+                }
+-               bool schedulable =
+-                   used_resources.getRefResource(fu_type) != HLS->allocation_information->get_number_fu(fu_type);
++               bool schedulable = used_resources.getRefResource(fu_type) < bb_fu_available(fu_type);
+                auto update_Infeasible = [&]() -> bool {
+                   unsigned infeasable_value;
+                   if(infeasable_counter.find(current_vertex) == infeasable_counter.end())

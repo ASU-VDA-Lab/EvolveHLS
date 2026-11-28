@@ -1,0 +1,63 @@
+# lu, generation 28
+# commit 3beb6b0b87e74e813baaabb57b2728c313569e83
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 28
+
+summary: the measured call path is charged to the call site at seven tenths, because the delay model over-states a synthesized soft float module by about half again
+
+hypothesis: estimate_call_delay prices each soft float call with (clock period - minimum slack) / callee stages, and both inputs are model numbers. gen-18 showed the model error is concentrated in these calls, so the parent prices the two-stage subtract at 4.15 ns and the one-stage multiply at 6.28 ns of an 8.295 ns budget while synthesis measures the real kernel_lu reg_1 to p_float_sube8m23b reg_9 path at 2.86 ns. Weight the measured path by 0.7, the ratio between that achieved path and the modelled subtract price, and the subtract is charged 2.90 ns, the multiply 4.39 ns and the divider 1.66 ns. The coefficient sits on the call and not on time_multiplier, which gen-18 proved is the wrong shape because it takes the same margin from the cheap integer logic the model prices well; it is also the only lever that reaches the one-stage multiply, which callee_stages divides by one and so never relieves. kernel_lu schedules with 0.264 ns of its own slack, so the freed room should let the inner loop chain its address arithmetic and store behind a call and drop control steps from 23. The metric to move is latency through the cycle count; the price is a longer achieved path, which at 5.39 ns of slack against the 8.295 ns constraint cannot miss the 5.0 ns nominal clock.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: 5cf739830a74a1c08aa871611359c4b14908c12e
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.62,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":160,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.572571195659; best 0.547438634581
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.572571195659 against an incumbent of 0.547438634581, so the compiler change loses 4.6 percent and the generation rejects; it also loses against the parent own 0.557337549486. The mechanism fired and bought exactly what it promised, but the trade on this pair is the wrong way round. Control steps go 23 to 22 and states 23 to 22, and cycles fall 74906 to 74276, 0.84 percent, which is all one freed step is worth here because the inner loop BB11 is held at II=4 by the two-cycle subtract and the step that went was outside it; the log now reports loop pipelining not possible for BB11 where the parent reported not interesting. The achieved path pays far more than that: 2.903046 to 3.074203 ns, 5.9 percent, on the same kernel_lu reg_1 to p_float_sube8m23b reg_9 path, now 3.03 ns of chained caller logic. Latency is cycles times path, 228338 ns against 217452 ns, so a 0.84 percent cycle win is swamped by a 5.9 percent path loss. Area moves the wrong way too, 16178.12 to 16249.143, 0.44 percent, with muxes 32 to 33 while registers stay 13, modules 124 and storage values 31; sequential area alone falls, 2868.544 to 2773.582. Slack is 5.221 ns against the 8.295 ns constraint, the design closes its 5.0 ns nominal clock and co-simulation passes. The diagnostic number is kernel_lu own minimum slack, which went 0.264 to 1.128 instead of toward zero: at 0.7 the scheduler believes the call fits with room to spare, so it merges a step and chains real logic behind the call, and the model that was over-pricing the call is now under-pricing what sits after it. The error was never a simple scale factor on the whole call; it is that the bound is the longest path of any state while the caller is exposed to the output stage alone, so a later generation in this component should price the callee last stage rather than reweight the whole-module path. The flag search did not rescue it. The winner is flags/t003, inline_max_cost=160 with clock_scale=1.62, tuned 0.530709203208, and its digest is identical to gen-19 flags/t008 to every digit, area 15936.857, 74276 cycles, 2.692516 ns, 416 modules, 31 registers, 5.407484 ns slack: under inline 160 the soft float calls are inlined away, so estimate_call_delay has nothing left to price and this patch is inert there. That is the second fact worth keeping, because it means no flag probe at inline 160 can ever credit or convict a change to call pricing. The reference trial is 0.824048926082, and the probes below the incumbent clock that the patch was meant to make affordable did not pay.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 6355f9961..261f9e972 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2775,11 +2775,21 @@ double AllocationInformation::estimate_call_delay() const
+    const auto callee_stages =
+        (op->bounded && hls->fsm_info && hls->fsm_info->minCycles > 1) ? hls->fsm_info->minCycles : 1u;
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Callee stages " + STR(callee_stages));
++   /// How much of the measured path a call site is really charged. Both numbers the bound is built from, the clock
++   /// period and the minimum slack, come out of the delay model, and the model over-states a synthesized soft float
++   /// module by about half again: this module is priced at 4.1 ns of an 8.3 ns budget for the two-stage subtract and
++   /// 6.3 ns for the one-stage multiply, while the netlist path from the caller into the subtract measures 2.9 ns.
++   /// The error is concentrated in these calls, so the coefficient sits here and not on time_multiplier, which
++   /// scales every operation and therefore takes the same margin away from the cheap integer logic the model prices
++   /// well. The one-stage callee, which callee_stages divides by one and so never relieves, is the one the
++   /// coefficient reaches. Overriding it per device or per run stays possible, as for every other delay coefficient.
++   const auto call_delay_multiplier =
++       hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("call_delay_multiplier", HLS_D, 0.7);
+    double call_delay;
+    if(measured_slack)
+    {
+       /// the done/start handshake is decoded in the same cycle as the module's output path
+-      call_delay = (HLS_C->get_clock_period() - minimumSlack) / callee_stages + ctrl_delay;
++      call_delay = call_delay_multiplier * (HLS_C->get_clock_period() - minimumSlack) / callee_stages + ctrl_delay;
+    }
+    else
+    {

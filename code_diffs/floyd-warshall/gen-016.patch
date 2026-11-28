@@ -1,0 +1,144 @@
+# floyd-warshall, generation 16
+# commit de7dd3738542202845c950c9bb1ee1fadce6072d
+
+experiment: polybench-lane-b__nangate45__floyd-warshall
+
+itr-count: 16
+
+summary: settle the refusal to chain a memory access after a load against the control step budget instead of refusing it outright
+
+hypothesis: the path from the origin rewards one thing, taking register barriers out of the datapath. gen-03 charged a chain that shares a control step T times ln of 1 plus d over T instead of its standalone sum d and cut cost 48 percent: 13 control steps to 11, the inner body 7 cycles to 3, 579 flip-flops to 289, and the whole 8536.5 to 7073.7 area win is 290 flip-flops at the nangate45 flop area of 4.37 um2, with the combinational mass unmoved. gen-06 charged a chain more, got the registers back, and paid 5.9 percent of area for 0.9 percent of period, a loss. gen-06 concluded the next step has to change which values may be chained at all, and the incumbent FSM says where the last barrier is. The inner loop is three states: S_0 issues the three loads, S_1 runs the two soft-float calls and latches the result in reg_9, S_2 does nothing but present reg_9 to the store. The store is held out of S_1 by check_non_direct_operation_chaining, which refuses any load or store whose in-step predecessor cone holds a load. On BMEMORY_CTRLN, an indirect access memory controller, that refusal is unconditional and never looks at the budget, while this pair closes at 1.369ns on a 10ns step and leaves 86 percent of it unused. The refusal is a timing worry, and the scheduler already owns a timing model for it, so ask the model: keep the refusal only when the chained access, charged with the chain law, would not close its control step with the setup and hold time, the phi muxes, the mux margins and one controller delay on top. The refusals no timing lifts, an explicitly disabled memory chaining and an allocation CanBeChained veto, stay hard. The store should then chain into S_1, the body should go from three states to two, and cycles should fall by one third, 82862 to 55862, which is 0.6 of the cost, and reg_9 should go with it.
+
+suite fingerprint: 9ddfca34be52c259dd3b8e697a568854536d20e18c8bf49638956a8504bbaf2b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: bfaf7e93f3c713c9e6c50a2cc54590b73cf9ac6b
+
+parent commit: 479ac4384b1b27c04b59a8c105a7e23fe13b5b62
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":10,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.454154596475; best 0.511048479548
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: the mechanism fired exactly as predicted and the prize was the cycle count. The attribution trial, the patch under the incumbent flags, chains the store into the state that already holds the compute: the inner loop is now S_0 with the three loads, S_1 with the two soft-float calls and the store, and back to S_0, two states where it was three, so control steps fall 11 to 10, states 9 to 8, and cycles 82862 to 55862, exactly the 27000 inner iterations saved once each. reg_9 is gone with the state that read it: storage values 13 to 12, registers 10 to 9, flip-flops 289 to 257, area 7073.738 to 7033.572. The realized period only pays 1.369ns to 1.408ns for carrying the write through the chain, so latency drops 113413ns to 78678ns and both scored metrics improve at once: attribution score 0.454154596475 against the bar 0.511048479548, accept. Timing is nowhere near at risk, slack is 8.59ns on the 10ns constraint and the worst path, 1.41ns, is still register to register. The tuned score 0.451547152482 adds 0.6 percent on top, and the proposal that won is fsm_encoding one-hot, which on an 8 state FSM now helps where it hurt on a 9 state one, area 7017.878 and period 1.3872. fsm_encoding binary at 0.454154596475 is the identical netlist, so auto already picks binary at this size. The budget gate is not tight: clock_scale 1.6, a fifth of the step removed, returns the same netlist at 0.454154616116, differing only in the eighth decimal of the measured period, and cprf 0.85 is identical, so the chained store closes an 8ns step as comfortably as a 10ns one. Inlining still costs more than it buys even with the body at two states, inline_max_cost 100 scores 0.454279598473 and 0.453769943626 with one-hot, both above the plain one-hot winner. The reference trial, stock low-level values at inline_max_cost 60 and clock_scale 1.0, is unchanged at 0.542568223654 and remains the worst configuration measured. The finding to carry forward is that the scheduler holds more unconditional structural refusals of this shape, asyncCond and the load after load half of this same check among them, and this pair has the budget to absorb them. Cycles are now two per inner iteration against a three cycle BMEMORY_CTRLN load latency, so the next cut has to overlap iterations, not shorten one.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp, src/HLS/scheduling/parametric_list_based.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index 97fdf67a5..100d9e0e8 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2324,6 +2324,20 @@ double parametric_list_based::ChainedPathDelay(double standalone_sum) const
+    return reference_period * log1p(standalone_sum / reference_period);
+ }
+ 
++bool parametric_list_based::ChainedMemoryAccessFitsStep(const unsigned int cs, double current_ending_time,
++                                                        double setup_hold_time, double phi_extra_time) const
++{
++   const auto step_ending_time = double(cs + 1) * clock_cycle;
++   const auto scheduling_mux_margins =
++       parameters->getOption<double>(OPT_scheduling_mux_margins) * HLS->allocation_information->mux_time_unit(32);
++   const auto charged = current_ending_time + setup_hold_time + phi_extra_time + scheduling_mux_margins +
++                        HLS->allocation_information->EstimateControllerDelay();
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                  "---Chained memory access would end at " + STR(charged) + " against a step ending at " +
++                      STR(step_ending_time));
++   return charged <= step_ending_time;
++}
++
+ void parametric_list_based::compute_starting_ending_time_asap(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor v,
+     const unsigned int fu_type, const unsigned int cs, double& current_starting_time, double& current_ending_time,
+@@ -2339,8 +2353,15 @@ void parametric_list_based::compute_starting_ending_time_asap(
+    bool is_cond_op = op_info.node_type & TYPE_MULTIIF;
+    bool no_chaining_of_load_and_store = parameters->getOption<bool>(OPT_do_not_chain_memories) &&
+                                         (check_LOAD_chaining(operations, v, cs, schedule) || is_load_store);
+-   cannot_be_chained =
++   /// A load or a store whose in-step predecessor cone holds a load is refused chaining by
++   /// check_non_direct_operation_chaining() whatever the control step has left. That refusal is a timing worry, so
++   /// it is kept as a soft one here and settled against the step's budget once the ending time is known, below.
++   const bool memory_chaining_refused =
+        is_load_store && check_non_direct_operation_chaining(operations, v, fu_type, cs, schedule, res_binding);
++   /// The chaining refusals that no timing budget lifts: an explicitly disabled memory chaining, and a pair the
++   /// allocation says must not be chained at all.
++   bool hard_chaining_refusal = false;
++   cannot_be_chained = memory_chaining_refused;
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level,
+                  "                  Initial value of cannot_be_chained=" +
+                      (cannot_be_chained ? std::string("T") : std::string("F")));
+@@ -2421,12 +2442,12 @@ void parametric_list_based::compute_starting_ending_time_asap(
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                            "---no_chaining_of_load_and_store " + from_info.vertex_name + " cs end " +
+                                STR(schedule.get_cstep_end(from_vertex).second));
+-            cannot_be_chained = true;
++            hard_chaining_refusal = true;
+          }
+          if(!HLS->allocation_information->CanBeChained(from_vertex, v))
+          {
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---cannot_be_chained " + from_info.vertex_name);
+-            cannot_be_chained = true;
++            hard_chaining_refusal = true;
+          }
+       }
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--");
+@@ -2438,6 +2459,13 @@ void parametric_list_based::compute_starting_ending_time_asap(
+ 
+    current_ending_time = current_starting_time + op_execution_time;
+ 
++   /// Settle the soft memory chaining refusal now that the access's ending time is known: keep it only when the
++   /// chained access would not close the control step it is chained into.
++   cannot_be_chained =
++       hard_chaining_refusal ||
++       (memory_chaining_refused &&
++        !ChainedMemoryAccessFitsStep(cs, current_ending_time, setup_hold_time, phi_extra_time));
++
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                   "<--Operation " + op_info.vertex_name + " starts at " + STR(current_starting_time) + " and ends at " +
+                       STR(current_ending_time) + " execution time " + STR(op_execution_time) + " stage period " +
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index 627c605a4..24500b191 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -180,6 +180,32 @@ class parametric_list_based : public SchedulingStep
+     */
+    double ChainedPathDelay(double standalone_sum) const;
+ 
++   /**
++    * Return true when a memory access chained after a load inside one control step still closes that step.
++    *
++    * check_non_direct_operation_chaining() refuses to chain a load or a store after any load that ends in the
++    * same control step, and on a memory controller unit that refusal is unconditional: it never looks at how
++    * much of the step is still free. What it guards against is real -- the chained access presents its address
++    * and its write data through the combinational network left over from the load, and the controller has to
++    * drive the enables on top of that -- but it is a timing worry, and the scheduler already owns a timing
++    * model for exactly this question. So ask the model instead of refusing outright: the chain fits when the
++    * access ends, with the setup and hold time, the phi muxes, the scheduling mux margins and one controller
++    * delay on top, no later than the end of the control step.
++    *
++    * The controller delay is the margin this test adds over the general chaining check cannotBeChained0, which
++    * is applied first and already rejects an access whose own delay overflows the step: a memory access takes
++    * its address and its enables from the controller, so it is charged for the controller settling inside the
++    * step it is chained into, the same way a chained multi-cycle call is in CheckSchedulabilityConditions.
++    *
++    * @param cs is the control step the access would be chained into
++    * @param current_ending_time is the time the access ends, chain delays already charged
++    * @param setup_hold_time is the timing budget reserved for setup/hold constraints
++    * @param phi_extra_time is the extra latency the phi nodes on the output introduce
++    * @return true when the chained access still closes the control step
++    */
++   bool ChainedMemoryAccessFitsStep(const unsigned int cs, double current_ending_time, double setup_hold_time,
++                                    double phi_extra_time) const;
++
+    /**
+     * Given the control step in which an operation is scheduled, compute the exact starting and ending time of an
+     * operation

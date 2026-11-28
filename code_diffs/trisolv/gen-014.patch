@@ -1,0 +1,110 @@
+# trisolv, generation 14
+# commit 85f386d15fab3ffee877bccbb55ac5b13b67dae9
+
+experiment: polybench-lane-c__nangate45__trisolv
+
+itr-count: 14
+
+summary: function allocation asks for the input registers of a callee only where at least two call points reach it and build a real input multiplexer, instead of on every non-top callee including those that a single call site drives directly
+
+hypothesis: the parent carries the pre-seed from gen-01, which asks for registered inputs on every non-top callee with a body. gen-01 measured the price: the chain was cut where it was aimed, but the leftover path was longer than the whole had been, effective period 2.6175 to 2.8844 ns, and the extra entry state moved the cycle count from 4538 to 5834, 28.6 per cent, because the callees it fired on were entered once per inner-loop iteration. The register is worth its state only where there is a real multiplexer in front of the callee to cut, and what builds that multiplexer is call points: one call site drives the callee input ports directly, k of them put a k-way mux there. So this tunes the threshold of the predicate from the position of the callee in the call graph to its call-site count, min_call_sites_for_input_registers = 2, which is the condition that the mux-depth prediction of buildFSM already uses, except that buildFSM also demands a resource constraint which nothing sets unless --constraints is given. The root function falls out under the same threshold, no call point reaching it: its inputs are top-level ports that static timing analysis already sees with zero arrival time, and registering them is measured on this base as a 6.6 per cent loss at 2577 cycles and DFF_X1 417 to 546 by registered_inputs=yes in gen-10 t004 and t007 and gen-11 t006. It should move neither latency nor area under the incumbent flags, where no callee exists, and should cut the leftover path and the entry states wherever a boundary with two or more call points exists.
+
+suite fingerprint: ce0513ef687833d8b17e3d6c015517e3d14dda96980bd9e1f0f031d4c8a657bc
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 2fad945455de801510eba3bc0f027f943f205527
+
+parent commit: 2fad945455de801510eba3bc0f027f943f205527
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"binary","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":600,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.528324137879; best 0.528324137879
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert on this design and the generation is a reject on an exact tie. Under the incumbent flags inline-max-cost=600 folds __float_sub, __float_mul and __float_divSRT4 into kernel_trisolv, so the call graph this step walks has one vertex, no call point reaches any function, and the threshold can never be met. The evidence is direct: the attribution trial flags/t001 left no rtl.diff, its rtl_fingerprint 8dd632edab4378d4 is the one of the incumbent, and its cost 0.528324137879 equals the incumbent to the last digit at 2576 cycles, effective period 1.88305 ns, area 14005.166, 726 modules, 12 states, 29 registers, 32 muxes and DFF_X1 417. The tuned score is the same 0.528324137879: the attribution trial won the search outright, no proposal beat it, so the flag search added nothing on top. The reference trial scored 0.975424974521. What the proposals bought is five knobs newly measured dead or losing on this base. The constant-multiplication lowering is the useful one, because hls.log shows it firing here on coeff=160 at 32 bits and coeff=3 at 64 bits: turning expansion off costs 4.4 per cent at 0.551562100698, holding cycles at 2576 but raising the period from 1.88305 to 1.97075 ns and the area to 14601.538 with ui_mul_node_FU going 1 to 5, so the shift-add chains are cheaper than the multipliers that replace them. constmul_kcm_enable=false, constmultdiv_score=area and constmultdiv_score=atp all reproduce the incumbent RTL exactly at 0.528324137879, and expansion off combined with score=area gives the same 0.551562100698 as expansion off alone, which pins the scoring metric as dead once expansion is gone. The inline bracket is now closed from both ends: 180 is full inlining at 0.528324137879, 120 costs 5.3 per cent at 0.556477962997 with 2612 cycles and period 2.02967 ns, and 60 pushes all three helpers back out into their own modules and costs 62 per cent at 0.856770254524 with 3242 cycles, period 4.08813 ns, modules 726 to 59 and registers 29 to 10. The 120 figure matches the 0.556477962997 of gen-08 to the last digit on a different compiler, so neither this patch nor the register binding of the parent changes that netlist. The 60 trial is the only one where a boundary with two or more call points could exist, and it is 62 per cent worse than inlining, so no configuration in which this threshold can fire is competitive on trisolv: this component is closed on this design.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index 403913cea..3ffc9c6e4 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -255,24 +255,48 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+    /// A called function allocated as its own instance is driven straight out of its caller's
+    /// datapath. Caller and callee are scheduled against the same clock period, but the physical
+    /// path runs through the caller's logic and then on through the callee's, so what the period
+-   /// has to hold is the sum of the two. buildFSM asks for a callee's input registers only when
+-   /// it predicts a deep input multiplexer in front of them, and that prediction needs two or
+-   /// more call sites; a callee reached from a single call site is therefore left chained to its
+-   /// caller however deep the logic ahead of it is. Break that chain here, where it is decided
+-   /// that the callee is an instance of its own: every non-top function with a body, barring the
+-   /// trivial ones, asks for registered inputs, paying one state per invocation for it.
+-   /// --registered-inputs=no still has the last word, and buildFSM drops the request again for
+-   /// memory-mapped, interfaced and pipelined functions.
++   /// has to hold is the sum of the two. Break that chain here, where it is decided that the
++   /// callee is an instance of its own, by asking for the callee's input registers.
++   ///
++   /// What the register costs is one extra entry state on every invocation of the callee, and
++   /// that price has been measured: asking for it on every non-top callee moved the cycle count
++   /// from 4538 to 5834, 28.6 per cent, because the callees it fired on were entered once per
++   /// inner-loop iteration, and the leftover path was longer than the whole had been. So the
++   /// register is only worth its state where there is a real multiplexer in front of the callee
++   /// to cut, and what builds that multiplexer is call sites: one call site drives the callee's
++   /// input ports directly, k of them put a k-way mux there. Make the call-site count the
++   /// threshold instead of the callee's position in the call graph, so the pre-seed fires only
++   /// where at least min_call_sites_for_input_registers call points reach the callee. That is
++   /// the condition buildFSM's own mux-depth prediction uses, except that buildFSM also demands
++   /// a resource constraint on the callee, which nothing sets unless --constraints is given, so
++   /// its prediction effectively never fires. The root function is excluded by the same
++   /// threshold: no call point reaches it, its inputs are top-level ports that static timing
++   /// analysis already sees with zero arrival time, and registering them was measured as a 6.6
++   /// per cent loss. --registered-inputs=no still has the last word, and buildFSM drops the
++   /// request again for memory-mapped, interfaced and pipelined functions.
++   constexpr size_t min_call_sites_for_input_registers = 2;
+    if(parameters->getOption<std::string>(OPT_registered_inputs) != "no")
+    {
++      const auto call_subgraph = [&]() {
++         CustomUnorderedSet<CallGraph::vertex_descriptor> subset;
++         std::transform(reached_from_all.begin(), reached_from_all.end(), std::inserter(subset, subset.end()),
++                        [&](unsigned int fid) { return CGM.GetVertex(fid); });
++         return CGM.CGetCallSubGraph(subset);
++      }();
+       for(const auto funID : reached_from_all)
+       {
+-         if(root_functions.count(funID))
++         const auto BH = HLSMgr->CGetFunctionBehavior(funID)->CGetBehavioralHelper();
++         if(!BH->has_implementation() || simple_functions.count(functions::GetFUName(funID, HLSMgr)))
+          {
+             continue;
+          }
+-         const auto BH = HLSMgr->CGetFunctionBehavior(funID)->CGetBehavioralHelper();
+-         if(!BH->has_implementation() || simple_functions.count(functions::GetFUName(funID, HLSMgr)))
++         size_t n_call_sites = 0;
++         for(const auto& ie : call_subgraph.in_edges(CGM.GetVertex(funID)))
++         {
++            const auto& info = call_subgraph.CGetEdgeInfo(ie);
++            n_call_sites += info.direct_call_points.size() + info.indirect_call_points.size();
++         }
++         if(n_call_sites < min_call_sites_for_input_registers)
+          {
+             continue;
+          }
+@@ -282,7 +306,8 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+             continue;
+          }
+          INDENT_OUT_MEX(OUTPUT_LEVEL_VERBOSE, output_level,
+-                        "---Asking for registered inputs in called function " + BH->GetFunctionName());
++                        "---Asking for registered inputs in called function " + BH->GetFunctionName() +
++                            " reached from " + STR(n_call_sites) + " call sites");
+          fun_HLS->registered_inputs = true;
+       }
+    }

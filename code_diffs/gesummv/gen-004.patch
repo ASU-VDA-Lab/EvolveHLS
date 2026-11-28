@@ -1,0 +1,126 @@
+# gesummv, generation 4
+# commit 00a073ee877da41802a8f911248c9cd39f182c7c
+
+experiment: polybench-lane-a__nangate45__gesummv
+
+itr-count: 04
+
+summary: let a storage value take a bounded number of low-affinity register-sharing partners instead of banning every pair the compatibility weight scores at 1
+
+hypothesis: weighted_clique_register admitted an edge only when get_compatibility_weight exceeded 1, and that weight is 1 for every pair of storage values produced by different functional units. The cut is therefore not a preference for the better pairs but a ban on the others: two values that never interfere still cannot share a register unless the same unit produced them, so the clique cover degenerates towards one register per unit type and the incumbent spends 54 registers on a lower bound of 22 with sequential elements at 17.85 percent of area. Admitting every weight-1 edge would put a multiplexer in front of nearly every register, so spend a budget: at most two low-affinity partners per value, offered first to the pairs whose endpoints have the fewest high-affinity partners of their own. The TS_WEIGHTED solver covers one weight level at a time from the highest down, so these edges are only ever used on what the high-affinity levels could not merge. Should cut registers, flip-flops and area at unchanged cycles.
+
+suite fingerprint: 88e682cbd7cd09ac0fd50d614c79a0d98678d2ec66c92c07df3c05a65d23c682
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"G","inline_max_cost":300,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"WEIGHTED_TS","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.655815465754; best 0.65372967307
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism did exactly what it was built to do and lost on the one metric it was not watching. The attribution trial scores 0.655815 against the incumbent at 0.653730, so the patch alone under the incumbent flags is 0.32 percent worse and the generation rejects; the tuned score is the same 0.655815 because the attribution trial won the search outright and none of the six proposals beat it. The registers moved hard in the right direction: 54 down to 33 against a lower bound of 22, flip-flops 899 down to 631, sequential area 3265.682 down to 2863.224 and the sequential fraction 17.85 down to 15.84 percent, with storage values unchanged at 60 so the cut is sharing and not fewer values. MUX2_X1 cells fell too, 1115 to 926, because a register that is gone no longer fans out, even though the datapath mux count rose from 15 to 36. Total area fell 18297.873 to 18077.891, a ratio gain of 0.0127 against the origin area of 17255.686, worth 0.4 times 0.0127 equals 0.0051 of score. The whole loss is the clock. Cycles are identical at 15396 and control steps at 13, but the effective period went 4.73153 to 4.87962 nanoseconds, 3.13 percent, which on an incumbent latency ratio of 0.3826 is 0.0120 of latency ratio and 0.6 times that equals 0.0072 of score: 0.0072 against 0.0051 is the whole 0.0021 gap. The diagnosis is localised and actionable. All ten reported critical paths start at the controller present_state register and end at just three merged registers, eight of them at reg_8 on eight different bits and the others at reg_15 and reg_18, so a handful of wide merged registers now carry the select logic of their input multiplexer on the path. The next step is not to abandon the budget but to deny it where it lands on the path: refuse a low-affinity edge whose endpoints already sit at the end of a chained operation, or cut the budget from two to one and measure how much of the 21 registers survives, since even half the register cut at an unchanged period would have accepted. Three facts for the tree from the flag trials. shared_input_registers, never tried before, is inert on this design: proposal 1 scored exactly the attribution score and proposal 2 scored exactly proposal 3, so its mul_node and ternary_add_node port analysis never fires here even though the unit counts show one of each. constmul_kcm_enable false is also inert at 0.655815 while constmul_enable false costs 0.681951, so constant multiplication is already not being expanded. And inline_max_cost 250 scores 0.699843, which with gen-03 measuring 600 and 1000 at 0.906645 brackets the 300 optimum tightly on both sides. Verification passed with 5.12 nanoseconds of slack on the 5 nanosecond nominal clock, so the longer period is a cost in the score and not a timing failure.
+
+targeted files: src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+index 573ff2f64..b44944cf0 100644
+--- a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
++++ b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+@@ -39,7 +39,10 @@
+ #include "reg_binding.hpp"
+ #include "storage_value_information.hpp"
+ 
++#include <algorithm>
+ #include <filesystem>
++#include <utility>
++#include <vector>
+ 
+ template <typename vertex_type>
+ struct register_filter_clique : public filter_clique<vertex_type>
+@@ -182,6 +185,32 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+             }
+          }
+ 
++         /// Budgeted low-affinity register sharing.
++         ///
++         /// get_compatibility_weight returns 1 for a pair of storage values that share
++         /// nothing: produced by different functional units, or one of them a parameter.
++         /// Every larger weight means the two values already have a reason to live in the
++         /// same register. Dropping the weight-1 edges, as this loop used to, is not a
++         /// preference for the better pairs but a ban on the others: two values that never
++         /// interfere still cannot share a register unless the same unit produced them. The
++         /// clique cover then degenerates towards one register per functional unit type,
++         /// and a value whose producer is the only one of its kind keeps a private register
++         /// for its whole lifetime.
++         ///
++         /// Admitting every weight-1 edge instead would put a multiplexer in front of
++         /// nearly every register, paying in area and in setup time for the register that
++         /// closes the critical path. Spend a bounded budget: a storage value may take at
++         /// most MAX_LOW_AFFINITY_EDGES low-affinity partners, and the pairs are offered
++         /// the budget in order of how little sharing their endpoints already have, so it
++         /// goes first to the values the old rule left isolated and never to values that
++         /// are already free to share. The solver makes this a mop-up rather than a
++         /// preference on its own: it covers one weight level at a time from the highest
++         /// down, so a weight-1 edge is only ever used on what the high-affinity levels
++         /// could not merge.
++         constexpr unsigned MAX_LOW_AFFINITY_EDGES = 2;
++         std::vector<unsigned> high_affinity_degree(number_of_storage_values, 0);
++         std::vector<std::pair<unsigned, unsigned>> low_affinity_pairs;
++
+          for(auto v2 = 1U; v2 < number_of_storage_values; ++v2)
+          {
+             // std::cerr << "v2 " << v2 << " tot " << number_of_storage_values << "\n";
+@@ -194,9 +223,42 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+                   if(edge_weight > 1)
+                   {
+                      register_clique->add_edge(v1, v2, edge_weight);
++                     ++high_affinity_degree[v1];
++                     ++high_affinity_degree[v2];
++                  }
++                  else
++                  {
++                     low_affinity_pairs.emplace_back(v1, v2);
+                   }
+                }
+          }
++
++         /// The neediest pair first: the fewer high-affinity partners the two endpoints
++         /// have between them, the more a register is lost by leaving them unconnected.
++         /// stable_sort keeps the enumeration order of the pairs that tie, so the budget
++         /// is spent the same way on every run.
++         std::stable_sort(low_affinity_pairs.begin(), low_affinity_pairs.end(),
++                          [&high_affinity_degree](const std::pair<unsigned, unsigned>& a,
++                                                  const std::pair<unsigned, unsigned>& b) {
++                             return high_affinity_degree[a.first] + high_affinity_degree[a.second] <
++                                    high_affinity_degree[b.first] + high_affinity_degree[b.second];
++                          });
++
++         std::vector<unsigned> low_affinity_budget(number_of_storage_values, MAX_LOW_AFFINITY_EDGES);
++         for(const auto& low_affinity_pair : low_affinity_pairs)
++         {
++            const auto v1 = low_affinity_pair.first;
++            const auto v2 = low_affinity_pair.second;
++            if(low_affinity_budget[v1] && low_affinity_budget[v2])
++            {
++               --low_affinity_budget[v1];
++               --low_affinity_budget[v2];
++               register_clique->add_edge(v1, v2, 1);
++               PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                             "---Low-affinity register sharing admitted between storage values " + STR(v1) + " and " +
++                                 STR(v2));
++            }
++         }
+       }
+       if(parameters->getOption<bool>(OPT_print_dot))
+       {

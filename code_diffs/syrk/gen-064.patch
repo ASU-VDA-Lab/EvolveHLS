@@ -1,0 +1,109 @@
+# syrk, generation 64
+# commit 8756ec0a2f14c6f04cec1e1a5c9e3712da4d14f0
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 64
+
+summary: the chaining tests keep a reserved slice of the scheduler clock budget free at the end of every control step, 0.35 of it, instead of chaining a dependence chain up to the step boundary
+
+hypothesis: cost on this pair is 0.6 of cycles times period over 187010 plus 0.4 of area over 16626, so the incumbent splits 0.2539 latency and 0.2979 area, and the cycle count has been 23410 in every row the flag trace carries -- the BRAM read-to-use boundary of the inner j loop. The remaining latency term is therefore the measured period, 3.381058 ns against the 5.0 ns ceiling, and it is set by one chained state: bambu reports Minimum slack 3.3636252667086239 ns, so every state ends at least 3.36 ns before its 10 ns boundary and the list scheduler, which fills a step greedily and never balances, leaves the one step it filled last carrying the whole critical path. Reserving 0.35 of the clock budget at the end of every step -- 3.5 ns, the smallest reserve above that measured 3.3636 -- should refuse only that chain and leave every state with more slack untouched. If the refused operation lands in a control step the loop body already has, the period drops to the next longest chain at the same 23410 cycles, which is pure latency; if it opens a new step, the inner loop pays a cycle and this rejects. The reserve only ever refuses a chain, so it cannot overrun a clock: every operation whose predecessors all ended in earlier steps starts exactly at the step start and is never refused, so a step can always schedule at least one operation and the schedule stays legal.
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 173c1594def084164bdd878477242d49779432d4
+
+parent commit: fbef5e6971bc7fe68bdaec63a9ed4b793a1764d6
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.95,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.726809112958; best 0.551839999176
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the reserve did what it was designed to do and the netlist answered the opposite way, which is the useful part. Attribution 0.726809112958 against the bar 0.551839999176 rejects by 31.7 percent. Scheduler slack rose from 2.6058087592594887 to 4.7139529069579424 ns, so the 3.5 ns reserve is in force and every state is now emptier than the tightest state ever was; control steps went 15 to 17, states 13 to 15, and cycles 23410 to 37214, up 59.0 percent -- the refused chain opened new steps instead of landing in steps the loop body already had, which was the losing half of the bet. The decisive number is the other one: the measured period rose, 3.381058 to 3.6004917844048965 ns, 6.5 percent worse, and the ten worst paths moved from the chained state to plain register-to-register paths, reg_1 to reg_0 at 3.57 ns. Taking 2.1 ns of modelled occupancy out of every state raised the synthesized path, so bambu modelled per-state time and the OpenROAD critical path are not monotonically related on this datapath and slack balancing inside the scheduler time model cannot steer the period here. With the cycle count floored at 23410 by the memory recurrence and the period now shown to be unsteerable from scheduling, both halves of the latency term are closed to this component; the one thing the patch did buy was area, 12382.034 to 12341.603, 0.33 percent, at 18 registers against a lower bound of 17 both ways, which is a thirtieth of what the cycles cost. Tuned 0.653501645349 at trial t008 is cprf 0.95, the winning proposal and a new measured point between the known 0.9 and 1.0: under the patch it takes one control step back, 16 steps, 14 states, 30312 cycles at period 3.6056001427302764 and area 12587.918, because a shorter budget shrinks the reserve with it -- it recovers 6902 cycles and is still 18.4 percent above the bar, so no proposal came near the incumbent and the flags cannot pay for the schedule. The search closed four knobs on this pair. constmultdiv_score delay at t003 and atp at t004 are 0.726809112958 to twelve digits, the attribution trial exactly, so both are inert here and the knob is now closed in all four values. constmul_enable false costs 0.769571233711 at t005 and the identical 0.769571233711 with delay at t006, which also says constmultdiv_score stops mattering once the constant multiplier rewrite is off; the knob is closed and the rewrite is worth keeping. mux_margins 0.05 at t007 costs 1.021679529712, so the margin does not saturate below 0.1 as gen-25 read it from 0.2 and 0.1 being identical -- the smallest value anyone has tried is already 1.85 times the bar, which supports the other reading, that the damage is the EstimateControllerDelay a non-zero margin switches on for every operation and not the margin magnitude. clock_scale 1.9 at t009 is 0.726809119586, the attribution trial to the eighth digit, so the budget cliff that clock_scale 1.75 fell off sits below 1.9 and not between 1.9 and 2.0. reference 0.878390739963.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..a77febe47 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -364,6 +364,15 @@ static bool has_element_in_common(const std::set<std::string>& set1, const std::
+    return false;
+ }
+ 
++/// The fraction of the scheduler's clock budget kept free at the end of every
++/// control step, on top of the setup and hold time, before an operation is
++/// allowed to chain into that step. The chaining tests below are otherwise
++/// greedy: they let a chain grow until it reaches the step boundary, so the one
++/// step that happens to be filled last carries the whole critical path while
++/// every other step stays short. Reserving a slice of the budget refuses only
++/// the longest chains and leaves the rest of the schedule where it was.
++static const double CHAINING_SLACK_RESERVE = 0.35;
++
+ void parametric_list_based::CheckSchedulabilityConditions(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor& current_vertex,
+     unsigned int current_cycle, double& current_starting_time, double& current_ending_time,
+@@ -384,6 +393,9 @@ void parametric_list_based::CheckSchedulabilityConditions(
+       return;
+    }
+    auto ccst = current_cycle_starting_time + (10 * EPSILON);
++   /// The time an operation chained into this step must end by: the step
++   /// boundary less the reserved slice of the clock budget.
++   const auto chaining_deadline = current_cycle_ending_time - CHAINING_SLACK_RESERVE * clock_cycle;
+    compute_starting_ending_time_asap(operations, current_vertex, fu_type, current_cycle, current_starting_time,
+                                      current_ending_time, current_stage_period, cannotBeChained1, res_binding, schedule,
+                                      phi_extra_time, setup_hold_time);
+@@ -393,7 +405,7 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    pipeliningCond = is_pipelined && (current_starting_time > ccst) &&
+                     ((current_stage_period + current_starting_time + setup_hold_time + phi_extra_time +
+                               (complex_op ? scheduling_mux_margins : 0) >
+-                          (current_cycle_ending_time) ||
++                          (chaining_deadline) ||
+                       unbounded_chaining));
+    if(pipeliningCond)
+    {
+@@ -405,7 +417,7 @@ void parametric_list_based::CheckSchedulabilityConditions(
+        (current_starting_time >= current_cycle_ending_time) ||
+        ((!is_pipelined && !(curr_vertex_type & TYPE_RET) && n_cycles == 0 && (current_starting_time > ccst)) &&
+         (current_ending_time + setup_hold_time + phi_extra_time + (complex_op ? scheduling_mux_margins : 0) >
+-         current_cycle_ending_time) &&
++         chaining_deadline) &&
+         (current_ending_time - current_starting_time) > (10 * EPSILON));
+    if(cannotBeChained0)
+    {
+@@ -441,13 +453,13 @@ void parametric_list_based::CheckSchedulabilityConditions(
+                 ((!is_pipelined && n_cycles > 0 && current_starting_time > ccst) &&
+                  current_ending_time - (n_cycles - 1) * clock_cycle + setup_hold_time + phi_extra_time +
+                          (complex_op ? scheduling_mux_margins : 0) >
+-                     current_cycle_ending_time);
++                     chaining_deadline);
+    if(MultiCond0)
+    {
+       return;
+    }
+    MultiCond1 = current_ending_time + setup_hold_time + phi_extra_time + (complex_op ? scheduling_mux_margins : 0) >
+-                    current_cycle_ending_time &&
++                    chaining_deadline &&
+                 unbounded && is_current_vertex_bounded;
+    if(MultiCond1)
+    {
+@@ -509,7 +521,7 @@ void parametric_list_based::CheckSchedulabilityConditions(
+       {
+          cannotBeChained3 = current_ending_time - (n_cycles - 1) * clock_cycle + setup_hold_time + phi_extra_time +
+                                 HLS->allocation_information->EstimateControllerDelay() >
+-                            current_cycle_ending_time;
++                            chaining_deadline;
+       }
+    }
+    if(cannotBeChained3)

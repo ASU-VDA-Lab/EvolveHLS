@@ -1,0 +1,66 @@
+# mvt, generation 31
+# commit 1f83087965645551731b725829b90c90fa2485f2
+
+experiment: polybench-lane-e__nangate45__mvt
+
+itr-count: 31
+
+summary: the schedule is charged seven tenths of the technology library characterized times, so one control step carries what the flattened netlist can carry instead of the sum of the units standalone delays
+
+hypothesis: time_multiplier scales every time this component hands the scheduler -- each unit execution time, each stage period and the setup-hold time -- while the budget those times are summed against stays the clock period, so it is the one parameter here that sets how much logic one control step carries. Its default of 1.0 charges each unit the time the characterization flow measured for that unit standing alone, at its full declared width and with generic inputs. The netlist the backend builds is flattened, so each instance keeps only the bits and the terms its context needs: on this pair the scheduler believes its busiest step fills 9.21 ns of the 10 ns it schedules against while OpenROAD measures 2.30 ns on the whole design, a factor of four. A schedule that fills the budget with standalone times therefore stops at a step the silicon could still carry, and what stopping early costs is every value that crosses the boundary: a register, its flip-flops and its input multiplexer. The pre-run says this design wants the longer step and cannot have it from the flags, because clock_scale is monotone right up to its domain cap -- 0.6569 at 1.5, 0.5933 at 1.75, 0.5620 at 1.9, 0.4818 at 2.0 -- and 2.0 is the cap only because the result must still close the nominal 5 ns clock. Charging 0.7 frees about 2.8 ns on the busiest step and moves no unit boundary, since at a 10 ns period every unit fits by a wide margin and the same library variants are admitted either way. The metric is area: fewer of the 52 storage values, the 25 registers, the 588 flip-flops and the 503 MUX2 cells the parent carries, paid for in the realized path at the known exchange rate of 215 um2 per 0.1 ns.
+
+suite fingerprint: bbf7feed0ac431bb5b2ec3ecb833a4dee872c72c0874bba82e715a16205d14a3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 808511e250f0bc0108e8e8ce990862b8f9e2d7e9
+
+parent commit: 3f4e3d35e0197a24f8a957cd43f5d9398b4c7469
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.5,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.622285460847; best 0.460863380111
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the longer step was bought and it cost a second multiplier, so the hypothesis is refuted with a number and the knob is closed. The attribution trial scores 0.622285460847 against a bar of 0.460863380111, far worse, so reject; the tuned score is 0.489449419800 and the proposal that won is clock_scale 1.5, which reproduces the parent design to the digit -- area 15865.836, 52 storage values, 25 registers, 503 MUX2 cells, one multiplier -- so nothing was gained anywhere. What went wrong is a third term the hypothesis did not price. The deeper step removed no control step at all: 10 control steps, 11 states, II of 2 on BB6 and 2925 cycles, every one of them the parent number. It widened each step instead, from 746 performance conflicts to 951, and operations that sit in the same step cannot share a unit, so the one unit on this design worth sharing stopped being shared: ui_mul_node_FU goes from 1 to 2 and the adder cells of the 32-bit multiplier from 1148 to 1831 FA plus HA, which is most of the 3777 um2 the area rose by, 19642.504 against 15865.836. The values went the wrong way too, 60 storage values and 29 registers and 637 flip-flops against 52, 25 and 596, because the extra parallelism inside a step makes more values live at once. Only the multiplexers fell, 359 MUX2 cells against 503 and an estimated mux area of 11058 against 14744, and that saving is an order of magnitude under the duplicated multiplier. The path moved as priced, 3.254587136356 ns against 2.33, with 6.745 ns of slack on the scheduled 10 ns clock and well inside the nominal 5 ns, and the scheduler slack fell to 0.112 ns from 1.051 ns at clock_scale 1.5, which says the model was filled exactly as intended. The strongest finding is that time_multiplier and clock_scale are one knob and this pair sits at its optimum already: under the patch the clock_scale sweep reverses from the pre-run monotone rise and falls instead, 0.622285460847 at 2.0, 0.604565882759 at 1.9, 0.599463405802 at 1.75 and 0.489449419800 at 1.5, so the best effective budget is 7.5 ns over 0.7, which is the 10 ns the flags already give, and no successor should spend a generation scaling the time model in either direction. Three more open knobs close with it, each bit-identical to the attribution trial: rom_duplication=True, no_async_memories=True and fsm_encoding=binary alone, the last one untested until now. The reference trial is 0.739478189260, which is the same one-knob story read at the other end, since stock low-level values schedule against 5 ns and 0.7 brings that to an effective 7.1 ns: the same reference measured 0.9589 and 0.9854 on the stock time model.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 0a87c64ee..3bb76c950 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3410,12 +3410,25 @@ bool AllocationInformation::CanBeChained(const unsigned int first_statement_inde
+    return true;
+ }
+ 
++/// Fraction of the technology library's characterized times this component charges the schedule. Every time it
++/// multiplies -- each unit's execution time, each stage period and the setup-hold time -- was measured by the
++/// characterization flow on that one unit standing alone, at its full declared width and with generic inputs, while
++/// the budget those times are summed against is the clock period itself. The netlist the backend builds is flattened:
++/// each instance keeps only the bits and the terms its context needs, so a chain of units costs a fraction of the sum
++/// of their standalone times, and a schedule that fills the budget with standalone times stops at a step the silicon
++/// could still carry. Stopping early is not free, because every value that crosses a step boundary becomes a register
++/// with its flip-flops and its input multiplexer. A value below one therefore says how much of the standalone time is
++/// still there once the unit is in context; it moves no unit boundary, because at a clock period wide enough for the
++/// units to fit by a margin the same library variants are admitted either way.
++static constexpr double DEFAULT_TIME_MULTIPLIER = 0.7;
++
+ void AllocationInformation::Initialize()
+ {
+    controller_delay_multiplier =
+        hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("controller_delay_multiplier", HLS_D, 1.0);
+    setup_multiplier = hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("setup_multiplier", HLS_D, 1.0);
+-   time_multiplier = hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("time_multiplier", HLS_D, 1.0);
++   time_multiplier = hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("time_multiplier", HLS_D,
++                                                                                    DEFAULT_TIME_MULTIPLIER);
+    mux_time_multiplier =
+        hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("mux_time_multiplier", HLS_D, 1.0);
+    memory_correction_coefficient =

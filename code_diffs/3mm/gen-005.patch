@@ -1,0 +1,118 @@
+# 3mm, generation 5
+# commit fe75d2664f70e5c5d0bfb1c8b473ef3d0f50ff35
+
+experiment: polybench-lane-a__nangate45__3mm
+
+itr-count: 05
+
+summary: take the characterization harness off both areas that decide whether a resource is worth sharing
+
+hypothesis: module binding calls a resource too small to be worth a multiplexer when compute_normalized_area, get_area over estimate_mux_area, falls below 2.0, and then drops every compatibility edge for it. Both terms come from the device characterization, and a characterized area is the area of a harness around the unit - a fixed part, plus the registers the harness puts on every operand and on the result - added to the area of the unit itself: nangate45 reports 1064 for a one-bit 2-to-1 multiplexer that is one standard cell, 1844 for a 32-bit one and 2020 for a 32-bit adder, a ratio of 1.1 where the library cells make it 5.3. The harness cancels in neither term and it dominates both, so nothing but the 32x32 multiplier is ever shared and kernel_3mm instantiates 248 modules for 262 operations. Estimate the harness from the library itself - the one-bit multiplexer for the fixed part, a fixed share of what a wide multiplexer reports for the per-bit part - and take it off both areas before the ratio is formed, guarded so that a device whose one-bit figure is small, an FPGA, is left alone. It should move area: the three loop nests never run at the same time, so their 32-bit address arithmetic can collapse onto shared units, trading multiplexer cells for adder cells. The delay model is untouched, so cycles and the initiation interval should not move.
+
+suite fingerprint: 97baef6aa35c5ace43ad547b8a12e709783f9f374dbbad8ccb2386d94659c873
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 60c7520e2f82deeff98ab698a4fe5c2f85f2a351
+
+parent commit: 60c7520e2f82deeff98ab698a4fe5c2f85f2a351
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.579334826128; best 0.565965998145
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.579334826128 against the incumbent 0.565965998145, so the compiler change costs 2.4 percent and the generation rejects. The mechanism fired and did what it was built to do, but the trade it opens is the wrong one under this cost model. Module binding now shares what it refused before: modules fall from 248 to 242, the address units ui_gep_node_FU from 18 to 12, full adders from 610 to 553 and half adders from 863 to 826, while MUX2_X1 cells rise from 501 to 639; area falls 1.9 percent, 16999.527 to 16672.879 um2. Cycles are unchanged at 31760 with II still 2 on all three loops and 33 control steps, as predicted, the delay model being untouched. But the multiplexers the new sharing added land on the one path that matters, the controller state register into the first stage of __float_adde8m23b_127nih, and the real critical path grows from 3.821 to 3.999 ns. Latency is cycles times that path, so 0.178 ns of path costs 0.0155 where 327 um2 of area gives back 0.0045. The flag search found far more than the patch did: the winner was proposal 3, timing_model SIMPLE, trial flags/t005, at a tuned 0.386894081504, 31.6 percent below the incumbent. SIMPLE shrinks the modelled delay enough to fit the soft-float adder into one state, so min_ii falls to 1 on all three loops, iteration latency to 3, cycles to 17900, area to 14903.98 and the real path to 3.679 ns, which still closes the 5 ns nominal clock. How much of that belongs to this patch cannot be read off this generation: timing_model SIMPLE was never measured on the incumbent compiler, only on gen-02 flags/t006, where it cost 0.681928210046 on a compiler that had changed the call delay the model rests on. Of the other proposals, fsm_encoding binary scored 0.573840629104, now below one-hot under the new binding but still above the bar at area 16366.448 and path 3.984, and inline_max_cost 400 scored 0.676068391390 against 0.673355531373 on the incumbent compiler, with 1360 modules and 29053.584 um2: the inlined soft-float bodies did not become shareable, which refutes that half of the proposal reasoning. The reference trial, the incumbent high-level values with stock low-level ones, scores 0.833478114174.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..79a5b42d1 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2242,6 +2242,37 @@ double AllocationInformation::mux_area_unit_raw(unsigned long long fu_prec) cons
+    return area;
+ }
+ 
++/**
++ * Share of what a device characterization reports, per bit, for a 2-to-1 multiplexer that belongs to the
++ * harness around it rather than to the multiplexer itself. The harness registers every operand and the
++ * result, so each bit under test carries about three flip-flops beside one multiplexer cell, and a
++ * flip-flop is several times a multiplexer cell in any standard cell library.
++ */
++#define CHARACTERIZATION_HARNESS_MUX_FRACTION 0.8
++
++/**
++ * A device whose characterization carries no harness reports an area that falls to almost nothing at one
++ * bit. Only correct the areas of a device whose one-bit multiplexer already reports this share of what its
++ * wide multiplexer reports, which nothing that scales with the width can explain.
++ */
++#define CHARACTERIZATION_HARNESS_MIN_FLOOR_RATIO 0.25
++
++double AllocationInformation::characterization_harness_area(unsigned long long fu_prec) const
++{
++   const auto wide_area = mux_area_unit_raw(fu_prec);
++   const auto floor_area = mux_area_unit_raw(1);
++   if(wide_area <= 0.0 || floor_area < CHARACTERIZATION_HARNESS_MIN_FLOOR_RATIO * wide_area)
++   {
++      return 0.0;
++   }
++   const auto width_part = wide_area - floor_area;
++   if(width_part <= 0.0)
++   {
++      return floor_area;
++   }
++   return floor_area + CHARACTERIZATION_HARNESS_MUX_FRACTION * width_part;
++}
++
+ double AllocationInformation::estimate_mux_area(unsigned int fu_name) const
+ {
+    auto fu_prec = get_prec(fu_name);
+@@ -2808,6 +2839,20 @@ double AllocationInformation::compute_normalized_area(unsigned int fu_s1) const
+    {
+       resource_area = 0.0;
+    }
++   /// This ratio is the whole economics of sharing: module binding calls a resource too small to be worth a
++   /// multiplexer when the ratio is below its threshold. Both terms come from the device characterization, and a
++   /// characterized area is the area of a harness around the unit - a fixed part plus the registers the harness
++   /// puts on every operand and on the result - added to the area of the unit itself. The harness cancels in
++   /// neither term and it dominates both, so a unit built of logic that costs several times a multiplexer cell
++   /// per bit reports barely more than a multiplexer of its own width, and is never shared. Compare what the two
++   /// really cost by taking the harness off both sides first.
++   const auto harness_area = characterization_harness_area(resize_1_8_pow2(get_prec(fu_s1)));
++   const auto mux_logic_area = mux_area - harness_area;
++   const auto resource_logic_area = resource_area - harness_area;
++   if(harness_area > 0.0 && mux_logic_area > 0.0 && resource_logic_area > 0.0)
++   {
++      return (resource_logic_area / mux_logic_area);
++   }
+    return (resource_area / mux_area);
+ }
+ 
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..32c382d52 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -892,6 +892,14 @@ class AllocationInformation
+ 
+    double mux_area_unit_raw(unsigned long long fu_prec) const;
+ 
++   /**
++    * Estimate the part of a characterized area that belongs to the characterization harness and not to the
++    * unit under test, for a unit of the given precision.
++    * @param fu_prec is the precision of the unit, already resized
++    * @return the harness contribution, zero when the device data shows no harness
++    */
++   double characterization_harness_area(unsigned long long fu_prec) const;
++
+    /**
+     * Estimate the area of a mux attached to a given functional unit
+     * @param fu_name is the functional unit id

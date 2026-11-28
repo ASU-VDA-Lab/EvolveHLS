@@ -1,0 +1,63 @@
+# lu, generation 16
+# commit af2542db8cebc50c62241b3764fb424b33db43aa
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 16
+
+summary: an unbounded call is charged only the path into its inputs against the control step boundary, because the step ends on the done handshake and not on a path through the module
+
+hypothesis: the path from the origin rewards one thing, cutting the modelled combinational charge a soft-float call imposes on the control step it is chained into. gen-02 replaced the whole clock budget with the callee measured path and was inert because the clamp in estimate_call_delay handed the budget back; gen-05 divided that measured path by the callee stage count, cleared the clamp, and the list scheduler spent the freed room at once, 26 control steps to 24 and 89186 cycles to 74276, paying 5.3 percent of critical path out of 5.29 ns of slack. gen-11 marked the far wall: anything that lets the binder replicate a callee costs 28 percent area and wipes the latency win out. The next step in that direction inside this component is cannotBeChained0, which charges an unbounded call its whole modelled execution time against the end of the control step. That is not a path the hardware closes. An unbounded call is launched by a start signal held for the whole state and finishes on done_port, so the only path that has to settle inside the step is the one into the module inputs, which ends at the operation starting time. The scheduler already takes this view 450 lines later, where an unbounded operation whose ending time overruns the boundary has it clamped to the end of the step instead of carried into the next one, so the number cannotBeChained0 tests is one the scheduler is about to discard. On kernel_lu the float multiply keeps gen-05 bound of about 6.5 ns of an 8.295 ns step, because it is one cycle and gen-05 divisor is 1, and the SRT4 divider about 7.3 ns, so any predecessor ending past 1.8 ns or 1.0 ns pushes the call into a step of its own and the call cannot share a step with the load that computes its argument. Test the starting time for an unbounded operation and those calls chain behind their loads. The metric to move is latency through the control step count. This is not gen-06 move: gen-06 relaxed the last term of the same condition, the floating point guard, which admitted bounded glue past the boundary, made it live, set seeMulticycle and had MultiCond0 refuse every unbounded call from the step. This change touches only operations that are not bounded, and the recording code sets seeMulticycle for a bounded operation only while clamping an unbounded one so it never enters live_vertices, so the mechanism cannot make anything live. Area should be near neutral, since no unit is added; the risk is the achieved critical path, which now carries the load and the address arithmetic in front of the call input mux.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: 2d9d50b352d6d2447d10856cfb133be5b57d1348
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.75,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":120,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.651473612775; best 0.547438634581
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.651473612775 against an incumbent of 0.547438634581, so the compiler change loses under the incumbent flags, and the tuned score 0.575958781792 does not reach the bar either. The patch is live, score reports RTL changed with the diff in flags/t001. The schedule moved exactly where the hypothesis aimed: the candidate holds 22 control steps and 22 states against the incumbent 23 and 23, so an unbounded call does now chain behind the operation that feeds it. The cycle count barely follows, 74276 against 74906, 0.84 percent, which is the first real finding: on this design a state removed from the inner loop buys almost nothing, because the cycles are spent waiting on done_port of the unbounded soft float modules and not stepping through states. Area is the whole loss and it is the gen-11 failure arriving by another road: 21135.031 against 16454.229, 28.5 percent up, instances 13132 against 10381, FA_X1 1076 and HA_X1 812 against 571 and 618, close to double the adder cells of one float datapath, and the critical path ends in two separate subtract instances, fu_kernel_lu_424822_424843 and fu_kernel_lu_424822_424893, where the incumbent has the single p_float_sube8m23b_127nih_68_i0. The mechanism is plain in hindsight: the serialization this patch removed was also what kept the two call points of the subtract out of one control step, so module binding had to build a second instance. Critical path is 2.98 ns with 5.27 ns of slack and co-simulation passes, so the design still closes its 5.0 ns nominal clock; effective period 3.0236 against 2.7514 turns 74276 cycles into 224580 ns of latency against 206087 ns. The flag search found the configuration that avoids the replication: the winner is flags/t006, clock_scale=1.75, at 0.575958781792, which holds the single p_float_sube8m23b_127nih_68_i0 instance, 22 control steps, 74276 cycles, area 16021.712, 2.6 percent below the incumbent, and zero performance conflicts against 10 in the attribution trial. It loses on timing instead: 3.12 ns of path and an effective period of 3.150372857311 against 2.7514, 14.5 percent, which is the price of chaining into the call inputs. The other seven proposals all lost: clock_scale 1.4, 1.5 and 1.62 give 0.637778, 0.612304 and 0.636004, inline_max_cost=160 alone 0.638005 and with clock_scale 1.62 and 1.5 0.629198 and 0.624275, and inline_max_cost=80 reproduces the attribution score exactly. The reference trial is 0.820566353059. The lesson for this component is that widening what may share a control step with an unbounded call pays in states and not in cycles, and charges the binder a second soft float unit; a later generation that wants this chaining must keep the two call points of a callee in different control steps while it chains, or attack the done_port wait cycles themselves rather than the state count.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..3ccf8bf09 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -401,10 +401,21 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    }
+    const auto& curr_node = flow_graph.CGetNodeInfo(current_vertex);
+    const auto curr_vertex_type = curr_node.node_type;
++   /// The time that really has to settle inside this control step. For a bounded operation it is the operation's
++   /// own ending time: the result is sampled by the register boundary at the end of the step, so the whole path
++   /// through the unit has to fit. An unbounded operation is not sampled that way. It is launched by a start signal
++   /// held for the whole state and it finishes on done_port some unknown number of cycles later, so the only path
++   /// that closes in this step is the one into the module's inputs, which ends at the operation's starting time.
++   /// Charging the unbounded operation's own modelled execution time against the boundary charges a path the
++   /// hardware never builds, and it refuses to chain a call behind the very operation that computes its argument.
++   /// The scheduler already takes this view when it records the result: an unbounded operation whose ending time
++   /// overruns the boundary has that ending time clamped to the end of the step rather than carried into the next
++   /// one, so the number tested here is one the scheduler itself is about to discard. Test the launch path instead.
++   const auto fit_ending_time = is_current_vertex_bounded ? current_ending_time : current_starting_time;
+    cannotBeChained0 =
+        (current_starting_time >= current_cycle_ending_time) ||
+        ((!is_pipelined && !(curr_vertex_type & TYPE_RET) && n_cycles == 0 && (current_starting_time > ccst)) &&
+-        (current_ending_time + setup_hold_time + phi_extra_time + (complex_op ? scheduling_mux_margins : 0) >
++        (fit_ending_time + setup_hold_time + phi_extra_time + (complex_op ? scheduling_mux_margins : 0) >
+          current_cycle_ending_time) &&
+         (current_ending_time - current_starting_time) > (10 * EPSILON));
+    if(cannotBeChained0)

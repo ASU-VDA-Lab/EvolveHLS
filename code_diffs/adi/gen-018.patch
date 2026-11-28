@@ -1,0 +1,63 @@
+# adi, generation 18
+# commit b355fc1b145f9e998630105b2bb060f2db03cdea
+
+experiment: polybench-lane-b__nangate45__adi
+
+itr-count: 18
+
+summary: module_allocation: charge a load output selection half a setup time instead of a whole multiplexer, cutting the clamp on the load connection delay from 2.5 setup times to 0.5
+
+hypothesis: GetConnectionTime charges every load-to-consumer edge inside a basic block the output multiplexing of the memory port, estimate_muxNto1_delay(32, max_loads/nchannels), which on this device is ceil(log2(k)) times 0.32081 ns -- the MUX2_GATE_1_32_32_32 execution time 0.46395 less the setup hold 0.14314 -- clamped at 2.5 setup times, 0.35785 ns. With nchannels 2 from MEM_ACC_NN:2, any array read from more than two places per channel gives two levels or more, 0.6416 ns, so the clamp is the whole charge and stock pays one full 32-bit multiplexer on every such edge. The netlist does not build that multiplexer for a memory read: the N-port controller already arbitrates the port, and mux_connection_binding spends the selection on the write enable of the destination register. The charge exists only in a function whose arrays are read more often than the channel count, kernel_adi, and not in the five soft-float cores, which have no arrays, and that is what separates it from clock_scale: gen-05 and gen-11 both found the achieved critical path inside a soft-float unit, in_port_a_REG to reg_6 and to reg_9, so loosening the memory edges of kernel_adi should leave the period where the float cores put it while letting the scheduler chain loads with their consumers. Cutting the clamp to half a setup time returns 0.2863 ns per load edge, 7 percent of the 4.0 ns state budget and about three times the step clock_scale 0.82 made, so cycles should fall at weight 0.6 with the period held.
+
+suite fingerprint: ecfebf112a6d6d694b7c5493d468eda41e2d0ff22ebcd686d734ff5cbb12220a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: fe08f9e385e73432d920631aee45dce4fad5f458
+
+parent commit: 9ded6febdb10674b6af518b6c16d21ab2fb7cd49
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.8,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.746030878365; best 0.729253574978
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The node is inert, and why it is inert closes the whole memory side of this component on this pair. The attribution trial reproduces the parent to every digit: cost 0.7460308783650547 against the parent 0.746030878365, with cycles 123178, control steps 127, states 191, area 40336.773, DFF_X1 1721, MUX2_X1 3168, modules 322, muxes 177, registers 39, storage values 572, effective period 2.2388558 and II 10, 10, 17, 17 on BB8, BB11, BB12 and BB14 all identical, so attribution 0.746031 against the incumbent bar 0.729254 is the parent reject repeated, short by 0.0168, and the tuned 0.738713 is the gen-11 enable_fsmx winner again. The clamp I cut sits inside if(var and get_maximum_loads(var) > nchannels), and var is only taken when is_array, which is is_direct_access_memory_unit(fu_type): true only for a unit carrying a memory_type or a PROXY memory_ctrl_type. The one memory unit this design allocates is BMEMORY_CTRLN -- fu_counts in the digest shows exactly one of it and no per-variable ARRAY_1D_STD_BRAM unit -- and its library entry gives memory_ctrl_type D00 with no memory_type, so is_array is false, var is 0 and the branch never runs. The delay arithmetic was right about the clamp binding if the branch ran, two levels of 32-bit multiplexer at 0.32081 ns against the 0.35785 ns cap; the branch does not run. The same key kills three more things, so no later generation should spend a slot on them: the max_references > 2 times nchannels term immediately above reads the same var; get_correction_time sends BMEMORY_CTRLN down the MEMORY_CTRL_TYPE_D00 branch, which only sets elmt_bitsize and never reaches the proxied, private or read-only corrections, so memory_correction_coefficient is dead too; and the scheduler fsm_correction at parametric_list_based.cpp:834 is gated on is_one_cycle_direct_access_memory_unit, the same test, so the EstimateControllerDelay route into the memory edges is dead as well. Under ALL_BRAM with MEM_ACC_NN the per-variable memory timing model of allocation_information does not exist on adi, and a module_allocation node has to work the unit-level terms -- execution and stage times, the setup hold allowance, the carry and fanout connection terms -- or the admission in allocation.cpp. One caveat stated plainly: this patch emits no log line of its own, so there is no positive trace in hls.log that the patched binary ran, only the build before the search and this static account of an unreachable branch. Four flag results, three of them new closures. clock_scale 0.79 costs 0.953288, so the collapse below the knee is not at 0.78 but immediately at 0.79 and there is nothing to find under 0.80; 0.82 reproduced 0.760147. enable_fsmx=True won again at 0.738713, taking MUX2_X1 3168 to 2935 and the period 2.2389 to 2.1989, the only proposal to beat the attribution trial. enable_fsmx with clock_scale 0.79 costs 0.967852, worse than 0.79 alone, so fsmx does not rescue a tight clock. fsm_encoding=one-hot costs 0.777105 against the attribution 0.746031 and is now closed: its rel 0.989 on gen-05 belonged to that netlist, not to the pair. The reference trial sat at 0.792406.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..a64118d86 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3045,9 +3045,20 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+                auto ret = estimate_muxNto1_delay(get_prec(fu_type),
+                                                  static_cast<unsigned int>(hls_manager->Rmem->get_maximum_loads(var)) /
+                                                      (nchannels));
+-               if(ret > (2.5 * get_setup_hold_time()))
++               /// What a load's output selection may be charged. The multiplexer this term
++               /// estimates -- one level of 32-bit MUX2 per level of max_loads/nchannels -- is
++               /// not what the netlist builds for a memory read: the N-port memory controller
++               /// already arbitrates the port, and mux_connection_binding spends the selection
++               /// on the write enable of the destination register, not on a combinational
++               /// multiplexer in the consumer's path. The clamp is the whole charge whenever an
++               /// array is read from more than two places per channel, because two levels of
++               /// 32-bit multiplexer already exceed it, so stock pays one full multiplexer on
++               /// every load-to-consumer edge inside a basic block: 2.5 setup times is 0.358 ns
++               /// on this device against 0.321 ns for one real MUX2. Charge half a setup time
++               /// instead -- the write-enable decode, not a data path multiplexer.
++               if(ret > (0.5 * get_setup_hold_time()))
+                {
+-                  ret = 2.5 * get_setup_hold_time();
++                  ret = 0.5 * get_setup_hold_time();
+                }
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                               "<--Computed connection time of load " + STR(first_operation) + "-->" +

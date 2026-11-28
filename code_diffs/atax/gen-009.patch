@@ -1,0 +1,72 @@
+# atax, generation 9
+# commit 013af1eb632a9e15ead190c6eeb5e0927bdec04b
+
+experiment: polybench-lane-a__nangate45__atax
+
+itr-count: 09
+
+summary: charge a chained multi-cycle external call only the controller start decode in MultiCond0, instead of the whole first-cycle residue of its execution time
+
+hypothesis: the third clause of MultiCond0 charges a chained operation the term current_ending_time minus n_cycles-1 clock cycles, in series with current_starting_time, the time its operands arrive. For a bounded call to a synthesized function that residue is exactly the callee published call delay, because add_library builds the execution time as clk times minCycles-1 plus call_delay against the same cprf-scaled clock the scheduler compares against, and estimate_call_delay sets call_delay to the path of the callee tightest control step. A callee with minCycles of 2 or more has an internal state boundary, so the path that starts at the caller chained operand ends at the callee first internal register, while the callee worst state starts at a register of its own and is already bounded by the callee own schedule; adding the two in series sums paths from different clock cycles, and since the published delay is itself close to a whole control step the clause then refuses the chaining at every offset rather than at the offsets that do not fit. Charge this class only the part genuinely in series with the operand arrival and that no synthesis can remove, the controller start decode: the operand multiplexer and the producer are already inside current_starting_time through GetConnectionTime, and the setup time at the capturing port is already the setup_hold_time term. This should let the 2-cycle float adder chain behind the float multiplier, taking one control step off each loop body and moving cycles, which stand at 9887 with BB8 unpipelined at iteration latency 4. The model has room: the netlist closes at 3.24 ns with 6.66 ns of slack, while the scheduling cycle is 7.456 ns.
+
+suite fingerprint: b89861fda1fe7a265da7f36131822464979570b30b991000e8ea35ae272642eb
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 5e49cc1e1ae080c8e4985885be508f4b0ebc574a
+
+parent commit: a97a3793797324a27a1413a8e253f27abbb27fe3
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.988318925885177,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"atp","cprf":0.75,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.591633266665; best 0.581947126379
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial scores 0.591633266665 against the incumbent bar of 0.581947126379, so it rejects, and it is bit for bit the attribution result of the parent and of gen-04: cycles 9887, area 12247.704, path 3.24 ns, slack 6.663, 19 states, 19 control steps, 26 muxes, 9 registers, and scheduler slack 3.2659056211224424 to the last digit. The tuned score is 0.587470801728, 0.0042 better than the attribution trial, won by flags/t003 constmultdiv_score=atp, which is again bit identical to the tuned result of gen-04 and gen-06; the reference trial is 0.865125. The patch is inert and the cause is provable from the source rather than guessed. hls.log confirms the class is not empty: the scheduler prints Minimum II=2 for BB11 due to multi-cycles operations __float_adde8m23b_127nih_59 and the same for BB8, the callee has 2 states with minCycles and maxCycles both 2 and is not pipelined, and a call carries TYPE_EXTERNAL. The residue is charged twice over that class. cannotBeChained3, the gate the parent edited, tests the same class narrowed by two predicates, primary inputs not registered and a non-phi predecessor in the current step, and after the parent patch its inequality is current_ending_time minus n_cycles-1 clock cycles plus setup_hold_time plus phi_extra_time plus the conditional mux margin, greater than current_cycle_ending_time, which is character for character the clause this patch relaxed in MultiCond0. The parent weakened the margin term of cannotBeChained3 and kept its residue; this patch removed the residue from MultiCond0 and cannotBeChained3 kept it. Each gate alone refuses the chaining, so relaxing either one alone cannot move a bit, which is why the parent and this generation produce the same netlist for opposite edits. The alternative reading, that the adder never attempts to chain and the II=2 recurrence BB8 reports is the real bound, would also explain two inert results, and only a pedantic debug run can separate the two; the redundancy is visible in the source either way. Three measurements are new for this pair. registered_inputs=yes is a hard negative, 0.842480 at flags/t004 and 0.853222 crossed with atp at flags/t005: it nearly doubles cycles to 19388 and grows to 23 control steps and 14061.292 area, because registering the operands of a called module inserts a state ahead of every call, so the knob that would make this patch assumption exact is the one that destroys the schedule. cprf stays a sharp optimum at 0.75 on this compiler too, 0.688922 at 0.9 with 11483 cycles and 20 states, 0.677149 at 1.0, and atp hurts rather than helps away from 0.75, 0.698064 at cprf 0.9, repeating what gen-06 found. inline_max_cost=30 at flags/t009 is byte identical to the attribution trial, so 60 is already below the cost of everything this kernel could disinline and the knob is closed in both directions, 120 having been inert in gen-02 and 400 a 0.26 loss in gen-07. The next step in scheduling must move both gates at once, or move the single term they share, and not one margin in one of them.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index d63627c4a..881f57e68 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -437,9 +437,30 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    {
+       return;
+    }
++   /// Chaining charge of a multi-cycle external call. The term this clause charges,
++   /// `current_ending_time - (n_cycles - 1) * clock_cycle`, is the part of the operation's execution time
++   /// that falls in its first control step, and it is charged in series with `current_starting_time`, the
++   /// time the chained operands reach the operation. For a bounded call to a synthesized function that is
++   /// exactly the callee's published call delay, which `estimate_call_delay` sets to the path of the
++   /// callee's *tightest* control step - and `add_library` builds the execution time as
++   /// `clk * (minCycles - 1) + call_delay` against the very same `clock_cycle`, so for n_cycles equal to
++   /// minCycles the residue is that whole worst-state path. A callee with minCycles >= 2 has at least one
++   /// internal state boundary, so the path that starts at the caller's chained operand ends at the callee's
++   /// first internal register; the callee's worst state starts at a register of its own and is already
++   /// bounded by the callee's own schedule. Charging the two in series adds up paths that belong to
++   /// different clock cycles, and because the published delay is itself close to a whole control step, the
++   /// clause then refuses the chaining at every offset rather than at the offsets that do not fit. Charge
++   /// this class only the part that is genuinely in series with the operand arrival and that no synthesis
++   /// can remove, the controller's start decode; the operand multiplexer and the producer are already in
++   /// `current_starting_time` through GetConnectionTime, and the setup time at the capturing port is
++   /// already the `setup_hold_time` term below.
++   const auto is_multicycle_external_call = (curr_vertex_type & TYPE_EXTERNAL) && !is_pipelined && n_cycles > 1;
++   const auto first_step_charge = is_multicycle_external_call ?
++                                      current_starting_time + HLS->allocation_information->EstimateControllerDelay() :
++                                      current_ending_time - (n_cycles - 1) * clock_cycle;
+    MultiCond0 = (n_cycles > 1 && (unbounded_RW || unbounded)) || (seeMulticycle && !is_current_vertex_bounded) ||
+                 ((!is_pipelined && n_cycles > 0 && current_starting_time > ccst) &&
+-                 current_ending_time - (n_cycles - 1) * clock_cycle + setup_hold_time + phi_extra_time +
++                 first_step_charge + setup_hold_time + phi_extra_time +
+                          (complex_op ? scheduling_mux_margins : 0) >
+                      current_cycle_ending_time);
+    if(MultiCond0)

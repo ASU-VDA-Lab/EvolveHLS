@@ -1,0 +1,68 @@
+# correlation, generation 32
+# commit a537751f536d3bdb2e2f22a92afda1cafbef292b
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 32
+
+summary: give the modulo scheduler six times the strikes before it abandons an initiation interval, so that a crowded modulo reservation table can be walked past instead of giving up on the interval
+
+hypothesis: the top cycle count is a linear function of its control step count on this design, 754 cycles per step, and the parent measurement shows exactly one step that a scheduling decision could still remove: BB19, BB21 and BB22 all pipeline at II=1, while BB7 reports minII=3, maxII=5 and "Loop pipelining not possible", so its five-step body issues an iteration every five steps instead of every three or four. The modulo scheduler gives each operation only max_iteration_latency + LP_II strikes, eight for BB7, before update_Infeasible abandons the whole interval. At the minimum interval the reservation table is saturated by the very resource bound that set minII=3, and one interval above it a single residue in four is free, so a greedy list placement has to be refused several times before it reaches the free residue; eight strikes is fewer strikes than there are residues to walk. Iterative modulo scheduling is normally given a budget several times the schedule length for this reason, so multiply the budget by Raus ratio of six. It stays a multiple of the same quantity, so the bound is still finite and a genuinely infeasible interval is still abandoned after a bounded number of control steps, and all four call sites of update_Infeasible sit under LPBB_predicate, so the non-pipelined schedule of every other basic block and of all seven callees cannot move. A BB7 pipelined at II=4 should cut cycles, the 0.6-weighted term, by about one step of trip count.
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+parent commit: ccf20d426ab62a04982f153fdf789e97ac02f780
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.600729300385; best 0.59560305933
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the patched compiler under the incumbent flags, scores 0.600729300385 against the bar of 0.595603, so this rejects, and the tuned score is the same 0.600729300385 because no proposal beat the attribution trial. The patch is exactly inert: the attribution netlist repeats the parent digit for digit -- 30402 cycles, 37 control steps, 54 states, 32629.955 area units, 1818 MUX2_X1 cells, 18 registers, 78 multiplexers, a 4.25 ns path from Controller present_state bit 2 into a reg_2 input and 0.047815 ns of scheduler slack -- and its cost is bit-identical to gen-30 t001 and to gen-27 t004. The t001 log says why, and that is the reading worth keeping: with six times the strikes BB7 still prints minII=3, maxII=5 and "Loop pipelining not possible", while BB19, BB21 and BB22 still find II=1. So the strike counter was never what refused BB7. The refusal comes from one of the hard exits that clear the tabu table and return immediately -- the loop-carried pair test cs_first + LP_II < cs_last + last_vertex_n_cycles, the two-input limit on a movable PHI, or the (steps - initialCycle) <= LP_II check at the end of exec -- none of which patience can reach. Raising the budget cannot turn a success into a failure either, since the counter only ever aborts, which is why the three pipelined loops are untouched. The flag search adds six readings and no win. mux_margins 0.1 is exactly inert at 0.600729300385, which retires gen-06 open question about it: it was inert then because the step left most of its budget unused, and it is inert now for the opposite reason, that the complex operations it would de-chain are the multi-cycle calls whose chaining is already refused. clock_scale 1.9 and 1.95 land on one netlist at 0.604404, 0.0037 worse than leaving the clock alone, which is the same verdict the parent reached. cprf 0.9 costs 0.622721, so shrinking the per-step budget without moving the nominal clock is strictly worse than scaling the clock. registered_inputs yes costs 0.787520, by far the worst reading of the generation, so registering every module primary input buys nothing against a path that is already a controller-to-register path. enable_fsmx false costs 0.612628. The reference trial scores 0.931417. The lesson for the tree is that BB7 initiation interval is held by the legalisation of its loop-carried dependences, not by the modulo scheduler patience, so the next step in this component should attack that test -- what a feedback pair is allowed to do when cs_first + LP_II falls short -- rather than the budget around it.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..73b9f37ae 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -522,6 +522,18 @@ const double parametric_list_based::EPSILON = 0.000000001;
+ 
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
++/// Budget ratio of the modulo scheduler: how many times one operation may be refused a slot in the
++/// modulo reservation table before the attempt at the current initiation interval is abandoned.
++/// The stock budget is max_iteration_latency + LP_II strikes, about one pass over the schedule
++/// length, which is fewer strikes than a crowded reservation table has residues to walk: at the
++/// minimum interval the table is saturated by the very resource bound that set that interval, and
++/// one interval above it a single residue in LP_II is free, so a greedy placement has to be
++/// refused several times before it reaches the free one. Iterative modulo scheduling is normally
++/// given a budget several times the schedule length for exactly this reason. The budget stays a
++/// multiple of the same quantity, so it stays finite and a genuinely infeasible interval is still
++/// abandoned after a bounded number of control steps.
++static const unsigned LP_INFEASIBLE_BUDGET_RATIO = 6;
++
+ enum ResourceAttribute
+ {
+    NONE = 0,
+@@ -1265,7 +1277,7 @@ bool parametric_list_based::exec(
+                      ++infeasable_counter.at(current_vertex);
+                      infeasable_value = infeasable_counter.at(current_vertex);
+                   }
+-                  if(infeasable_value >= max_iteration_latency + LP_II)
++                  if(infeasable_value >= LP_INFEASIBLE_BUDGET_RATIO * (max_iteration_latency + LP_II))
+                   {
+                      tabu_table.clear();
+                      return true;

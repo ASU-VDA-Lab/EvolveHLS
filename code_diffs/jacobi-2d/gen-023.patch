@@ -1,0 +1,84 @@
+# jacobi-2d, generation 23
+# commit 87c205bc963d4f11e51579823a78ead1d0693092
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 23
+
+summary: charge the estimated multiplexer area at twice the functional-unit area it saves when admitting a sharing clique
+
+hypothesis: slack_based_filtering is the only guard left on this design for the unconstrained single-cycle units, because the soft-float adders and multipliers and the memory ports all set disabling_slack_based_binding and run no_filter_clique with no area test at all. Its payoff test admits a candidate clique while mux_area_estimation plus area_resource stays under the clique size times area_resource, adding both sides up in the same normalized unit, so it exchanges one unit of estimated multiplexer area for exactly one unit of functional-unit area. gen-10 measured that exchange on this very design: sharing 21 more units moved the unit estimate down 5484 and the multiplexer estimate up 11058, a two to one loss, and synthesized area followed it up from 22251.4 to 22370.6. estimate_muxes prices one multiplexer input per port the clique does not already agree on, from the port precision alone, so it never sees the longer nets, the extra selector bit the controller decodes in every state the unit runs, or the sources kept live in their own registers; a rate of one understates all of that. So tune the rate alone and keep the bar: charge mux_area_estimation at MODULE_BINDING_MUX_AREA_WEIGHT = 2.0, the ratio gen-10 measured. The vertex dropped is still the lowest-slack one and the solver still retries the smaller clique. Module binding runs after scheduling, so cycles, states and registers must not move and the whole movement should land on area and on the critical path through the steering in front of the shared integer units.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 0fc32913b823678c93112f42b66a65d2a2fdbfd4
+
+parent commit: e4b5925b3652d9c9588ccb314f3b7e8ab30fe90b
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.25,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.543118647119; best 0.471418935208
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, costs 0.543119 against a bar of 0.471419, so the compiler change rejects, but it is the best node this branch has produced: it beats the parent 0.552548 by 1.7 percent. The flag search took the generation to a tuned 0.518739 with flags/t005, shared_input_registers=true with clock_scale=1.25, and the reference trial sits at 0.726764. The mechanism is clean in exactly the way it was predicted to be: cycles are identical to the parent at 20182, states at 130, control steps at 40 and registers at 27 against a lower bound of 27, so nothing but binding moved. Area falls 28710.2 to 28244.1, 465 um2 or 1.6 percent, and the effective period falls 3.425 to 3.359 with 2.26 ns of slack, so both weighted terms moved the right way for the first time in this component on this branch. The surprise is where the gain came from. bambu reports muxes 95 and estimated mux area 44232, bit for bit the parent numbers, so the tightened rate did not remove a single multiplexer or change the estimate it is compared against; the filter dropped a lowest-slack vertex from some cliques and the solver placed it on another unit already there, so the counts held and only the assignment moved. The netlist followed anyway, modules 145, MUX2_X1 up 2509 to 2586 while instances and nets fell, which says the win is shorter and less tangled steering rather than less of it. That is the lesson for the next node here: the payoff test decides placement on this design, not population, so a rate tune reaches the layout but not the multiplexer count, and only something that changes which edges exist can reach the count. The clock split the result and is worth recording. At the incumbent clock the patch wins 1.7 percent, but at clock_scale=1.25 flags/t003 scores 0.519745 against the parent tuned 0.516063, 0.7 percent worse, so the tightened exchange rate pays only while the schedule is tight and costs once the clock is relaxed past where this schedule wants it. shared_input_registers repeated its gen-10 behaviour and sharpened it: alone it is a loss at 0.553514, worse than the attribution trial, yet paired with clock_scale=1.25 it is the winner at 0.518739, cutting muxes 95 to 74, states 130 to 88 and area to 26475.5. clock_scale=1.18 at 0.521053 sits just above 1.25, so the branch optimum has not moved. Two knobs are now measured inert on this design, exactly: fsm_encoding=binary gives bit-identical scores to its baselines at clock 1.25, flags/t007 equals flags/t003 and flags/t008 equals flags/t005, and constmultdiv_score=delay in flags/t009 reproduces the attribution score to the last digit, which with gen-14 having found weighted and area to give the identical netlist closes that knob out entirely.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..779661176 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -90,6 +90,27 @@ struct spec_hierarchical_clustering : public hierarchical_clustering<>
+ #define CLOCK_MARGIN 0.97
+ #define OP_THRESHOLD 1000
+ 
++/// The exchange rate at which the steering a shared functional unit needs is
++/// charged against the units that sharing saves.
++///
++/// slack_based_filtering admits a candidate clique while
++///   mux_area_estimation + area_resource < clique.size() * area_resource,
++/// that is while the estimated multiplexer area stays under the area of the
++/// clique.size() - 1 units the clique removes. The two sides are added up in
++/// the same normalized unit, so the bar exchanges one unit of estimated
++/// multiplexer area for exactly one unit of functional-unit area.
++///
++/// That rate is what this constant moves. estimate_muxes counts one
++/// multiplexer input per port the clique's operations do not already agree on
++/// and prices it from the port precision alone, so it sees the multiplexer
++/// gates and not what they drag with them: a wider steering network in front of
++/// a shared unit also lengthens the nets into it, adds a selector bit the
++/// controller has to decode in every state the unit runs, and keeps each
++/// steered source live in its own register until the state that uses it. None
++/// of that is in mux_area_estimation, and all of it is paid in the netlist, so
++/// a rate of one understates what the multiplexers cost.
++#define MODULE_BINDING_MUX_AREA_WEIGHT 2.0
++
+ template <typename OutputIterator>
+ struct topological_based_sorting_visitor : public boost::dfs_visitor<>
+ {
+@@ -614,8 +635,14 @@ struct slack_based_filtering : public filter_clique<gc_vertex_descriptor>
+          return true;
+       }
+ 
++      /// Charge the estimated multiplexer area at MODULE_BINDING_MUX_AREA_WEIGHT
++      /// against the units the clique saves, instead of one for one. The shape
++      /// of the bar is unchanged -- the clique is still kept while the steering
++      /// it needs costs less than the units it removes -- only the rate at which
++      /// the two are exchanged moves, so the vertex dropped is still the one
++      /// with the least slack and the solver still retries the smaller clique.
+       if(total_muxes > 0 &&
+-         ((mux_area_estimation + area_resource) >=
++         ((MODULE_BINDING_MUX_AREA_WEIGHT * mux_area_estimation + area_resource) >=
+           (static_cast<double>(candidate_clique.size() + (total_muxes <= n_shared ? n_shared : 0)) * area_resource)))
+       {
+          v = min_slack_vertex;

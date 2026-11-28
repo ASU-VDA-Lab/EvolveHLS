@@ -1,0 +1,82 @@
+# jacobi-1d, generation 6
+# commit bd92e3819df5be751ba1ea2b3163c96cd1684b2f
+
+experiment: polybench-lane-b__nangate45__jacobi-1d
+
+itr-count: 06
+
+summary: let the modulo scheduler persist three times longer before it abandons an initiation interval, instead of giving up after one deferral of a loop-carried PHI
+
+hypothesis: both loops of this kernel, BB2 and BB7, report minII=1 and settle at II=2, and the cost is 0.175 latency plus 0.289 area, with latency the product of cycles and the achieved period, so halving the II is worth about 0.077 of the 0.464 score and is the largest single lever left on this pair. The pre-run says the priority metric is inert here (list0, list1 and list2 all give the same RTL), so the lever is not the priority but how hard exec<true> looks for the smallest feasible II. It abandons an II on two hard-coded persistence budgets: an operation may be refused a slot max_iteration_latency + LP_II times, which is 8 at II=1, and a loop-carried PHI may be deferred by exactly one pipeline stage, because the tabu retry clears the whole table the second time the same vertex needs pushing. Neither is a correctness condition: a schedule exec<true> returns has passed every modulo reservation and feedback check whatever the budget was, and the fallback to a larger II is still there. Scaling both by LPBB_II_RETRY_FACTOR=3 lets a PHI be deferred up to two further stages, and only while the deferral bound strictly grows so each retry makes progress. If either budget is what blocks II=1, cycles fall from 2562 to about 1440; the cost is a deeper pipeline with more live values, charged against area at weight 0.4.
+
+suite fingerprint: d35d6f0a0d73c586fb19dafb22ae792460e9c82759986a7cdfbe412dec6fbea3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: cdecc46dd4cbdbae0e7e480bd95e6f2a2097669f
+
+parent commit: cdecc46dd4cbdbae0e7e480bd95e6f2a2097669f
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.7,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":400,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.464299042558; best 0.464299042558
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert. The attribution trial flags/t001, the candidate under the incumbent flags, costs 0.464299042558, equal to the incumbent bar to twelve digits, and its digest matches gen-04 field for field: 2562 cycles, 25617.396 um2, 2.75 ns path, 22 control steps, 54 states, 59 registers, 130 muxes, and both loops still at ii 2 with min_ii 1 and max_ii 7. The tuned score is the same 0.464299042558 because no proposal beat it: all 8 trials were measured and the winner is flags/t001 itself. Raising both give-up budgets therefore changed no scheduling decision at all, which is the result worth keeping: II=1 is refused on one of the hard infeasibility paths of exec<true>, the ones that clear the tabu table and return false with no retry, not on either persistence budget. The candidates are the live-vertex check at II > LP_II or latency > LP_II, the non-PHI feedback pair that cannot be legalised, the PHI with more than two inputs, and the final else of the feedback check; a later generation here should read which of those fires rather than spend another tune on persistence. On the flag side the trials confirm cprf 0.7 is a local optimum on this compiler, not a stale setting: 0.8 costs 0.485086 and 0.6 costs 0.467356, both worse, overturning the gen-03 reading that 0.8 was the better value. fsm_encoding one-hot costs 0.465952, a third time within 0.4 percent and a third time behind; cprf 0.8 with one-hot costs 0.476636; constmul_kcm_enable false is a dead tie at 0.464299042558, so the constant-multiplier KCM path is unused by this kernel; and turning constmul_enable off as well costs 0.553648, the worst of the eight, so the integer constant multiplies in the index arithmetic do rely on it. The reference trial, the incumbent high-level values with stock low-level values, costs 1.016063, so the tuned configuration is still what carries this pair.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..e995dbf5e 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -522,6 +522,16 @@ const double parametric_list_based::EPSILON = 0.000000001;
+ 
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
++/// How persistent the modulo scheduler is before it abandons an initiation
++/// interval. It scales the two give-up budgets of exec<true>: how many times a
++/// single operation may be refused a slot, and by how many pipeline stages a
++/// loop-carried PHI may be deferred by the tabu retry. Neither budget is a
++/// correctness condition -- a schedule exec<true> returns has passed every
++/// modulo reservation and feedback check whatever the budget was -- so they
++/// only decide how hard the smallest feasible II is looked for before the
++/// fallback to a larger one.
++#define LPBB_II_RETRY_FACTOR 3
++
+ enum ResourceAttribute
+ {
+    NONE = 0,
+@@ -1265,7 +1275,7 @@ bool parametric_list_based::exec(
+                      ++infeasable_counter.at(current_vertex);
+                      infeasable_value = infeasable_counter.at(current_vertex);
+                   }
+-                  if(infeasable_value >= max_iteration_latency + LP_II)
++                  if(infeasable_value >= LPBB_II_RETRY_FACTOR * (max_iteration_latency + LP_II))
+                   {
+                      tabu_table.clear();
+                      return true;
+@@ -2189,7 +2199,15 @@ bool parametric_list_based::exec(
+                   else if(origlatest_cs + LP_II >= cs_last_vertex + last_vertex_n_cycles)
+                   {
+                      latest_cs = (cs_ratio + 1) * LP_II + initialCycle;
+-                     if(tabu_table.count(first_vertex))
++                     /// Defer the PHI by one more pipeline stage and retry the whole
++                     /// schedule with that lower bound in the tabu table. The budget is
++                     /// LPBB_II_RETRY_FACTOR stages instead of a single one; give up as
++                     /// soon as the deferral stops growing, so every retry makes
++                     /// progress and the retry loop still terminates.
++                     const auto previous_tabu = tabu_table.find(first_vertex);
++                     if(previous_tabu != tabu_table.end() &&
++                        (latest_cs <= previous_tabu->second ||
++                         latest_cs >= initialCycle + LPBB_II_RETRY_FACTOR * LP_II))
+                      {
+                         tabu_table.clear();
+                      }

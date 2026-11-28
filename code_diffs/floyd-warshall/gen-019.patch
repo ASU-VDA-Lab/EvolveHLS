@@ -1,0 +1,144 @@
+# floyd-warshall, generation 19
+# commit 96dc4a74002623ed6f664073dbd1949758a70b5a
+
+experiment: polybench-lane-b__nangate45__floyd-warshall
+
+itr-count: 19
+
+summary: refuse chaining a memory access only for the load it pairs with directly, not for one anywhere behind it in the control step
+
+hypothesis: the parent prices a chain inside a control step with a sub-additive law and gen-06 showed no value of that law one parameter moves this pair, so the next move in scheduling has to change which values may be chained at all. The reference gen-10 decides a merge on the pairing that actually forces the hardware and credits the rest: it kept register sharing only for the weight 5 pairing, the one whose write port carries no multiplexer. check_non_direct_operation_chaining does the opposite. It walks the whole in-step predecessor cone of a memory access and refuses the chain as soon as it finds a load anywhere behind it, however many operations sit in between. What the rule guards is the memory controller own result-to-address path: the chained access has to present its address and, for a store, its write data out of the network the load output drives, while the controller regenerates the enables, and nothing in the timing model accounts for the enable generation. That is real for the pairing the two accesses make directly. Once an operation of its own sits between them -- here the two soft float calls between the loads and the store of the inner body -- what reaches the access is one combinational network of functional units hanging off the load data output, with the enables settled a whole operation earlier, and ChainedPathDelay already prices that network and charges the access for every bit of it. So keep the refusal for the direct pairing, the weakest one that still forces the controller path, and leave a load reached through an intervening operation to the timing model; the refusals no timing model lifts, an explicitly disabled memory chaining and an allocation CanBeChained veto, stay hard. The store should then chain into the state that already runs the calls: control steps 11 to 10, states 9 to 8, cycles 82862 to 55862, one cycle for each of the 27000 inner iterations, and the register that held the result across the boundary freed with the state that read it. Latency carries 0.6 of the cost, so that is worth about 0.07 of score from the parent 0.524; the price is the realized period, since the store write data now rides the whole chain. Timing is not at risk, the step is 10ns and the worst path 1.4ns.
+
+suite fingerprint: 9ddfca34be52c259dd3b8e697a568854536d20e18c8bf49638956a8504bbaf2b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: de7dd3738542202845c950c9bb1ee1fadce6072d
+
+parent commit: 479ac4384b1b27c04b59a8c105a7e23fe13b5b62
+
+operator: e2 f017c95852c3834ed68ae2d0060ee2900fb42b42
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":100,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.528298640861; best 0.4482247475
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the pairing test is inert on this kernel, so it cannot buy the state the budget test buys. The attribution trial, the patch under the incumbent flags, is 0.528298640861 against the bar 0.4482247475, reject, and it is the parent netlist digest for digest: 11 control steps, 9 states, 82862 cycles, 13 storage values, 10 registers, 289 flip-flops, 4 multiplexers, area 7467.418, effective period 1.3596384403ns, worst path 1.32ns. Those are the numbers gen-18 flags/t003 and flags/t004 measured on this same parent compiler, and proposal 1 here reproduces gen-18 flags/t006 to the digit at area 7056.98 and 0.509251023234, so no scheduling decision moved. That is the finding, and it is a sharp one. Every load this refusal fires on in this kernel is already an immediate predecessor of the access it blocks: a store to the array carries a memory dependence edge straight from the loads of the same array, so the loads sit one edge from the store in the operation graph however much compute separates them in the data flow, and there is no graph distance for a pairing test to exploit. The cone walk in check_non_direct_operation_chaining is therefore dead weight on this kernel and the refusal binding instance is a direct one, which is why the only lever that lifted it was the control step budget. The tuned score 0.509251023234 adds 3.7 percent on top of the attribution and the proposal that won is 1, inline_max_cost=100: it keeps 11 control steps and 82862 cycles and buys area alone, 7467.418 to 7056.98 at the same 1.32ns path, the same configuration that won on gen-18. Proposal 2, fsm_encoding=binary, is 0.526967177498, 0.25 percent better than the incumbent one-hot on this 9 state FSM with FSMX on, so one-hot is not the best encoding on an 11 step netlist even though it is on the incumbent 8 step one; proposal 3, binary with inline_max_cost=100, is 0.521232170480, worse than proposal 1 alone, so the two do not add. Proposal 4 is the first measurement of mux_margins on this pair and it returns the attribution score to the last digit, 0.528298640861, so a tenth of a 32 bit multiplexer delay charged to every chained connection changes no decision and the chains here carry at least that much slack. The reference trial is 0.542568223654, unchanged and still the worst configuration measured. Timing is nowhere at risk, 8.640361559681ns of slack on the nominal clock in the attribution trial and 8.638954685025ns in the tuned one. For the next step in this component: chain admission on this pair is spent, since the one refusal that bound it is lifted only by a budget test and the inner body is already at the two state floor a multi-cycle BMEMORY_CTRLN load imposes, so a further latency cut has to overlap iterations rather than shorten one.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp, src/HLS/scheduling/parametric_list_based.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index 97fdf67a5..b6f0e21fb 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2990,44 +2990,32 @@ bool parametric_list_based::check_non_direct_operation_chaining(
+                                                 HLS->allocation_information->get_proxy_memory_var(v_fu_type)) >
+            HLS->allocation_information->get_number_channels(v_fu_type);
+ 
+-   /// Set of already analyzed operations
+-   CustomUnorderedSet<OpGraph::vertex_descriptor> already_analyzed_operations;
+-
+-   /// compute the set of operations on the control step frontier
+-   OpVertexSet to_be_analyzed(&flow_graph.GetGraphsCollection());
++   /// Only the load this access pairs with directly is refused: a load further back behind an operation of its
++   /// own reaches this access through one combinational network of functional units, and ChainedPathDelay()
++   /// already prices that network. See the comment on this method.
+    for(const auto ie : flow_graph.in_edges(current_v))
+    {
+-      auto v = flow_graph.source(ie);
+-      if(operations.find(v) != operations.end())
++      const auto from_vertex = flow_graph.source(ie);
++      if(operations.find(from_vertex) == operations.end())
+       {
+-         to_be_analyzed.insert(v);
++         continue;
+       }
+-   }
+-   while(!to_be_analyzed.empty())
+-   {
+-      auto current_op = *(to_be_analyzed.begin());
+-      to_be_analyzed.erase(to_be_analyzed.begin());
+-      already_analyzed_operations.insert(current_op);
+-      if(cs == schedule.get_cstep_end(current_op).second)
++      if(cs != schedule.get_cstep_end(from_vertex).second)
+       {
+-         unsigned int from_fu_type = res_binding->get_assign(current_op);
+-         if((flow_graph.CGetNodeInfo(current_op).node_type & TYPE_LOAD) &&
+-            (v_is_indirect or
+-             (v_is_one_cycle_direct_access &&
+-              HLS->allocation_information->is_one_cycle_direct_access_memory_unit(from_fu_type)) or
+-             HLS->allocation_information->is_indirect_access_memory_unit(from_fu_type)))
+-         {
+-            return true;
+-         }
+-         for(const auto ie : flow_graph.in_edges(current_op))
+-         {
+-            const auto source = flow_graph.source(ie);
+-            if(operations.find(source) != operations.end() &&
+-               already_analyzed_operations.find(source) == already_analyzed_operations.end())
+-            {
+-               to_be_analyzed.insert(source);
+-            }
+-         }
++         continue;
++      }
++      const auto& from_info = flow_graph.CGetNodeInfo(from_vertex);
++      const unsigned int from_fu_type = res_binding->get_assign(from_vertex);
++      if((from_info.node_type & TYPE_LOAD) &&
++         (v_is_indirect or
++          (v_is_one_cycle_direct_access &&
++           HLS->allocation_information->is_one_cycle_direct_access_memory_unit(from_fu_type)) or
++          HLS->allocation_information->is_indirect_access_memory_unit(from_fu_type)))
++      {
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---Memory access paired directly with the in-step load " + from_info.vertex_name +
++                            ": chaining refused");
++         return true;
+       }
+    }
+    return false;
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index 627c605a4..32c2e9157 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -233,6 +233,33 @@ class parametric_list_based : public SchedulingStep
+    bool store_in_chaining_with_load_out(const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations,
+                                         unsigned int current_vertex_cstep, OpGraph::vertex_descriptor v);
+ 
++   /**
++    * Return true when chaining this memory access after an in-step load has to be refused.
++    *
++    * The worry is the memory controller's own result-to-address path. A memory access chained after a load
++    * that ends in the same control step has to present its address and, for a store, its write data out of the
++    * network the load's output drives, and the controller has to regenerate the enables on top of that. Nothing
++    * in the timing model accounts for the enable generation, so that pairing is refused outright.
++    *
++    * It is the pairing the two accesses make *directly* that forces this. Once an operation of its own sits
++    * between the load and the access -- here the two soft float calls between the loads and the store of the
++    * inner body -- what reaches the access is one combinational network of functional units hanging off the
++    * load's data output, with the controller's enables settled a whole operation earlier, and
++    * ChainedPathDelay() already prices that network and charges the access for every bit of it. Refusing the
++    * chain there gives up a control step to avoid a cost the model is already carrying.
++    *
++    * So the refusal is kept for the direct pairing, the weakest one that still forces the controller path, and
++    * a load reached through an intervening operation is left to the timing model. The refusals that no timing
++    * model lifts are elsewhere: an explicitly disabled memory chaining, and an allocation CanBeChained() veto.
++    *
++    * @param operations is the set of operations considered for chaining
++    * @param current_v is the memory access being scheduled
++    * @param v_fu_type is the functional unit current_v is mapped on
++    * @param cs is the control step current_v would be chained into
++    * @param schedule is the scheduling state used for chaining lookups
++    * @param res_binding contains the binding information in use
++    * @return true when a load pairs directly with current_v inside cs on a memory unit that forces the refusal
++    */
+    bool check_non_direct_operation_chaining(const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations,
+                                             OpGraph::vertex_descriptor current_v, unsigned int v_fu_type,
+                                             const unsigned int cs, const Schedule& schedule,

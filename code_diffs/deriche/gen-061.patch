@@ -1,0 +1,123 @@
+# deriche, generation 61
+# commit 1ded28e49afa7e2fb9b02fb14d8e3036626bd9fc
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 61
+
+summary: the affinity register choice prefers a free register that already carries the source of the value being placed, and falls back to affinity when no free register carries it
+
+hypothesis: the path carries gen-04, which gives every storage value the free register it has the most affinity with, scoring a register by the sum over its members of get_compatibility_weight minus one. That sum does not measure what the register input mux costs. The mux selects one source per distinct producer bound to the register, so the quantity that sets both the MUX2 cell count in front of the registers and the number of selector nets the controller has to decode is the total of distinct producers over all registers. Weight 5 is exactly the pair that arrives through one source: the same functional unit instance, or a phi that reads the other. Affinity confounds that with size, because six members scoring 2 sum to six and every one of them brings a new source, while one member scoring 5 sums to four and brings none. This makes no new source the primary key and the gen-04 affinity the secondary one, ties still to the smallest index. It is attraction only: a register is still opened only when none is free, and a value no free register shares a source with is placed exactly where gen-04 placed it, so it should not spread the values the way gen-07, gen-13, gen-26 and gen-36 each did, at a cost of two to fifteen extra registers. Fewer sources should cut MUX2 cells at weight 0.4 and shorten the selector decode on the path every critical path of this pair runs along, hence the effective period and the latency term at weight 0.6, at unchanged cycles.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f9298638d44c932576125046d040840707d11391
+
+parent commit: 1063f4f2209c0f07a0606a1a700e3148ae3eb897
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.38,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":120,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.549426145142; best 0.539392698421
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.549426 against a bar of 0.539393, so it misses by 1.86 percent and rejects. The patch is inert on this design: it compiles, it runs, and it binds exactly what the parent bound. Every digest field of the attribution trial equals the parent attribution trial to the last digit, area 57360.508, cycles 60885, effective period 3.789639420645641, 192 muxes, 35 registers against a lower bound of 34, 220 storage values, 38233 instances, 43425 nets and MUX2_X1 3440, and flags/t004 here equals the parent flags/t008 the same way, 0.5417601951021139 with area 56481.91 and period 3.739807, as does flags/t005 against the parent clock 1.33 row, 0.5424929385660965. The non-empty rtl.diff in flags/t001 is against the incumbent gen-40, a different compiler, and says nothing about the parent. So the new key never overturned the affinity ranking, and the reason is arithmetic the hypothesis missed: with shared_input_registers off the largest weight is 5, so a weight 5 member contributes 4 and is already the largest contribution any single member can make. A free register that carries the source of the value therefore almost always leads on affinity by itself, and the case the key was meant to fix, that register losing to one holding several weight 3 or weight 4 members, never arises over 220 storage values in 35 registers. A key derived from the same weight scale cannot separate sources from affinity; the next node in this component has to count the producers directly, from Rfu get_assign and get_index over the defining operation, which is the map gen-07 built and which did reach the netlist. The flag search, run on a compiler identical in behaviour to the parent, reproduces the parent tuning exactly. The winner is proposal 2, flags/t004, inline_max_cost 120 with clock_scale 1.38, 0.541760, which is 1.40 percent below the attribution trial and still 0.44 percent above the bar. The clock ladder alone is 0.542493 at 1.33, 0.565931 at 1.38, 0.547676 at 1.44, 0.554114 at 1.48 and 0.549426 at the incumbent 1.52, while inline_max_cost 120 alone at 1.52 is 0.569302, so neither knob pays by itself at 1.38 or at 1.52 and only the pair does: the inlining and the budget interact and the ladder is not one curve with one minimum. Two knobs were measured for information. fsm_encoding one-hot is 0.587464, 6.9 percent worse than the attribution trial, and since every critical path still starts at the controller present_state and ends at a reg_0 data input, removing the state decode does not shorten that path, so the delay sits in the second half of it, between the selector and the register, not in the decode. shared_input_registers true returns 0.5494261451424354, equal to the attribution trial to sixteen digits, so the 6, 7 and 8 weights are inert on this design, which is what gen-26 found and which also rules out the one interaction that could have hidden the new key. The reference trial is 0.814008.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index de66a36ef..c43cf0d8d 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -43,6 +43,14 @@
+ 
+ #include <vector>
+ 
++/// The compatibility weight that says two storage values arrive on a register through one source.
++///
++/// get_compatibility_weight returns 5 when both values are produced by the same functional unit instance,
++/// and when one is a phi that reads the other. In both cases the register's data input mux already selects
++/// the source the second value would come in on, so binding the second value to that register adds no mux
++/// input, no mux cell and no selector net for the controller to decode.
++static const int SAME_SOURCE_WEIGHT = 5;
++
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+                                                      unsigned int _funId, const DesignFlowManager& _design_flow_manager)
+     : conflict_based_register(_Param, _HLSMgr, _funId, _design_flow_manager,
+@@ -182,6 +190,23 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    /// of registers keeps the bound first fit reaches, and ties go to the
+    /// smallest index, so a value with no affinity anywhere lands exactly where
+    /// first fit put it.
++   ///
++   /// The affinity sum alone does not measure what the input mux costs. That mux
++   /// selects one source per distinct producer bound to the register, so the
++   /// quantity that sets both the mux cell count and the number of selector nets
++   /// the controller has to decode is the total of distinct producers over all
++   /// registers. The weight scale confounds it with size: six members scoring 2
++   /// sum to six and every one of them brings a new source, while one member
++   /// scoring SAME_SOURCE_WEIGHT sums to four and brings none. So the choice is
++   /// ordered first by whether the register already carries this value's source
++   /// -- joining it is then free of mux and of decode -- and only then by
++   /// affinity, with ties still going to the smallest index.
++   ///
++   /// This orders the free registers and never refuses one: a register is still
++   /// opened only when none is free, and a value no free register shares a
++   /// source with is placed by affinity exactly as before. Rules that push a
++   /// value away from a register instead spread the values over more of them,
++   /// and the sequential colouring then has to open registers it did not need.
+    const auto UNCOLORED = static_cast<cg_vertices_size_type>(cg_num_vertices);
+    for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
+    {
+@@ -204,8 +229,13 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+             taken_by_neighbour[adj_color] = true;
+          }
+       }
+-      /// the free register this value shares the most with; -1 means none is free
++      /// the best free register for this value, ordered by whether joining it
++      /// adds a source to its input mux and then by affinity; -1 means no
++      /// register is free at all, and the affinity of a free one is never
++      /// negative because the lowest weight is the indifferent 1
+       long long best_affinity = -1;
++      /// whether the register chosen so far already carries this value's source
++      bool best_shares_source = false;
+       cg_vertices_size_type chosen = num_colors;
+       for(cg_vertices_size_type c = 0; c < num_colors; ++c)
+       {
+@@ -214,14 +244,26 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+             continue;
+          }
+          long long affinity = 0;
++         /// whether one member already arrives on this register through the
++         /// source this value would come in on
++         bool shares_source = false;
+          for(const auto member : color_members[c])
+          {
++            const auto weight = HLS->storage_value_information->get_compatibility_weight(vx_index, member);
+             /// only what the weight says above the indifferent 1, so a register
+             /// holding many unrelated values does not win on size alone
+-            affinity += HLS->storage_value_information->get_compatibility_weight(vx_index, member) - 1;
++            affinity += weight - 1;
++            if(weight == SAME_SOURCE_WEIGHT)
++            {
++               shares_source = true;
++            }
+          }
+-         if(affinity > best_affinity)
++         /// a register this value costs no mux input to join beats every register
++         /// that would take a new one, however much affinity the latter sums up
++         if(best_affinity < 0 || (shares_source && !best_shares_source) ||
++            (shares_source == best_shares_source && affinity > best_affinity))
+          {
++            best_shares_source = shares_source;
+             best_affinity = affinity;
+             chosen = c;
+          }

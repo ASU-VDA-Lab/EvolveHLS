@@ -1,0 +1,201 @@
+# gesummv, generation 64
+# commit b5ae77513308148a3cd8b01e1d33136df9ebaad2
+
+experiment: polybench-lane-a__nangate45__gesummv
+
+itr-count: 64
+
+summary: take the per block clock budget balancer into the pipelined loop body as well, under a guard that holds the initiation interval, the last control step and the occupancy, instead of excluding every pipelined body by construction
+
+hypothesis: the balancer gen-16 put on this path spends a tighter per block clock budget wherever it is free, and it refuses to enter a pipelined loop body at all. The reason it gives is that in a modulo schedule the step an operation lands in also decides whether the reservation table admits it, so a tighter budget there can buy a shorter longest step and pay a whole initiation interval, which multiplies every trip of the loop. But that is an assumption about the cost, not a measurement of it, and it is blunt in exactly the way the global clock_period_resource_fraction was blunt before the balancer replaced it: it refuses the squeeze everywhere rather than asking each block what it costs. gen-38 left the note on the tree that the global knob is now flat and a scheduling step that wants more period must attack BB6, the pipelined body the balancer excludes. So measure the cost instead of assuming it: re-run the pipelined search against each rung of the same ladder, pinned to the II the full budget already found and started from the tabu state that found it, and keep the rung only when the search is still feasible at that same II, the block still ends on the same control step and still occupies the same number of steps. A rung that would cost an II is refused by exec returning false; a rung that would cost a step is refused by the two tests the acyclic balancer already uses. Should cut the effective period at unchanged cycles, II and iteration latency.
+
+suite fingerprint: 88e682cbd7cd09ac0fd50d614c79a0d98678d2ec66c92c07df3c05a65d23c682
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 3d9c26045b2d90c301c4993cb405ca8122197aa8
+
+parent commit: b7683fe1a5b53ea4ef88a04624f70e646fb9644a
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.9,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":false,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"G","inline_max_cost":250,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"WEIGHTED_TS","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.546960876647; best 0.53516547113
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired exactly where it was aimed, its latency guard held to the last bit, and it still lost, which makes this the most useful reject the scheduling component has produced. The attribution trial scores 0.546960876647 against the incumbent 0.53516547113, 2.20 per cent above the bar, so the generation rejects; the tuned score is 0.543744178018, won by proposal 1, clock_scale=1.9, and proposals 4 and 5 (constmul_kcm_enable=True and inline_max_cost=200, both at clock_scale 1.9) land on that same score to sixteen digits, three flag points on one netlist, the collapse this pair keeps showing. Proof that the patch and nothing else did it: the two called float functions are bit identical to the incumbent, __float_mule8m23b_127nih at 3 control steps and 3.7217415705477643 ns of minimum slack and __float_adde8m23b_127nih at 4 steps and 4.1418549895150489, because neither holds a pipelined loop and the acyclic balancer is untouched by this patch; only kernel_gesummv moved. Its latency guard held perfectly, which is the point: BB6 still reports minII 2, maxII 5, II 2 and an iteration latency of 6, the function keeps 15 control steps, 21 states and 15568 cycles, and the scheduler even believes it won, minimum slack 1.3275503298072728 to 1.389283346551877 and estimated fmax 115.31 to 116.13 MHz. The netlist disagrees. Effective period rises 3.387454 to 3.512500, 3.69 per cent, and area 15917.173 to 16161.361, 1.53 per cent, which splits the 0.011795 of cost almost evenly, 0.006135 period and 0.005658 area. The cause is visible in the register side and it is not the one gen-16 was afraid of. Registers 18 to 19 and, more telling, the register lower bound 15 to 17, storage values 34 to 35, muxes 23 to 25, flip-flops 545 to 577, instances 9734 to 9953 and nets 11383 to 11635; MUX2_X1 falls 1252 to 1162 and NAND2_X1 rises 738 to 820, so the critical path moved rather than shrank, 3.39 ns to 3.47 ns from the controller present_state into reg_7. The lesson for the tree: the exclusion gen-16 wrote was right but its stated reason was wrong. Squeezing a pipelined body never cost the II here, at any rung. What it costs is register pressure, because a value pushed one step later in a modulo schedule stays live across more overlapping iterations, so the lower bound on registers itself rises by two and the extra registers and muxes buy back more delay than the balanced step saves. The guard that protects an acyclic block, same last step and same occupancy, is therefore not the right guard for a cyclic one; a future attempt on BB6 must constrain value lifetimes or the register lower bound, not control steps, and a bare budget squeeze there should not be retried. Second fact, and a correction to gen-38 on this path: cprf is no longer flat. cprf=0.9 with clock_scale 1.9 scores 0.550616 against 0.543744 for clock_scale 1.9 alone, 1.26 per cent worse, because the pipelined body now takes its own squeeze and a global tightening on top of it over-tightens. Third, mux_margins is a cliff on this pair, 0.712009 at 0.1 against 0.546961 at 0.0, by far the worst of the ten trials, so the margin is not a lever here. Fourth, clock_scale 1.8 at 0.551451 is worse than 1.9 at 0.543744, so 1.9 is at or near the bottom of that knob. All ten trials completed and none failed. Verification passed with 6.487 ns of slack on the scaled clock and an effective period of 3.513 ns against the 5 ns nominal wall. The reference trial is 0.701490.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index cd0d0baef..cc7564f2e 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2735,14 +2735,29 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+          {
+             doLP = false;
+             CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> tabu_table;
++            /// The initiation interval the pipelined solution was found at, and the tabu
++            /// state the call that found it started from. The balancer below re-runs that
++            /// same call against a tighter clock budget, so it needs the II it has to hold
++            /// and it needs to be able to reproduce the accepted schedule exactly when a
++            /// rung is refused: exec is deterministic in its arguments and in the tabu table
++            /// it is handed, and the tabu table is the only one of the two that the search
++            /// mutates as it goes.
++            unsigned scheduled_II = 0;
++            CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> baseline_tabu;
+             for(unsigned II = minII; II < maxII; ++II)
+             {
+                PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "  .trying II=" + STR(II));
+                bool res_sched = false;
+                do
+                {
++                  auto tabu_at_entry = tabu_table;
+                   res_sched = exec<true>(operations, ctrl_steps, II, toBeScheduled, maxII, tabu_table);
+-                  if(!res_sched && !tabu_table.empty())
++                  if(res_sched)
++                  {
++                     scheduled_II = II;
++                     baseline_tabu = std::move(tabu_at_entry);
++                  }
++                  else if(!tabu_table.empty())
+                   {
+                      clean_sched();
+                   }
+@@ -2772,6 +2787,130 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+                               "---  Loop pipelining not possible for loop (BB" + STR(BBI.block->number) + ")");
+                exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
+             }
++            else
++            {
++               /// Balance the pipelined loop body as well, under a guard that holds its
++               /// initiation interval.
++               ///
++               /// The balancer below the other branch spends a tighter per block clock
++               /// budget wherever it is free, and it refuses to enter a pipelined loop
++               /// body at all. The reason it gives is sound as far as it goes: in a
++               /// modulo schedule the control step an operation lands in also decides
++               /// whether the reservation table admits it, so a tighter budget there can
++               /// buy a shorter longest step and pay a whole initiation interval, and the
++               /// initiation interval multiplies every trip of the loop while the period
++               /// is paid once per cycle. But the exclusion is blunt in the same way the
++               /// global clock_period_resource_fraction was blunt before that balancer
++               /// replaced it: it refuses the squeeze everywhere rather than measuring
++               /// what it costs in each block. The pipelined body is a block like any
++               /// other in the one respect the balancer cares about -- the list scheduler
++               /// fills its earliest step up to the whole budget before it opens the next
++               /// one -- and it is the block the rest of the function has to wait for.
++               ///
++               /// So measure the cost instead of assuming it. Re-run the pipelined search
++               /// against the tighter budget, pinned to the II the full budget already
++               /// found, and keep the result only when the squeeze costs nothing at all:
++               /// the search must still be feasible at that same II, the block must still
++               /// end on the same control step, and it must still occupy the same number
++               /// of control steps, which is its iteration latency. A rung that would
++               /// cost an II is not refused by a rule, it is refused by exec returning
++               /// false, and a rung that would cost a step is refused by the same two
++               /// tests the acyclic balancer uses. What is left is a shorter longest step
++               /// at identical throughput and identical latency.
++               ///
++               /// The ladder is the acyclic one, rung for rung, so that a block does not
++               /// get a budget the rest of the scheduler has never been asked to work
++               /// with, and the floor stays at what the global fraction already allows.
++               constexpr double BALANCE_LADDER_STEP = 0.05;
++               constexpr double BALANCE_LADDER_FLOOR = 0.60;
++               /// exec may hand back a tabu table it wants to be called again with. The
++               /// cap is a backstop against a budget this search has never seen, not a
++               /// budget it is expected to spend; the loop below treats running out of
++               /// retries as a refused rung.
++               constexpr unsigned BALANCE_MAX_RETRIES = 32;
++
++               const auto occupied_steps = [&]() {
++                  std::set<unsigned int> steps;
++                  for(const auto& op : operations)
++                  {
++                     if(HLS->Rsch->is_scheduled(op))
++                     {
++                        steps.insert(HLS->Rsch->get_cstep(op).second);
++                     }
++                  }
++                  return steps;
++               };
++               /// Re-run the pipelined search at this fraction of the budget, pinned to the
++               /// II already found and started from the tabu state that found it. At a
++               /// fraction of 1.0 this reproduces the accepted schedule, which is how a
++               /// refused rung is put back.
++               const auto reschedule_pipelined = [&](double fraction) {
++                  clean_sched();
++                  clock_budget_fraction = fraction;
++                  auto tabu_table_retry = baseline_tabu;
++                  bool res_sched = false;
++                  for(unsigned retry = 0; retry < BALANCE_MAX_RETRIES; ++retry)
++                  {
++                     res_sched = exec<true>(operations, ctrl_steps, scheduled_II, toBeScheduled, maxII,
++                                            tabu_table_retry);
++                     if(res_sched || tabu_table_retry.empty())
++                     {
++                        break;
++                     }
++                     clean_sched();
++                  }
++                  clock_budget_fraction = 1.0;
++                  return res_sched;
++               };
++
++               const auto baseline_last_step = HLS->Rsch->get_csteps();
++               const auto baseline_occupancy = occupied_steps().size();
++               auto kept = 1.0;
++               auto kept_is_in_place = true;
++               for(auto fraction = 1.0 - BALANCE_LADDER_STEP;
++                   fraction > BALANCE_LADDER_FLOOR - BALANCE_LADDER_STEP / 2; fraction -= BALANCE_LADDER_STEP)
++               {
++                  const auto feasible = reschedule_pipelined(fraction);
++                  kept_is_in_place = false;
++                  if(!feasible || HLS->Rsch->get_csteps() != baseline_last_step ||
++                     occupied_steps().size() != baseline_occupancy)
++                  {
++                     break;
++                  }
++                  kept = fraction;
++                  kept_is_in_place = true;
++               }
++               if(!kept_is_in_place && !reschedule_pipelined(kept))
++               {
++                  /// A rung that was feasible a moment ago must be feasible again, since
++                  /// the call is reproduced argument for argument. If it is not, fall back
++                  /// to the full budget rather than leave the block unscheduled.
++                  kept = 1.0;
++                  if(!reschedule_pipelined(1.0))
++                  {
++                     THROW_ERROR("Loop pipelining at II=" + STR(scheduled_II) + " for BB" +
++                                 STR(BBI.block->number) + " is not reproducible at the full clock budget");
++                  }
++               }
++               if(kept < 1.0)
++               {
++                  const auto budget =
++                      kept * HLS->HLS_C->get_clock_period_resource_fraction() * HLS->HLS_C->get_clock_period();
++                  for(const auto step : occupied_steps())
++                  {
++                     const auto previous = control_step_budget.find(step);
++                     control_step_budget[step] =
++                         previous == control_step_budget.end() ? budget : std::min(previous->second, budget);
++                  }
++                  INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, output_level,
++                                 "---  Balanced pipelined BB" + STR(BBI.block->number) + " at II=" +
++                                     STR(scheduled_II) + " over " + STR(baseline_occupancy) +
++                                     " control steps at " + STR(budget) + " ns per step");
++               }
++               /// exec left the member set to the budget of its last call; every later
++               /// reader must see the block-independent one again.
++               clock_cycle = HLS->HLS_C->get_clock_period_resource_fraction() * HLS->HLS_C->get_clock_period();
++            }
+          }
+          else if(FB->is_function_pipelined())
+          {

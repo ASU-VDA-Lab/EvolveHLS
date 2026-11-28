@@ -1,0 +1,153 @@
+# gramschmidt, generation 3
+# commit 6ab5a77beadf9a2f0b36d80b4b552a3be7991554
+
+experiment: polybench-lane-b__nangate45__gramschmidt
+
+itr-count: 03
+
+summary: scheduling: list scheduling holds a mobile operation out of a control step that already runs one instance of its functional unit type
+
+hypothesis: parametric_list_based issues every ready operation in the earliest step its resource constraint allows, so independent operations of the same unit type pile into one control step and module binding has to keep one instance per operation in that step. A new mobility throttle blacklists an operation for the current step when a unit of its type is already busy there, when it is not chained onto a predecessor of that same step, and when the unit is worth sharing by the measure module binding itself uses, its area beating its own two-to-one mux by 4; each operation is held back by no more steps than its ALAP minus ASAP mobility, and memory ports, assign units and loop pipelining are left alone. Area at weight 0.4 should fall with the number of instantiated units and their registers, and the cycles should hold, since no operation is pushed past its ALAP bound.
+
+suite fingerprint: 3ed2b2c7388755f46811ae7006b2fceb36381514623ef2c66807ca2284937b37
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 80e8e6b44eba2bc6102970e6aa7a0ca7e6e1b912
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.84807182414547,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.751640101579; best 0.697778426487
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the throttle never fired on gramschmidt, so this reject measures the origin and not the mechanism. The attribution trial (flags/t001, the candidate under the incumbent flags) scores 0.751640101579 against the bar of 0.697778426487, and its RTL hash 8555064bd0ae8a90 is the same one pre-run trial t162 wrote, the stock compiler under exactly this configuration: 32105 cycles, area 24353.63, 32 control steps, 37 states, 206 modules, 70 muxes, 18 registers, every number equal to the stock run and to gen-01 attribution trial, which was itself inert on this single function kernel. The patched compiler therefore emits the stock netlist, and the whole gap to the bar is the gen-02 carry chain credit this branch was cut before. What made it inert is the worth-sharing filter, which demands a unit area beat its own two-to-one mux by 4, the test cdfc module binding applies when it normalizes a resource area: this datapath is small integer node units (ui_add 26, ui_shl 149, ui_shr 154, ui_select 82, 181 data converters) whose area does not clear that margin, while the float add and multiply that would have cleared it sit in called modules reached as external operations, not as functional units of this graph. The tuned score is the attribution score, 0.751640101579: no proposal beat it, and the ones aimed at giving the throttle more same-type operations in a step all cost cycles instead -- clock_scale=2.0 0.761931678627, inline_max_cost=200 with clock_scale=2.0 0.770437594852, inline_max_cost=200 alone 0.838222194597, inline_max_cost=120 0.874952870598, mux_margins=0.1 0.953338372631 -- against the stock low-level reference at 0.934632453434. The next step in this component should throttle on the sharing a binding would really make, over the compatibility graph the step leaves behind, rather than on a unit standalone area against its mux, or should reach the float operations where this kernel area actually is.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..ce4703ff4 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -952,6 +952,11 @@ bool parametric_list_based::exec(
+    /// Number of operation to be scheduled
+    size_t operations_number = Operations.size();
+ 
++   /// Mobility of each operation: how many control steps it can be pushed back before it leaves the
++   /// asap/alap horizon. Filled when the asap/alap bounds are built; an empty map disables the
++   /// mobility throttle below.
++   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> op_mobility;
++
+    // long int cpu_time;
+    /// compute asap and alap
+    const auto get_aslap = [&]() {
+@@ -973,6 +978,22 @@ bool parametric_list_based::exec(
+       //   if(output_level >= OUTPUT_LEVEL_VERY_PEDANTIC)
+       //      INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, output_level, "---Time to perform ASAP+ALAP scheduling: " +
+       //      print_cpu_time(cpu_time) + " seconds");
++      /// Record the slack the two bounds leave to every operation they both schedule.
++      const auto& asap_bound = aslap.CGetASAP();
++      const auto& alap_bound = aslap.CGetALAP();
++      for(const auto op : Operations)
++      {
++         if(!asap_bound.is_scheduled(op) || !alap_bound.is_scheduled(op))
++         {
++            continue;
++         }
++         const auto asap_cs = asap_bound.get_cstep(op).second;
++         const auto alap_cs = alap_bound.get_cstep(op).second;
++         if(alap_cs > asap_cs)
++         {
++            op_mobility[op] = alap_cs - asap_cs;
++         }
++      }
+       return aslap;
+    };
+ 
+@@ -1058,12 +1079,46 @@ bool parametric_list_based::exec(
+    CustomUnorderedSet<OpGraph::vertex_descriptor> RW_stmts;
+    compute_RW_stmts(RW_stmts, flow_graph, HLSMgr, funId);
+ 
++   /// True when one instance of fu_type is worth sharing between two control steps: its area has to
++   /// pay for the two-to-one multiplexer sharing adds, the same measure module binding applies when
++   /// it normalizes a resource area. Memory ports are never throttled: how many of them exist is
++   /// decided by the memory allocation, so holding an access back buys no area.
++   const auto worth_sharing = [&](const unsigned int fu_type, const unsigned int node_type) -> bool {
++      if(node_type & (TYPE_LOAD | TYPE_STORE))
++      {
++         return false;
++      }
++      const auto& ai = HLS->allocation_information;
++      if(ai->is_direct_access_memory_unit(fu_type) || ai->is_indirect_access_memory_unit(fu_type) ||
++         ai->is_assign(fu_type))
++      {
++         return false;
++      }
++      return ai->get_area(fu_type) > ai->estimate_mux_area(fu_type) + 4.0;
++   };
++
++   /// True when the operation continues a chain already started in this control step.
++   const auto chained_in_cycle = [&](const OpGraph::vertex_descriptor v, const unsigned int cycle) -> bool {
++      for(const auto ie : flow_graph.in_edges(v))
++      {
++         const auto source = flow_graph.source(ie);
++         if(operations.find(source) != operations.end() && schedule.is_scheduled(source) &&
++            schedule.get_cstep(source).second == cycle)
++         {
++            return true;
++         }
++      }
++      return false;
++   };
++
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "   Starting scheduling...");
+    resource_table<LPBB_predicate> used_resources;
+    bool LPBB_satisfied = !LPBB_predicate;
+    unsigned int already_sch = schedule.num_scheduled();
+    auto initialCycle = current_cycle;
+    CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> infeasable_counter;
++   /// How many control steps the mobility throttle has already pushed each operation back by.
++   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> throttle_count;
+    while((schedule.num_scheduled() - already_sch) != operations_number)
+    {
+       used_resources.init(current_cycle - initialCycle, LP_II);
+@@ -1302,6 +1357,30 @@ bool parametric_list_based::exec(
+                   black_list.at(fu_type).insert(current_vertex);
+                   continue;
+                }
++               /// Mobility throttle: an operation that still has slack does not open a second
++               /// parallel instance of its functional unit inside this control step. It goes to the
++               /// next step instead, and never by more steps than its own mobility, so the critical
++               /// path keeps its earliest start while the concurrency of the step -- and with it the
++               /// number of instances module binding has to keep apart -- goes down. An operation
++               /// chained onto a predecessor of this same step is left alone, so that chaining is
++               /// never broken, and loop pipelining, which sizes its own resource use against the
++               /// initiation interval, is left alone as well.
++               const auto mobility_it = op_mobility.find(current_vertex);
++               if(!LPBB_predicate && used_resources.getRefResource(fu_type) > 0 &&
++                  mobility_it != op_mobility.end() && throttle_count[current_vertex] < mobility_it->second &&
++                  worth_sharing(fu_type, current_info.node_type) && !chained_in_cycle(current_vertex, current_cycle))
++               {
++                  INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                 "---Held back by the mobility throttle: " + current_info.vertex_name + " (mobility " +
++                                     STR(mobility_it->second) + ")");
++                  ++throttle_count[current_vertex];
++                  if(black_list.find(fu_type) == black_list.end())
++                  {
++                     black_list.emplace(fu_type, OpVertexSet(&FB->GetOpGraphsCollection()));
++                  }
++                  black_list.at(fu_type).insert(current_vertex);
++                  continue;
++               }
+                /// check compatibility
+                bool postponed = false;
+                auto curr_vertex_type = current_info.node_type;

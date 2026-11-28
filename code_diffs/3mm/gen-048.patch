@@ -1,0 +1,546 @@
+# 3mm, generation 48
+# commit 5b03447caf6d44d83c796f70f742355617abfefa
+
+experiment: polybench-lane-a__nangate45__3mm
+
+itr-count: 48
+
+summary: level the control steps a shared unit type occupies, by moving each operation inside the mobility the SDC constraint set leaves it
+
+hypothesis: Every constraint sdc_schedule hands the solver is a lower bound - a dependence, a chain that does not fit the clock, a resource already busy - and solve_SDCNeg returns the least solution, so each operation sits at the earliest control step it is allowed and the schedule is ASAP. Module binding allocates one unit of a type for every operation of that type the schedule runs at once, and this pair carries eighteen ui_gep_node_FU and sixteen ui_add_node_FU; the operations crowded into one step are then chained through the input multiplexers of those units, which is what the critical path is made of here, reg_2 bit 23 to reg_2 bit 26 over 3.70 ns with MUX2_X1 cells at 0.68, 1.86 and 2.64 ns between half and full adders. Cycles on this pair are pinned at 17900 by the trip counts with all three loops at II 1, so the score is split between the realized period, 0.184 of the 0.381, and area, 0.197, and a peak in concurrent demand sets both. The new mechanism mirrors every constraint as it is handed to the solver, reads off that mirror the latest step each operation may occupy with the schedule length pinned where the solve left it, places every plain bounded single-cycle datapath operation inside that window on the step where its own unit type is least busy, and re-closes the system over those choices, which is the same least solution the solver computes, started from the chosen steps instead of from zero. The schedule length cannot grow, so the metric this should move is area through a smaller allocation, and the period through shorter chains in the steps that were crowded.
+
+suite fingerprint: 97baef6aa35c5ace43ad547b8a12e709783f9f374dbbad8ccb2386d94659c873
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: c2a2b4535237ba4524b50f0430109ea42f6ba6cb
+
+parent commit: bb33827795e607de8a8376097fdd0d1db9cff8d7
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.380964052386; best 0.361794164189
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.380964052386 against 0.361794164189 for the incumbent, 5.30 percent above the bar, so the generation rejects; the tuned score is 0.367557944012, still 1.59 percent above it. The mechanism did not fire, and the record is unambiguous about that: the attribution trial carries rtl_fingerprint 909f7f896524c2b5, the same fingerprint as the parent attribution trial at gen-37 flags/t001, and every digest column is identical to it - area 14253.078, period 3.740988291698674, 17900 cycles, 30 control steps, 40 states, 17 registers against a lower bound of 17, 227 modules, 39 allocated multiplexers, estimated multiplexer area 33174, 327 flip-flops, 434 MUX2_X1. The levelling therefore moved no operation, and the reason sits in the same digest: scheduler_slack_ns is 0.053305359148112075. The SDC solution is tight against the 10 ns budget, 53 ps of modeled slack in the worst step, so chaining has packed each step full and a movable operation is chained with lag zero into one that has no slack of its own; its latest step equals its earliest and the window the levelling needs is empty. Two proposals confirm the schedule is held by the budget and not by the dependences: cprf=0.9, which multiplies only the clock period this pass schedules against and takes it from 10 ns to 9, costs 0.525521777857 at flags/t008, 38 percent worse, and no_chain_memories=true costs 0.404027929619 at flags/t009. The flag search won with proposal 1, enable_fsmx=false, flags/t003 at 0.367557944012 with area 14007.294, period 3.537461, 573 MUX2_X1, 8977 instances and 10507 nets, worth the same 3.5 percent it was worth on the parent. Proposal 3, registered_inputs=no with it at t005, and proposal 4, mux_margins=0.25 with it at t006, both score 0.367557944012 to every digit, and proposal 5, mux_margins=0.25 alone at t007, scores 0.380964052386, the attribution trial exactly, so mux_margins is settled as inert on this design and registered_inputs stays inert. Proposal 2, enable_fsmx=false with fsm_encoding=one-hot at t004, is worse at 0.387401851118. The reference trial scores 0.660471002314. What the next node in this component should take from this is that mobility is not the lever here and the budget is: the pass schedules to 10 ns of modeled delay and the netlist closes the same logic in 3.740988 ns, overcharging by 2.67 times, which is exactly why there is no slack to level into. cprf shows that tightening the budget costs 38 percent, so the untested direction is a looser budget or a cheaper delay charge inside this pass, the move gen-44 made at 0.8 in module_allocation for 0.372; and the room for it is bounded, because the realized period may grow from 3.740988 ns only to the 5 ns nominal clock before the run is a FAIL, 1.259 ns, so a looser budget has to buy more than a third of the cycles to pay for itself.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..1c3bc3715 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -56,7 +56,10 @@
+ #include "string_manipulation.hpp"
+ 
+ #include <boost/range/adaptor/reversed.hpp>
++#include <algorithm>
+ #include <list>
++#include <tuple>
++#include <vector>
+ 
+ CONSTREF_FORWARD_DECL(Schedule);
+ 
+@@ -143,6 +146,17 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+    /// Create the solver for the scheduling problem.
+    /// In particular, we use the reverse constraint graph to obtain the ALAP version of the SDC scheduling problem.
+    sdc_solver solver;
++   /// Mirror of every difference constraint the solver is given, kept in the sign the solution
++   /// is read in: an entry (i, j, lag) stands for step_j >= step_i + lag. solve_SDCNeg negates
++   /// what add_constraint stores, so the weight the solver takes, V_j - V_i <= w, is this lag
++   /// with the opposite sign. The levelling at the end of this function reads its windows off
++   /// this mirror, so that it can only ever move an operation inside the very system the
++   /// solver was asked to solve, and checks its own result against it before anything is kept.
++   std::vector<std::tuple<unsigned int, unsigned int, int>> sdc_edges;
++   const auto add_sdc_constraint = [&](unsigned int i, unsigned int j, int weight) {
++      solver.add_constraint(i, j, weight);
++      sdc_edges.emplace_back(i, j, -weight);
++   };
+    /// Map operation-stage to variable index
+    CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> operation_to_varindex;
+ 
+@@ -178,7 +192,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+          {
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                            "---Added dependence constraint 0 " + op_info.vertex_name + "-" + tgt_info.vertex_name);
+-            solver.add_constraint(operation_to_varindex.at(operation), operation_to_varindex.at(tgt), 0);
++            add_sdc_constraint(operation_to_varindex.at(operation), operation_to_varindex.at(tgt), 0);
+          }
+          else
+          {
+@@ -188,21 +202,21 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+             {
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                               "---Added no-chaining constraint -1 " + op_info.vertex_name + "-" + tgt_info.vertex_name);
+-               solver.add_constraint(operation_to_varindex.at(operation), operation_to_varindex.at(tgt), -1);
++               add_sdc_constraint(operation_to_varindex.at(operation), operation_to_varindex.at(tgt), -1);
+             }
+             /// Not control dependence
+             else if(filtered_op_graph.GetSelector(oe) & ~CDG_SELECTOR)
+             {
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                               "---Added dependence constraint 0 " + op_info.vertex_name + "-" + tgt_info.vertex_name);
+-               solver.add_constraint(operation_to_varindex.at(operation), operation_to_varindex.at(tgt), 0);
++               add_sdc_constraint(operation_to_varindex.at(operation), operation_to_varindex.at(tgt), 0);
+             }
+             /// Operation cannot be moved across the control dependence
+             else if(!behavioral_helper->CanBeMovedAcrossControlDependence(tgt_info.GetNodeId()))
+             {
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                               "---Added dependence constraint -1 " + op_info.vertex_name + "-" + tgt_info.vertex_name);
+-               solver.add_constraint(operation_to_varindex.at(operation), operation_to_varindex.at(tgt), -1);
++               add_sdc_constraint(operation_to_varindex.at(operation), operation_to_varindex.at(tgt), -1);
+             }
+             else
+             {
+@@ -319,7 +333,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+             auto localDelay = del + op_timing.at(val_index) + setupDelay;
+             int w = static_cast<int>(std::ceil((localDelay) / clock_period)) - 1;
+             max_delay = std::max(max_delay, localDelay);
+-            solver.add_constraint(op_varindex, val_index, -w);
++            add_sdc_constraint(op_varindex, val_index, -w);
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                            "---timing constraint " + op_info.vertex_name + "-" + STR(val_index) + " " + STR(w) + " " +
+                                STR(localDelay));
+@@ -349,7 +363,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                continue;
+             }
+             auto laststmt_index = operation_to_varindex.at(laststmt);
+-            solver.add_constraint(op_varindex, laststmt_index, -w);
++            add_sdc_constraint(op_varindex, laststmt_index, -w);
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                            "---last statement constraint " + op_info.vertex_name + "-" + laststmt_info.vertex_name +
+                                " " + STR(w) + " " + STR(max_delay));
+@@ -458,7 +472,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                  "---Resource constraint " + filtered_op_graph.CGetNodeInfo(front).vertex_name + "-" +
+                                      filtered_op_graph.CGetNodeInfo(operation).vertex_name + " " + STR(w));
+-                  solver.add_constraint(operation_to_varindex.at(front), operation_to_varindex.at(operation), w);
++                  add_sdc_constraint(operation_to_varindex.at(front), operation_to_varindex.at(operation), w);
+                }
+                if(debug_level >= DEBUG_LEVEL_VERY_PEDANTIC)
+                {
+@@ -549,11 +563,11 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                   auto swap_cond = rel_position_map.at(op_varindex) < rel_position_map.at(op);
+                   if(swap_cond)
+                   {
+-                     solver.add_constraint(op_varindex, op, -1);
++                     add_sdc_constraint(op_varindex, op, -1);
+                   }
+                   else
+                   {
+-                     solver.add_constraint(op, op_varindex, -1);
++                     add_sdc_constraint(op, op_varindex, -1);
+                   }
+                   restart_sdc_solver = true;
+                   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+@@ -572,11 +586,11 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                   auto swap_cond = rel_position_map.at(op_varindex) < rel_position_map.at(op);
+                   if(swap_cond)
+                   {
+-                     solver.add_constraint(op_varindex, op, -1);
++                     add_sdc_constraint(op_varindex, op, -1);
+                   }
+                   else
+                   {
+-                     solver.add_constraint(op, op_varindex, -1);
++                     add_sdc_constraint(op, op_varindex, -1);
+                   }
+                   restart_sdc_solver = true;
+                   INDENT_DBG_MEX(
+@@ -623,11 +637,11 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                   auto swap_cond = rel_position_map.at(op_varindex) < rel_position_map.at(op);
+                   if(swap_cond)
+                   {
+-                     solver.add_constraint(op_varindex, op, -1);
++                     add_sdc_constraint(op_varindex, op, -1);
+                   }
+                   else
+                   {
+-                     solver.add_constraint(op, op_varindex, -1);
++                     add_sdc_constraint(op, op_varindex, -1);
+                   }
+                   restart_sdc_solver = true;
+                   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+@@ -640,6 +654,373 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+       }
+ 
+    } while(restart_sdc_solver);
++
++   /// Mobility levelling of the shared functional units.
++   ///
++   /// Every constraint handed to the solver above is a lower bound - a dependence, a chain that
++   /// does not fit the clock, a resource that is already busy - and the solution returned is the
++   /// least one, so each operation sits at the earliest control step it is allowed to occupy.
++   /// That is an ASAP schedule, and it piles the operations of a basic block into the block's
++   /// first steps while the later ones stay nearly empty. The datapath pays for that peak twice.
++   /// Module binding has to allocate one unit of a functional unit type for every operation of
++   /// that type the schedule runs at once, which is why this pair carries eighteen gep units and
++   /// sixteen integer adders; and the operations crowded into one step are chained through those
++   /// units' input multiplexers, which is what the critical path is made of here.
++   ///
++   /// An operation whose successors do not need its result that early can be moved to a later
++   /// step without the schedule getting any longer. Read, off the same constraint set and with
++   /// the schedule's length pinned exactly where the solve left it, the latest step each
++   /// operation may occupy; place every movable operation inside that window on the step where
++   /// its own unit type is least busy; then re-close the system over those choices, which is the
++   /// same least-solution the solver computes, only started from the chosen steps instead of
++   /// from zero. Nothing here invents a constraint or drops one, so the levelled schedule solves
++   /// the system the solver was given and is no longer than the schedule it replaces. Both of
++   /// those are proved below rather than assumed, together with the separation properties the
++   /// refinement loop above established, and the solver's own solution is kept untouched
++   /// whenever one of the checks does not hold.
++   ///
++   /// The variable indices were handed out in one pass over loop_operations, so they are dense
++   /// and the walk below recovers the operation each one stands for. Everything the levelling
++   /// reads is indexed by them rather than looked up in a map: the timing constraints above put
++   /// one edge on every pair of operations a delay path joins, so the constraint set is large
++   /// enough that a relaxation over maps would cost more than the schedule is worth.
++   std::vector<OpGraph::vertex_descriptor> varindex_to_operation;
++   varindex_to_operation.reserve(next_var_index);
++   bool var_info_complete = next_var_index > 0;
++   for(const auto loop_operation : loop_operations)
++   {
++      if(operation_to_varindex.at(loop_operation) != varindex_to_operation.size())
++      {
++         var_info_complete = false;
++         break;
++      }
++      varindex_to_operation.push_back(loop_operation);
++   }
++   if(varindex_to_operation.size() != next_var_index)
++   {
++      var_info_complete = false;
++   }
++   for(const auto& val : vals)
++   {
++      if(val.first >= next_var_index)
++      {
++         var_info_complete = false;
++         break;
++      }
++   }
++   if(var_info_complete)
++   {
++      const auto var_count = static_cast<size_t>(next_var_index);
++      std::vector<char> var_scheduled(var_count, 0);
++      std::vector<int> asap(var_count, 0);
++      for(const auto& val : vals)
++      {
++         var_scheduled[val.first] = 1;
++         asap[val.first] = val.second;
++      }
++      std::vector<int> var_cycles(var_count, 1);
++      std::vector<unsigned int> var_futype(var_count, 0u);
++      for(size_t var = 0; var < var_count; ++var)
++      {
++         if(var_scheduled[var])
++         {
++            var_cycles[var] = static_cast<int>(allocation_information->GetCycleLatency(varindex_to_operation[var]));
++            var_futype[var] = allocation_information->GetFuType(varindex_to_operation[var]);
++         }
++      }
++
++      /// The length the solve settled on: the last step any operation still occupies. Every step
++      /// chosen below is held at or under it, so the control step count cannot grow.
++      int schedule_end = 0;
++      for(size_t var = 0; var < var_count; ++var)
++      {
++         if(var_scheduled[var])
++         {
++            schedule_end = std::max(schedule_end, asap[var] + var_cycles[var] - 1);
++         }
++      }
++
++      /// The constraint system restricted to the variables the solve assigned a step.
++      struct levelling_edge
++      {
++         unsigned int from;
++         unsigned int to;
++         int lag;
++      };
++      std::vector<levelling_edge> edges;
++      edges.reserve(sdc_edges.size());
++      for(const auto& edge : sdc_edges)
++      {
++         const auto from = std::get<0>(edge);
++         const auto to = std::get<1>(edge);
++         if(from < var_count && to < var_count && var_scheduled[from] && var_scheduled[to])
++         {
++            edges.push_back(levelling_edge{from, to, std::get<2>(edge)});
++         }
++      }
++
++      /// The latest step each operation may occupy: the greatest solution of the same system
++      /// under the requirement that every operation still ends by schedule_end. Relaxation from
++      /// those upper bounds converges because the system is feasible - the solve's own solution
++      /// sits below this one - and the bound on the number of rounds is what proves it did.
++      std::vector<int> alap(var_count, 0);
++      for(size_t var = 0; var < var_count; ++var)
++      {
++         alap[var] = schedule_end - var_cycles[var] + 1;
++      }
++      bool alap_converged = false;
++      for(size_t round = 0; round <= var_count; ++round)
++      {
++         bool alap_changed = false;
++         for(const auto& edge : edges)
++         {
++            /// step_j >= step_i + lag, so step_i may not pass step_j - lag
++            const auto bound = alap[edge.to] - edge.lag;
++            if(alap[edge.from] > bound)
++            {
++               alap[edge.from] = bound;
++               alap_changed = true;
++            }
++         }
++         if(!alap_changed)
++         {
++            alap_converged = true;
++            break;
++         }
++      }
++
++      /// The classes of operation the refinement loop above reasons about. They are kept out of
++      /// the movable set, so that the levelling never has to re-derive a decision that loop took.
++      std::vector<char> is_unbounded(var_count, 0);
++      std::vector<char> is_multicycle(var_count, 0);
++      std::vector<char> is_indirect_ld_st(var_count, 0);
++      std::vector<char> is_indirect_rw(var_count, 0);
++      for(const auto unbounded_operation : unbounded_operations)
++      {
++         const auto unbounded_var = operation_to_varindex.find(unbounded_operation);
++         if(unbounded_var != operation_to_varindex.end() && unbounded_var->second < var_count)
++         {
++            is_unbounded[unbounded_var->second] = 1;
++         }
++      }
++      for(const auto var : op_multicycles)
++      {
++         if(var < var_count)
++         {
++            is_multicycle[var] = 1;
++         }
++      }
++      for(const auto var : indirect_ld_st_operations)
++      {
++         if(var < var_count)
++         {
++            is_indirect_ld_st[var] = 1;
++         }
++      }
++      for(const auto var : indirect_rw_ext_operations)
++      {
++         if(var < var_count)
++         {
++            is_indirect_rw[var] = 1;
++         }
++      }
++
++      /// What may be moved: a plain single-cycle datapath operation, bound to a real functional
++      /// unit, that is none of the memory, control or boundary operations whose placement the
++      /// steps above or the refinement loop decided for a reason this pass cannot see, and that
++      /// has somewhere to go.
++      std::vector<char> movable(var_count, 0);
++      size_t movable_count = 0;
++      if(alap_converged)
++      {
++         for(size_t var = 0; var < var_count; ++var)
++         {
++            if(!var_scheduled[var] || var_cycles[var] != 1 || is_multicycle[var] || is_unbounded[var] ||
++               is_indirect_ld_st[var] || is_indirect_rw[var])
++            {
++               continue;
++            }
++            const auto node_type = filtered_dfg_graph.CGetNodeInfo(varindex_to_operation[var]).node_type;
++            if(node_type & (TYPE_LOAD | TYPE_STORE | TYPE_PHI | TYPE_VPHI | TYPE_MULTIIF | TYPE_RET | TYPE_LAST_OP |
++                            TYPE_LABEL | TYPE_EXTERNAL | TYPE_RW | TYPE_ENTRY | TYPE_EXIT))
++            {
++               continue;
++            }
++            if(allocation_information->is_vertex_bounded(var_futype[var]))
++            {
++               continue;
++            }
++            if(alap[var] <= asap[var])
++            {
++               continue;
++            }
++            movable[var] = 1;
++            ++movable_count;
++         }
++      }
++
++      /// How busy each unit type is in each step, counting every operation and not only the
++      /// movable ones: what the binder allocates is decided by all of them together.
++      CustomMap<unsigned int, std::vector<int>> fu_load;
++      for(size_t var = 0; var < var_count; ++var)
++      {
++         if(var_scheduled[var])
++         {
++            auto& profile = fu_load[var_futype[var]];
++            profile.resize(static_cast<size_t>(schedule_end) + 1u, 0);
++            ++profile[static_cast<size_t>(asap[var])];
++         }
++      }
++      std::vector<std::pair<int, unsigned int>> levelling_order;
++      levelling_order.reserve(movable_count);
++      for(size_t var = 0; var < var_count; ++var)
++      {
++         if(movable[var])
++         {
++            levelling_order.emplace_back(asap[var], static_cast<unsigned int>(var));
++         }
++      }
++      std::sort(levelling_order.begin(), levelling_order.end());
++      std::vector<int> levelled = asap;
++      for(const auto& ordered : levelling_order)
++      {
++         const auto var = ordered.second;
++         auto& profile = fu_load.at(var_futype[var]);
++         const auto current_step = levelled[var];
++         --profile[static_cast<size_t>(current_step)];
++         auto chosen_step = current_step;
++         auto chosen_load = profile[static_cast<size_t>(current_step)];
++         for(int step = asap[var]; step <= alap[var] && step <= schedule_end; ++step)
++         {
++            /// Strictly less, so a tie leaves the operation where the solve put it: the point is
++            /// to take an operation off a crowded step, never to walk it down the schedule.
++            if(profile[static_cast<size_t>(step)] < chosen_load)
++            {
++               chosen_load = profile[static_cast<size_t>(step)];
++               chosen_step = step;
++            }
++         }
++         levelled[var] = chosen_step;
++         ++profile[static_cast<size_t>(chosen_step)];
++      }
++
++      /// Re-close the system over the chosen steps. This is the solver's own least solution with
++      /// the chosen steps as the starting lower bounds, so it satisfies every constraint; and it
++      /// stays under the latest steps computed above, because those are themselves a solution of
++      /// the system that the chosen steps never pass.
++      bool levelling_converged = false;
++      if(alap_converged && movable_count != 0)
++      {
++         for(size_t round = 0; round <= var_count; ++round)
++         {
++            bool levelling_changed = false;
++            for(const auto& edge : edges)
++            {
++               const auto bound = levelled[edge.from] + edge.lag;
++               if(levelled[edge.to] < bound)
++               {
++                  levelled[edge.to] = bound;
++                  levelling_changed = true;
++               }
++            }
++            if(!levelling_changed)
++            {
++               levelling_converged = true;
++               break;
++            }
++         }
++      }
++
++      bool keep_levelling = levelling_converged;
++      if(keep_levelling)
++      {
++         for(const auto& edge : edges)
++         {
++            if(levelled[edge.to] < levelled[edge.from] + edge.lag)
++            {
++               keep_levelling = false;
++               break;
++            }
++         }
++      }
++      if(keep_levelling)
++      {
++         for(size_t var = 0; var < var_count; ++var)
++         {
++            if(var_scheduled[var] && (levelled[var] < 0 || levelled[var] + var_cycles[var] - 1 > schedule_end))
++            {
++               keep_levelling = false;
++               break;
++            }
++         }
++      }
++      /// The refinement loop left the solve's schedule with no two indirect read-write operations
++      /// in one step, no read-write operation sharing a step with an indirect load or store, and
++      /// no unbounded operation sharing a step with a multi-cycle one. Those are the properties
++      /// it was written to establish, so require them of the levelled schedule as well instead of
++      /// trusting that moving other operations could not have undone them.
++      const auto refined_rw = !indirect_rw_ext_operations.empty();
++      const auto refined_unbounded = !unbounded_operations.empty() && !op_multicycles.empty();
++      if(keep_levelling && (refined_rw || refined_unbounded))
++      {
++         std::map<int, std::vector<unsigned int>> sensitive_members;
++         for(size_t var = 0; var < var_count; ++var)
++         {
++            if(var_scheduled[var] &&
++               (is_indirect_rw[var] || is_indirect_ld_st[var] || is_unbounded[var] || is_multicycle[var]))
++            {
++               sensitive_members[levelled[var]].push_back(static_cast<unsigned int>(var));
++            }
++         }
++         for(const auto& step : sensitive_members)
++         {
++            for(const auto first_var : step.second)
++            {
++               for(const auto second_var : step.second)
++               {
++                  if(first_var == second_var)
++                  {
++                     continue;
++                  }
++                  if(refined_rw && is_indirect_rw[first_var] &&
++                     (is_indirect_rw[second_var] || is_indirect_ld_st[second_var]))
++                  {
++                     keep_levelling = false;
++                  }
++                  if(refined_unbounded && is_unbounded[first_var] && is_multicycle[second_var])
++                  {
++                     keep_levelling = false;
++                  }
++               }
++            }
++            if(!keep_levelling)
++            {
++               break;
++            }
++         }
++      }
++      if(keep_levelling)
++      {
++         size_t moved = 0;
++         for(size_t var = 0; var < var_count; ++var)
++         {
++            if(var_scheduled[var] && levelled[var] != asap[var])
++            {
++               vals.at(static_cast<unsigned int>(var)) = levelled[var];
++               ++moved;
++            }
++         }
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---Levelled " + STR(moved) + " of " + STR(movable_count) + " movable operations over " +
++                            STR(schedule_end + 1) + " control steps");
++      }
++      else
++      {
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---Kept the ASAP solution: levelling had nothing to move or did not check out");
++      }
++   }
++
+    for(const auto operation : loop_operations)
+    {
+       auto op_varindex = operation_to_varindex.at(operation);

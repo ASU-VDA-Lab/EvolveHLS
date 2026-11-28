@@ -1,0 +1,157 @@
+# adi, generation 2
+# commit 60a29b46b43af7d6a8369fc1e48dcdcc1804aff7
+
+experiment: polybench-lane-b__nangate45__adi
+
+itr-count: 02
+
+summary: module_allocation: size the single-instance soft-float units from their per-block cycle occupancy instead of a flat one instance each
+
+hypothesis: On adi the two dominant loops BB12 and BB14 run at II=17 against minII=9, and the hls.log says why. Every bambu-provided soft-float operator is held to one instance and every one of them is multi-cycle, mul 3, add 4, sub 4, SRT4 div 5, so a block running k operations of one unit keeps that unit busy for k times cycles however short its recurrence is. The flat one-instance constraint never looks at occupancy. gen-01 attacked the same bound from function_allocation with static call points and a body-size area gate, and its own reason paragraph records the two proxies it wanted instead: call points times cycles per call, and the technology library area rather than body size. Both are reachable in module allocation, where the cycle count is the unit own characterization and get_area is the library number, so the cheap heavily occupied operator can be told apart from the expensive one that runs once. Granting one extra instance to the single unit with the largest occupancy saving per unit of library area should cut the II of the loops that unit pins, and so move latency at weight 0.6 more than the one extra unit moves area at weight 0.4.
+
+suite fingerprint: ecfebf112a6d6d694b7c5493d468eda41e2d0ff22ebcd686d734ff5cbb12220a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.8465316855270939,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"yes","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.862764006975; best 0.730961875297
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The rule selected what it was designed to select and the direction is still wrong. The attribution hls.log reads Occupancy sizing: 2 instances of __float_mule8m23b_127nih, freeing 9 busy cycles in its worst block, so the multiplier won on occupancy, 7 forced mul operations times 3 cycles in BB12, over the subtractor, and the divider was left single. Against the incumbent the attribution trial lost on every axis: cycles 123178 to 136296, area 39946 to 44013, achieved period 2.178 to 2.427 ns, states 191 to 198, and BB12 and BB14 II went the wrong way, 17 up to 24, with iteration latency 28 down to 25. The flag search then found registered_inputs=yes, trial t005, the winning proposal, at a tuned score of 0.768, which drops BB12 and BB14 out of the pipelined loop list altogether, and no other proposal beat the attribution trial. Both numbers sit above the incumbent 0.731, so this rejects. Two findings for the next node. First, a second instance of a shared soft-float unit is not a win on this pair at any price. This node paid 44013 area where gen-01 paid 49725 for the same II=24 schedule and the same 136k cycles, so the 5712 of area the divider copy cost was real waste, but removing it recovered none of the 13k cycles, and the extra instance also lengthened the implemented path by 0.25 ns by widening the operand multiplexing that now feeds two copies, estimated mux area 116109 to 121638. The II search is a first-fit scan upward from minII over a schedule whose per-state timing got longer, so duplicating the unit made the pipeliner worse, not better. Second, the area half of the proxy gen-01 asked for does not exist at this point. get_area on these proxy function units returned a flat 2000 lut-equivalent placeholder for all five of them, not the real 88191 for the multiplier or 152153 for the divider that their own module binding reports, so the 0.25 area gate never discriminated and it was the per-block operation count, not the library area, that spared the divider. Any further work on sizing these units needs a real area for them first. The open latency lead is elsewhere, in the gap between the scheduler believing it fills all 4.233 ns per state, minimum slack 0 and fmax 236 MHz, and the implemented worst path of 2.178 ns sitting inside the soft-float modules themselves.
+
+targeted files: src/HLS/module_allocation/allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation.cpp b/src/HLS/module_allocation/allocation.cpp
+index d4464fd7d..c2239c347 100644
+--- a/src/HLS/module_allocation/allocation.cpp
++++ b/src/HLS/module_allocation/allocation.cpp
+@@ -2324,6 +2324,117 @@ DesignFlowStep_Status allocation::InternalExec()
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                      "---Number of complex operations: " + STR(allocation_information->n_complex_operations));
+    }
++   /// Occupancy-based sizing of the single-instance multi-cycle units.
++   ///
++   /// A bambu-provided operator held to one instance stays busy for its whole
++   /// characterized latency on every operation it executes, so a block running
++   /// k of them pins that block's initiation interval at k*cycles however short
++   /// the block's recurrence is. A flat one-instance constraint cannot see
++   /// that. Both proxies the decision needs are available here: the latency
++   /// comes from the unit's own characterization and the price from the
++   /// technology library's area model, so a cheap heavily occupied operator can
++   /// be told apart from an expensive one that runs once. One extra instance is
++   /// granted, to the single unit with the largest occupancy saving per unit of
++   /// library area, and only to a unit the library prices below
++   /// occupancy_area_fraction of all the candidates put together.
++   if(!allocation_information->node_id_to_fus.empty())
++   {
++      const double occupancy_area_fraction = 0.25;
++      /// operations no other unit can execute, counted per unit and per block
++      std::map<unsigned int, std::map<unsigned int, unsigned int>> forced_ops_per_block;
++      std::map<unsigned int, unsigned int> forced_sample_op;
++      for(const auto& op : allocation_information->node_id_to_fus)
++      {
++         const auto node_id = op.first.first;
++         if(node_id == ENTRY_ID || node_id == EXIT_ID || op.second.size() != 1)
++         {
++            continue;
++         }
++         const auto op_stmt = GetPointer<const node_stmt>(TM->GetIRNode(node_id));
++         if(!op_stmt)
++         {
++            continue;
++         }
++         const auto fu_id = *(op.second.begin());
++         ++forced_ops_per_block[fu_id][op_stmt->bb_index];
++         forced_sample_op[fu_id] = node_id;
++      }
++      std::map<unsigned int, unsigned int> candidate_cycles;
++      std::map<unsigned int, double> candidate_area;
++      double total_candidate_area = 0.0;
++      for(const auto& fu_blocks : forced_ops_per_block)
++      {
++         const auto fu_id = fu_blocks.first;
++         if(allocation_information->get_number_fu(fu_id) != 1 ||
++            !allocation_information->has_to_be_synthetized(fu_id) ||
++            allocation_information->is_memory_unit(fu_id) ||
++            allocation_information->is_proxy_memory_unit(fu_id) ||
++            allocation_information->is_indirect_access_memory_unit(fu_id) ||
++            allocation_information->get_number_channels(fu_id) >= 1)
++         {
++            continue;
++         }
++         const auto cycles = allocation_information->get_cycles(fu_id, forced_sample_op.at(fu_id));
++         const auto area = allocation_information->get_area(fu_id);
++         if(cycles < 2 || area <= 0.0)
++         {
++            continue;
++         }
++         candidate_cycles[fu_id] = cycles;
++         candidate_area[fu_id] = area;
++         total_candidate_area += area;
++      }
++      unsigned int occupancy_fu = 0;
++      unsigned int occupancy_saving = 0;
++      double best_benefit = 0.0;
++      for(const auto& candidate : candidate_cycles)
++      {
++         const auto fu_id = candidate.first;
++         const auto cycles = candidate.second;
++         const auto area = candidate_area.at(fu_id);
++         /// the library vetoes a copy that costs too much of the whole
++         if(area > occupancy_area_fraction * total_candidate_area)
++         {
++            continue;
++         }
++         unsigned int saving = 0;
++         for(const auto& block : forced_ops_per_block.at(fu_id))
++         {
++            const auto n_ops = block.second;
++            if(n_ops < 2)
++            {
++               continue;
++            }
++            const auto one_instance = n_ops * cycles;
++            const auto two_instances = ((n_ops + 1) / 2) * cycles;
++            if(one_instance - two_instances > saving)
++            {
++               saving = one_instance - two_instances;
++            }
++         }
++         /// a second instance has to free at least one operation's worth of cycles
++         if(saving < cycles)
++         {
++            continue;
++         }
++         const double benefit = static_cast<double>(saving) / area;
++         if(benefit > best_benefit)
++         {
++            best_benefit = benefit;
++            occupancy_fu = fu_id;
++            occupancy_saving = saving;
++         }
++      }
++      if(best_benefit > 0.0)
++      {
++         allocation_information->tech_constraints[occupancy_fu] = 2;
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                        "---Occupancy sizing: 2 instances of " +
++                            allocation_information->get_fu_name(occupancy_fu).first + ", freeing " +
++                            STR(occupancy_saving) + " busy cycles in its worst block for " +
++                            STR(candidate_area.at(occupancy_fu)) + " of library area");
++      }
++   }
+    if(!allocation_information->node_id_to_fus.empty() and bb_version == 0)
+    {
+       for(const auto& op : allocation_information->node_id_to_fus)

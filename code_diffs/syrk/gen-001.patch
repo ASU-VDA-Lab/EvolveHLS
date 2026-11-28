@@ -1,0 +1,103 @@
+# syrk, generation 1
+# commit bfcdccd754939d68568b7a1c20a4c621b8c2a433
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 01
+
+summary: fun_dominator_allocation leaves a single-caller function out of the wildcard one-resource constraint
+
+hypothesis: the balanced setup installs a wildcard function constraint so every reached function is capped at one instance, and the presence of the name in global_resource_constraints also arms the buildFSM has_constraint registered-inputs rule for it. A function reached from one caller through at most four call points cannot replicate, because module binding already covers non-overlapping call points with one instance, so the cap should be free to drop while the input-register stage it pays for disappears. Expected cycles down from the removed register stage at roughly flat area.
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.7092387392085713,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.895087344805; best 0.707599875352
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the relaxation fired on both soft-float functions and Parameters are registered disappeared from the log, so the mechanism worked as designed. Half the hypothesis held and it was the cheap half: the critical path shrank from 3.2413 to 3.1954 ns and latency fell 1.4 percent, 120621 to 118913. The cycle count did not move at all, 37214 against the incumbent 37214, because the inner loop float chain is serial and loop pipelining stays blocked with minII above maxII, so extra units have nothing to overlap. What they do have is cost: with the cap gone module binding replicated the soft-float units and area went from 13325.8 to 21346.5, up 60.2 percent, which at weight 0.4 buries the latency gain. Attribution 0.895087 against the bar 0.707600 rejects. Of the eight proposals only function_proxy true led, tuned 0.810639 at trial flags/t007, and that trial bypasses this patch entirely because enabling the proxy stops the wildcard constraint from being installed at all; it still lost to the incumbent, with area back at 13481.4 but cycles up to 44998. reference 1.105864. The registered_inputs no and constmultdiv_score delay trials scored bit-identically to the attribution trial, confirming the patch had already taken every registered-inputs decision this design has. The lesson for later nodes: the one-instance cap is correct for syrk and the two sub-levers must be separated, keeping the cap while disarming only the registered-inputs trigger is the part worth 1.4 percent; fsm_encoding one-hot at 0.877717 and inline_max_cost 200 at 0.838441 also beat the attribution trial and point outside this component.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..8cc21a561 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,36 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// Largest number of call points a single-caller function may have and still be left unconstrained.
++static const unsigned int single_caller_call_point_limit = 4;
++
++/**
++ * Count how a function is reached in the call graph.
++ * @param CGM is the call graph manager
++ * @param fun_id is the called function
++ * @return the number of distinct callers and the total number of call points; the caller count is
++ *         reported as two whenever the callers cannot be enumerated (the function address is taken)
++ */
++static std::pair<unsigned int, unsigned int> CallerFanIn(const CallGraphManager& CGM, unsigned int fun_id)
++{
++   const auto& CG = CGM.GetCallGraph();
++   const auto called_vertex = CGM.GetVertex(fun_id);
++   CustomOrderedSet<unsigned int> callers;
++   unsigned int call_points = 0;
++   for(const auto& ie : CG.in_edges(called_vertex))
++   {
++      const auto& info = CG.CGetEdgeInfo(ie);
++      if(info.function_addresses.size())
++      {
++         return std::make_pair(2U, call_points);
++      }
++      callers.insert(CGM.get_function(CG.source(ie)));
++      call_points +=
++          static_cast<unsigned int>(info.direct_call_points.size() + info.indirect_call_points.size());
++   }
++   return std::make_pair(static_cast<unsigned int>(callers.size()), call_points);
++}
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -174,6 +204,26 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                                      (splitted.at(0).size() > 1 && splitted.at(0).at(0) == '*' &&
+                                       fu_name.find(splitted.at(0).substr(1)) == 0)))
+             {
++               /// A wildcard pattern is a default, not a decision about this function. The balanced
++               /// setups install "*" so that a function reused all over the call graph cannot be
++               /// replicated once per call point. A function reached from a single caller through
++               /// few call points cannot replicate: module binding already covers call points whose
++               /// operations never overlap with one instance. Constraining such a function buys no
++               /// area and costs an input-register stage on every call, because the FSM builder
++               /// registers the inputs of any function that carries a resource constraint. Leave it
++               /// unconstrained and let module binding size it. An explicitly named function keeps
++               /// the constraint it was given.
++               if(splitted.size() == 1 && splitted.at(0).find('*') != std::string::npos)
++               {
++                  const auto [callers, call_points] = CallerFanIn(CGM, funid);
++                  if(callers == 1 && call_points <= single_caller_call_point_limit)
++                  {
++                     INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                                    "Leaving function " + fu_name + " unconstrained: " + STR(call_points) +
++                                        " call points in a single caller");
++                     continue;
++                  }
++               }
+                functions_constrained.insert(funid);
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)

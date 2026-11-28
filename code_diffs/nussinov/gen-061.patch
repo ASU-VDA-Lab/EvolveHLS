@@ -1,0 +1,187 @@
+# nussinov, generation 61
+# commit c87d55dadb1e91350f5f5ae67a07600e0b8d5a23
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 61
+
+summary: assign the two operands of a commutative operation to the input ports its shared functional unit already drives, instead of to the order the IR listed them in
+
+hypothesis: bambu carries an operand port swap end to end and never decides one. fu_binding ports_are_swapped is read by create_connections, which exchanges the two reads before the connections are built, and by cdfc_module_binding, which accounts for it in the connection relation, but set_ports_are_swapped is called from nowhere in the tree, so the port an operand reaches is the order the IR listed it in. Every distinct value arriving at an input port of a unit is one more leaf of the multiplexer tree input_logic builds there, so it is one more 2 to 1 multiplexer, one more selector and one more level for the controller output to drive. The incumbent pays 34 such multiplexers, 1126 MUX2_X1 cells and an estimated 22116 of mux area, and its measured critical path starts at the controller present_state, crosses a selector and a multiplexer at 0.42 to 0.47 ns and only then reaches its first adder. Which operand goes to which port is free exactly when the technology library marks the operation commutative, which the characterized nangate45 library does for plus, and, or, xor, eq, ne and mult node operations. So walk the operations of each shared unit instance in IR node order and swap the pair when its operands match the opposite ports better than their own. Two additions a plus b and b plus c on one adder then leave b on a port by itself, which becomes a direct connection rather than a two input multiplexer. It should cut mux cells and area and shorten the achieved period, and it cannot grow the datapath because it never sends a value to a unit that was not already reaching it.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 4151e1a35aaad417932b3d85d409aee0c7a4ff24
+
+parent commit: 5965deab0c38197edaa84763bcfd688921ad8524
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.15,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.859306589506; best 0.724772632101
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The datapath moved the way the hypothesis said and the schedule paid for it. Against the incumbent the attribution trial drops the allocated multiplexers from 34 to 33, the MUX2_X1 cells from 1126 to 1079 and the estimated mux area from 22116 to 16587, cuts the area from 14359.478 to 13703.522 and the achieved period from 2.886 to 2.333 ns, and the longest path no longer starts at the controller present_state but at a datapath register, which is the selector arrival the mechanism was aimed at. None of that survives the latency term. The kernel schedules into 30 control steps and 29 states instead of 25 and 24, its loop analysis reports minII 4 and maxII 6 instead of minII 3, and the run takes 97227 cycles against 55689, so latency goes from 160711 to 226850 and the attribution score is 0.859307 where the incumbent under the same flags is 0.724773. The flag search could not recover it either. The tuned winner was the proposal that lowers inline_max_cost to 60 on its own, at 0.857221, and the reference trial sat at 0.857562, both within 0.3 percent of the attribution trial, because every configuration measured the same 97227 cycles. The lesson for the next node is that the operand port assignment is not confined to interconnection binding. ports_are_swapped is also an input to cdfc_module_binding, and a 75 percent rise in cycles out of a step that runs after scheduling says the decision reaches back into the flow, so it has to be taken where the schedule can still account for it, or taken only for the units whose ports the schedule does not depend on.
+
+targeted files: src/HLS/binding/interconnection/mux_connection_binding.cpp, src/HLS/binding/interconnection/mux_connection_binding.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/interconnection/mux_connection_binding.cpp b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+index bcaf78c71..e705f2fca 100644
+--- a/src/HLS/binding/interconnection/mux_connection_binding.cpp
++++ b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+@@ -162,6 +162,7 @@ DesignFlowStep_Status mux_connection_binding::InternalExec()
+       START_TIME(step_time);
+    }
+ 
++   assign_commutative_ports();
+    create_connections();
+    auto mux = mux_interconnection();
+ 
+@@ -815,6 +816,120 @@ void mux_connection_binding::connect_pipelined_registers(FSMInfo::state_descript
+    }
+ }
+ 
++void mux_connection_binding::assign_commutative_ports()
++{
++   /// Operand port assignment over the operations that share one functional unit instance.
++   ///
++   /// Every distinct value that reaches an input port of a unit is one more leaf of the multiplexer tree
++   /// input_logic builds in front of that port, so it is one more 2:1 multiplexer, one more selector and one
++   /// more level the controller output has to drive. Which of the two operands of an operation reaches which
++   /// port is free exactly when the technology library declares the operation commutative, and bambu already
++   /// carries that choice end to end: fu_binding::ports_are_swapped is read by create_connections, which
++   /// exchanges the two reads before the connections are built, and by cdfc_module_binding, which accounts for
++   /// it in the connection relation. Nothing ever called the setter, so the port an operand landed on was the
++   /// order the IR happened to list it in.
++   ///
++   /// Decide it here instead, against the values the two ports of the unit already carry: an operation is
++   /// swapped when its operands match the opposite ports better than their own. Two additions a + b and b + c
++   /// bound to one adder then put b on one port by itself, and that port becomes a direct connection rather
++   /// than a two input multiplexer. The decision never adds a value to a port that was not going to reach the
++   /// unit anyway, so it cannot grow the datapath, and a unit carrying a single operation has no multiplexer
++   /// to save and is left alone.
++   const auto FB = HLSMgr->CGetFunctionBehavior(funId);
++   const auto data = FB->GetOpGraph(FunctionBehavior::FDFG);
++
++   /// the operations bound to each unit instance, ordered by their IR node so that the walk is deterministic
++   std::map<std::pair<unsigned int, unsigned int>, std::map<unsigned int, gc_vertex_descriptor>> unit_operations;
++   for(const auto op : data.vertices())
++   {
++      const auto& node_info = data.CGetNodeInfo(op);
++      if(node_info.node_type & (TYPE_VPHI | TYPE_EXIT | TYPE_ENTRY | TYPE_PHI))
++      {
++         continue;
++      }
++      const auto node_id = node_info.GetNodeId();
++      if(node_id == 0 || node_id == INFINITE_UINT)
++      {
++         continue;
++      }
++      const auto fu_index = HLS->Rfu->get_index(op);
++      if(fu_index == INFINITE_UINT)
++      {
++         continue;
++      }
++      const auto fu_id = HLS->Rfu->get_assign(op);
++      if(fu_id == fu_binding::UNKNOWN)
++      {
++         continue;
++      }
++      unit_operations[std::make_pair(fu_id, fu_index)][node_id] = op;
++      /// the assignment is recomputed from scratch, so no decision of an earlier execution survives
++      HLS->Rfu->set_ports_are_swapped(op, false);
++   }
++
++   auto swapped = 0U;
++   for(const auto& unit : unit_operations)
++   {
++      if(unit.second.size() < 2)
++      {
++         continue;
++      }
++      const auto fu_node = HLS->allocation_information->get_fu(unit.first.first);
++      const auto* fu_decl = GetPointer<functional_unit>(fu_node);
++      if(!fu_decl)
++      {
++         continue;
++      }
++      /// the values already reaching port 0 and port 1 of this unit; a null variable is a constant or an
++      /// address whose identity this walk cannot tell apart from another one, so it is never recorded and
++      /// never matches
++      CustomOrderedSet<unsigned int> port_values[2];
++      for(const auto& id2op : unit.second)
++      {
++         const auto op = id2op.second;
++         const auto var_read = HLSMgr->get_required_values(HLS->functionId, op);
++         if(var_read.size() != 2)
++         {
++            continue;
++         }
++         const auto first = std::get<0>(var_read[0]);
++         const auto second = std::get<0>(var_read[1]);
++         auto swap_this_one = false;
++         if(first && second && first != second)
++         {
++            const auto op_node =
++                fu_decl->get_operation(ir_helper::NormalizeTypename(data.CGetNodeInfo(op).GetOperation()));
++            const auto* op_decl = GetPointer<operation>(op_node);
++            if(op_decl && op_decl->commutative)
++            {
++               const auto straight = (port_values[0].count(first) ? 0 : 1) + (port_values[1].count(second) ? 0 : 1);
++               const auto crossed = (port_values[0].count(second) ? 0 : 1) + (port_values[1].count(first) ? 0 : 1);
++               swap_this_one = crossed < straight;
++            }
++         }
++         if(swap_this_one)
++         {
++            HLS->Rfu->set_ports_are_swapped(op, true);
++            ++swapped;
++         }
++         /// record where the two operands end up, swapped or not, so the next operation of this unit is
++         /// measured against the ports as they really stand
++         const auto on_port_0 = swap_this_one ? second : first;
++         const auto on_port_1 = swap_this_one ? first : second;
++         if(on_port_0)
++         {
++            port_values[0].insert(on_port_0);
++         }
++         if(on_port_1)
++         {
++            port_values[1].insert(on_port_1);
++         }
++      }
++   }
++   INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                  "---Commutative operations with their operand ports swapped: " + STR(swapped));
++}
++
+ void mux_connection_binding::create_connections()
+ {
+    const auto IRM = HLSMgr->get_ir_manager();
+diff --git a/src/HLS/binding/interconnection/mux_connection_binding.hpp b/src/HLS/binding/interconnection/mux_connection_binding.hpp
+index eb52748ad..ef6ec029c 100644
+--- a/src/HLS/binding/interconnection/mux_connection_binding.hpp
++++ b/src/HLS/binding/interconnection/mux_connection_binding.hpp
+@@ -85,6 +85,14 @@ class mux_connection_binding : public conn_binding_creator
+     */
+    unsigned int mux_interconnection();
+ 
++   /**
++    * Assign the two operands of every commutative operation sharing a functional unit instance to the input
++    * ports of that unit, so that the operands already driving a port are reused instead of opening a new input
++    * on the multiplexer tree in front of it. The choice is recorded with fu_binding::set_ports_are_swapped and
++    * is read back by create_connections, which exchanges the two reads before building the connections.
++    */
++   void assign_commutative_ports();
++
+    /**
+     * Computes logic for inputs. The connection can become directed or by multiplexer. If multiplexers are
+     * allocated, then decoding logic is created.

@@ -1,0 +1,158 @@
+# fdtd-2d, generation 32
+# commit a4972fccf65b67198068468642ea70560d0b3777
+
+experiment: polybench-lane-c__nangate45__fdtd-2d
+
+itr-count: 32
+
+summary: the list scheduler buys functional unit sharing with slack -- an operation off the critical path is held one control step instead of opening a second concurrent start of an unconstrained unit type
+
+hypothesis: the three references point at one lever from three sides. gen-03 restored the true ALAP bound and found the reorder trades unit sharing for multiplexers: allocated muxes 116 to 79 but instances 13249 to 14764 and area 7.8 percent up, and its lesson asks for something that puts the lost sharing back. gen-04 found the affinity signal real but the guard wrong: spend only the freedom the pass provably has and never fall back after the fact. gen-01 found that releasing a one-instance pin does not free the schedule, it steers the list into a longer one and lets binding spend units and muxes, so scarcity is what keeps hardware shared. Merged into one scheduling heuristic: two operations of the same functional unit type that start in the same control step can never be bound to the same instance, so every extra concurrent start of a type whose instance count is unconstrained is an instance module binding has to open; an operation that is off the critical path has slack, and one step of that slack buys the sharing for free. compute_ALAP_fast is first made to walk the out-edges, the mirror of the predecessor walk in compute_ASAP, so Rev_finish_time is the real longest path to the end of the region and alap minus asap is real slack -- with the stock bound every slack is zero and the gate is inert, which is what makes gen-03 the load-bearing input rather than a repeat. The gate then holds a ready operation whose type is INFINITE_UINT, has to be synthetized and is not a memory unit, when a start of that type is already booked in this control step and the operation still has unspent slack, capped at MAX_SHARING_HOLDS of 1 step per operation so the schedule cannot run away. Memory units are excluded because their concurrency is the port count, not an instance count. It should move area through modules and allocated multiplexers at a bounded cost in control steps, and cannot move correctness because the hold only reorders choices the feasibility tests already allow.
+
+suite fingerprint: d2429c20903fd1d29dd2ccc0b9c122ab01b4773088c26510b6e3ae0ed5531402
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 32426bfefd48f313817c6e7a7a426c54ceb48130
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: e1 ba297b7979f06b50e163cda52c3cb60e7f9b9a6b 7e59a793902fedc3cfcc4bac0a631c2c81bb6cbf 5a3e510b7c354cc42a7551c14aa5414aee7596dc
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.65,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":1000,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 1.60805384959; best 0.595159460865
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism bought none of the sharing it was built for and paid for the attempt with the whole schedule. Attribution 1.60805384959 against the bar of 0.595159460865, the incumbent compiler under the same flags, 2.7 times worse, and worse than the origin run itself at 1.0. The latency is the whole loss: control steps 38 to 169 and states 39 to 170, cycles 40826 to 287284, 7.0 times, so the latency ratio to the origin is 2.03 while the area ratio is 0.981, area 31288.52 against the incumbent 27906.33. The one-step cap per operation is not a one-step cap per schedule: a held operation delays its successors, which are then held in turn, so the hold compounds along every dependence chain and a block stretches by as many steps as it has operations on a path. The sharing never arrived -- modules 2112 to 2132, flat -- which says the module count on this design was never set by the concurrency of unconstrained types: clique covering already shares these cheap node units, and the units that carry area are the float helpers and the memory, which this gate excludes or which are already constrained. What the stretch did produce is interconnect and state: storage values 196 to 715, allocated multiplexers 192 to 681, MUX2_X1 cells 1659, instances 19696 to 22174, registers 43 to 55, flip flops 718 to 1007, because holding an operation extends the lifetime of every value it reads. Slack is 5.67 ns and the simulation passes, so nothing failed. The tuned score 1.60805381716 came from flags/t003, clock_scale=1.65, and is the attribution RTL with 3e-8 less cost: the clock knob changed only the slack, 5.67 to 6.17 ns, and no proposal beat the attribution trial -- mux_margins=0.2, registered_inputs=yes, cprf=0.85 and fsm_encoding=one-hot all left the 169 control steps in place, which is the right answer since the loss is cycles, not the path. The reference trial scored 1.682264102851. The lesson for this component is that control step spreading is not a sharing lever on fdtd-2d: concurrency of unconstrained node units does not set the module count, and any mechanism that delays an operation pays compounding cycles and longer value lifetimes. A sharing heuristic here has to change which operations are compatible, in binding, or restrict the units a region may use, in module allocation, and not move the schedule; and the restored ALAP bound, which is sound on its own, still needs a consumer that converts slack into something other than delay.
+
+targeted files: src/HLS/scheduling/ASLAP.cpp, src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/ASLAP.cpp b/src/HLS/scheduling/ASLAP.cpp
+index 7c17f9488..d6d017427 100644
+--- a/src/HLS/scheduling/ASLAP.cpp
++++ b/src/HLS/scheduling/ASLAP.cpp
+@@ -445,7 +445,12 @@ void ASLAP::compute_ALAP_fast(bool* feasible)
+    {
+       const auto op_cycles = GetCycleLatency(*i, Allocation_MinMax::MIN);
+       cur_rev_start = 0.0;
+-      for(const auto& ei : beh_graph.in_edges(*i))
++      /// The reverse finish time of an operation is the longest path from it to the end of the region, so it has to
++      /// accumulate over its successors: the mirror of the predecessor walk done by compute_ASAP. Walking the
++      /// in-edges and then reading back target(ei), which is the vertex itself, lets Rev_finish_time see no successor
++      /// at all, and every ALAP bound collapses to the same value, which makes every mobility zero. Successors
++      /// outside the scheduled region contribute 0, exactly as out-of-region predecessors do in compute_ASAP.
++      for(const auto& ei : beh_graph.out_edges(*i))
+       {
+          const auto vi = beh_graph.target(ei);
+          cur_rev_start = Rev_finish_time.at(vi) < cur_rev_start ? cur_rev_start : Rev_finish_time.at(vi);
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..119832911 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -63,6 +63,7 @@
+ #include "utility.hpp"
+ #include "xml_document.hpp"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #if !HAVE_UNORDERED
+@@ -522,6 +523,11 @@ const double parametric_list_based::EPSILON = 0.000000001;
+ 
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
++/// How many control steps of its own slack an operation may spend to keep an unconstrained functional unit type
++/// shared instead of opening a second concurrent start of it. One step keeps the stretch of the schedule bounded
++/// while already halving the concurrency of a type whose operations all carry slack.
++static constexpr unsigned int MAX_SHARING_HOLDS = 1u;
++
+ enum ResourceAttribute
+ {
+    NONE = 0,
+@@ -952,6 +958,11 @@ bool parametric_list_based::exec(
+    /// Number of operation to be scheduled
+    size_t operations_number = Operations.size();
+ 
++   /// Slack of each operation in control steps, alap minus asap: how many control steps the operation can be held
++   /// back before it lengthens the region. It is filled only by the metrics that build the ASAP and ALAP bounds, so
++   /// it stays empty for STATIC_FIXED, and every slack is 0 whenever the ALAP bound carries no path information.
++   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> op_slack;
++
+    // long int cpu_time;
+    /// compute asap and alap
+    const auto get_aslap = [&]() {
+@@ -969,6 +980,17 @@ bool parametric_list_based::exec(
+          auto est_upper_bound = static_cast<unsigned int>(operations_number);
+          aslap.compute_ALAP(ASLAP::ALAP_with_partial_scheduling, HLS->Rsch.get(), nullptr, est_upper_bound);
+       }
++      const auto& aslap_asap = aslap.CGetASAP();
++      const auto& aslap_alap = aslap.CGetALAP();
++      for(const auto operation : Operations)
++      {
++         if(aslap_asap.is_scheduled(operation) && aslap_alap.is_scheduled(operation))
++         {
++            const auto asap_cs = aslap_asap.get_cstep(operation).second;
++            const auto alap_cs = aslap_alap.get_cstep(operation).second;
++            op_slack[operation] = alap_cs > asap_cs ? (alap_cs - asap_cs) : 0u;
++         }
++      }
+       //   STOP_TIME(cpu_time);
+       //   if(output_level >= OUTPUT_LEVEL_VERY_PEDANTIC)
+       //      INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, output_level, "---Time to perform ASAP+ALAP scheduling: " +
+@@ -1064,6 +1086,10 @@ bool parametric_list_based::exec(
+    unsigned int already_sch = schedule.num_scheduled();
+    auto initialCycle = current_cycle;
+    CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> infeasable_counter;
++   /// How many control steps each operation has already been held back to keep an unconstrained functional unit
++   /// type shared. The hold is paid out of the operation's own slack and is capped, so a schedule cannot be
++   /// stretched by more than MAX_SHARING_HOLDS steps per operation.
++   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> sharing_holds;
+    while((schedule.num_scheduled() - already_sch) != operations_number)
+    {
+       used_resources.init(current_cycle - initialCycle, LP_II);
+@@ -1292,6 +1318,39 @@ bool parametric_list_based::exec(
+                      }
+                   }
+                }
++               /// Slack-funded sharing. Two operations of the same functional unit type that start in the same
++               /// control step can never be bound to the same instance, so every extra concurrent start of a type
++               /// whose instance count is unconstrained is an instance module binding has to open. An operation
++               /// that is off the critical path has slack, and a step of that slack buys the sharing for free:
++               /// hold it back and let the instance already in use in this control step serve it later. Only
++               /// operations with slack left are held, the first start of a type in a control step always goes, and
++               /// each operation pays at most MAX_SHARING_HOLDS steps, so the schedule cannot run away. Memory
++               /// units are left alone: their concurrency is the port count, not an instance count, and their
++               /// ordering already carries the cstep_vuses conditions below.
++               if(!LPBB_predicate && schedulable && used_resources.getRefResource(fu_type) > 0 &&
++                  HLS->allocation_information->get_number_fu(fu_type) == INFINITE_UINT &&
++                  HLS->allocation_information->has_to_be_synthetized(fu_type) &&
++                  !HLS->allocation_information->is_direct_access_memory_unit(fu_type) &&
++                  !HLS->allocation_information->is_indirect_access_memory_unit(fu_type) &&
++                  !(current_info.node_type & (TYPE_LOAD | TYPE_STORE)))
++               {
++                  const auto slack_it = op_slack.find(current_vertex);
++                  const auto slack = slack_it != op_slack.end() ? slack_it->second : 0u;
++                  const auto holds = sharing_holds.count(current_vertex) ? sharing_holds.at(current_vertex) : 0u;
++                  if(holds < std::min(slack, MAX_SHARING_HOLDS))
++                  {
++                     sharing_holds[current_vertex] = holds + 1;
++                     INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                    "---" + current_info.vertex_name + " held back to share the unit: slack " +
++                                        STR(slack) + ", hold " + STR(holds + 1));
++                     if(black_list.find(fu_type) == black_list.end())
++                     {
++                        black_list.emplace(fu_type, OpVertexSet(&FB->GetOpGraphsCollection()));
++                     }
++                     black_list.at(fu_type).insert(current_vertex);
++                     continue;
++                  }
++               }
+                if(!schedulable)
+                {
+                   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---No free resource");

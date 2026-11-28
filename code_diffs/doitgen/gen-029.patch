@@ -1,0 +1,103 @@
+# doitgen, generation 29
+# commit c2b0e76be39fff4ec11b90dca082a01d764ec63a
+
+experiment: polybench-lane-f__nangate45__doitgen
+
+itr-count: 29
+
+summary: a multiplexer tree reads a call to another function module as having used half of its last control step, not the whole step its charge puts it at
+
+hypothesis: the parent orders every multiplexer tree by how late in its control step the combinational path through each source ends, and gives the shallow positions to the latest. The reference node found the one operation whose ending time is not a measurement: add_library gives a bounded callee an execution time of one clock budget for each of its cycles but the last, plus estimate_call_delay(), and estimate_call_delay() returns a whole clock budget, so a call ends exactly on a step boundary whatever its own output path is. The parent reads an ending time on a boundary as having filled the step before it, deliberately, so every transfer that carries a call lands in the top class and takes the shallow levels of every tree it feeds away from the paths that were measured to be late. That charge is unearned twice over, which is the reference node whole argument: the callee was itself scheduled to fit inside one budget, and the per-step test it passed is a sum of worst-case library delays that overstates the netlist two to three times over. This design is where it should bite, because at inline_max_cost 60 the two soft-float helpers are not inlined but called, p_float_adde8m23b_127nih and p_float_mule8m23b_127nih, and the adder result is one leaf of the write tree of reg_13, the register at both ends of the critical path the parent named. So credit a call with CALL_LAST_STEP_PATH_SHARE of its step, half, the share the reference measured where the charge is written, and take the smaller of that and the measured fraction. At a fixed schedule, a fixed register count and a fixed multiplexer count this can only move the effective period and the mux area: the calls drop below the sources whose late ending time was measured, and those get the shallow levels instead.
+
+suite fingerprint: 1885dba8ecddb1abf15ae28ad9bbfc5cf9e1bc0879ae88b3d015d2f8d66532ea
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: e7eb2067df48127e9232efdf0a2786fa6dc3e529
+
+parent commit: 9e765fbff3b027f320dce80c1be5df12f2976957
+
+operator: e2 e7eb2067df48127e9232efdf0a2786fa6dc3e529
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.95,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"UNIQUE","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.65296042385; best 0.619784434043
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: attribution 0.65296042385 against a bar of 0.619784434043, 5.4 percent above it, so this is a reject; tuned 0.623054468077 from proposal 2, clock_scale=1.95, trial flags/t004, and the reference trial 0.966790458056. The mechanism did not fire at all: the attribution run has rtl.sha cf6689db4824612b, which is exactly the rtl.sha of gen-27 flags/t001, the sibling measured on the parent RTL at these same incumbent flags, and the two scores agree to every digit, 0.6529604238498964, at the same area 12985.588, period 3.7407, 9722 cycles, 16 control steps, 22 states, 15 registers, 16 multiplexers and 418 flip-flops. Proposal 2 reproduces gen-27 flags/t005 just as exactly, 0.6230544680774421 at area 12612.124, so the netlist is the parent one at both configurations and this node is inert. The lowering reached the right operations and changed no tree, which says the call class was never what decided an order: a stable sort moves a source only when another source sits strictly between its new class and its old one, and on a design with 16 multiplexers and 26 storage values the calls were already the first non-register entries of every tree they feed, so dropping them from class 16 to class 8 left them where the stock two-class guess had put them. The lesson for this component is that a uniform share cannot reorder a tree whose late sources are all calls; a successor that wants the reference idea inside binding has to rank a call against something measured rather than against a constant, the callee own output path, which the stock library delay of the called module already records, or the class of the operation that consumes the call result. The flag search is where this generation earned its information. clock_scale 1.95 at 0.623054 beats 1.9 at 0.635030 and 2.0 at 0.652230, so the budget ladder is still not monotone and 1.95 is its best rung on this RTL; fsm_encoding=binary is 0.651359, a 0.2 percent gain over the attribution and no longer the lever it was; and the two knobs never tried in this tree are now measured and both are dead ends worth not repeating, registered_inputs=yes costs 0.914281 alone and 0.956995 with clock_scale 1.9, a 40 percent penalty from registering every functional-unit input, and shared_input_registers=true is bit-for-bit inert, scoring the attribution 0.6529604238498964 exactly. constmul_enable=False with clock_scale 1.95 is 0.650184, worse than 1.95 alone, so the wider 24-multiplexer design does not pay here either.
+
+targeted files: src/HLS/binding/interconnection/mux_connection_binding.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/interconnection/mux_connection_binding.cpp b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+index d099a9263..56f26997f 100644
+--- a/src/HLS/binding/interconnection/mux_connection_binding.cpp
++++ b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+@@ -1381,6 +1381,25 @@ static constexpr unsigned int MUX_PRIORITY_CLASSES = 16;
+ /// having filled the whole step rather than as ending at the start of one.
+ static constexpr double STEP_BOUNDARY_TOLERANCE = 1e-6;
+ 
++/// The share of its last control step that a call to another function module is read as
++/// having used, when the order of a multiplexer tree is decided.
++///
++/// The ending time of every other operation is a sum of library delays for the path that
++/// really runs to its output, so the fraction of the step it ends at is an estimate of
++/// that path. A call is not: add_library gives a bounded callee
++/// clock_budget * (minCycles - 1) + estimate_call_delay(), and estimate_call_delay()
++/// returns a whole clock budget, so a call ends on a step boundary whatever its own output
++/// path is, and the rule below -- an operation that ends on a boundary has filled the step
++/// before it -- puts every call in the top class and hands it the shallow levels of every
++/// tree it feeds. That charge is unearned twice over: the callee was itself scheduled to
++/// fit inside one budget, and the per-step test it passed is a sum of worst-case delays
++/// that overstates the netlist two to three times over. So a call is credited a share of
++/// the step instead of all of it, which drops it below the operations whose late ending
++/// time was measured and keeps it above a register read at the boundary. Half is the share
++/// the whole-budget charge was found to be worth where it is written, in the call delay
++/// itself; here it decides who pays the multiplexer levels, not how many exist.
++static constexpr double CALL_LAST_STEP_PATH_SHARE = 0.5;
++
+ /// How late in its control step the combinational path that carries these data transfers
+ /// ends, as a priority class in [0, MUX_PRIORITY_CLASSES]: 0 for a path that ends at the
+ /// step boundary and the top class for one that fills the whole step.
+@@ -1392,7 +1411,9 @@ static constexpr double STEP_BOUNDARY_TOLERANCE = 1e-6;
+ /// In both cases the ending time is the end of the combinational path this transfer sits
+ /// on, so one rule reads both: the later a path ends, the less room is left in the step
+ /// for multiplexer levels in front of the source that feeds it. A source reached from
+-/// several states takes the worst of them, because the tree is shared by all of them.
++/// several states takes the worst of them, because the tree is shared by all of them. One
++/// kind of operation is read against its charge rather than at face value, a call to
++/// another function module: see CALL_LAST_STEP_PATH_SHARE.
+ static unsigned int mux_path_end_class(const hlsRef& HLS, const OpGraph& data,
+                                        const CustomOrderedSet<data_transfer>& transfers, bool is_register)
+ {
+@@ -1413,7 +1434,8 @@ static unsigned int mux_path_end_class(const hlsRef& HLS, const OpGraph& data,
+       {
+          continue;
+       }
+-      const auto node_id = data.CGetNodeInfo(op).GetNodeId();
++      const auto& node_info = data.CGetNodeInfo(op);
++      const auto node_id = node_info.GetNodeId();
+       if(!node_id || !HLS->Rsch->is_scheduled(node_id))
+       {
+          continue;
+@@ -1426,7 +1448,15 @@ static unsigned int mux_path_end_class(const hlsRef& HLS, const OpGraph& data,
+       {
+          fraction = 1.0;
+       }
+-      latest = std::max(latest, std::min(1.0, fraction));
++      fraction = std::min(1.0, fraction);
++      /// a call to another function module is charged a whole clock budget for its last
++      /// step whatever its own output path is, so the measured fraction says nothing about
++      /// that path above the share the charge is worth; take the smaller of the two
++      if(node_info.node_type & TYPE_EXTERNAL)
++      {
++         fraction = std::min(fraction, CALL_LAST_STEP_PATH_SHARE);
++      }
++      latest = std::max(latest, fraction);
+    }
+    if(latest < 0.0)
+    {

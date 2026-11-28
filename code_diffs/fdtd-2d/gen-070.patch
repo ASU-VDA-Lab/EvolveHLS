@@ -1,0 +1,173 @@
+# fdtd-2d, generation 70
+# commit 6e72fae02e31a027b506443aeff25ef4024bac7f
+
+experiment: polybench-lane-c__nangate45__fdtd-2d
+
+itr-count: 70
+
+summary: the register price gating the list scheduler pressure descent now pays for the flip-flops of a register as well as its write decode
+
+hypothesis: the parent is measurably inert. Its netlist is the one the generation before it produced -- 199 storage values, 43 registers, 38 control steps, 40826 cycles, 3.073 ns and 27756.568 area -- so its write-state gate refuses every register pressure cap and the descent never runs. The reason is the shape of the price and not its counting, and the parent comment names it: the charge is a convex sum over the write loads of the registers a schedule forces, and a cap that lowers the bits held live shortens lifetimes and packs the same writes onto fewer registers, so the sum can only rise. Closing a register is pure cost in that model and earns nothing, while in the netlist it returns the flip-flops the register was built from, one cell per bit paid once however many states write it. The new mechanism is that term: a register costs its width times four plus the square of its write load, so a cap that replaces two registers of a width by one pays the deeper decode, is refunded a width of flops and is kept, while a cap that merely concentrates writes onto the registers the schedule already had pays the convex decode with nothing to refund and is still refused. The weight of four is calibrated on the one merge the netlist is known to want, two registers of the same width written in one state each becoming one register written in two, which needs a weight above two. It should move the period and not the cycle count: the control step invariant is untouched, and the worst paths run register to register into Datapath_i.reg_1, so every value the schedule keeps live widens the multiplexing in front of it.
+
+suite fingerprint: d2429c20903fd1d29dd2ccc0b9c122ab01b4773088c26510b6e3ae0ed5531402
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 32426bfefd48f313817c6e7a7a426c54ceb48130
+
+parent commit: 59ab9542414bb61959a4b0b4e2fa288998dbbf51
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.55,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":1000,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.603155476071; best 0.595159460865
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert. The attribution trial scores 0.603155476071 against a bar of 0.595159460865, which is the parent score to twelve digits, and every digest field matches the parent exactly: 27756.568 area, 38 control steps, 40826 cycles, 3.0730392711430046 ns, 718 flip-flops, 195 muxes, 43 registers, 199 storage values. The flip-flop term is in the model and is still far too small to open the gate, and the numbers say why: the weight was calibrated at a write load of one going to two, and this block does not work there. 199 storage values over 43 registers is about 4.6 writes per register, so a cap that merges a register of load four with one of load five produces load nine, the convex decode rises by forty widths and the refund is four, about a tenth of what the merge costs in the regime this block is actually in. A constant per-register credit cannot open this gate at these loads. The next step in this direction is a refund that scales with the write load the merge displaces, or a decode term that is not quadratic near load five. The flag search added nothing on top, so the tuned score is the attribution score, 0.603155476071, and no proposal beat the attribution trial. That is a result of its own: clock_scale 1.5 was measured at 0.593 on the gen-67 and gen-68 compilers and costs 0.621772 here, with 1.52 at 0.618404, 1.48 at 0.654939 and 1.45 at 0.720421, so that ridge is compiler-specific and 1.55 is the right side of it for this lineage. Of the two knobs no earlier trial had moved, no_chain_memories costs 0.820164 and cprf 0.95 costs 0.752907, both far off, and registered_inputs=no scored 0.621772, identical to clock_scale 1.5 alone, so it is no effect here. The reference trial is 0.918727, so the incumbent configuration is still worth 34 percent against stock low-level values.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp, src/HLS/scheduling/parametric_list_based.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index 08b8c325c..08c602d04 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -1041,12 +1041,24 @@ bool parametric_list_based::exec(
+    /// could remove three of them without removing a register; so the write is retracted when the value turns
+    /// out never to have crossed. The charged count therefore depends on the schedule and the charge can fall.
+    ///
+-   /// A register's charge is its width in bits times the square of its write load. The width-independent count
+-   /// of values is the proxy the reference node condemned: the flip-flops of a register are one per bit and
+-   /// the multiplexer in front of it is one cell per bit per extra input, so what a concentration of writes
++   /// A register's write decode is its width in bits times the square of its write load. The width-independent
++   /// count of values is the proxy the reference node condemned: the flip-flops of a register are one per bit
++   /// and the multiplexer in front of it is one cell per bit per extra input, so what a concentration of writes
+    /// costs is the concentration times the width it is built at, and the same concentration on a predicate and
+    /// on a float are not the same price.
+    ///
++   /// The new mechanism of this generation is the other half of that register: its flip-flops. The parent
++   /// priced only the decode, and its own measurement is that the gate built on that price refused every cap
++   /// and left the stock pressure -- the same 199 storage values, 43 registers, 38 control steps and 3.073 ns
++   /// the generation before it produced. The reason is in the shape of the price and not in its counting: the
++   /// decode is a convex sum over the write loads of the registers a schedule forces, and a cap that lowers the
++   /// bits held live shortens lifetimes and packs the same writes onto fewer registers, so the sum can only
++   /// rise. Closing a register was pure cost in that model and earned nothing, while in the netlist it returns
++   /// the flip-flops the register was built from -- one cell per bit, paid once however many states write it.
++   /// Charging those flops makes the price the whole trade: a cap that replaces two registers by one pays more
++   /// decode and is refunded a register's worth of flops, and a cap that merely concentrates writes onto the
++   /// registers it already had pays the convex decode with nothing to refund and is still refused.
++   ///
+    /// The allocation stays the left-edge one: a value takes a register that is free and opens a new one only
+    /// when every register already holds a live value, so the register count stays the minimum the lifetimes of
+    /// this schedule allow. Which free register it takes is now the one whose real charge rises least, so a
+@@ -1057,14 +1069,27 @@ bool parametric_list_based::exec(
+    CustomUnorderedMap<OpGraph::vertex_descriptor, std::pair<size_t, unsigned int>> value_register;
+    size_t running_write_charge = 0;
+ 
+-   /// what one register costs: the bits it is built at, times the square of the states that write it
++   /// What one flip-flop of a register costs, in the cells the write decode in front of it is counted in: that
++   /// decode is one cell per bit per write state, so this weight is how many of those cells one bit of storage
++   /// is worth. It has to be above two, or the model refuses the one merge the netlist is known to want -- two
++   /// registers of the same width written in one state each, replaced by one register written in two, which is
++   /// two widths of flops and no decode against one width of flops and a two-input decode. Four is one step
++   /// above that threshold: the model then prefers merging up to a write load of three and refuses it beyond,
++   /// and this block's own numbers put the useful regime there, 43 registers against a lower bound of 37.
++   static constexpr size_t REGISTER_FLOP_CELLS = 4;
++
++   /// what one register costs: the bits it is built at, times the flops of one bit plus the square of the
++   /// states that write it
+    const auto register_charge = [&](size_t reg) -> size_t {
+       const auto& held = register_values[reg];
+       if(held.empty())
+       {
++         /// no value of this schedule crosses a state boundary in this register, so the netlist never builds
++         /// it: it has neither flip-flops nor a write decode
+          return 0;
+       }
+-      return *std::max_element(held.begin(), held.end()) * held.size() * held.size();
++      const auto width = *std::max_element(held.begin(), held.end());
++      return width * (REGISTER_FLOP_CELLS + held.size() * held.size());
+    };
+ 
+    /// account v as placed: every producer it was the last unplaced reader of dies, and its own value is born
+@@ -2960,15 +2985,21 @@ void parametric_list_based::ScheduleWithUnitReuse(const OpVertexSet& operations,
+    /// worst path runs register to register into Datapath_i.reg_1 and every value the schedule keeps live
+    /// widens the multiplexing in front of it.
+    ///
+-   /// The gate is the parent's, with the error its own measurement found taken out. The parent charged a
+-   /// register write for every value with an unplaced reader, so the charged count could not depend on the
+-   /// schedule and the convex sum could only rise when a cap closed a register: it refused every cap and went
+-   /// back to the stock pressure, while the netlist said the cap was right. The charge now counts only the
+-   /// values that cross a state boundary, so a cap that lets a value be read in the step that produced it --
+-   /// which is how the cap was measured taking three storage values away at an unchanged register count -- is
+-   /// seen as the fall it is and is kept, and a cap that merely concentrates the same writes onto fewer or
+-   /// wider registers still raises the charge and is still refused. The charge remains a price and never a
+-   /// reward: it can only refuse a cap, it cannot propose one.
++   /// The gate is the parent's, with a register's flip-flops added to what it charges. The parent counted only
++   /// the write decode, and its measurement was that the gate refused every cap and left the stock pressure --
++   /// the netlist it produced is the one the generation before it produced, the same 199 storage values, 43
++   /// registers, 38 control steps and 3.073 ns. That is the shape of the price and not its counting: the decode
++   /// is a convex sum over write loads, and a cap shortens lifetimes and packs the same writes onto fewer
++   /// registers, so the sum can only rise. Closing a register could only cost in that model, so no cap was
++   /// ever free and the walk stopped at its first trial.
++   ///
++   /// A register is flip-flops as well as decode, and the flops are one cell per bit paid once however many
++   /// states write it, so a cap that closes a register is refunded them. The gate is then the whole trade: a
++   /// cap that replaces two registers of a width by one pays the deeper decode and gets a width of flops back
++   /// and is kept, and a cap that merely concentrates writes onto the registers the schedule already had pays
++   /// the convex decode with nothing to refund and is still refused. The charge remains a price and never a
++   /// reward: it can only refuse a cap, it cannot propose one, and the pressure in bits is still what the walk
++   /// descends.
+    auto kept_pressure = pressure_peak;
+    auto kept_charge = write_charge;
+    auto step = std::max<size_t>(1, kept_pressure / 8);
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index 040c4dccf..54cb6526f 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -175,16 +175,19 @@ class parametric_list_based : public SchedulingStep
+    /// The largest forward register pressure, in bits, reached in the last non-pipelined schedule.
+    size_t pressure_peak{0};
+ 
+-   /// What the registers of the last non-pipelined schedule cost in control decode: over the registers that
+-   /// schedule forces, the sum of each register's width in bits times the square of its write load, where the
+-   /// write load is the number of control states in which it is written. The scheduler estimates the binding
+-   /// by a left-edge allocation of the value lifetimes it is building, taking the free register whose charge
+-   /// rises least, so the number is the cheapest partition those lifetimes allow. The charge is convex in the
+-   /// write load because what the state decode in front of a register pays for is the concentration of its
+-   /// writes, and it is linear in the width because every cell of that decode is built once per bit. Only a
+-   /// value that really crosses a state boundary is charged: a value whose readers all sit in the control step
+-   /// that produced it is chained through and never becomes a storage value, so the charged count depends on
+-   /// the schedule and the charge can fall as well as rise.
++   /// What the registers of the last non-pipelined schedule cost in hardware: over the registers that schedule
++   /// forces, the sum of each register's width in bits times the flops of one bit plus the square of its write
++   /// load, where the write load is the number of control states in which it is written. The scheduler
++   /// estimates the binding by a left-edge allocation of the value lifetimes it is building, taking the free
++   /// register whose charge rises least, so the number is the cheapest partition those lifetimes allow. The
++   /// decode part is convex in the write load because what the state decode in front of a register pays for is
++   /// the concentration of its writes, and it is linear in the width because every cell of that decode is built
++   /// once per bit. The flop part is the storage itself, one cell per bit paid once however many states write
++   /// the register, so a schedule that needs one register fewer is refunded a width of it; without that term a
++   /// convex sum over the same writes could only rise when a cap packed them onto fewer registers, and the gate
++   /// below refused every cap. Only a value that really crosses a state boundary is charged: a value whose
++   /// readers all sit in the control step that produced it is chained through and never becomes a storage value,
++   /// so the charged count depends on the schedule and the charge can fall as well as rise.
+    size_t write_charge{0};
+ 
+    /**
+@@ -192,8 +195,8 @@ class parametric_list_based : public SchedulingStep
+     * unit reuse instead of parallelism: lower the per-control-step cap of the most replicated unconstrained
+     * unit type by one and schedule again, keeping the result only while the control step count does not grow.
+     * Then do the same with the bits of value the block holds across a control step, walking the register
+-    * pressure cap down under the same control step count invariant and under the width-weighted write-state
+-    * charge of the registers the schedule forces, which a kept cap may never raise.
++    * pressure cap down under the same control step count invariant and under the width-weighted hardware
++    * charge -- flops and write decode -- of the registers the schedule forces, which a kept cap may never raise.
+     * @param operations are the operations of the basic block
+     * @param ctrl_steps is the first control step available to this basic block
+     */

@@ -1,0 +1,198 @@
+# symm, generation 4
+# commit 902b371cb079bacb833dd65de36b37f98c069ba4
+
+experiment: polybench-lane-b__nangate45__symm
+
+itr-count: 04
+
+summary: the register sharing weight credits a pair of values read by the same functional unit instance on the same input port, instead of leaving every pair without producer-side affinity at the floor weight
+
+hypothesis: get_compatibility_weight scores a register sharing candidate only from the producer side. The deciding test is fu_unit1 == fu_unit2, so a pair of values written by different unit types drops to the floor weight 1 and the matcher treats it as the worst sharing on offer. The consumer side is missing: a register output drives the input multiplexer of every operation that reads it, so two values read by the same unit instance on the same input port cost one mux input less when they share a register. The stock code sees that only under shared_input_registers, and then only for the mul_node, widen_mul_node and ternary node labels. This patch precomputes, for each variable, the set of unit, unit instance and port keys that read it, and returns 3 instead of 1 when two variables share a key. Under register_allocation=BIPARTITE_MATCHING the register count is pinned at num_cols, the largest live-in set, so the weight cannot change how many registers exist, only which values share one. It should cut area through the interconnect: estimated_mux_area is 33174 of 82762 estimated area, and the flag trace shows muxes between 35 and 44 and MUX2 cells between 871 and 1275 while regs never leaves 21 or 22.
+
+suite fingerprint: c21da0913407fd8c7ef96af92e5c6f0e50598b06246ce4c0b3abce5919b8b08b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.65,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.732364788122; best 0.690523073693
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired and the trade went the wrong way. The RTL changed, and against the incumbent run under the same flags and the same 26993 cycles, area fell 1.1 percent, 15991.9 to 15819.817, with mux instances at 37; but the critical path grew 11.9 percent, 3.314 ns to 3.708 ns, so latency rose from 89459 ns to 100091 ns. Under weights 0.6 latency and 0.4 area, with origin latency 141085 ns and origin area 20632, the area gain is worth 0.0033 and the path loss 0.0452, so the score is 0.732365 against the bar 0.690523, a reject. The MUX2 cell count tells the same story inverted: 1034 cells behind only 37 mux instances, so the merge traded several narrow muxes for fewer wider ones and loaded their select and enable logic. The critical path confirms it. It ends at p_float_adde8m23b_127nih_72_i0.Datapath_i.reg_5.reg_out1 with 3.67 ns of delay and starts at Controller_i.present_state bit 2, the adder proxy register that gen-03 moved off the critical path by adopting enable_fsmx with clock_scale=1.65 to reach 3.315 ns. Crediting fan-in sharing put it back. The flag search added nothing on top: the attribution trial won, so tuned 0.732365 equals it, against reference 0.948268. Two facts for the next step. First, shared_input_registers is inert on symm: t003 scored 0.7323647881 to every digit of t001, t006 matched t004 at 0.7562258359, and t009 matched t007 at 0.857122669, so the mul_node and ternary node labels in that branch never match the float proxy calls of this kernel, and no later generation should spend a trial on it. Second, clock_scale 1.65 is still the floor, with 1.55 at 0.756226 and 1.75 at 0.739327, and the patch did not move it because it lengthened the path rather than shortening it; fsm_encoding=one-hot gave 0.750219 and registered_inputs=yes 0.857123. A next version should hold the fan-in bonus away from the units on the critical path, or make it conditional on not widening a mux whose select already depends on the state register.
+
+targeted files: src/HLS/binding/storage_value_insertion/storage_value_information.cpp, src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+index 9b5e76b16..487fc8c69 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+@@ -40,6 +40,8 @@
+ 
+ #include "config_HAVE_ASSERTS.hpp"
+ 
++#include <algorithm>
++
+ StorageValueInformation::StorageValueInformation(const HLS_managerConstRef _HLS_mgr, const unsigned int _function_id)
+     : number_of_storage_values(0),
+       HLS_mgr(_HLS_mgr),
+@@ -84,6 +86,96 @@ void StorageValueInformation::Initialize()
+          }
+       }
+    }
++   compute_fan_in_ports();
++}
++
++unsigned long long StorageValueInformation::fan_in_key(unsigned int fu_unit, unsigned int fu_unit_index, size_t port)
++{
++   return (static_cast<unsigned long long>(fu_unit) << 40) |
++          ((static_cast<unsigned long long>(fu_unit_index) & 0xFFFFFFFFULL) << 8) |
++          (static_cast<unsigned long long>(port) & 0xFFULL);
++}
++
++void StorageValueInformation::compute_fan_in_ports()
++{
++   var2fanin.clear();
++   if(!fu)
++   {
++      return;
++   }
++   /// one pass over the operations: every operation bound to a definite unit instance
++   /// contributes a fan-in key to each variable it reads
++   for(const auto op : data.vertices())
++   {
++      const auto& op_info = data.CGetNodeInfo(op);
++      if(op_info.node_type & (TYPE_ENTRY | TYPE_EXIT))
++      {
++         continue;
++      }
++      const auto op_id = op_info.GetNodeId();
++      if(!fu->is_assigned(op_id))
++      {
++         continue;
++      }
++      const auto unit = fu->get_assign(op_id);
++      const auto unit_index = fu->get_index(op);
++      if(unit_index == INFINITE_UINT)
++      {
++         continue;
++      }
++      const auto var_read = HLS_mgr->get_required_values(function_id, op);
++      for(size_t port = 0; port < var_read.size(); ++port)
++      {
++         const auto var = std::get<0>(var_read[port]);
++         /// only values that may end up in a register are of interest here
++         if(var == 0 || vw2info.find(var) == vw2info.end())
++         {
++            continue;
++         }
++         var2fanin[var].push_back(fan_in_key(unit, unit_index, port));
++      }
++   }
++   for(auto& var_keys : var2fanin)
++   {
++      auto& keys = var_keys.second;
++      std::sort(keys.begin(), keys.end());
++      keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
++   }
++}
++
++bool StorageValueInformation::share_a_fan_in_port(unsigned int var1, unsigned int var2) const
++{
++   const auto it1 = var2fanin.find(var1);
++   if(it1 == var2fanin.end())
++   {
++      return false;
++   }
++   const auto it2 = var2fanin.find(var2);
++   if(it2 == var2fanin.end())
++   {
++      return false;
++   }
++   /// both key sets are sorted and duplicate free: walk them together
++   const auto& keys1 = it1->second;
++   const auto& keys2 = it2->second;
++   auto i = keys1.cbegin();
++   auto j = keys2.cbegin();
++   while(i != keys1.cend() && j != keys2.cend())
++   {
++      if(*i < *j)
++      {
++         ++i;
++      }
++      else if(*j < *i)
++      {
++         ++j;
++      }
++      else
++      {
++         return true;
++      }
++   }
++   return false;
+ }
+ 
+ unsigned int StorageValueInformation::get_number_of_storage_values() const
+@@ -329,6 +421,15 @@ int StorageValueInformation::get_compatibility_weight(unsigned int storage_value
+          return 2;
+       }
+    }
++   /// the two values have no producer-side affinity, so nothing above applies. Look at the
++   /// consumer side instead: when the same functional unit instance reads both of them on the
++   /// same input port, one register in place of two merges two inputs of that port's
++   /// multiplexer. That ranks above bare same-unit affinity, which saves nothing by itself,
++   /// and below sharing the producing instance, which removes an input mux outright.
++   if(share_a_fan_in_port(var1, var2))
++   {
++      return 3;
++   }
+    return 1;
+ }
+ 
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.hpp b/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+index a50251db7..2f4ad00be 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+@@ -34,6 +34,8 @@
+ #include "op_graph.hpp"
+ #include "refcount.hpp"
+ 
++#include <vector>
++
+ class fu_binding;
+ CONSTREF_FORWARD_DECL(HLS_manager);
+ CONSTREF_FORWARD_DECL(fu_binding);
+@@ -77,6 +79,23 @@ class StorageValueInformation
+    /// store precomputed info associated with a variable
+    CustomUnorderedMap<unsigned int, VarInfo> vw2info;
+ 
++   /// for each variable, the sorted set of functional-unit input ports reading it; each key
++   /// identifies one (functional unit, unit instance, port index) triple, so two variables
++   /// sharing a key are read by the same unit instance on the same port
++   CustomUnorderedMap<unsigned int, std::vector<unsigned long long>> var2fanin;
++
++   /// pack a (functional unit, unit instance, port index) triple into one fan-in key
++   static unsigned long long fan_in_key(unsigned int fu_unit, unsigned int fu_unit_index, size_t port);
++
++   /// compute var2fanin from the current functional unit binding
++   void compute_fan_in_ports();
++
++   /**
++    * return true when the two variables are read by the same functional unit instance on the
++    * same input port: binding them to a single register merges two inputs of that port's mux
++    */
++   bool share_a_fan_in_port(unsigned int var1, unsigned int var2) const;
++
+    /// The HLS manager
+    const HLS_managerConstRef HLS_mgr;
+ 

@@ -1,0 +1,72 @@
+# syrk, generation 31
+# commit 945c9a678d2fdb14ef065474e66a5bcd4023c1d9
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 31
+
+summary: a flat-datapath call is charged the cone its own scheduling measured plus one multiplexer level at its ports, instead of its reported path scaled by 1/share and clamped to its whole clock budget
+
+hypothesis: the caller is charged 5.43 ns for a __float_mule call whose cone closes in 1.52 ns of netlist. The callee reports an internal path of 2.714 ns, its 10 ns budget minus the 7.286 ns of slack its own scheduling left, and the parent's 1/share recovery doubles that to 5.43 ns; __float_adde goes 4.706 to 9.412 the same way. The share flat_datapath_delay_share removes from each operation is a register boundary, a constant each unit carries once because it was characterized standing between its own registers, so recovering it by scaling the whole reported path treats the entire chain as boundary overhead: it over-recovers on every chain and saturates on a long one, the callee's measured slack is destroyed, and nothing can be chained behind a call beyond what the share leaves. New mechanism: charge the measured path plus the one cost the model never charged a bounded call and the netlist really pays, one multiplexer level at the callee's ports, credited its full characterized delay because that mux stands in the caller's datapath and not inside the cone the leaf flattens -- the critical path of this design enters the shared multiplier through exactly such a MUX2_X1, 0.56 ns after the state decode. A mule call then costs about 2.9 ns instead of 5.43, every state holding a call gains budget, and the inner loop can chain one more level behind the multiply. Cycles down at a longer critical path, which the 1.62 ns the design has spare against its 5.0 ns nominal clock should absorb.
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 173c1594def084164bdd878477242d49779432d4
+
+parent commit: 064668f45d446225b1446190d8004eaaa6ff7b5a
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.551839999176; best 0.551839999176
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism is inert under the incumbent flags and is the opposite of inert under the one flag worth having, which is the result this generation adds. Attribution 0.551839999176 equals the bar 0.551839999176 and the RTL fingerprint is 67fcf32eafd15350, the incumbent's own: area 12382.034, 23410 cycles, 15 control steps, 13 states, path 3.35 ns, 18 muxes, 551 MUX2_X1, 89 modules, 452 flip-flops, 26 storage values, 18 registers, every number identical. The charges did move, the mule call going 5.43 to about 2.9 ns and the adde call 9.41 to about 4.7, and the schedule did not, so state packing in kernel_syrk is not delay-limited at all. It is held by the one-resource constraint on each soft-float function and by the dependence chain of two multiplies into the add, and budget freed behind a call has nothing to spend itself on. That is the finding for the tree, and it closes the call-delay side of this component on this pair the way gen-28 closed the area side: the 1/share recovery gen-02 added costs nothing here because the clamp it saturates against is never the binding constraint. The flag search says the same mechanism is dangerous rather than inert once the delay model shrinks. All four trials carrying timing_model=SIMPLE failed, every one a nominal-clock miss: flags/t003 closed 6.9103 ns at area 12324.578 with 3.0897 ns of slack against the scaled 10 ns clock and 23410 cycles at 13 states, so the state count never moved but the leaves reported slack 7.805 and 6.338 instead of 7.286 and 5.294, the calls were charged about 2.2 and 3.7 ns, and under those charges the list scheduler chained the inner loop into a cone more than twice the 3.35 ns the EC model allows and 1.91 ns past the 5.0 ns the design must close. SIMPLE is worth 0.530 on gen-28 compiler and is unusable on this one, which is this patch real cost. The four surviving proposals are all bit-identical to the attribution trial: inline_max_cost=30 at flags/t005, constmultdiv_score=delay at t006 and atp at t007, and constmul_kcm_enable=false at t009, so the constant-multiply scoring never changes which expansion wins on this design and the inline threshold is quantised flat below 60, as gen-29 also found. No proposal beat the attribution trial, the tuned score is the attribution trial itself at flags/t001, and reference 0.764997.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 51e52beff..aba3ae074 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2788,13 +2788,27 @@ double AllocationInformation::estimate_call_delay() const
+           "---Minimum slack " +
+               STR(minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0));
+       call_delay -= minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0;
+-      /// The slack above was measured with this function's operations credited only their flat-datapath share, which is
+-      /// a claim about this function's own cone. The caller chains its own logic after the call, a different cone, and
+-      /// must not inherit the claim: report the undiscounted estimate of the internal path. A module whose state count
+-      /// did not change is reported exactly as before; one whose states merged is charged a whole state.
++      /// What a flat-datapath call costs the caller is the cone this function's own scheduling measured, plus the
++      /// interconnect the call carries at the caller's side -- and not this function's whole clock budget.
++      ///
++      /// The share flat_datapath_delay_share removes from each operation is a register boundary: a constant each unit
++      /// carries once because it was characterized standing between its own registers. Recovering it by scaling the
++      /// reported path by 1/share treats the whole chain as boundary overhead, so it over-recovers on every chain and
++      /// saturates against clock_budget on a long one: the callee's measured slack is then destroyed and the caller is
++      /// handed back the entire share, which is what forbids anything from being chained behind a call.
++      ///
++      /// Charge instead the measured path plus one multiplexer level at this function's ports. A callee reached from
++      /// several call sites really has that multiplexer there -- the critical path of this design enters the shared
++      /// multiplier through a MUX2 driven by the state decode -- and the model charged a bounded call nothing for it.
++      /// It is credited its full characterized delay, undoing the discount on that one term alone, because the mux
++      /// stands in the caller's datapath and not inside the cone this function flattens.
++      ///
++      /// A callee whose own scheduling left no slack is still charged its whole share, as before; the change reaches
++      /// only a callee that finished early, which is the one whose slack the caller may spend.
+       if(flat_datapath_discount < 1.0 && call_delay > 0.0)
+       {
+-         call_delay = std::min(clock_budget, call_delay / flat_datapath_discount);
++         const auto port_mux_delay = mux_time_unit(32) / flat_datapath_discount;
++         call_delay = std::min(clock_budget, call_delay + port_mux_delay);
+       }
+    }
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Call delay without slack " + STR(call_delay));

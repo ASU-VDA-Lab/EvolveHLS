@@ -1,0 +1,177 @@
+# durbin, generation 1
+# commit a75705d1db3dd96edb6f8061a2d0978e7b7acee4
+
+experiment: polybench-lane-c__nangate45__durbin
+
+itr-count: 01
+
+summary: function_allocation: a wildcard constraints policy promotes the most-called small callee to two instances instead of pinning every callee to one
+
+hypothesis: bambu chooses the wildcard --constraints for its balanced setup, and fun_dominator_allocation turns that wildcard into exactly one instance of every called function, ignoring how often the callee is called and how big it is. The origin log shows that pin is the binding resource limit on the inner loops (Minimum II=4 for BB9 due to multi-cycles operations: __float_add), while the largest callee, __float_divSRT4, has a single call point and costs nothing to keep single. The new mechanism counts the static direct call points of every callee over the call graph and takes a pre-synthesis size proxy from its CFG operation count, then promotes exactly one callee to two instances: the one with the most call points that is not the largest callee and clears MIN_CALL_PRESSURE_TO_DUPLICATE=4 call points. An explicitly named or explicitly counted constraint is left alone, since only the wildcard is a policy. This should move cycles down by lowering the resource-limited initiation interval of the loops, and move area up by at most one of the design cheaper modules, which the 0.6 latency / 0.4 area weighting should cover.
+
+suite fingerprint: e6db299bd98b6775f8756a094385c2d1f6df0c64fd64ee84b2863713a08d8962
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.4151715087932852,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.876281653671; best 0.876281653671
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The mechanism fires but is inert on this design. The attribution trial log shows the promotion took effect, Constraining function __float_mule8m23b_127nih with 2 resources against 1 for the adder, the subtracter and the SRT4 divider, yet the attribution score is 0.876281653671, equal to the incumbent bar of 0.876281653671 to every digit, and rtl.sha is 1364ec3ec5219b4f in both the attribution trial and the incumbent run prerun/t191. The netlist is identical: module binding never used the second multiplier, because durbin has no two concurrent multiplies, so the extra instance was granted and then not instantiated. Equal is not strictly better, so this rejects. The selection rule is what is wrong, not the axis: it ranks callees by static call points, and the multiplier wins that count, but the origin log names __float_add as the operation that sets the loops minimum initiation interval, since the adder occupies its instance for 4 cycles against the multiplier 3. Occupancy, latency times call points, is the signal, not call points alone. The axis itself is confirmed by the flag search, which beat the bar from the other end: the winning proposal t003 was function_proxy=true, which is what makes bambu emit the blanket wildcard constraint in the first place, so turning it on drops the one-instance policy for every callee. That trial scored 0.818384743493, taking all three loop initiation intervals to 2, cycles from 7700 to 5480 and area from 36959 to 35462 um2, so lifting the constraint broadly pays on both metrics at once. The reference trial, the incumbent high-level values with stock low-level values, scored 0.976525361310, which confirms the pre-run adopted low-level values are worth about 10 percent of cost on their own.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..42ff1223b 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,17 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// Parameters of the call-pressure budget applied to a wildcard (`*`) function constraint.
++/// A callee needs at least this many static call points before a second instance is considered:
++/// below it the single instance is not the sharing bottleneck.
++static constexpr unsigned int MIN_CALL_PRESSURE_TO_DUPLICATE = 4;
++/// A callee may be duplicated only while its body is strictly smaller than the largest callee's, and
++/// within this percent of it, so the extra instance is never a copy of the design's biggest module.
++/// At 100 the percent is neutral and the "not the largest callee" test alone decides.
++static constexpr unsigned long long SIZE_HEADROOM_PERCENT = 100;
++/// Instances granted to the promoted callee.
++static constexpr unsigned int PROMOTED_FU_INSTANCES = 2;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -147,6 +158,105 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       }
+    }
+ 
++   /// Call-pressure budget for the blanket `*` resource constraint.
++   ///
++   /// A wildcard constraint gives every called function exactly one instance, whatever its call
++   /// pressure and whatever its size. That single policy covers two very different callees: the one
++   /// that carries most of the call points becomes the resource bound on the initiation interval of
++   /// every loop that calls it, while a callee with one call point is already as cheap as it can be.
++   /// Promote exactly one callee to two instances -- the one with the most static call points, and
++   /// never the largest callee -- so the initiation-interval headroom is paid for with one of the
++   /// design's cheaper modules rather than with a duplicate of its biggest one.
++   /// An explicitly named or explicitly counted constraint is left alone: only `*` is a policy.
++   const auto multi_instance_fu = [&]() -> std::string {
++      const auto& CG = CGM.GetCallGraph();
++      CustomOrderedSet<std::string> root_fu_names;
++      for(const auto f_id : root_functions)
++      {
++         root_fu_names.insert(functions::GetFUName(f_id, HLSMgr));
++      }
++      /// static call points per callee, and a pre-synthesis size proxy for it
++      CustomMap<std::string, unsigned int> call_pressure;
++      CustomMap<std::string, unsigned long long> body_size;
++      for(const auto caller_id : reached_from_all)
++      {
++         if(!CGM.IsVertex(caller_id))
++         {
++            continue;
++         }
++         for(const auto& eo : CG.out_edges(CGM.GetVertex(caller_id)))
++         {
++            const auto callee_id = CGM.get_function(CG.target(eo));
++            if(!reached_from_all.count(callee_id))
++            {
++               continue;
++            }
++            const auto callee_name = functions::GetFUName(callee_id, HLSMgr);
++            call_pressure[callee_name] +=
++                static_cast<unsigned int>(CG.CGetEdgeInfo(eo).direct_call_points.size());
++            if(!body_size.count(callee_name))
++            {
++               const auto callee_fb = HLSMgr->CGetFunctionBehavior(callee_id);
++               unsigned long long size = 0;
++               if(callee_fb->CGetBehavioralHelper()->has_implementation())
++               {
++                  const auto op_count = callee_fb->GetOpGraph(FunctionBehavior::CFG).num_vertices();
++                  /// discount the ENTRY and EXIT vertices
++                  size = op_count > 2 ? static_cast<unsigned long long>(op_count - 2) : 0;
++               }
++               body_size[callee_name] = size;
++            }
++         }
++      }
++      unsigned long long max_size = 0;
++      for(const auto& bs : body_size)
++      {
++         if(bs.second > max_size)
++         {
++            max_size = bs.second;
++         }
++      }
++      if(max_size == 0)
++      {
++         return std::string();
++      }
++      std::string best_name;
++      unsigned int best_pressure = 0;
++      unsigned long long best_size = 0;
++      for(const auto& cp : call_pressure)
++      {
++         const auto& name = cp.first;
++         const auto pressure = cp.second;
++         const auto size = body_size.at(name);
++         /// one instance is already enough below this much sharing
++         if(size == 0 || pressure < MIN_CALL_PRESSURE_TO_DUPLICATE)
++         {
++            continue;
++         }
++         /// only a callee that is smaller than the largest one is cheap to duplicate
++         if(size >= max_size || size * 100ULL > max_size * SIZE_HEADROOM_PERCENT)
++         {
++            continue;
++         }
++         if(root_fu_names.count(name) || name.find(STR_CST_interface_parameter_keyword) != std::string::npos)
++         {
++            continue;
++         }
++         if(pressure > best_pressure || (pressure == best_pressure && size < best_size))
++         {
++            best_name = name;
++            best_pressure = pressure;
++            best_size = size;
++         }
++      }
++      return best_name;
++   }();
++   if(!multi_instance_fu.empty())
++   {
++      INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                     "---Call-pressure budget: " + multi_instance_fu + " is the most contended small callee");
++   }
++
+    // manage function constraints first
+    CustomOrderedSet<unsigned int> functions_constrained;
+    if(parameters->isOption(OPT_function_constraints))
+@@ -178,7 +288,11 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = 1;
++                  /// a wildcard is a policy, so the call-pressure budget may refine it; an
++                  /// explicitly named function is a request, so it keeps its single instance
++                  num_resources = (splitted.at(0) == "*" && fu_name == multi_instance_fu) ?
++                                      PROMOTED_FU_INSTANCES :
++                                      1;
+                }
+                else if(splitted.size() == 2)
+                {

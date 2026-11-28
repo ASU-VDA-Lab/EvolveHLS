@@ -1,0 +1,114 @@
+# gramschmidt, generation 27
+# commit 1e45733775612cad09e5ca1ae72ad79a6c131a5f
+
+experiment: polybench-lane-b__nangate45__gramschmidt
+
+itr-count: 27
+
+summary: function_allocation: tell the allocator the module budget the call graph proves is enough for each unshared callee, its number of direct call points, instead of leaving every called function unbounded
+
+hypothesis: the pass computes num_instances of a callee as the sum over callers of their own instances times their call points, to decide where a shared module may live, so it already knows a bound on how many modules a callee can ever need, yet it never tells the allocator: with no user resource constraint every WORK_LIBRARY callee reaches allocation at INFINITE_UINT. Declaring the bound is free in the timing model, which is why it is worth declaring. allocation_information charges the input mux of a shared unit as estimate_muxNto1_delay of the precision and of max_number_of_operations divided by n_resources, and max_number_of_operations is the count of operations mapped on the unit, which is the same number as the call points, so the ratio is one and estimate_muxNto1_delay returns 0 below two mux inputs; a loop resMII of uses divided by n_resources, rounded up, stays one for the same reason. What the bound was meant to change is the shape of three decisions that branch on INFINITE_UINT: cdfc_module_binding covers the compatibility graph with max_resources of k instead of taking its unbounded path, compute_minmaxII counts the unit, and computeLatestStep stops deferring a call it can treat as free. The metric aimed at is area, through binding: on this kernel the four soft-float callees are each bound to one module today, so the bound can never be binding on cycles, and the only room it opens is a cover that merges call sites the unbounded run left apart.
+
+suite fingerprint: 3ed2b2c7388755f46811ae7006b2fceb36381514623ef2c66807ca2284937b37
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: b19b4d1b98ff6ce9f9e739b5fa43c7fa74b1891d
+
+parent commit: 96530717335a729908c951e96495e5a3c1f53ce0
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"area","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.650268422692; best 0.629520310816
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism is inert. The attribution trial (flags/t001, the candidate under the incumbent flags) hashes to rtl.sha 7af567bf2116516f, the same RTL the parent gen-26 produced, and every digest field matches it exactly: 22034 cycles, 23544.723 area, 29 control steps, 39 states, 204 modules, 57 muxes, 16 registers, scheduler slack 0.25707720550678914 ns and a post-synthesis path of 3.83 ns. The score is therefore the parent score to twelve digits, 0.650268422692, against the bar of 0.629520310816, so the decision is reject. The guards the new loop applies are all satisfied by this call graph, four soft-float callees reached from the top function by direct call points only, none proxied, none user-constrained, all at INFINITE_UINT, so the budget was declared and the allocator ignored it, and the code says why: a call vertex is bounded to its own unit, so the branch in computeLatestStep that reads get_number_fu sits behind a test for a vertex that is not bounded and never runs; the mux price is estimate_muxNto1_delay of one input, which is 0 by construction because the budget equals the operation count; resMII is one over k rounded up, so one; and max_resources of k is an upper bound that TS_CLIQUE_COVERING, which already minimises instances and had settled on one module each, never needed. The lesson for this component is that on a single-caller kernel its two levers are both spent: proxy sharing was measured negative by gen-24, 1259 more area for the wrapper and 342 more cycles for the register state, 0.643231, and a declared module count is invisible whenever binding has already converged to one instance, which is the only case a single caller can present. The tuned score is 0.628034176782, below the bar but not credited to the compiler: the winner is proposal 3 (flags/t005, fsm_encoding=binary with clock_scale=2.0), 22034 cycles and 22647.24 area in the same 29 control steps, 198 fewer MUX2_X1 and 34 fewer DFF_X1 than the attribution trial. No proposal cut the cycle count: clock_scale=2.0 reached 19469 and 19127 cycles on gen-24 and gen-25 but reproduces 22034 on this compiler, as it did on gen-26. The two function_proxy trials, the only ones ever to move that knob, both lost to the attribution trial, so disabling function proxies does not make the declared counts visible to slack-based binding either. The reference trial (flags/t002, stock low-level values at the incumbent high-level values) scores 0.882171840048.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..a4fd2875f 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -563,6 +563,73 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+             }
+          }
+       }
++
++      /// Declare, for every callee this pass leaves unshared, the module budget the call graph proves is
++      /// enough, instead of leaving it INFINITE_UINT.
++      /// The bound is the number of direct call points of that callee in that caller: each call point is one
++      /// operation of the caller's DFG, so at most that many modules can ever be busy at once, and module
++      /// binding can never need more. The pass already computes exactly this product above, as
++      /// num_instances[callee] += cur_instances * n_call_points, to decide where a shared module may live; it
++      /// just never tells the allocator about it, so allocation prices every WORK_LIBRARY callee as if it could
++      /// be replicated without limit.
++      /// Saying the bound is free in the timing model: allocation_information charges the input mux of a shared
++      /// unit as estimate_muxNto1_delay(prec, max_number_of_operations(fu) / n_resources), and
++      /// max_number_of_operations is the number of operations mapped on the unit, which is the same count, so
++      /// the ratio is one and estimate_muxNto1_delay returns zero for fewer than two mux inputs. For the same
++      /// reason the resMII of a loop, ceil(uses / n_resources), stays one. What the bound does change is the
++      /// shape of three decisions: cdfc_module_binding covers the compatibility graph with max_resources(k)
++      /// instead of taking its unbounded path, and parametric_list_based stops treating a call to the callee as
++      /// a vertex it may defer for free while it searches for a loop initiation interval.
++      /// Only a callee whose every call is direct is bounded: a call reached through a function address or an
++      /// indirect call point can happen a number of times this graph does not see. A callee that ends up
++      /// proxied is left alone, because allocation already fixes a proxy at one module, and a callee the user
++      /// constrained keeps the count the user asked for.
++      for(const auto& caller_vertex : topology_sorted_vertex)
++      {
++         const auto caller_id = CGM.get_function(caller_vertex);
++         if(reached_from_top.find(caller_id) == reached_from_top.end() || !subgraph.out_degree(caller_vertex) ||
++            !HLSMgr->get_HLS(caller_id))
++         {
++            continue;
++         }
++         const auto caller_HLS_C = HLSMgr->get_HLS(caller_id)->HLS_C;
++         for(const auto& eo : subgraph.out_edges(caller_vertex))
++         {
++            const auto called_fu_id = CGM.get_function(subgraph.target(eo));
++            const auto called_fu_name = functions::GetFUName(called_fu_id, HLSMgr);
++            const auto& out_info = subgraph.CGetEdgeInfo(eo);
++            /// no bound is provable when the callee can be reached other than by its own call points
++            if(out_info.direct_call_points.empty() || out_info.indirect_call_points.size() ||
++               out_info.function_addresses.size())
++            {
++               continue;
++            }
++            /// a proxied or shared callee is one module by construction
++            if(HLSMgr->Rfuns->is_a_proxied_function(called_fu_name) ||
++               HLSMgr->Rfuns->is_a_shared_function(caller_id, called_fu_name) ||
++               HLSMgr->Rfuns->is_a_proxied_shared_function(caller_id, called_fu_name))
++            {
++               continue;
++            }
++            if(functions_constrained.count(called_fu_id) || simple_functions.count(called_fu_name) ||
++               called_fu_name.find(STR_CST_interface_parameter_keyword) != std::string::npos)
++            {
++               continue;
++            }
++            /// never loosen, or fight, a count somebody else already set
++            if(caller_HLS_C->get_number_fu(called_fu_name, WORK_LIBRARY) != INFINITE_UINT ||
++               caller_HLS_C->get_number_fu(called_fu_name, INTERFACE_LIBRARY) != INFINITE_UINT)
++            {
++               continue;
++            }
++            const auto budget = static_cast<unsigned int>(out_info.direct_call_points.size());
++            INDENT_OUT_MEX(OUTPUT_LEVEL_VERBOSE, output_level,
++                           "---Module budget of " + called_fu_name + " in " +
++                               HLSMgr->CGetFunctionBehavior(caller_id)->CGetBehavioralHelper()->GetFunctionName() +
++                               " is " + STR(budget) + ", its number of direct call points");
++            caller_HLS_C->set_number_fu(called_fu_name, WORK_LIBRARY, budget);
++         }
++      }
+       INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level, "<--");
+    }
+ 

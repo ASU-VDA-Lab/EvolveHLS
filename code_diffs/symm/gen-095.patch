@@ -1,0 +1,137 @@
+# symm, generation 95
+# commit 363b9ee644dc0aa18d28add63d0e3dde8fd78da8
+
+experiment: polybench-lane-b__nangate45__symm
+
+itr-count: 95
+
+summary: the input multiplexer of a called module is charged on the edges entering the call, where it stands, instead of on the edges leaving it
+
+hypothesis: the caller pays a shared callee input multiplexer on the wrong side of the call. When a function module registers its primary inputs, GetConnectionTime charges ceil(log2(call sites)) multiplexer levels on the edge entering the call and nothing on the edge leaving it. When it does not -- registered_inputs=no, the incumbent configuration -- that branch is skipped and the only term of that size is charged on the way out, by the generic producer rule: for a function module max_number_of_operations(fu)/n_resources is exactly its call sites over its instances and get_prec falls back to 32. It is one multiplexer, it sits in front of the operands of the shared instance, and with the inputs unregistered it lies in the combinational path that enters the module. Charging it on the way out both over-charges the post-call chain the parent measured credit just opened and leaves the entry path free, and the entry path is what the parent netlist reports as its new worst path, ten paths at 3.63 to 3.66 ns from Controller_i.present_state into p_float_adde8m23b_127nih_72_i0.Datapath_i.reg_5, with the period up 11.6 percent. This patch moves the charge to the side the multiplexer is on, so the unregistered case is charged the way the registered case already is: cycles flat to better, achieved period below the incumbent 3.38 ns, latency down at unchanged area.
+
+suite fingerprint: c21da0913407fd8c7ef96af92e5c6f0e50598b06246ce4c0b3abce5919b8b08b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 44dec8e27a9f31ca51b81b8d819d50d688fe5152
+
+parent commit: 44dec8e27a9f31ca51b81b8d819d50d688fe5152
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.58,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.85,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.621519313647; best 0.621519313647
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert. The attribution trial scores 0.621519313646841 against the bar 0.621519313646841, equal to fifteen digits, with cycles 21890, area 15824.873, effective period 3.3806 ns, 23 control steps, 25 states, 34 muxes, 47 storage values, BB2 at II=4 with iteration_latency 6, and the same ten 3.34 ns paths at 4.52 ns slack: the same netlist as the incumbent. The log says why. kernel_symm is constrained to 1 resource of __float_mule8m23b_127nih and 1 of __float_adde8m23b_127nih, and the function holds one call statement per module -- __float_adde8m23b_127nih_72 is the only call id in the whole log. With one call site on one instance there is no input multiplexer to charge: call_sites_number is 1, so the entering edge gets ceil(log2 1) = 0 levels, and the producer rule the charge was moved from was already estimate_muxNto1_delay(prec, 1) = 0 on the leaving edge. The mechanism is identically zero on both sides of every call on this kernel, so it is not a wrong model but a dead one here. The tuned score is the attribution trial itself at 0.621519313646841; no proposal beat it. The flag rows are what this generation adds: on this compiler and configuration clock_scale 1.62, 1.65 and 1.70 land in one RTL at 0.623019, 1.50 lands in the same RTL as 1.58 at 0.621519, 1.75 is a hard FAIL, and fsm_encoding=one-hot costs 0.640422 at 1.58 and 0.649851 at 1.65 and 1.70, so the incumbent 1.58 is a local optimum and the earlier rows that put 1.65 and 1.66 ahead belong to other compilers. Two facts for later generations in this component. First, anything keyed on the call-site count, or on max_number_of_operations(fu)/n_resources for the float modules, cannot move symm: each is a single call on a single instance. Second, the 3.34 ns worst path now ends in the caller own Datapath_i.reg_17 and reg_7 on nine of the ten paths and inside the adder on one, so what carries it is the caller register input multiplexers, not the module boundary.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 213dc4a42..61328a3c9 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2967,6 +2967,39 @@ double AllocationInformation::GetClockPeriodMargin() const
+    return clock_period - ((clock_period * clock_period_resource_fraction) - scheduling_mux_margins - setup_hold_time);
+ }
+ 
++double AllocationInformation::CallInputMuxDelay(const unsigned int operation_index) const
++{
++   if(operation_index == 0 || operation_index == ENTRY_ID || operation_index == EXIT_ID)
++   {
++      return 0.0;
++   }
++   const auto operation_tn = IRM->GetIRNode(operation_index);
++   const auto operation_stmt = GetPointer<const node_stmt>(operation_tn);
++   if(!operation_stmt)
++   {
++      return 0.0;
++   }
++   const auto called_function = IRM->GetFunction(operation_stmt->operation);
++   if(!called_function)
++   {
++      return 0.0;
++   }
++   const auto called_hls = hls_manager->get_HLS(called_function->index);
++   if(!called_hls)
++   {
++      return 0.0;
++   }
++   /// one multiplexer level per doubling of the call sites that share the instances of the module,
++   /// the same measure the registered-inputs path below uses
++   const auto called_sites_number = called_hls->call_sites_number;
++   unsigned int n_levels = 0;
++   for(; called_sites_number > (1u << n_levels); ++n_levels)
++   {
++      ;
++   }
++   return n_levels * mux_time_unit(32);
++}
++
+ double AllocationInformation::GetConnectionTime(OpGraph::vertex_descriptor first_operation,
+                                                 OpGraph::vertex_descriptor second_operation, bool readP) const
+ {
+@@ -3065,6 +3098,21 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+       double connection_time = 0.0;
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "-->Computing overall connection time " + STR(first_operation) + "-->" + STR(second_operation));
++      /// The input multiplexer of a called module, on the side it is really on. When the module
++      /// registers its primary inputs the branch above charges exactly this multiplexer on the edge
++      /// entering the call and nothing on the edge leaving it; when it does not, that branch is
++      /// skipped and the generic producer rule below charges a multiplexer of the same size on the
++      /// way out instead. It is one multiplexer, in front of the operands of the shared instance,
++      /// and with the inputs unregistered it lies in the combinational path that enters the module:
++      /// the path a caller packs in front of a call crosses it, the path leaving the call does not
++      const auto called_input_mux_delay = CallInputMuxDelay(second_operation);
++      if(called_input_mux_delay > 0.0)
++      {
++         connection_time += called_input_mux_delay;
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---Connection time due to the called module input multiplexer " +
++                            STR(called_input_mux_delay));
++      }
+       const bool is_load_store =
+           behavioral_helper->IsLoad(second_operation) || behavioral_helper->IsStore(second_operation);
+       if(is_load_store)
+@@ -3131,8 +3179,12 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+                                   STR(second_operation) + ": 0.0");
+             }
+          }
+-         else if(GetPointerS<const node_stmt>(first_operation_tn)->operation != "STORE")
++         else if(GetPointerS<const node_stmt>(first_operation_tn)->operation != "STORE" &&
++                 CallInputMuxDelay(first_operation) == 0.0)
+          {
++            /// not a call to a synthesized module: for such a call this generic rule charges the
++            /// instance's input multiplexer, call sites over instances wide, on the way out of it,
++            /// and the edges entering the call now carry it instead
+             if(CanImplementSetNotEmpty(first_operation))
+             {
+                const auto fu_type = GetFuType(first_operation);
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 058b46171..c6d64068a 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -312,6 +312,16 @@ class AllocationInformation
+     */
+    double EstimateLastStepDelay() const;
+ 
++   /**
++    * Return the delay of the input multiplexer of a call to a synthesized function module: the
++    * multiplexer that selects, among the call sites sharing one instance of that module, the
++    * operands this call drives into it. It is charged on the edges entering the call, which is
++    * where the multiplexer sits whether or not the module registers its primary inputs.
++    * @param operation_index is the operation to be considered
++    * @return the input multiplexer delay, zero when the operation is not such a call
++    */
++   double CallInputMuxDelay(const unsigned int operation_index) const;
++
+  public:
+    /**
+     * Constructor

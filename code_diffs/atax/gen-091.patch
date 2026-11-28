@@ -1,0 +1,167 @@
+# atax, generation 91
+# commit 291f47c334c6dc46e8ab7ba03c68b48ac72436d1
+
+experiment: polybench-lane-a__nangate45__atax
+
+itr-count: 91
+
+summary: write a resource constraint for an operation a callee uses more than once, so its constant specialized copies collapse into one generic unit the binder can share
+
+hypothesis: the reference says a cap is read downstream as a flag and not as a count, and this component is the only thing that writes it. gen-53 raised the cap on a pinned single cycle unit to its user count and gen-60 released it outright, and both produced a byte identical netlist, because both rewrote tech_constraints at the end of allocation::InternalExec, long after the allocator had placed every vertex; what they reached was the binder flag alone. The allocator reads the same constraint much earlier and for a different purpose: at allocation.cpp 1917 to 1923 it looks a constraint up by operation name in WORK_LIBRARY, not by unit name, and at 1966 and 2108 a unit that has one gets constant_id and max_prec forced to zero, so every vertex on it lands on one generic allocated unit while an unconstrained one is split into a separate unit per constant operand. That switch has never been moved in either direction, because the constraint this step writes today is written on a callee name, whose unit is in the work library, and lib_is_proxy_or_work at 1911 forces the same two fields to zero whatever the cap says. The operation name port is live, is read on every unit of every run, and nothing anywhere writes it. This step is the one that can: it already asks which implementations are shared and which are copied, counting the call points that reach a callee rather than the callers that hold them, and an operation a callee performs more than once is that same question one level down - the occurrences take turns on one unit or they get a specialized copy each, and today they get a copy each because a constant operand splits them with no count behind the split. So count the occurrences and write the count. The rule carries no fitted constant: the cap is the operation own number of occurrences, the largest number of instances that can ever be used, so it cannot bind the schedule and cannot cost a cycle, and cycles must hold at 9887. It is confined to the callees, which are the implementations this step decides, leaving the top function datapath and its one bit logic alone; memory operations keep their channel count, calls are already covered by the loop above, and the four operations whose constant characterization the allocator special cases by name are left alone. Predicted: fewer allocated unit types inside the two soft float cores, more sharing within them, and a win only if the constant folding given up costs less than the units it buys back.
+
+suite fingerprint: b89861fda1fe7a265da7f36131822464979570b30b991000e8ea35ae272642eb
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: b5951ca9fe029308be13a5baa954e81ae87998eb
+
+parent commit: d3d8d12f6fdf480e4d9ede655c9248842ad7ceb3
+
+operator: e2 3c9543a395c8c79cbd700b6dc62bb86beed85e57
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.85,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.75,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: FAIL
+
+verification: FAIL atax, nangate45: the candidate under the incumbent flags produces a datapath that does not simulate - verilator stops at HLS_output/simulation/bambu_testbench.v line 915 with "Active region did not converge", a combinational loop, and the run leaves an exit_code of 1 and no result.json
+
+decision: reject
+
+reason: the rule fired on exactly what it was aimed at, the port it was built to use is live, and what that port switches on is not what it was taken for, so the generation is a FAIL reject with no score on either side. hls.log carries the whole census: "Operation sharing: 23 operation(s) given a shared unit over 2 callee(s), 8 left specialized for occurring once", with every line printed - and_node 31, shr_node 26, or_node 24, nop_node 21, shl_node 21, eq_node 14, select_node 10, ne_node 9, xor_node 7, add_node 2 and ASSIGN 2 inside __float_mule8m23b_127nih, and shr_node 36, and_node 35, shl_node 34, nop_node 23, select_node 22, or_node 16, eq_node 11, xor_node 8, ne_node 7, add_node 3, ASSIGN 2 and lt_node 2 inside __float_adde8m23b_127nih - with the two function constraints still written above it and the top function untouched. So the operation name lookup at allocation.cpp 1919 is not a dead port: an entry written there reaches every unit carrying that operation and does exactly what the hypothesis said it would. The hypothesis was wrong about what that costs. The constraint is read a third way neither gen-53 nor gen-60 had to account for, and gen-60 named the mechanism without seeing this side of it: a finite cap is one of the three clauses of disabling_slack_based_binding in cdfc_module_binding, which forces the local mux time to minus infinity and skips the execution frame test on every pair of operations on the unit. gen-60 took that blindfold off one wide unit and found the test then ran and cut nothing, which read as harmless. This node put the blindfold on 23 operation types at once, on small heavily chained logic, and the test stopped running exactly where it was load bearing: with no execution frame test the clique covering merged operations that execute inside the same control step onto one instance, and the sharing multiplexer in front of that instance closes the path from the unit output back to its own input. Under the incumbent chained timing model that is a literal combinational loop and verilator refuses it at bambu_testbench.v line 915. The reference trial is the control that proves the mechanism rather than a build accident: flags/t002, the stock low level values with timing_model=EC and clock_scale 1.0, chains far less, closes no loop and simulates to completion - and then reports area 16348.627 at a 26.273293062582496 ns period, slack -21.273293062582496 ns against the 5.0 ns nominal clock, where the incumbent closes at 2.9543082982845164 ns. Nine times the path for forty two percent more area is the same merge seen without the loop: the whole soft float core serialized through its sharing multiplexers. All nine trials failed, every one with an exit_code and none with a result.json, so no flag crossing was measured and the seven proposals return nothing; constmul_enable, constmul_kcm_enable, constmultdiv_score=area, clock_scale 2.0 and 1.6 and inline_max_cost 120 are all still open against this patch and none of them could have saved it, since t002 shows the failure survives the flags that chain least. The finding is general and it closes this component. The operation name constraint is not a merge hint that the binder weighs against area; it is a merge obligation with the safety test disabled, and it may only be written over operations that are known not to chain - which is a scheduling fact, decided after this step runs, that function allocation does not have and cannot get. Together with gen-56, which priced placement at a loss of 0.266, gen-81, which found both reachable callees capped and neither releasable, and gen-53 and gen-60, which closed the count and the release from the other side, every output this step owns is now measured and this one is unusable at any setting. A later node should not be spent here. The 192 MUX2_X1 cells in MUX_29, MUX_31 and MUX_32 remain reachable only from cdfc_module_binding, and this node adds one thing a node there must know: the execution frame test is the only thing standing between the clique covering and a combinational loop, so a node that cuts compatibility edges there may cut them but must never disable that test to do it.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index 9bf0e4bd4..4bac93036 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -204,6 +204,126 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+          }
+       }
+    }
++
++   /// Write a resource constraint for an operation a callee uses more than once.
++   ///
++   /// The constraint this step writes is read downstream as two different things, and only one of
++   /// them is a count. In the module binder it is a flag, and any finite value sets it. In the
++   /// module allocator it is a second flag, read at the moment a vertex is given its functional
++   /// unit: a constrained unit has its constant operand and its maximum input precision forced to
++   /// zero, so every vertex on it lands on one generic allocated unit, while an unconstrained one
++   /// is split into a separate allocated unit per constant operand and per width. That is the whole
++   /// difference between one shared module and a copy per occurrence, and it is decided by whether
++   /// a constraint exists at all, not by the number the constraint names.
++   ///
++   /// Two earlier readings of this flag have to be put together to see what is left. Rewriting the
++   /// cap on an already allocated unit, either upwards to its number of users or away to no cap at
++   /// all, produced a byte identical netlist both times: that rewrite happens after the allocator
++   /// has already placed every vertex, so it reaches the binder's flag and nothing else, and the
++   /// binder shares every pair it is legally allowed to share whatever the cap permits. And the
++   /// constraint this loop above writes cannot move the allocator's flag either, because it is
++   /// written on a *callee's own name*, whose unit lives in the work library, and a work library
++   /// unit has those same two fields forced to zero regardless of any cap. So the flag that decides
++   /// specialization has never actually been moved, in either direction, by anything.
++   ///
++   /// It has one writer and it is this step. The allocator looks a constraint up by *operation*
++   /// name in the work library, on every unit it considers, and nothing anywhere writes that name,
++   /// so it reads an absent entry every run. This step is the one that can write it, because it is
++   /// the step that holds the question: which implementations are shared and which are copied. It
++   /// already asks that of a callee, counting the call points that reach it rather than the callers
++   /// that hold them, because two call points in one caller are what put a multiplexer on an
++   /// operand port. The same question, one level down, is an operation a callee performs more than
++   /// once: the occurrences take turns on one unit or they get a specialized copy each, and today
++   /// they get a copy each because a constant operand splits them with no count behind the split.
++   ///
++   /// So count the occurrences and write the count. The rule carries no fitted constant: the cap is
++   /// the operation's own number of occurrences, which is the largest number of instances that can
++   /// ever be used, so the cap cannot bind the schedule and cannot cost a cycle. Its only live
++   /// effect is the flag, and the flag merges the copies into one unit the binder may share.
++   ///
++   /// The rule is confined to the callees, which are the implementations this step decides. The top
++   /// function's own datapath is not this step's to shape, and its operation counts are dominated by
++   /// one-bit logic that no multiplexer is worth sharing. An operation that reads or writes memory
++   /// is left alone, its instance count being the memory organisation's channel count rather than an
++   /// instance budget; a call is left alone, already being covered by the loop above; and the four
++   /// operations whose constant characterization the allocator special cases by name are left alone,
++   /// a flag that moved them changing a decision the allocator takes by hand rather than a sharing
++   /// decision this step owns. A constraint that names a number is never overwritten. Every match is
++   /// printed with its count, and a total is printed whatever the outcome, so that a run where the
++   /// rule found nothing to share is distinguishable from a run where it shared and the netlist did
++   /// not move.
++   static const std::set<std::string> hand_characterized_ops = {"lut_node", "extract_bit_node", "insertelement_node",
++                                                               "extractelement_node"};
++   {
++      auto n_op_shared = 0U;
++      auto n_op_single = 0U;
++      auto n_fun_scanned = 0U;
++      const auto TM = HLSMgr->get_ir_manager();
++      for(const auto funID : reached_from_all)
++      {
++         const auto fun_hls = HLSMgr->get_HLS(funID);
++         if(!fun_hls || !fun_hls->HLS_C)
++         {
++            continue; /// nothing to write the constraint into
++         }
++         auto* decl_node = GetPointer<function_val_node>(TM->GetIRNode(funID));
++         if(!decl_node || TM->is_top_function(decl_node))
++         {
++            continue; /// the top function's datapath is not this step's to shape
++         }
++         const auto function_behavior = HLSMgr->CGetFunctionBehavior(funID);
++         if(!function_behavior->CGetBehavioralHelper()->has_implementation())
++         {
++            continue;
++         }
++         ++n_fun_scanned;
++         const auto fname = function_behavior->CGetBehavioralHelper()->GetFunctionName();
++         const auto op_graph = function_behavior->GetOpGraph(FunctionBehavior::CFG);
++         CustomMap<std::string, unsigned int> occurrences;
++         CustomOrderedSet<std::string> not_ours;
++         for(const auto op_vertex : op_graph.CGetOperations())
++         {
++            const auto& op_info = op_graph.CGetNodeInfo(op_vertex);
++            const auto node_id = op_info.GetNodeId();
++            if(node_id == ENTRY_ID || node_id == EXIT_ID)
++            {
++               continue;
++            }
++            const auto op_name = ir_helper::NormalizeTypename(op_info.GetOperation());
++            if(op_info.node_type & (TYPE_LOAD | TYPE_STORE | TYPE_MEMCPY | TYPE_EXTERNAL | TYPE_RW))
++            {
++               not_ours.insert(op_name); /// a memory count or a call, decided elsewhere
++               continue;
++            }
++            ++occurrences[op_name];
++         }
++         for(const auto& [op_name, n_uses] : occurrences)
++         {
++            if(not_ours.count(op_name) || hand_characterized_ops.count(op_name))
++            {
++               continue;
++            }
++            if(n_uses <= 1)
++            {
++               ++n_op_single; /// one occurrence has nothing to share, and specializing it is free
++               continue;
++            }
++            if(fun_hls->HLS_C->get_number_fu(op_name, WORK_LIBRARY) != INFINITE_UINT)
++            {
++               continue; /// a number was asked for, and it is not this rule's to overwrite
++            }
++            fun_hls->HLS_C->set_number_fu(op_name, WORK_LIBRARY, n_uses);
++            ++n_op_shared;
++            INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                           "---Shared unit for " + op_name + " in " + fname + ": " + STR(n_uses) +
++                               " occurrence(s), one generic unit instead of a copy per constant");
++         }
++      }
++      INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                     "---Operation sharing: " + STR(n_op_shared) + " operation(s) given a shared unit over " +
++                         STR(n_fun_scanned) + " callee(s), " + STR(n_op_single) + " left specialized for occurring once");
++   }
++
+    if(!parameters->isOption(OPT_top_functions_names))
+    {
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,

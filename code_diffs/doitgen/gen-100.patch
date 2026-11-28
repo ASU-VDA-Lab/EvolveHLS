@@ -1,0 +1,165 @@
+# doitgen, generation 100
+# commit 66bb8ea964567eac4c6575f454e87bcad945d5b5
+
+experiment: polybench-lane-f__nangate45__doitgen
+
+itr-count: 100
+
+summary: the bipartite register allocator charges a sharing pair the write enable and multiplexer selector terms the controller has to decode to tell the two writes apart, on top of the parent lateness penalty
+
+hypothesis: the parent charges crowding by the number of writers a candidate register already has, and both it and its convex sibling gen-07 ended with the measured critical path starting at present_state, 3.35 ns from bit 0 into reg_5 and 3.09 ns from bit 1, so what is in series with the register D input on this design is the state decode and not the writer count. mux_connection_binding lines 1316 to 1352 say what that decode is made of: for every (ending state to destination state) pair of a value defining operation it adds one data transfer into the value register, one activation on that register write enable and one on the selector of every multiplexer the transfer passes, and the controller decodes each term out of present_state. The number of terms a sharing pair puts on that decode is the product of the two values write transition counts, so the new mechanism charges the pair that product, taken from fsm_info operationEndingStates and Rliv getVariableDestinationStates and scaled by the pair existing deltaCost. A pair of values each written on a single transition carries one term and is charged nothing, which leaves the stock cost in place everywhere but on the loop carried values, whose writes span several transitions; those are the values the mechanism keeps off each other registers. Unlike gen-07 convexity it does not spread every value over the fixed column set, so it should cut the effective period and the decode cells without the multiplexer cell count rising. The register count cannot move, it is the number of columns the bipartite solver was given, and the schedule cannot move either, so the gain has to appear in period and area at constant cycles.
+
+suite fingerprint: 1885dba8ecddb1abf15ae28ad9bbfc5cf9e1bc0879ae88b3d015d2f8d66532ea
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 37243dec84146c8e9f9af5e7541f1d496430dfed
+
+parent commit: 1c5c8036275ea4103fb9cafbce179008d5acaf7d
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":250,"memory_policy":"ALL_BRAM","module_binding":"UNIQUE","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.813043017415; best 0.616291166086
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: attribution 0.813043 against a bar of 0.616291, so the compiler change on this branch is 32 percent short of the incumbent and this is a reject; tuned 0.727601 from proposal 6, inline_max_cost=250 with clock_scale=2.0, trial t008, the only proposal to beat the attribution trial, with the reference trial at 0.985401. The mechanism fired and it fired where it was aimed. For the first time on this path the critical path is out of the controller: all ten worst paths start at reg_13 bit 18 in the datapath and end in the inlined sub-function registers, 3.33 ns with 5.99 ns of slack, where the parent ran 3.35 ns from present_state bit 0 and gen-07 3.09 ns from present_state bit 1. The attribution netlist is 13115.396 of area, 15 registers over 30 storage values, 19 multiplexer instances, 532 MUX2_X1, 418 flip-flops, 3.36 ns effective period at 16022 cycles and 17 control steps, so the decode charge bought the period and the multiplexer cells together instead of trading one for the other as gen-07 convexity did. Those numbers are not a clean difference against the parent, which was measured under the older incumbent flags, clock_scale 1.36 with fsm_encoding auto and FSMX off. What the mechanism cannot buy is the cycle count. The incumbent runs this design in 9092 cycles and 15 control steps under these same flags, because its path from the origin carries the accepted scheduling and module allocation ancestors, gen-18 among them, while this branch hangs straight off the origin and carries register binding patches only; latency is 0.6 of the cost, and a 1.76 times cycle gap that no register binding change can reach is the whole of the remaining distance to the bar. The flag rows agree that the period is no longer the binding term: fsm_encoding=binary, shared_input_registers=true, enable_fsmx=false and clock_scale=1.95 all failed to beat the attribution trial, and the only winner was the one proposal that cuts cycles, inline_max_cost=250 with the period opened to clock_scale=2.0, 15392 cycles at 2.60 ns over 26 registers. The direction this node rewards is therefore not more decode pricing but cycles, so a next step from here should either be taken from a node whose path already holds the scheduling ancestors, or spend its move on what sets the iteration latency of BB12, whose ii is 2 against a min of 1 here and 1 in the tuned trial.
+
+targeted files: src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+index 8507ead44..2e90bbd35 100644
+--- a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
++++ b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+@@ -52,6 +52,12 @@
+ /// register is multiplied by 1 + LATE_WRITE_PENALTY * lateness, with lateness in [0,1].
+ static constexpr double LATE_WRITE_PENALTY = 8.0;
+ 
++/// How much two values sharing a register pay for the write enable and multiplexer selector
++/// terms the controller has to decode to tell their writes apart. The pair is charged
++/// DECODE_PENALTY times the product of the two values' write transition counts, less the one
++/// term a pair of single transition values already costs, so the common pair pays nothing.
++static constexpr double DECODE_PENALTY = 1.0;
++
+ template <typename vertex_type>
+ struct register_filter_clique : public filter_clique<vertex_type>
+ {
+@@ -70,14 +76,26 @@ struct register_filter_clique : public filter_clique<vertex_type>
+                                const CustomUnorderedMap<C_vertex, vertex_type>&) const override
+    {
+       size_t acc_cost = 0;
++      size_t decode_cost = 0;
+       auto max_weight = HLS->storage_value_information->get_max_weight();
+       auto vv1 = static_cast<unsigned>(v1);
++      const size_t own_terms = vv1 < sv_write_terms.size() ? sv_write_terms[vv1] : 1;
+       for(auto v2 : candidate_clique)
+       {
+          auto vv2 = static_cast<unsigned>(v2);
+          auto deltaCost = 1 + max_weight - HLS->storage_value_information->get_compatibility_weight(vv1, vv2);
+          THROW_ASSERT(deltaCost > 0, "unexpected value");
+          acc_cost += static_cast<size_t>(deltaCost);
++         /// The two values' writes have to be told apart by the register's write enable and by
++         /// the selector of every multiplexer in front of it: mux_connection_binding adds one
++         /// activation term per (ending state -> destination state) pair of each write, and the
++         /// controller decodes every term out of present_state, in series with the register's D
++         /// input. The number of terms the pair puts on that decode is the product of the two
++         /// counts, so charge the pair that product; a pair of values each written on a single
++         /// transition carries one term and is charged nothing, which leaves the stock cost in
++         /// place everywhere but on the loop carried values.
++         const size_t other_terms = vv2 < sv_write_terms.size() ? sv_write_terms[vv2] : 1;
++         decode_cost += static_cast<size_t>(deltaCost) * (own_terms * other_terms - 1);
+       }
+       /// Every writer a register already has costs the new value one more multiplexer
+       /// level in front of the register: mux_connection_binding gives a register port
+@@ -90,14 +108,16 @@ struct register_filter_clique : public filter_clique<vertex_type>
+       /// it is the number of columns the solver was given.
+       const auto lateness = vv1 < sv_lateness.size() ? sv_lateness[vv1] : 0.0;
+       const auto late_penalty = static_cast<double>(acc_cost) * LATE_WRITE_PENALTY * lateness;
+-      return acc_cost + static_cast<size_t>(std::lround(late_penalty));
++      const auto decode_penalty = static_cast<double>(decode_cost) * DECODE_PENALTY;
++      return acc_cost + static_cast<size_t>(std::lround(late_penalty + decode_penalty));
+    }
+    bool is_filtering() const override
+    {
+       return false;
+    }
+-   register_filter_clique(const hlsRef _HLS, const std::vector<double>& _sv_lateness)
+-       : HLS(_HLS), sv_lateness(_sv_lateness)
++   register_filter_clique(const hlsRef _HLS, const std::vector<double>& _sv_lateness,
++                          const std::vector<size_t>& _sv_write_terms)
++       : HLS(_HLS), sv_lateness(_sv_lateness), sv_write_terms(_sv_write_terms)
+    {
+    }
+ 
+@@ -108,6 +128,11 @@ struct register_filter_clique : public filter_clique<vertex_type>
+    /// for each storage value, the fraction of its control step already spent when the
+    /// value is produced; 0 for a value that is available at the step boundary
+    const std::vector<double>& sv_lateness;
++
++   /// for each storage value, the number of FSM transitions its write is activated on, which
++   /// is the number of terms it puts on the write enable and the selectors of its register;
++   /// 1 for a value written on a single transition
++   const std::vector<size_t>& sv_write_terms;
+ };
+ 
+ WeightedCliqueRegisterBindingSpecialization::WeightedCliqueRegisterBindingSpecialization(
+@@ -193,6 +218,44 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+          }
+       }
+    }
++   /// How many FSM transitions each storage value's write is activated on. For every
++   /// (ending state -> destination state) pair of the defining operation,
++   /// mux_connection_binding adds one data transfer into the value's register, one activation
++   /// on that register's write enable and one on the selector of every multiplexer the
++   /// transfer passes. The controller decodes each of those terms out of present_state, and
++   /// that decode is in series with the register's D input. A value written on a single
++   /// transition costs one term; a loop carried value, written out of several states or into
++   /// several successor states, costs one term per pair.
++   std::vector<size_t> sv_write_terms(number_of_storage_values, 1);
++   if(HLS->Rliv && HLS->fsm_info)
++   {
++      const auto dfg = FB->GetOpGraph(FunctionBehavior::DFG);
++      const auto& ssa2def = dfg.CGetGraphInfo().SSA2Def;
++      const auto& ending_states = HLS->fsm_info->operationEndingStates;
++      for(auto vi = 0U; vi < number_of_storage_values; ++vi)
++      {
++         const auto var = HLS->storage_value_information->get_variable(vi).first;
++         const auto def_it = ssa2def.find(var);
++         if(def_it == ssa2def.end())
++         {
++            continue;
++         }
++         const auto states_it = ending_states.find(def_it->second);
++         if(states_it == ending_states.end())
++         {
++            continue;
++         }
++         size_t terms = 0;
++         for(const auto estate : states_it->second)
++         {
++            terms += HLS->Rliv->getVariableDestinationStates(estate, def_it->second, var).size();
++         }
++         if(terms > 1)
++         {
++            sv_write_terms[vi] = terms;
++         }
++      }
++   }
+    for(auto vi = 0U; vi < number_of_storage_values; ++vi)
+    {
+       register_clique->add_vertex(vi, STR(vi));
+@@ -263,7 +326,7 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+          register_clique->writeDot(FB->GetDotPath() / "HLS_RegisterBinding.dot");
+       }
+       /// performing clique covering
+-      register_filter_clique<unsigned> fc(HLS, sv_lateness);
++      register_filter_clique<unsigned> fc(HLS, sv_lateness, sv_write_terms);
+       register_clique->exec(fc);
+       /// vertex to clique map
+       CustomUnorderedMap<unsigned, unsigned int> v2c;

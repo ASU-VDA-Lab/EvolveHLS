@@ -1,0 +1,135 @@
+# ludcmp, generation 19
+# commit 055aa1214e7824b0653b7cc29be4f231f82e350e
+
+experiment: polybench-lane-a__nangate45__ludcmp
+
+itr-count: 19
+
+summary: a loop body pipelined at II gets only the instances the II can use of an unconstrained unit that costs more than the multiplexers sharing it installs, ceil(operations/II), instead of as many as the dependences allow
+
+hypothesis: the reference named the units the measured path runs through by a structural test the allocator already knows, and said in as many words that an unconstrained unit is not named, since module binding decides how many instances it gets. In a pipelined loop body module binding has no such freedom: the peak number of operations the scheduler puts in one modulo slot is a lower bound on the instances binding must build, and nothing in exec bounds that peak, because the schedulability test compares the used instances against INFINITE_UINT. compute_minmaxII skips every INFINITE_UINT unit when it builds resMII, exactly because ceil(operations/instances) is not a bound when the instances are free, so the II is already fixed by something else and ceil(operations/II) instances are enough to sustain it. Every instance above that is area the schedule cannot spend: the unit, its operand multiplexers and the registers its extra concurrent values need. The cap names a unit by the same economics module binding uses, compute_normalized_area above two, one multiplexer input on each of the two operand ports, so the cheap and delay critical units keep the concurrency they had; memory units are left to the channel count; and only single cycle operations are named, which is what makes the cap safe, since when every slot of a unit sits at the cap then II times cap operations of it are already placed and none are left to block. The reference lesson named area as the next target, 98 muxes and 1473 MUX2_X1 cells against 20 registers, so this should cut area for a slightly longer iteration latency, which is near free in cycles while the II holds.
+
+suite fingerprint: 32ed6bc127d8bc0235a81306b0ec940456e2865e26797def4a5b2cb09941a31d
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 7e09824bfe5273edc3848d2f033ae1e701a6ba12
+
+parent commit: f57383b54b701421d3675c96925e5a42c3394778
+
+operator: e2 61c7807257254c9e3f67bb1da29ece8c57936ad2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.3,"constdiv_lowering_mode":"llvm_magic","constmul_enable":false,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":true,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.556069999278; best 0.537114673423
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The cap fires, holds the II, and delivers the area it promised, but it buys that area with two control steps that cost more than the area is worth. The attribution trial, the patched compiler under the incumbent flags, costs 0.556070 against the incumbent bar of 0.537115, so this rejects. The mechanism is not inert and not a near miss: against the incumbent run, control steps rise 55 to 57, states 87 to 89, cycles 59754 to 60457, and the two structures the cap targets both fall, muxes 98 to 96 and MUX2_X1 cells 1473 to 1357. The feasibility argument held exactly as written: all four loops stay at II 2 with iteration latency 6, registers stay 20 against a lower bound of 20, storage values stay 125, scheduler slack stays 0.0 and the 12 performance conflicts stay, so no loop was pushed to a larger II and no operation was starved. What went wrong is the price. Area rose 21241.963 to 21528.977 um2 and the effective period rose 2.784313 to 2.894545 ns, and the period rise is the mechanism backfiring on itself: the operations of the instances the cap removes go onto the instances that stay, which widens the input selection in front of them, and the critical path moved into exactly that selection, from Datapath reg_3 to Datapath reg_1 on the incumbent to Datapath reg_2 into the shared soft-float subtracter register reg_9 here, 2.86 ns with 3.61 ns of slack. Latency therefore grew about 5 percent, 1.2 percent in cycles and 4 percent in period, against an area that grew 1.4 percent, and at weights 0.6 and 0.4 that is the whole 0.019 of the regression. The flag search then showed the area claim is real but small. The winner is proposal 3, fsm_encoding binary alone at the incumbent clock scale, tuned 0.549405, and it is the only configuration in the pair so far whose area sits below the incumbent, 20916.91 um2 against 21241.963 with 1234 MUX2_X1 cells and 13660 instances, on the same 57 steps, 89 states, 60457 cycles and 2.894662 ns; it is still 0.012 above the bar, because a 1.5 percent area win cannot pay for a 5 percent latency loss. Binary plus clock_scale 1.4 is next at 0.549991, clock_scale 1.4 alone 0.554801, and clock_scale 1.35 reproduces the attribution design to six digits at 0.556070. The two knobs of this stage no trial had ever moved are now both refuted, and refuted hard: mux_margins costs 1.091364 at 0.25 and 1.047880 at 0.5, worse than the origin itself, and cprf 0.9 costs 0.673552 alone and 0.651927 with binary, which agrees with the reference finding that this design loses badly whenever its effective step budget shrinks. The reference trial at stock low-level values scored 0.802317. All 10 trials passed, none failed and none were dropped. The lesson for the next step in this component is that a control step is unaffordable here: it is paid twice, once in cycles and once in the period that the extra state and its wider sharing lengthen, so a scheduling heuristic that wants the 0.4 weighted area has to take it at a fixed step count, by changing which operations share a slot rather than how many slots there are.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..a7943b237 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -1058,6 +1058,76 @@ bool parametric_list_based::exec(
+    CustomUnorderedSet<OpGraph::vertex_descriptor> RW_stmts;
+    compute_RW_stmts(RW_stmts, flow_graph, HLSMgr, funId);
+ 
++   /// How many instances of an unconstrained unit a loop body pipelined at II is allowed to run at once.
++   ///
++   /// The allocator fixes the instance count of a constrained unit, and a hop into one of those is already priced.
++   /// An unconstrained unit has no such limit here: the schedulability test below compares the used instances
++   /// against INFINITE_UINT, so list scheduling puts as many of that unit's operations in one modulo slot as the
++   /// data dependences allow, and module binding then has to build one instance per operation in the fullest slot.
++   /// Inside a body pipelined at II that peak buys nothing. The initiation interval is already fixed when this
++   /// runs, and an unconstrained unit can never be what fixes it: compute_minmaxII skips every INFINITE_UINT unit
++   /// when it builds resMII, exactly because ceil(#operations / #instances) is not a bound when the instances are
++   /// free. So ceil(#operations / II) instances are enough to sustain the II, and every instance above that is
++   /// area the schedule cannot spend -- the unit, its operand multiplexers and the registers its extra concurrent
++   /// values need.
++   ///
++   /// Which units are named. Capping an instance count trades a copy of the unit for wider input selection on the
++   /// copies that stay, so it only pays on a unit that costs more than the selection sharing it installs: one more
++   /// multiplexer input on each of its two operand ports. compute_normalized_area is the ratio module binding
++   /// itself uses for that judgement, so the test is a normalized area above two. A unit at or below that price
++   /// keeps the concurrency it had, which leaves the cheap and delay critical ones -- the adders, the comparators,
++   /// the address arithmetic -- untouched. Memory units are left alone as well: their concurrency is the channel
++   /// count, governed by the load/store attributes of this very table.
++   ///
++   /// Only single cycle operations are named, and that is what makes the cap safe. A multi cycle operation holds
++   /// its modulo slot for every cycle of its latency, so a few long operations could hold every slot at the cap
++   /// while their own siblings wait forever. A single cycle operation occupies one slot once, so when every slot
++   /// of a unit sits at the cap, II*cap >= #operations of it are already placed and none are left to block.
++   CustomMap<unsigned int, unsigned int> instance_cap;
++   if(LPBB_predicate && LP_II > 0)
++   {
++      CustomMap<unsigned int, unsigned int> shareable_use;
++      for(const auto operation : Operations)
++      {
++         const auto count_fu = [&](unsigned int fu) {
++            if(HLS->allocation_information->get_number_fu(fu) != INFINITE_UINT ||
++               HLS->allocation_information->is_direct_access_memory_unit(fu) ||
++               HLS->allocation_information->is_indirect_access_memory_unit(fu) ||
++               HLS->allocation_information->get_cycles(fu, operation, flow_graph) > 1)
++            {
++               return;
++            }
++            ++shareable_use[fu];
++         };
++         unsigned int fu_id;
++         if(HLS->allocation_information->is_vertex_bounded_with(operation, fu_id))
++         {
++            count_fu(fu_id);
++         }
++         else
++         {
++            for(const auto fu : HLS->allocation_information->can_implement_set(operation))
++            {
++               count_fu(fu);
++            }
++         }
++      }
++      for(const auto& fu_use : shareable_use)
++      {
++         if(HLS->allocation_information->estimate_mux_area(fu_use.first) <= 0.0 ||
++            HLS->allocation_information->compute_normalized_area(fu_use.first) <= 2.0)
++         {
++            continue;
++         }
++         const auto cap = std::max(1u, (fu_use.second + LP_II - 1) / LP_II);
++         instance_cap[fu_use.first] = cap;
++         INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, output_level,
++                        "---   Instance cap " + STR(cap) + " for " +
++                            HLS->allocation_information->get_fu_name(fu_use.first).first + " (" +
++                            STR(fu_use.second) + " operations, II=" + STR(LP_II) + ")");
++      }
++   }
++
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "   Starting scheduling...");
+    resource_table<LPBB_predicate> used_resources;
+    bool LPBB_satisfied = !LPBB_predicate;
+@@ -1253,6 +1323,18 @@ bool parametric_list_based::exec(
+                }
+                bool schedulable =
+                    used_resources.getRefResource(fu_type) != HLS->allocation_information->get_number_fu(fu_type);
++               if(schedulable)
++               {
++                  /// An unconstrained unit of a pipelined body is held to the instances its II can use.
++                  const auto cap_it = instance_cap.find(fu_type);
++                  if(cap_it != instance_cap.end() && used_resources.getRefResource(fu_type) >= cap_it->second)
++                  {
++                     schedulable = false;
++                     INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                    "---Instance cap " + STR(cap_it->second) + " reached for " +
++                                        HLS->allocation_information->get_fu_name(fu_type).first);
++                  }
++               }
+                auto update_Infeasible = [&]() -> bool {
+                   unsigned infeasable_value;
+                   if(infeasable_counter.find(current_vertex) == infeasable_counter.end())

@@ -1,0 +1,147 @@
+# jacobi-1d, generation 44
+# commit b8ebe6b3f1c3996a5e0f043068aeadfd6a3a7754
+
+experiment: polybench-lane-b__nangate45__jacobi-1d
+
+itr-count: 44
+
+summary: give every unconstrained, single cycle, fold-profitable library unit a replication budget of half its operations, so module allocation forces the folds module binding refuses
+
+hypothesis: this pair shares nothing. The candidate list this component builds leaves almost every library unit at INFINITE_UINT instances, and that value is not neutral downstream: compute_condition1 in cdfc_module_binding (src/HLS/binding/module/cdfc_module_binding.cpp:797) is armed only for units whose get_number_fu is INFINITE_UINT, and it then drops every compatibility edge whose shared input mux would not fit the slack left inside the control step the two operations sit in. This design is one chained combinational expression that fills its control step in the scheduler own model -- scheduler_fmax 133.97 MHz against a 7.4375 ns step, scheduler slack 1.2859 ns -- so no edge survives the filter and the netlist holds one module per operation: modules 1543 against easy_total 1549. A finite constraint changes both halves of that refusal, because the clique covering is handed max_resources() and disabling_slack_based_binding switches the mux time filter off, so the fold may spend the 6.27 ns the placed design really has. The post-pass therefore caps each unconstrained, synthesizable, non-memory, non-proxy, single cycle unit at ceil(operations / 2) instances, and only where one avoided instance pays for the two way mux a fold puts in front of each input (get_area above twice estimate_mux_area). Two is the weakest cap that can fold anything and the one that leaves the schedule of a design built from repeated identical regions alone, since each region holds about half of a type operations. It should move area, which is worth 2.7 times cycles per percent in this pair cost (0.4 times 0.6470 against 0.6 times 0.1588), so even a fold paid for in control steps pays.
+
+suite fingerprint: d35d6f0a0d73c586fb19dafb22ae792460e9c82759986a7cdfbe412dec6fbea3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: d5f14d3267d684706996f034983e7ca109e103fd
+
+parent commit: cff0016eac81cd788d19d5fe8fc3e312fc53e107
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.75,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.85,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":400,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.349266194345; best 0.34864924763
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the budget fires and finds almost nothing to bite on, and it refutes the premise it was built from rather than the mechanism. The attribution trial flags/t001, the candidate under the incumbent flags, costs 0.34926619434469014 against the incumbent bar 0.3486492476297053, 0.18 percent worse, so this rejects; the tuned score is the same number because the attribution trial is the winner, and it is the same number as the parent to all seventeen digits. Every physical metric is the parent exactly: area 23283.244 um2, effective period 2.4777610942091988 ns, cycles 1442, control steps 22, states 167, registers 83 at lower bound 83, muxes 161, storage values 176, instances 14166, nets 16649, flip flops 1530, MUX2_X1 1195, DFF_X1 849, modules 1543. One number did move, performance conflicts 2989 to 3019, which is how I know the patch is live and not a stale build: that count is module binding own conflict graph, and the reference trial flags/t002, the incumbent high level values with stock low level values, costs 0.9873358826381531 against the parent own reference of 0.9633127431389927, so under a 5.0 ns step and inline_max_cost 60 the same patch changes the netlist by 2.5 percent for the worse. So the cap is being set on some units and is being honoured; it simply cannot fold this design under the incumbent configuration. The reason is in the digest and it is the one assumption I did not check. modules 1543 against easy_total 1549 says one module per operation, which was the premise and is confirmed, but the operations are not pooled into a few types: this component specializes a unit per operation precision and per constant, so the 242 ui_shl_node_FU, 260 ui_and_node_FU, 242 ui_shr_node_FU and 231 UUdata_converter_FU modules are spread over almost as many distinct functional unit ids, each holding one operation. A per type budget of ceil(n/2) with the n_operations >= 2 guard therefore skipped nearly every unit, and the few with two or more operations were either refused by the area test or left unfoldable because their operations share the one control step, where a fold is a conflict and not a choice. The budget could only have bitten through the scheduler, and the schedule is identical, so no cap ever fell below a per step need either. The lesson for the next node here is that forced sharing in this component has to work across specializations, not within one: the lever is which operations are allowed to land on the same functional unit id in the first place, the max_prec and constant_id keys that split fu_list at allocation.cpp:2124 and 2173, and not how many instances of an id are permitted. The flag half of the generation was lost to my own error and is worth nothing: I wrote bram_high_latency as the integer 3 where its domain holds the strings off|3|4, the evaluator rejected the whole file with proposal 5: bram_high_latency=3 is outside its domain, and the generation was measured with the attribution and reference trials only, 2 measured, 0 proposed, 0 failed, 0 dropped. timing_model=SIMPLE, rom_duplication, distram_threshold=64, no_async_memories and fsm_encoding=one-hot are all still unmeasured on this pair and are still the open knobs worth a trial.
+
+targeted files: src/HLS/module_allocation/allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation.cpp b/src/HLS/module_allocation/allocation.cpp
+index d4464fd7d..03d1cd753 100644
+--- a/src/HLS/module_allocation/allocation.cpp
++++ b/src/HLS/module_allocation/allocation.cpp
+@@ -2324,6 +2324,107 @@ DesignFlowStep_Status allocation::InternalExec()
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                      "---Number of complex operations: " + STR(allocation_information->n_complex_operations));
+    }
++
++   /// Replication budget: an instance of a functional unit has to earn its area by serving more
++   /// than one operation.
++   ///
++   /// The candidate list built above leaves almost every library unit at INFINITE_UINT instances,
++   /// and that value is not neutral: module binding reads it as permission to refuse every fold.
++   /// compute_condition1 in cdfc_module_binding is armed only for units whose get_number_fu is
++   /// INFINITE_UINT, and it then drops every compatibility edge whose shared input mux would not
++   /// fit the slack left inside the control step the two operations sit in. A datapath that is one
++   /// chained combinational expression fills its control step in the scheduler's own timing model,
++   /// so no edge survives the filter and the netlist ends up holding exactly one instance per
++   /// operation, however many control steps apart those operations are and however much slack the
++   /// placed design really has against the clock.
++   ///
++   /// A finite constraint changes both halves of that refusal. The clique covering is handed
++   /// max_resources(), so it has to fold the operations of the type onto that many instances, and
++   /// disabling_slack_based_binding switches the mux time filter off, so the fold is allowed to
++   /// spend the margin the post-route period actually carries. What a cap costs is paid in the
++   /// scheduler, which will not admit more than the cap of one type into one control step, so a cap
++   /// below the number of operations of the type that are concurrent in the busiest step buys the
++   /// area back in control steps.
++   ///
++   /// REUSE_PER_INSTANCE is the budget: an instance must carry at least this many operations, so a
++   /// type with n of them may be replicated ceil(n / REUSE_PER_INSTANCE) times. Two is the weakest
++   /// cap that can fold anything, and it is also the cap that leaves the schedule of a design built
++   /// out of repeated identical regions alone: each region holds about half of every type's
++   /// operations, which is exactly the budget, so no step overflows and the fold lands between the
++   /// regions instead.
++   ///
++   /// The cap is taken only where one avoided instance pays for the fold. Putting two operations on
++   /// one unit adds a two way mux in front of each of its inputs, so the unit is worth folding only
++   /// when its own area is more than the muxes an input pair needs; below that the fold is a loss
++   /// whatever the slack is, and that is the part of the stock filter worth keeping. Units that
++   /// already carry a constraint, memory and channel units, proxies, the work and interface
++   /// libraries and anything that is not single cycle are left exactly as they were.
++   static const unsigned int REUSE_PER_INSTANCE = 2;
++   static const unsigned int MUX_PORTS_PER_INSTANCE = 2;
++   for(unsigned int fu_id = 0; fu_id < allocation_information->get_number_fu_types(); ++fu_id)
++   {
++      if(allocation_information->tech_constraints[fu_id] != INFINITE_UINT)
++      {
++         continue;
++      }
++      if(!allocation_information->has_to_be_synthetized(fu_id))
++      {
++         continue;
++      }
++      if(allocation_information->get_number_channels(fu_id) >= 1 ||
++         allocation_information->is_memory_unit(fu_id) ||
++         allocation_information->is_indirect_access_memory_unit(fu_id))
++      {
++         continue;
++      }
++      if(allocation_information->get_worst_number_of_cycles(fu_id) > 1)
++      {
++         continue;
++      }
++      const auto fu_names_it = allocation_information->id_to_fu_names.find(fu_id);
++      if(fu_names_it == allocation_information->id_to_fu_names.end())
++      {
++         continue;
++      }
++      const auto& fu_library = fu_names_it->second.second;
++      if(fu_library == WORK_LIBRARY || fu_library == PROXY_LIBRARY || fu_library == INTERFACE_LIBRARY)
++      {
++         continue;
++      }
++      if(allocation_information->precision_map.find(fu_id) == allocation_information->precision_map.end())
++      {
++         continue;
++      }
++      const auto fu_node = GetPointer<functional_unit>(allocation_information->list_of_FU[fu_id]);
++      if(!fu_node || !fu_node->area_m)
++      {
++         continue;
++      }
++      const auto fu_operations_it = allocation_information->fus_to_node_id.find(fu_id);
++      if(fu_operations_it == allocation_information->fus_to_node_id.end())
++      {
++         continue;
++      }
++      const auto n_operations = static_cast<unsigned int>(fu_operations_it->second.size());
++      if(n_operations < REUSE_PER_INSTANCE)
++      {
++         continue;
++      }
++      const auto fu_area = allocation_information->get_area(fu_id);
++      const auto fold_mux_area =
++          static_cast<double>(MUX_PORTS_PER_INSTANCE) * allocation_information->estimate_mux_area(fu_id);
++      if(fu_area <= fold_mux_area)
++      {
++         continue;
++      }
++      const auto replication_budget = (n_operations + REUSE_PER_INSTANCE - 1) / REUSE_PER_INSTANCE;
++      INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                     "Replication budget " + STR(replication_budget) + " for " + fu_names_it->second.first + ": " +
++                         STR(n_operations) + " operations, area " + STR(fu_area) + " against fold mux area " +
++                         STR(fold_mux_area));
++      allocation_information->tech_constraints[fu_id] = replication_budget;
++   }
++
+    if(!allocation_information->node_id_to_fus.empty() and bb_version == 0)
+    {
+       for(const auto& op : allocation_information->node_id_to_fus)

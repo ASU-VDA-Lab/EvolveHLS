@@ -1,0 +1,129 @@
+# deriche, generation 3
+# commit ad9fd268dbe2d628b88da3432690532c1b304995
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 03
+
+summary: list1 falls back to the height of an operation, in execution time, when the constraints file names no priority
+
+hypothesis: scheduler=list1 is STATIC_FIXED, whose priority map is filled only by a user constraints file. This run passes none, so the lookup of a vertex name in string_priority_value default-constructs 0 for every operation and PrioritySorter falls through to a lexicographic compare of vertex names, so the incumbent issues deriche the ready list in an arbitrary name order. Replace that empty fallback with the height of the operation, the longest path in execution time from it to a sink of the region, computed by an iterative post-order walk of the feedback-free dependence graph and scaled to a thousandth of a control step. A priority read from the constraints file still wins. Operations that start a long float chain should then leave the ready list first and shorten the recurrence loops, moving latency, both control steps and cycles. Because the height is measured in time rather than in control steps it also orders operations inside one step, which cstep-granular mobility, list0 and list2, cannot.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.45,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.596063665136; best 0.583470637028
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The patch reaches the netlist, rtl.diff is non-empty in the attribution trial flags/t001, unlike gen-01 and gen-02, which were inert. It still does not pay. Attribution 0.596064 against a bar of 0.583471, so the compiler change is 2.2 percent worse than the incumbent. The hypothesis is refuted on its own terms. The height priority left latency untouched at 76 control steps and 60887 cycles, within 2 cycles of the same flags on stock list1, so reordering the ready list never shortened a recurrence loop. Area is where it lost, 71050.727 against about 69706 for the stock order at these flags, with muxes up to 210 and 12 performance conflicts where the 1.45 trial reports none. Issuing the tallest chain first spread operations over more functional units and the interconnect paid for it. The tuned score is 0.595687, from proposal 1, clock_scale 1.45, which beats the attribution trial by only 0.0004, so the flag search added almost nothing on top. The ladder above it reverses cleanly, 1.6 at 0.605545, 1.75 at 0.618383, 1.9 at 0.631572, so clock_scale is at its optimum near 1.45 and the 1.33 to 1.45 trend from gen-02 does not extend upward. no_chain_memories at 1.75 was worse still at 0.643307, and fsm_encoding=binary at 1.6 scored identically to auto at 1.6, so auto already picks binary here. The reference trial is 0.798574.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..33a409889 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -1027,9 +1027,88 @@ bool parametric_list_based::exec(
+       {
+          CustomUnorderedMapUnstable<OpGraph::vertex_descriptor, int> priority_value;
+          CustomMap<std::string, int> string_priority_value = HLS->HLS_C->get_scheduling_priority();
++         /// The user supplies a priority only through the constraints file, and only for the operations it
++         /// names. Without one the fixed priority is zero everywhere and the ready list degenerates to the
++         /// lexicographic order of the vertex names. Fall back instead to the height of the operation: the
++         /// longest path, in execution time, from the operation to a sink of the region. An operation that
++         /// starts a long dependence chain then leaves the ready list first, and because the height is
++         /// measured in time rather than in control steps it also orders operations that share a control
++         /// step. A priority read from the constraints file always wins over the computed one.
++         CustomUnorderedMap<OpGraph::vertex_descriptor, double> op_height;
++         {
++            /// Time charged to one operation: its execution time, or the control steps it occupies when it
++            /// spans more than one.
++            const auto op_time = [&](const OpGraph::vertex_descriptor v) -> double {
++               const auto fu_type = HLS->allocation_information->GetFuType(v);
++               const auto time_latency = HLS->allocation_information->GetTimeLatency(v, fu_type);
++               const auto cycles = HLS->allocation_information->GetCycleLatency(v);
++               auto charged = time_latency.first;
++               if(cycles > 1)
++               {
++                  charged = std::max(charged, static_cast<double>(cycles) * clock_cycle);
++               }
++               return charged;
++            };
++            /// flow_graph is the region's dependence graph without the feedback edges, so it is acyclic and
++            /// a post-order walk of it visits every successor of an operation before the operation itself.
++            /// The walk keeps its own stack: a function can hold thousands of operations in one chain.
++            CustomUnorderedSet<OpGraph::vertex_descriptor> visited;
++            std::vector<std::pair<OpGraph::vertex_descriptor, bool>> to_visit;
++            for(const auto seed : Operations)
++            {
++               if(visited.find(seed) != visited.end())
++               {
++                  continue;
++               }
++               to_visit.emplace_back(seed, false);
++               while(!to_visit.empty())
++               {
++                  const auto current = to_visit.back();
++                  to_visit.pop_back();
++                  if(current.second)
++                  {
++                     double successor_height = 0.0;
++                     for(const auto& oe : flow_graph.out_edges(current.first))
++                     {
++                        const auto target = flow_graph.target(oe);
++                        const auto height_it = op_height.find(target);
++                        if(height_it != op_height.end())
++                        {
++                           successor_height = std::max(successor_height, height_it->second);
++                        }
++                     }
++                     op_height[current.first] = successor_height + op_time(current.first);
++                     continue;
++                  }
++                  if(visited.find(current.first) != visited.end())
++                  {
++                     continue;
++                  }
++                  visited.insert(current.first);
++                  to_visit.emplace_back(current.first, true);
++                  for(const auto& oe : flow_graph.out_edges(current.first))
++                  {
++                     const auto target = flow_graph.target(oe);
++                     if(operations.find(target) != operations.end() && visited.find(target) == visited.end())
++                     {
++                        to_visit.emplace_back(target, false);
++                     }
++                  }
++               }
++            }
++         }
+          for(auto op : Operations)
+          {
+-            priority_value[op] = string_priority_value[flow_graph.CGetNodeInfo(op).vertex_name];
++            const auto user_priority = string_priority_value.find(flow_graph.CGetNodeInfo(op).vertex_name);
++            if(user_priority != string_priority_value.end())
++            {
++               priority_value[op] = user_priority->second;
++            }
++            else
++            {
++               /// A thousandth of a control step is the resolution of the computed priority.
++               priority_value[op] = static_cast<int>(op_height[op] * 1000.0 / clock_cycle);
++            }
+          }
+          Priority = refcount<priority_data<int>>(new priority_fixed(priority_value));
+          break;

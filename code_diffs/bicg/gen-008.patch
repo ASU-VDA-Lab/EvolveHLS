@@ -1,0 +1,144 @@
+# bicg, generation 8
+# commit 61084c0b9a26d88be878361815d52f739f7575a0
+
+experiment: polybench-lane-c__nangate45__bicg
+
+itr-count: 08
+
+summary: function_allocation: the calls that queue for one shared instance of a called function are ordered, a call closing a loop-carried dependence first and then by the dependence chain waiting below it
+
+hypothesis: this pass constrains every reached callee to one instance, so all the calls a caller issues to one callee queue for that single module, and under the incumbent scheduler list1, which is STATIC_FIXED, the list scheduler takes the order of that queue from the fixed scheduling priority of each operation alone. No pass in bambu ever calls set_scheduling_priority: the only writer is the XML constraints reader, and the experiment states its constraints on the command line, so every operation has priority 0 and PrioritySorter falls back to comparing operation names, which makes the order of the queue an accident of statement numbering. On bicg the one 2-cycle __float_add instance is occupied 4 of the inner loops 5 cycles, with minII=3, II=5 and iteration latency 6, so which of its two calls takes it first is the one thing that could let the pipeliner reach II=4 and cut a fifth of the 7293 cycles. The queue is a consequence of the allocation decision this pass makes, so this pass states its order: a call that closes a loop-carried dependence goes first, because a cycle of delay on a recurrence is paid again by every iteration while a cycle off one is paid once, and among calls on the same footing the one with the longest dependence chain waiting below it goes first. A priority orders only the operations of one functional unit type, so this decides nothing but which call reaches the shared module first, and it adds no hardware, which is the direction gen-04 was rewarded for
+
+suite fingerprint: 1ca8cf37056496bea1aff7042ff151f279befce3cb9a6bc0f71a963d4c7765ad
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 662a2f1bf49b049a56a9585c4bc675be0323ea06
+
+parent commit: 662a2f1bf49b049a56a9585c4bc675be0323ea06
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.6225179176499092,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.66421865708; best 0.66421865708
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism reached the netlist unchanged. The attribution trials RTL hash is 9719e1afd9f02dd7, bit for bit the incumbents winning gen-04 trial, and every reported figure is identical: 17 control steps, 20 states, minII=3, II=5, iteration latency 6, 12 registers, 322 flip-flops, 72 modules, area 12748.32 um2, path 3.267 ns and 7293 cycles. The attribution score is 0.664219 against the bar of 0.664219, a tie and not strictly below it, so this is a reject with no improvement, and the tuned score is the same number because the attribution trial won the search and no proposal beat it. The node is inert, and why is the useful part. On bicg the only callees are the two soft-float leaves, each with exactly 2 direct call points from kernel_bicg, so the queue this heuristic orders has two entries. Both calls to __float_add close a recurrence: the inner loop accumulates q of i through one and reads and writes s of j through the other, and with addresses unknown at compile time bambus memory dependences make both load-store pairs loop-carried. So both took the recurrence rank, their dependence heights below them matched, the priorities tied, and PrioritySorter fell back to the same name comparison as before. The lever is live and still unclaimed, but it has nothing to decide on a two-entry queue of symmetric calls: it needs a callee with three or more call points, or calls that differ in what waits below them. The flag search added nothing on top but measured this components wall exactly. inline_max_cost=400 crossed the inlining threshold that 150 did not reach in gen-05: both soft-float callees were inlined, the shared-instance queue disappeared, and the loop reached precisely the II=4 the queue was blocking, with cycles 7293 to 5889, down 19.3 percent, control steps 17 to 16, path 3.267 to 3.047 ns and latency 23826 to 17943 ns, down 24.7 percent. It still scored 0.762308, because area went 12748 to 20021 um2, up 57.1 percent, flip-flops 322 to 767 and modules 72 to 803. inline_max_cost=1000 scored the same to every digit, so 400 already inlines everything there is to inline, and 400 with clock_scale 1.4 was worse at 0.811184. That is this components trade on bicg in numbers: breaking the sharing buys II=4 and a quarter of the latency for 57 percent of the area, and at 2.5e-5 per um2 against 1.449e-5 per ns the area side wins by more than two to one. It confirms gen-01 quantitatively, and the next node here should not look for parallelism again. function_proxy=true is not inert, as the stage table left open: it scored 0.786815, with cycles 8658 up 18.7 percent, area 14780 up 16.0 percent, 644 MUX2_X1 cells against 446 and one extra module, so the proxy route costs on both axes. clock_scale 1.55 at 0.774113 and 1.7 at 0.692039 confirm 1.6225 once more, and constmultdiv_score=area was identical to the attribution trial to every digit. The reference trial, stock low-level values at clock_scale 1.0, scored 0.924362
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..8a86943c3 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -57,6 +57,81 @@
+ #include "utility.hpp"
+ #include <boost/range/adaptor/reversed.hpp>
+ 
++#include <algorithm>
++#include <list>
++
++/**
++ * @brief Longest dependence chain, counted in operations, from every operation down to a sink.
++ *
++ * The graph must carry no feedback edge, so FLSAODG and not FFLSAODG: with the feedback edges in
++ * it the chain below an operation on a loop-carried dependence has no length.
++ * @param dependences is the acyclic dependence graph of one function
++ * @return for each operation, the number of operations on the longest chain waiting below it
++ */
++static CustomOrderedMap<gc_vertex_descriptor, size_t> dependence_height(const OpGraph& dependences)
++{
++   std::list<gc_vertex_descriptor> sinks_first;
++   dependences.ReverseTopologicalSort(sinks_first);
++   CustomOrderedMap<gc_vertex_descriptor, size_t> height;
++   for(const auto current : sinks_first)
++   {
++      size_t below = 0;
++      for(const auto& oe : dependences.out_edges(current))
++      {
++         below = std::max(below, 1 + height.at(dependences.target(oe)));
++      }
++      height[current] = below;
++   }
++   return height;
++}
++
++/**
++ * @brief Orders the calls that have to queue for one shared instance of a called function.
++ *
++ * Constraining a called function to a single instance makes every call one caller issues to it
++ * queue for that one module, and the list scheduler takes the order of that queue from the fixed
++ * scheduling priority of each call. No pass sets that priority, so the queue is ordered by the
++ * operation name alone. The queue is a consequence of the allocation decision this pass makes, so
++ * this pass states its order: a call that closes a loop-carried dependence goes first, because a
++ * cycle of delay on a recurrence is paid again by every iteration of the loop while a cycle of
++ * delay off one is paid once; among the calls on the same footing the one with the longest
++ * dependence chain waiting below it goes first. Only these calls get a priority, and a priority
++ * only ever orders the operations of one functional unit type, so this decides nothing but which
++ * call reaches the shared module first.
++ * @param HLSMgr is the HLS manager
++ * @param caller_id is the index of the calling function
++ * @param HLS_C are the constraints of the calling function
++ * @param call_points are the statements of the caller that call the shared function
++ */
++static void order_shared_calls(const HLS_managerRef& HLSMgr, unsigned int caller_id,
++                               const HLS_constraintsRef& HLS_C,
++                               const CustomOrderedSet<unsigned int>& call_points)
++{
++   const auto FB = HLSMgr->CGetFunctionBehavior(caller_id);
++   const auto dependences = FB->GetOpGraph(FunctionBehavior::FLSAODG);
++   const auto with_feedback = FB->GetOpGraph(FunctionBehavior::FFLSAODG);
++   const auto& stmt_to_op = dependences.CGetGraphInfo().ir_node_to_operation;
++   const auto height = dependence_height(dependences);
++   /// a recurrence outranks any chain length, whatever the size of the caller
++   const size_t recurrence_rank = dependences.num_vertices();
++   for(const auto call_point : call_points)
++   {
++      const auto op_it = stmt_to_op.find(call_point);
++      if(op_it == stmt_to_op.end())
++      {
++         continue;
++      }
++      const auto call_op = op_it->second;
++      auto priority = height.at(call_op);
++      if(with_feedback.IsReachable(call_op, call_op))
++      {
++         priority += recurrence_rank;
++      }
++      HLS_C->set_scheduling_priority(dependences.CGetNodeInfo(call_op).vertex_name,
++                                     static_cast<int>(priority));
++   }
++}
++
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+                                                    const HLSFlowStep_Type _hls_flow_step_type)
+@@ -342,6 +417,22 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                   multiplicity = res_mult;
+                }
+ 
++               /// one instance of the called function serves every call this caller issues to it:
++               /// say in which order those calls reach it
++               if(multiplicity)
++               {
++                  const auto work_instances = HLS_C->get_number_fu(called_fu_name, WORK_LIBRARY);
++                  const auto interface_instances = HLS_C->get_number_fu(called_fu_name, INTERFACE_LIBRARY);
++                  const auto single_instance =
++                      (work_instances != INFINITE_UINT && work_instances / multiplicity == 1) ||
++                      (interface_instances != INFINITE_UINT && interface_instances / multiplicity == 1);
++                  const auto& call_edge_info = subgraph.CGetEdgeInfo(eo);
++                  if(single_instance && call_edge_info.direct_call_points.size() > 1)
++                  {
++                     order_shared_calls(HLSMgr, current_id, HLS_C, call_edge_info.direct_call_points);
++                  }
++               }
++
+                //               std::cerr << "called_fu_name=" << called_fu_name << "\n";
+                //               std::cerr << "res=" << HLS_C->get_number_fu(called_fu_name, WORK_LIBRARY) << "\n";
+                //               std::cerr << "res=" << HLS_C->get_number_fu(called_fu_name, INTERFACE_LIBRARY) << "\n";

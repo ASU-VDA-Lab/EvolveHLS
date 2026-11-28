@@ -1,0 +1,73 @@
+# gemver, generation 28
+# commit c4f7491b2e51ea2991742ee406c15c4f691995a9
+
+experiment: polybench-lane-a__nangate45__gemver
+
+itr-count: 28
+
+summary: charge a call 0.75 of the called module clock budget for its last control step, instead of the whole budget
+
+hypothesis: add_library characterizes every compiled function as an operation whose last cycle costs estimate_call_delay, and estimate_call_delay returned the whole clock budget. On gemver every float multiply and add is such a call, so each was billed 7.0 ns of a 7.0 ns step and nothing could share its step; that is why 36 control steps and 17244 cycles never moved for any flag or any node on this path. The budget is an upper bound on the called module last step, not its cost: the measured worst state of the whole netlist is 3.57 ns against that same 7.0 ns, so the charge is about twice the truth. call_delay_budget_fraction bills 0.75 of it, leaving 1.75 ns of modelled room for the address arithmetic and the loop compare beside the call. minCycles is passed to set_execution_time separately, so the call cycle count and the II-2 recurrence cannot move; what should move is control steps, and through them states, registers and cycles. The existing floor at the called module controller delay and the cap at the clock budget still bound the result.
+
+suite fingerprint: b89906b735fa86d57ed221f869ccabf2e43efb127dfc9d4b85d512de9facfe6c
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 052d8b235a8dd12ee58b6b330e5cab8f51c6145c
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.45,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.589617449871; best 0.587762402016
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, flags/t001, the patch under the incumbent flags, scores 0.589617449871 against the incumbent 0.587762402016, a loss of 0.00185, or 0.3 percent, so the compiler change alone is rejected. The mechanism fired, and it moved the one number nothing on this path had ever moved: cycles fall from 17244 to 15875, 7.9 percent, with control steps 36 to 35, states 52 to 51, registers 17 to 16 which is the lower bound, storage values 73 to 69, flip-flops 389 to 357, MUX2_X1 cells 920 to 712 and bambu muxes 74 to 73. What paid for it is area, 17146.359 to 18132.689, instances 11479 to 12451, and the achieved period, 3.4608 to 3.6025 ns: packing the calls together recomputes in logic what used to sit in registers. 0.6 times the latency cut did not quite cover 0.4 times the area rise. The flag search says the patch is worth far more than its own trial: the winning proposal, flags/t006, clock_scale 1.45, scores 0.551575295562, which is 6.2 percent below the incumbent and the best number this pair has measured, beating the previous best trial of any generation, 0.576. It reaches 14469 cycles, 16.1 percent below 17244, at 33 control steps, 49 states, 16 registers, 67 storage values, 71 muxes and area 17369.002, an area within 1.3 percent of the incumbent for a sixth fewer cycles. The reference trial, flags/t002, stock low level values, scores 0.819047704873. The reading that matters for the next generation is that this patch inverts the clock_scale curve. On every earlier compiler 1.45 and above collapsed onto one netlist at 0.604 and everything below 1.4 fell off a cliff: 1.35 cost 0.681 at 41 control steps and 1.3 cost 0.737 at 43. Here 1.45 is the best point at 0.551575, 1.35 is 0.577550 and also beats the incumbent, while 1.25 at 0.715467 and 1.3 at 0.681527 still fall off the cliff, so the freed room is spent upward, not downward, and the optimum has moved from 1.4 to at least 1.45; 1.5 and above were not measured and should be. Two more proposals beat the incumbent bar on their own: timing_model SIMPLE with clock_scale 1.3, flags/t008, 0.569287668708, which is the only sign that the SIMPLE delay model is worth anything here since SIMPLE alone, flags/t007, scores 0.594554857213; and enable_fsmx True alone, flags/t009, 0.586015396170, the first time that knob has helped without a clock_scale beside it. A later generation in this component should tune call_delay_budget_fraction itself, since 0.75 was chosen against the twofold conservatism of the model and never measured, and should pair it with clock_scale at or above 1.45.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..82e3643ac 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -104,6 +104,15 @@ AllocationInformation::InitializeDSPDB(const AllocationInformation* allocation_i
+ 
+ static const double epsilon = 0.000000001;
+ 
++/// Fraction of the called module's clock budget the caller must reserve for the
++/// call's last control step. The budget is an upper bound on that step, not its
++/// cost: a called module whose last step uses less than the whole budget leaves
++/// room in the caller's step for the operations beside the call. Charging the
++/// whole budget forbids that room unconditionally. The floor on the called
++/// module's controller delay and the cap at the clock budget, both applied in
++/// estimate_call_delay(), still bound the result.
++static const double call_delay_budget_fraction = 0.75;
++
+ namespace
+ {
+    unsigned int computeMuxTreeLevels(unsigned int mux_ins)
+@@ -2750,14 +2759,9 @@ double AllocationInformation::estimate_call_delay() const
+    double scheduling_mux_margins = parameters->getOption<double>(OPT_scheduling_mux_margins) * mux_time_unit(32);
+    auto dfp_P =
+        parameters->isOption(OPT_disable_function_proxy) && parameters->getOption<bool>(OPT_disable_function_proxy);
+-   double call_delay;
+-   if(!dfp_P)
+-   {
+-      call_delay = clock_budget;
+-   }
+-   else
++   double call_delay = call_delay_budget_fraction * clock_budget;
++   if(dfp_P)
+    {
+-      call_delay = clock_budget;
+       INDENT_DBG_MEX(
+           DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+           "---Minimum slack " +

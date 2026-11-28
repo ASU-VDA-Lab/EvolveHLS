@@ -1,0 +1,73 @@
+# atax, generation 3
+# commit e371f7a4403631df457ec5121b1c260f03ee65ea
+
+experiment: polybench-lane-a__nangate45__atax
+
+itr-count: 03
+
+summary: retry a non-phi loop-carried feedback violation under a tabu bound instead of abandoning the initiation interval
+
+hypothesis: loop pipelining in parametric_list_based abandons an initiation interval the moment one feedback pair violates cs_first plus II against cs_last plus n_cycles while the first vertex is not a phi; only a phi first vertex reaches the legalization path below. A loop that carries its value through memory, a load fed by the previous iteration store as in the atax accumulation into y, always lands in that non-phi branch, which is why BB8 reports minII=3 and then Loop pipelining not possible while BB11, whose recurrence runs through a phi, reaches II=2. The patch forbids the non-phi first vertex from starting before cs_last plus n_cycles minus II and runs the whole list schedule once more, reusing the file own tabu mechanism so every resource, chaining and II rule stays enforced, rather than rewriting a control step in place the way resched does for a phi. It should move latency: pipelining BB8 at II=3 drops about one cycle from each of its 1596 iterations.
+
+suite fingerprint: b89861fda1fe7a265da7f36131822464979570b30b991000e8ea35ae272642eb
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 5e49cc1e1ae080c8e4985885be508f4b0ebc574a
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.988318925885177,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.75,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.691424655494; best 0.603536330571
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial scores 0.691425 against the incumbent 0.603536, so the compiler change hurt: cycles rose from 9887 to 11483 and states from 19 to 20, area from 11655.06 to 11946.59, at a nearly unchanged 3.886 ns path. The mechanism does fire, the retry does find schedules, but it misses its target and damages its neighbour. BB8 still prints Loop pipelining not possible, and its maxII moved from 4 to 5, so II=3 and II=4 were both tried and both failed; the non-phi feedback branch is therefore not what blocks BB8. What the retry changed is BB11, whose II=2 solution now places its operations differently, and that costs the BB8 non-pipelined fallback one extra control step. BB8 runs 1596 times, which is exactly the 1596 cycles added. The flag search more than recovered the loss: cprf=0.75, trial flags/t007, won with tuned 0.581947, below the incumbent bar, by holding cycles at 9887 and cutting the achieved path to 3.269 ns; the reference trial scored 0.813699. fsm_encoding=binary and inline_max_cost=120, the two moves that beat their attribution trial in gen-02, won nothing here. Acceptance rests on the attribution trial, so this node is a reject. Two results to carry forward: cprf below 1.0 is the strongest flag move found on this pair so far, and the real BB8 blocker lies elsewhere, in its minII of 3 against the BB11 minII of 2, or in a constraint inside the modulo list schedule at II=3.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..cba118210 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2121,10 +2121,29 @@ bool parametric_list_based::exec(
+                {
+                   if((first_info.node_type & (TYPE_PHI | TYPE_VPHI)) == 0)
+                   {
++                     /// A non-phi consumer of a loop-carried value cannot be moved in place the
++                     /// way a phi can: it holds a functional unit in a modulo slot, and resched()
++                     /// rewrites the control step without re-checking that reservation. So rather
++                     /// than abandoning this II, forbid the vertex from starting before the step
++                     /// the feedback constraint demands and let the list scheduler build the whole
++                     /// schedule again, which keeps every resource, chaining and II rule intact.
++                     /// Loops carrying a value through memory -- a load fed by the previous
++                     /// iteration's store -- reach this branch, and they are the ones that lose
++                     /// pipelining entirely today.
++                     const auto required_cs = cs_last_vertex + last_vertex_n_cycles - LP_II;
++                     /// One retry per pair, exactly as the phi branch below: a vertex already in
++                     /// the tabu table clears it and ends the retry loop, so this terminates.
++                     if(tabu_table.count(first_vertex) || required_cs <= cs_first_vertex)
++                     {
++                        INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                       "operation pair " + first_info.vertex_name + " <- " + last_info.vertex_name +
++                                           " not satisfying the loop pipelining constraints-1");
++                        tabu_table.clear();
++                        return false;
++                     }
+                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+-                                    "operation pair " + first_info.vertex_name + " <- " + last_info.vertex_name +
+-                                        " not satisfying the loop pipelining constraints-1");
+-                     tabu_table.clear();
++                                    "tabu added (feedback) " + first_info.vertex_name + " " + STR(required_cs));
++                     tabu_table[first_vertex] = required_cs;
+                      return false;
+                   }
+                   /// first vertex is a PHI vertex so we may move as we wish

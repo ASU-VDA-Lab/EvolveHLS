@@ -1,0 +1,69 @@
+# atax, generation 2
+# commit 5e49cc1e1ae080c8e4985885be508f4b0ebc574a
+
+experiment: polybench-lane-a__nangate45__atax
+
+itr-count: 02
+
+summary: correct the call delay a bounded synthesized function publishes to its callers, floored at the operand mux, start decode and setup
+
+hypothesis: estimate_call_delay is the single term that decides how much of a control step a call to a synthesized function consumes in its callers schedule. It charges the whole clock budget less the slack of the callees tightest control step, so for this pair a call is charged 9.040 of the 9.942 ns step for __float_adde8m23b_127nih and 6.278 ns for __float_mule8m23b_127nih, the two minimum slacks hls.log reports for them. A call therefore occupies its boundary states alone and the cheap integer work around the call site, the address arithmetic, the data converters and the loop counter update, cannot chain into those states and each needs a step of its own. That charge is calibrated on bambus pre-synthesis path estimate, a sum of per-unit characterized delays each measured on the isolated unit with registered ports; logic synthesis re-optimizes across every one of those boundaries, and the error grows with the depth of the callees datapath, which is exactly the soft arithmetic helpers a float kernel calls. The incumbent shows the size of the gap: the model fills 9.942 ns per state while OpenROAD closes the netlist at 3.4738 ns, 1.5262 ns under the 5.0 ns nominal. Correct the charge for a bounded call the way this file already corrects memory operations in get_correction_time, with a coefficient of the same magnitude, and floor it at the part no synthesis can remove, the multiplexer selecting this call sites operands plus the controllers start decode plus the setup time at the capturing port. This should cut cycles by folding the surrounding integer work into the call states, at the cost of a longer real critical path, paid out of the 1.5262 ns of free slack.
+
+suite fingerprint: b89861fda1fe7a265da7f36131822464979570b30b991000e8ea35ae272642eb
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.988318925885177,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.633069951661; best 0.647516583008
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: the mechanism fired exactly where it was aimed and the direction holds. The attribution trial scores 0.633070 against the incumbent 0.647517, so the compiler change alone is 2.2 percent better, and the tuned score is 0.603536, 6.8 percent under the bar, which the flag search added on top. hls.log confirms the two callees are untouched: __float_mule8m23b_127nih still has 3 control steps, 1 state and minimum slack 3.663341570547761, and __float_adde8m23b_127nih still has 4 control steps, 2 states and minimum slack 0.9011647748114946, because the patch changes only the delay their library entry publishes, not their own schedules. The caller is where it shows. kernel_atax falls from 20 control steps and 20 states to 19 and 19, its scheduling minimum slack rises from 0.58035497592280194 to 1.5399139015162007 ns, which is the freed call-delay budget, and the maxII of BB8 falls from 5 to 4. Cycles drop from 11483 to 9887, 13.9 percent, and area falls slightly from 11855.887 to 11655.056 with one fewer state in the controller; the datapath is unchanged, 85 modules, 9 registers and the same fu_counts but for MUX2_GATE 31 to 30, so the whole gain is schedule, not resources. The price is the predicted one and it stayed inside the budget: the real critical path grows from 3.4738 to 3.9261 ns, still 1.07 ns under the 5.0 ns nominal, and the worst path still ends in the float adders reg_5 as before. BB8 is still not pipelined, minII 3 against the recurrence through tmp of i, so the gain came from the shorter body and not from a new initiation interval, and that recurrence is the next thing to attack. Of the proposals, enable_fsmx true won at flags/t003, cutting the path from 3.9261 to 3.5526 ns at identical 9887 cycles for 116.774 more area; fsm_encoding binary at t006 and inline_max_cost 120 at t007 produced byte-identical results to it, so binary is what auto already picks here and 120 is below the cost of both helpers; timing_model SIMPLE was clearly worse at 0.707 alone and 0.746 with enable_fsmx, raising cycles to 13079, so the surrounding delay model is better left as EC. The reference trial at 0.911194 again confirms the incumbent gain lives in clock_scale rather than in these low-level knobs.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..c732aec0f 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2785,6 +2785,29 @@ double AllocationInformation::estimate_call_delay() const
+       /// first clock cycle and the registered input used in the following cycles
+       call_delay += EstimateControllerDelay();
+    }
++   else
++   {
++      /// A bounded call is charged, in the caller's control step, the whole clock budget less the slack of the
++      /// callee's *tightest* control step. That number comes from the same pre-synthesis path estimate the callee
++      /// was scheduled with: a sum of per-unit characterized delays, each measured on the isolated unit with
++      /// registered ports. Logic synthesis re-optimizes across every one of those boundaries, so the estimate runs
++      /// well ahead of the path the netlist actually closes, and the error grows with the depth of the callee's
++      /// datapath - exactly the soft arithmetic helpers that dominate a floating point kernel. Charging it in full
++      /// makes a call occupy its boundary states alone, so the cheap integer work around the call site (the address
++      /// arithmetic, the data converters, the loop counter update) cannot chain into those states and each needs a
++      /// control step of its own, inflating both the iteration latency and the smallest feasible initiation
++      /// interval of any loop that holds a call.
++      /// Correct the charge the way this file already corrects memory operations in get_correction_time, with a
++      /// coefficient of the same magnitude, and floor it at the part of a call that no synthesis can remove: the
++      /// multiplexer that selects this call site's operands, the controller's start decode, and the setup time at
++      /// the port the operands are captured in.
++      const auto call_correction_coefficient = 0.7;
++      const auto irreducible_call_delay = ctrl_delay + mux_time_unit(32) + get_setup_hold_time();
++      call_delay = std::max(irreducible_call_delay, call_correction_coefficient * call_delay);
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Corrected call delay of bounded call " + STR(call_delay) + " (floor " +
++                         STR(irreducible_call_delay) + ")");
++   }
+    if(call_delay >= clock_budget - scheduling_mux_margins)
+    {
+       call_delay = clock_budget - scheduling_mux_margins;

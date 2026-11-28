@@ -1,0 +1,336 @@
+# seidel-2d, generation 35
+# commit 9ed710b4830bc03355b434a4a00de78915a8c129
+
+experiment: polybench-lane-e__nangate45__seidel-2d
+
+itr-count: 35
+
+summary: the SDC scheduler balances an unconstrained functional unit over the control steps the multi-cycle work of a block already costs, instead of leaving its operations packed in the earliest feasible step
+
+hypothesis: two operations of one functional-unit type in the same control step each mint an instance of that unit, while the same two one step apart can share one. The solver now records every difference constraint handed to it, so after the first solution the pass can tighten those constraints down from that latency and read off the latest step each operation may take without lengthening the loop. Inside a basic block whose length multi-cycle work already sets, the operations of a unit the constraints do not bound are then serialized past a balanced per-step count -- the count an even spread over the steps of the block needs -- and only where the later step is one the operation may take anyway. Area should fall with the instance count of the cheap units; latency is held fixed by construction, since the pass adds a constraint only when the latest-step assignment still satisfies it.
+
+suite fingerprint: 364f892acbac615df15a3573e87481332829878a3c9f7e07e38c2c5342a7d72a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: e1 67812e9b19514700a68cf2d2bb848ea2427c22f2 135e52e70ed443527159d977a3b6869eadf6e6c1 fdf17cd3e982aff5b7db161e4aca1079fb8e7e7f
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.78,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"yes","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.756528314524; best 0.756528314524
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.756528314524 against the incumbent bar of 0.756528314524, equal to twelve digits, and reproduces the incumbent's netlist exactly: area 16077.57, 120759 cycles, 53 control steps, 126 modules, 47 multiplexers, 24 registers, 580 flip-flops. The compiler change is therefore inert on this design -- the balancing emitted no constraint. The tuned score 0.756528308681, won by t007 (cprf=0.9 with clock_scale=0.78), differs from the attribution trial in slack alone, 2.55 ns against 2.14 ns, with the same cells, so the flag search added nothing either; the reference trial scores 0.918886. The reason the pass found nothing to balance is that the same-step concurrency of seidel-2d sits where the pass excludes it by construction: in the multi-cycle pipelined float adder, and in the loads the two memory channels already constrain. What is left is single-step cheap work on a 0.699 clock whose schedule is tight enough to leave it no later step to take. The mechanism is latency-safe and costs nothing when it is idle, but an instance cap for this design has to be taken where the unit is admitted, in module allocation, not where the operation is placed.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..23dea7260 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -56,10 +56,56 @@
+ #include "string_manipulation.hpp"
+ 
+ #include <boost/range/adaptor/reversed.hpp>
++#include <algorithm>
++#include <limits>
+ #include <list>
++#include <vector>
+ 
+ CONSTREF_FORWARD_DECL(Schedule);
+ 
++namespace
++{
++   /**
++    * The SDC solver together with the record of every difference constraint handed to it.
++    * The scheduling problem is built once and solved more than once, so the record is what
++    * lets a refinement pass ask how late an operation may be moved: tightening the record's
++    * constraints down from the latency of the current solution gives the latest schedule of
++    * that same latency, and an operation has room exactly where its latest step is beyond
++    * the step it was given.
++    */
++   class recording_sdc_solver
++   {
++    public:
++      /// one difference constraint, read as vals[source] - vals[target] <= weight
++      struct sdc_constraint
++      {
++         unsigned int source;
++         unsigned int target;
++         int weight;
++      };
++
++      void add_constraint(unsigned int i, unsigned int j, int weight)
++      {
++         constraint_record.push_back(sdc_constraint{i, j, weight});
++         solver.add_constraint(i, j, weight);
++      }
++
++      bool solve_SDCNeg(std::map<unsigned int, int>& vals)
++      {
++         return solver.solve_SDCNeg(vals);
++      }
++
++      const std::vector<sdc_constraint>& CGetConstraints() const
++      {
++         return constraint_record;
++      }
++
++    private:
++      sdc_solver solver;
++      std::vector<sdc_constraint> constraint_record;
++   };
++} // namespace
++
+ SDCScheduling2::SDCScheduling2(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                unsigned int _function_id, const DesignFlowManager& _design_flow_manager,
+                                const HLSFlowStepSpecializationConstRef _hls_flow_step_specialization)
+@@ -142,7 +188,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                       CustomUnorderedSet<OpGraph::vertex_descriptor>(loop_operations.begin(), loop_operations.end()));
+    /// Create the solver for the scheduling problem.
+    /// In particular, we use the reverse constraint graph to obtain the ALAP version of the SDC scheduling problem.
+-   sdc_solver solver;
++   recording_sdc_solver solver;
+    /// Map operation-stage to variable index
+    CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> operation_to_varindex;
+ 
+@@ -490,6 +536,9 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+ 
+    std::map<unsigned, int> vals;
+    bool restart_sdc_solver;
++   /// the unconstrained units are balanced over the control steps once, on the first
++   /// solution that the other refinements leave alone
++   bool balanced_unconstrained_fus = false;
+    do
+    {
+       restart_sdc_solver = false;
+@@ -639,6 +688,219 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+          }
+       }
+ 
++      /// Balance the operations of an unconstrained functional unit over the control steps
++      /// the loop already pays for, instead of leaving them packed in the earliest step the
++      /// dependences allow. Two operations of the same unit type in one step mint two
++      /// instances of that unit, while the same two operations one step apart can share a
++      /// single instance. The room to spread them is exactly what the multi-cycle work of
++      /// the block already costs, so the balancing is applied only inside a block holding
++      /// multi-cycle work and only up to the latest step each operation may take, computed
++      /// from the constraints already in the solver at the latency of the current solution.
++      /// The latency of the loop is therefore left untouched and only the instance count of
++      /// the cheap units falls.
++      if(!balanced_unconstrained_fus && !restart_sdc_solver)
++      {
++         balanced_unconstrained_fus = true;
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "-->Balancing the unconstrained functional units over the control steps");
++         /// the latency of the current solution, which the balancing must not move
++         int loop_latency = 0;
++         bool solution_complete = true;
++         std::vector<int> operation_cycles(next_var_index, 1);
++         for(const auto operation : loop_operations)
++         {
++            const auto op_varindex = operation_to_varindex.at(operation);
++            if(vals.count(op_varindex) == 0)
++            {
++               solution_complete = false;
++               break;
++            }
++            operation_cycles[op_varindex] = static_cast<int>(allocation_information->GetCycleLatency(operation));
++            loop_latency = std::max(loop_latency, vals.at(op_varindex) + operation_cycles[op_varindex]);
++         }
++         /// The latest step of each operation at that latency: start from the bound the
++         /// latency alone gives and tighten it until every recorded constraint holds. The
++         /// fixpoint is itself a feasible schedule of this latency, so a constraint the
++         /// fixpoint satisfies can be added without the solver having to lengthen the loop.
++         std::vector<int> latest_step(next_var_index, 0);
++         bool bounds_converged = solution_complete;
++         if(solution_complete)
++         {
++            for(unsigned int var_index = 0; var_index < next_var_index; ++var_index)
++            {
++               latest_step[var_index] = loop_latency - operation_cycles[var_index];
++            }
++            bounds_converged = false;
++            for(unsigned int round = 0; round <= next_var_index && !bounds_converged; ++round)
++            {
++               bounds_converged = true;
++               for(const auto& constraint : solver.CGetConstraints())
++               {
++                  if(constraint.source >= next_var_index || constraint.target >= next_var_index)
++                  {
++                     continue;
++                  }
++                  const auto tightened = latest_step[constraint.target] + constraint.weight;
++                  if(tightened < latest_step[constraint.source])
++                  {
++                     latest_step[constraint.source] = tightened;
++                     bounds_converged = false;
++                  }
++               }
++            }
++            for(unsigned int var_index = 0; var_index < next_var_index && bounds_converged; ++var_index)
++            {
++               /// the bounds have to contain the solution; if they do not, the schedule is
++               /// left exactly as the solver computed it
++               bounds_converged = latest_step[var_index] >= vals.at(var_index);
++            }
++         }
++         /// an operation whose unit the constraints do not bound, which costs area, which
++         /// takes a single step and which carries no memory, call or control duty: those
++         /// are the operations a step can mint an extra instance of for nothing
++         const auto can_be_balanced = [&](OpGraph::vertex_descriptor candidate) -> bool {
++            if(operation_to_varindex.count(candidate) == 0)
++            {
++               return false;
++            }
++            const auto candidate_varindex = operation_to_varindex.at(candidate);
++            if(vals.count(candidate_varindex) == 0 || rel_position_map.count(candidate_varindex) == 0)
++            {
++               return false;
++            }
++            const auto& candidate_info = filtered_dfg_graph.CGetNodeInfo(candidate);
++            if(candidate_info.GetNodeId() == ENTRY_ID || candidate_info.GetNodeId() == EXIT_ID)
++            {
++               return false;
++            }
++            if(candidate_info.node_type & (TYPE_LOAD | TYPE_STORE | TYPE_MEMCPY | TYPE_EXTERNAL | TYPE_RW | TYPE_PHI |
++                                           TYPE_VPHI | TYPE_MULTIIF | TYPE_RET | TYPE_LABEL | TYPE_GOTO | TYPE_INIT |
++                                           TYPE_NOP | TYPE_FIRST_OP | TYPE_LAST_OP | TYPE_ATOMIC))
++            {
++               return false;
++            }
++            if(RW_stmts.count(candidate))
++            {
++               return false;
++            }
++            if(allocation_information->GetCycleLatency(candidate) != 1)
++            {
++               return false;
++            }
++            const auto candidate_fu_type = allocation_information->GetFuType(candidate);
++            if(allocation_information->get_number_fu(candidate_fu_type) != INFINITE_UINT ||
++               allocation_information->is_vertex_bounded(candidate_fu_type))
++            {
++               return false;
++            }
++            if(!allocation_information->is_operation_bounded(filtered_dfg_graph, candidate, candidate_fu_type))
++            {
++               return false;
++            }
++            return allocation_information->get_area(candidate_fu_type) > 0.0;
++         };
++         unsigned int balancing_constraints = 0;
++         for(const auto basic_block : loop_bbs)
++         {
++            if(!bounds_converged)
++            {
++               break;
++            }
++            const auto& bb_statements = basic_block_graph.CGetNodeInfo(basic_block).statements_list;
++            /// the room to spread into is the length the multi-cycle work of the block
++            /// already costs, so a block without any is left alone
++            bool holds_multicycle_work = false;
++            auto first_step = std::numeric_limits<int>::max();
++            auto last_step = std::numeric_limits<int>::min();
++            for(const auto statement : bb_statements)
++            {
++               if(operation_to_varindex.count(statement) == 0)
++               {
++                  continue;
++               }
++               const auto statement_varindex = operation_to_varindex.at(statement);
++               if(vals.count(statement_varindex) == 0)
++               {
++                  continue;
++               }
++               first_step = std::min(first_step, vals.at(statement_varindex));
++               last_step = std::max(last_step, vals.at(statement_varindex));
++               if(allocation_information->GetCycleLatency(statement) > 1)
++               {
++                  holds_multicycle_work = true;
++               }
++            }
++            if(!holds_multicycle_work || last_step <= first_step)
++            {
++               continue;
++            }
++            const auto block_span = static_cast<unsigned int>(last_step - first_step + 1);
++            std::map<unsigned int, std::map<int, std::vector<OpGraph::vertex_descriptor>>> unit_steps;
++            std::map<unsigned int, unsigned int> unit_operations;
++            for(const auto statement : bb_statements)
++            {
++               if(!can_be_balanced(statement))
++               {
++                  continue;
++               }
++               const auto statement_fu_type = allocation_information->GetFuType(statement);
++               unit_steps[statement_fu_type][vals.at(operation_to_varindex.at(statement))].push_back(statement);
++               ++unit_operations[statement_fu_type];
++            }
++            for(auto& unit_entry : unit_steps)
++            {
++               /// the instance count a balanced spread of this unit over the block needs:
++               /// what a step holds beyond it is an instance the block pays for twice
++               const auto balanced_number =
++                   std::max(1u, (unit_operations.at(unit_entry.first) + block_span - 1) / block_span);
++               for(auto& step_entry : unit_entry.second)
++               {
++                  auto& step_operations = step_entry.second;
++                  if(step_operations.size() <= balanced_number)
++                  {
++                     continue;
++                  }
++                  std::sort(step_operations.begin(), step_operations.end(),
++                            [&](OpGraph::vertex_descriptor first, OpGraph::vertex_descriptor second) {
++                               return rel_position_map.at(operation_to_varindex.at(first)) <
++                                      rel_position_map.at(operation_to_varindex.at(second));
++                            });
++                  for(auto position = static_cast<size_t>(balanced_number); position < step_operations.size();
++                      ++position)
++                  {
++                     const auto keeper = step_operations[position - balanced_number];
++                     const auto surplus = step_operations[position];
++                     const auto keeper_varindex = operation_to_varindex.at(keeper);
++                     const auto surplus_varindex = operation_to_varindex.at(surplus);
++                     const auto keeper_cycles = operation_cycles[keeper_varindex];
++                     /// only where the step the surplus operation would take is one it may
++                     /// take anyway: otherwise the spread would cost the loop a step
++                     if(latest_step[keeper_varindex] + keeper_cycles > latest_step[surplus_varindex])
++                     {
++                        continue;
++                     }
++                     solver.add_constraint(keeper_varindex, surplus_varindex, -keeper_cycles);
++                     ++balancing_constraints;
++                     INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                    "---balancing constraint " +
++                                        filtered_op_graph.CGetNodeInfo(keeper).vertex_name + "-" +
++                                        filtered_op_graph.CGetNodeInfo(surplus).vertex_name + " " +
++                                        STR(-keeper_cycles) + " (unit " +
++                                        allocation_information->get_fu_name(unit_entry.first).first + " balanced at " +
++                                        STR(balanced_number) + " over " + STR(block_span) + " steps)");
++                  }
++               }
++            }
++         }
++         if(balancing_constraints != 0)
++         {
++            restart_sdc_solver = true;
++         }
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "<--Balanced the unconstrained functional units with " + STR(balancing_constraints) +
++                            " constraints");
++      }
++
+    } while(restart_sdc_solver);
+    for(const auto operation : loop_operations)
+    {

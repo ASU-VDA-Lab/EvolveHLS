@@ -1,0 +1,90 @@
+# trisolv, generation 16
+# commit f8906afeb5ae08c048809f6aaaac8733c3d2b389
+
+experiment: polybench-lane-c__nangate45__trisolv
+
+itr-count: 16
+
+summary: the list scheduler takes the select delay of a shared memory read multiplexer in parallel with the read it selects, instead of in series on top of it
+
+hypothesis: the path from the origin rewards cycles and nothing else. gen-01 bought a shorter caller-to-callee path with one extra state per call and lost 4 per cent on a 28.6 per cent cycle rise; gen-07 removed 12.2 per cent of the flip-flops and won 0.25 per cent, because area is weight 0.4 and the achieved period gave most of it back. The inner loop of trisolv is three FSM states, S_6 two loads, S_7 the inlined soft-float multiply and subtract, S_8 the store and the loop branch, and its 780 iterations are 2340 of the 2576 cycles. It sits on the modelled delay boundary at the largest budget a flag can reach: clock_scale is pinned at its domain maximum 2.0 for a 10 ns period with 0.1448 ns of scheduler slack, and 1.9 already costs a fourth state at 15 control steps and 3206 cycles. The S_6 to S_7 edge is charged twice for one gate network. GetConnectionTime adds the read multiplexer of a memory with more references than channels, capped at 2.5 setup-hold, and the fsm_correction lambda adds EstimateControllerDelay on top of the read for that same multiplexer select. The select leaves the state register, which is valid from the start of the control step, while the data leaves the memory array, so the two reach the multiplexer in parallel and the edge should end at max of the read and the select plus the multiplexer, not at their sum. Only the shared memory read branch is changed; the conditional operation branch, where the controller really is downstream of the value, and the scheduling mux margins branch keep the series form. The saving is one EstimateControllerDelay, floored at 1.5 setup-hold, which is the same order as the half nanosecond clock_scale 1.9 to 2.0 is worth, so it should cut one state off the inner loop and about 780 cycles, latency at weight 0.6, against 8.12 ns of real slack.
+
+suite fingerprint: ce0513ef687833d8b17e3d6c015517e3d14dda96980bd9e1f0f031d4c8a657bc
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 2fad945455de801510eba3bc0f027f943f205527
+
+parent commit: 2fad945455de801510eba3bc0f027f943f205527
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"binary","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":600,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.528324137879; best 0.528324137879
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: a reject on an exact tie, and the pair of trials around it kills a whole term rather than one heuristic. The attribution trial flags/t001 reproduces the incumbent to the last digit, 0.528324137879 at 2576 cycles, 14 control steps, 12 states, effective period 1.8830535441706129 ns, area 14005.166, 29 registers, 32 muxes, 726 modules and 486 performance conflicts, and the scheduler own numbers are identical too, scheduler_fmax_mhz 101.46976615530988 and scheduler_slack_ns 0.1448476931601732, so the SDC code motion and the list schedule never moved. The mechanism is sound and it reached the compiler, but it had nothing to apply to, and proposal 4 proves that from the opposite side. mux_margins=0.25 takes the branch of the same lambda one test ahead of the patched one and charges EstimateControllerDelay on every chained DFG edge, strictly more pessimism than stock everywhere, and flags/t006 scores 0.528324137879 as well, the attribution number to sixteen digits. Both directions of the controller correction, out of series on a shared memory read and into series on every edge, leave this schedule bit-identical, so that term is not on the margin for trisolv and no delay model change in compute_starting_ending_time_asap can be. What holds the inner loop at three states is therefore a refusal and not a cost: asyncCond in CheckSchedulabilityConditions forbids a load on a one-cycle direct access memory with more references than channels from starting after its control step begins, and check_non_direct_operation_chaining forbids a load or store from sharing a step with a load ancestor, and neither can be bought off with slack however much the model frees. That is the next step in this component, in parametric_list_based.cpp, the live scheduler under -s. The flag search added nothing, the attribution trial winning it outright with the same tuned score 0.528324137879. Its other rows re-fix the boundary and cost nothing new: clock_scale 1.9 in flags/t004 is 0.576628002012 and 1.8 in flags/t005 is 0.661264228649, so the fourth inner state appears between 9.5 and 10 ns exactly as before the patch, and fsm_encoding=one-hot in flags/t003 is 0.539761509665, the same number gen-08 and gen-09 measured, while one-hot with clock_scale 1.9 in flags/t007 is 0.584015086349, so the two do not compose. The reference trial scored 1.091426787303.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..7c390cd66 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2342,6 +2342,13 @@ void parametric_list_based::compute_starting_ending_time_asap(
+       bool isDfgEdge = flow_graph_with_feedbacks.GetSelector(ei) & (DFG_SCA_SELECTOR | FB_DFG_SCA_SELECTOR);
+       unsigned int from_fu_type = res_binding->get_assign(from_vertex);
+       const auto cs_prev = schedule.get_cstep(from_vertex).second;
++      /// True when fsm_correction below is the select delay of the multiplexer that routes one of a
++      /// shared memory's references back into the datapath, and nothing else. That select leaves the
++      /// state register while the data leaves the memory array, so the two reach that multiplexer in
++      /// parallel and the edge is composed accordingly further down. Every other source of
++      /// fsm_correction stays in series: for a conditional operation the controller really is
++      /// downstream of the value, and the scheduling mux margins are a margin the user asked for.
++      bool shared_memory_read_select = false;
+       const double fsm_correction = [&]() -> double {
+          if(!isDfgEdge)
+          {
+@@ -2363,6 +2370,7 @@ void parametric_list_based::compute_starting_ending_time_asap(
+                                                      HLS->allocation_information->get_proxy_memory_var(from_fu_type)) >
+                 HLS->allocation_information->get_number_channels(from_fu_type))
+          {
++            shared_memory_read_select = true;
+             return HLS->allocation_information->EstimateControllerDelay();
+          }
+          return 0.0;
+@@ -2375,7 +2383,26 @@ void parametric_list_based::compute_starting_ending_time_asap(
+                                    0.0;
+       /// ending time is equal to the connection time plus the controller time and
+       /// the operation ending time
+-      double local_ending_time = connection_time + fsm_correction + ending_time.find(from_vertex)->second;
++      double local_ending_time;
++      if(shared_memory_read_select)
++      {
++         /// A read of a memory with more references than channels comes back through a multiplexer,
++         /// and GetConnectionTime has just charged that multiplexer on this edge. The controller
++         /// delay added here is the select of the very same multiplexer, so the two are one gate
++         /// network and not two in a row: the select is driven by the state register, which is valid
++         /// from the start of the control step, while the data is driven by the memory array, so the
++         /// multiplexer waits for whichever of the two arrives last and no longer than that. Stock
++         /// charges the select on top of the read instead, as if the controller were downstream of
++         /// the memory, and a chained read therefore carries the select delay it has already paid
++         /// for inside the connection time.
++         local_ending_time = std::max(ending_time.find(from_vertex)->second,
++                                      (double(cs) * clock_cycle) + fsm_correction) +
++                             connection_time;
++      }
++      else
++      {
++         local_ending_time = connection_time + fsm_correction + ending_time.find(from_vertex)->second;
++      }
+       current_starting_time = std::max(current_starting_time, local_ending_time);
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "---current_starting_time of " + op_info.vertex_name + " updated to " +

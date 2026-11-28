@@ -1,0 +1,90 @@
+# lu, generation 23
+# commit 51364936c753c57558aaec6765803f5cbfb987d7
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 23
+
+summary: the register affinity rule counts a resident only from compatibility weight 5 up, so only a value written by the same functional unit instance attracts a value and every weaker class leaves it in the stock lowest free register
+
+hypothesis: the parent spends the colouring free choice on any compatibility weight above the neutral 1, but only one of the classes the weight distinguishes removes a multiplexer. get_compatibility_weight returns 5 when the same functional unit instance writes both values, which is the one case that leaves the shared register input a single source so mux_connection_binding::input_logic lays a direct wire; 4 for a common input, 3 when one value feeds the other and 2 for the same unit type all still leave two writers on that input. The parent measured 49 fewer MUX2_X1 but INV_X1 up 85, NAND2_X1 up 54, XNOR2_X1 up 71, area up 0.53 percent and the measured path up 1.35 percent, which reads as weak-class repacking that moved read fan-out and bought no multiplexer. So raise the threshold on the same score: count a resident only from weight 5 up, leaving every weaker class at zero, which keeps the strong packs and returns every other value to the stock lowest free register. Fewer deviations, each with a multiplexer it can prove it removes. The metric to move is latency, which is cycles times the measured path, by giving back the path the parent lost, and area through the cells the weak repacking added; binding cannot touch the 74906 cycles, which the schedule fixes. The risk is that the weak classes were never winning a register in the first place, in which case the threshold changes nothing.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: 9f33914cc7aac27f0fc8994ef4ebe21076516726
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.659048430921938,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":120,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.552517585798; best 0.547438634581
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.552517585798 against an incumbent of 0.547438634581, so the compiler change loses 0.93 percent under the incumbent flags and is rejected; the tuned score is the same number, because the winner is the attribution trial itself and none of the eight proposals beat it. The tune is inert on this design. The attribution trial RTL hash is f92eb825cc586a86, the parent hash exactly, and every digest column matches the parent to the digit: area 16540.945, measured path 2.7886 ns, muxes 29, MUX2_GATE 33, MUX2_X1 798, INV_X1 1194, NAND2_X1 900, XNOR2_X1 551, HA_X1 645, registers 13 against registers_lower_bound 13 for 31 storage values, cycles 74906, control steps 23. The four proposals the parent had also measured return its numbers unchanged too: clock_scale=1.62 is 0.570272995231, inline_max_cost=160 with clock_scale=1.62 is 0.573893073073, shared_input_registers=True with clock_scale=1.62 is 0.563513575567, and shared_input_registers=True with inline_max_cost=160 and clock_scale=1.62 is 0.568363670468, each the parent figure to twelve digits. So raising the bar from the neutral 1 to 5 changed no binding decision anywhere in the space measured, which refutes the hypothesis: the weaker affinity classes were never winning a register against the lowest free index, and every deviation the parent made was already a weight-5 same-unit-instance pack. The parent loss is therefore caused by the strong class itself and not by weak-class noise, so what is wrong on lu is the premise of the mechanism and not its threshold. Packing two values written by the same unit instance into one register does save the write multiplexer, muxes 32 to 29 and MUX2_X1 847 to 798 against the incumbent, but it lengthens the read side by more than it saves, and no threshold on the same score can recover that. Two proposals are new information. fsm_encoding had never been moved in this pair: one-hot costs 0.579251756713 alone and 0.571505583771 with clock_scale=1.62, both well above the attribution trial, so on a 23-state FSM one-hot adds flip-flops and next-state logic without shortening the decode. constmultdiv_score=delay with clock_scale=1.62 scores 0.570272995231, bit-identical to clock_scale=1.62 alone, so that knob is inert on lu, whose constant multiplies are already lowered to shifts: ui_shl_node_FU 113, ui_shr_node_FU 115 and a single ui_mul_node_FU. clock_scale=1.75 is 0.591100741207, so the 1.62 end of the clock range stays the better one. The reference trial is 0.814454170500 and slack is 5.51 ns, so the design closes its 5.0 ns nominal clock. The lesson for this component is that the affinity direction is exhausted at the register write side: a later generation should either score affinity by the consumer port, so that values read by the same functional unit input share a register and shrink the multiplexer that is actually on the reg_1 output path, or leave register binding alone, because 13 registers over 31 storage values leave too little freedom to pay for any repacking.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 3582de1d8..558ffc62f 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -45,10 +45,14 @@
+ 
+ namespace
+ {
+-   /// Weight StorageValueInformation::get_compatibility_weight returns for two storage values it knows nothing
+-   /// about. Affinity is scored relative to it, so a register whose values are all unrelated to the candidate
+-   /// scores zero however many of them there are, and only real affinity moves the choice.
+-   constexpr int NEUTRAL_COMPATIBILITY_WEIGHT = 1;
++   /// Lowest weight StorageValueInformation::get_compatibility_weight may return that is evidence the shared
++   /// register needs no multiplexer on its input. It returns 5 when the same functional unit instance writes both
++   /// values, which is the one case where the register input keeps a single source and
++   /// mux_connection_binding::input_logic lays a direct wire instead of a multiplexer tree. The weaker classes it
++   /// returns -- 4 for a common input, 3 when one value feeds the other, 2 for the same unit type, 1 for nothing
++   /// in common -- all still leave two writers on that input, so they score zero and the value keeps the stock
++   /// lowest free register. 6, 7 and 8, which appear only with shared input registers, score above 5.
++   constexpr int MUX_FREE_COMPATIBILITY_WEIGHT = 5;
+ } // namespace
+ 
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+@@ -181,10 +185,13 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    /// lowest index, so two values written by two different units share a register for no reason other than their
+    /// numbering, and mux_connection_binding::input_logic has to build a multiplexer on that register's input. It
+    /// builds a direct wire instead as soon as a port has one source. So spend the choice on the register the value
+-   /// is most affine to, measuring affinity with the weight the weighted binders already use: it reads 5 when the
+-   /// same unit instance writes both values, which is exactly the case where the shared register needs no
+-   /// multiplexer at all, 4 when they read a common input, 3 when one feeds the other. Ties keep the lowest index,
+-   /// so where no affinity exists the binding is the stock one.
++   /// is most affine to, measuring affinity with the weight the weighted binders already use, but counting a
++   /// resident only from MUX_FREE_COMPATIBILITY_WEIGHT up: the weight reads 5 when the same unit instance writes
++   /// both values, which is the one class that leaves the register input a single source and so really removes a
++   /// multiplexer, while 4 for a common input, 3 when one value feeds the other and 2 for the same unit type all
++   /// keep two writers on that input and buy nothing for the repacking they would pay for. Ties keep the lowest
++   /// index, so wherever no register already holds a value from the same unit instance the binding is the stock
++   /// one.
+    const auto& svi = HLS->storage_value_information;
+    std::vector<bool> is_coloured(cg_num_vertices, false);
+    std::vector<unsigned int> blocked_at(cg_num_vertices, NO_ORDER);
+@@ -215,7 +222,11 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+          long affinity = 0;
+          for(const auto resident : register_content[c])
+          {
+-            affinity += svi->get_compatibility_weight(vx_index, resident) - NEUTRAL_COMPATIBILITY_WEIGHT;
++            const auto weight = svi->get_compatibility_weight(vx_index, resident);
++            if(weight >= MUX_FREE_COMPATIBILITY_WEIGHT)
++            {
++               affinity += weight - MUX_FREE_COMPATIBILITY_WEIGHT + 1;
++            }
+          }
+          if(chosen == num_colors || affinity > best_affinity)
+          {

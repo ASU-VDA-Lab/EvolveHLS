@@ -1,0 +1,388 @@
+# trisolv, generation 22
+# commit 5d7075c4a601bc511f9cefe6f2f2c3569a9d0d0b
+
+experiment: polybench-lane-c__nangate45__trisolv
+
+itr-count: 22
+
+summary: the SDC scheduler spends the slack of every operation it may delay on the lifetime of the value the operation produces, moving it to the latest step its own constraints and its basic block window admit, instead of leaving the solver earliest-start answer in place
+
+hypothesis: solve_SDCNeg relaxes every variable from zero and only lowers it, so the control steps it hands back are the pointwise-earliest solution of the system: each operation starts in the first step its dependences, its timing constraints and its resource sequencing admit. That is the right answer for the length of the schedule and an arbitrary one for everything the schedule then hands to binding. An operation off the critical path has slack and the earliest solution spends all of it in front of the producer: the value is computed as soon as it can be and then waits in a register for a consumer pinned several steps later by a three cycle memory access or by the step its basic block ends in. Those waiting values are what register binding has to colour, and the log reports 52 storage values and 29 registers against a lower bound of 25, with 418 flip flops and 377 MUX2 cells in the netlist. Spend the slack on the lifetimes instead. Record every difference constraint handed to the solver, and after the solve move each movable operation to the latest step that satisfies all of them and leaves the end of the operation inside the window of steps its own basic block already occupies, keeping the move only where it retires more register steps on the operation own result than it adds to the results feeding it. The window bound is what makes this free: the latest step of a block is held by an operation already at its own bound, so no block grows, the number of control steps stays the one the solver found, and where every operation at a block earliest step has slack the window loses a state instead. The metric is area, which at this incumbent is the larger half of the cost, 0.343 of 0.528 against 0.185 for latency.
+
+suite fingerprint: ce0513ef687833d8b17e3d6c015517e3d14dda96980bd9e1f0f031d4c8a657bc
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 2fad945455de801510eba3bc0f027f943f205527
+
+parent commit: 7fa8f89c93173869643f9df81268fe14def20f1b
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"binary","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":600,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.528324137879; best 0.528324137879
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert and the generation is a reject on an exact tie, and the two reasons it is inert are both properties of the rule rather than of this design, so they are worth more than the number. The attribution trial flags/t001 reproduces the incumbent netlist cell for cell: cost 0.528324137879 against the same 0.528324137879, 2576 cycles, fourteen control steps, twelve states, effective period 1.8830535441706129 ns, area 14005.166, 726 modules, 29 registers against the same lower bound of 25, 32 multiplexers, 52 storage values, 417 DFF_X1 and 377 MUX2_X1, the same critical path from reg_2 bit 2 to reg_1 bit 10 at 1.84 ns, and no rtl.diff. The tuned score is the same 0.528324137879, the attribution trial winning the search outright, and the reference trial scored 0.975424974521 at nineteen control steps and 5834 cycles. First reason: the basic block window leaves almost no room. The slack this schedule actually holds lies between basic blocks, not inside one. Twelve states over the blocks of a function whose only multi step body is the inner loop BB5, which the log reports at an estimated maxII of 3, means nearly every other block spans a single control step, and for an operation alone in its block window the bound is its own step, so the move is refused before the objective is consulted. Second reason: inside BB5 the objective is exactly zero. Delaying a consumer by one step shortens its own result by one register step and lengthens the result feeding it by one, because the lifetime is measured only over the forward data edges of this loop subgraph: the loop carried edge that keeps the loop counter live to the end of the body is a feedback edge and is skipped, and a use in a later block is outside the subgraph. So the comparison that feeds the branch, the one operation in BB5 with two steps of genuine slack, scores a delta of zero at every candidate step and the strict improvement test keeps it where it is. The fix for a later generation is in the lifetime, not in the search: count the loop carried and out of subgraph uses, which stops the trade being zero sum, or bound by the loop window rather than the block window. The flag search adds nothing and settles four knobs. inline_max_cost=300, flags/t004, reproduces the attribution netlist exactly, so the inline threshold of the SRT4 divider lies between 100 and 300, and 800 was already inert in gen-17. Taking the divider out of the inline set does reach the registers and does not reach the area: at 100, flags/t005, registers fall 29 to 21 and multiplexers 32 to 19, yet area rises to 14450.982 and the period to 2.0296678245923063 ns at 2612 cycles for 0.556477962997, and at 40, flags/t006, registers fall to 10 and multiplexers to 17 while the period blows out to 4.088127063696494 ns at 3242 cycles for 0.856770254524. That measures what the registers are worth here: the whole sequential part is 1890.994 of 14005.166, 13.5 percent, so the arithmetic of the inlined divider is the area and no schedule level change to register pressure can move the cost far. constmultdiv_score=area and =delay, flags/t007 and t008, and constmul_kcm_enable=false, flags/t009, each reproduce the attribution netlist exactly and are inert on this base. The controller knobs cost: fsm_encoding=one-hot, flags/t003, holds 2576 cycles but lengthens the period to 1.9569038055004668 ns for 0.539761509665, and enable_fsmx=false, flags/t010, to 1.932469128305037 ns for 0.535504761366.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..ee95cc055 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -56,7 +56,12 @@
+ #include "string_manipulation.hpp"
+ 
+ #include <boost/range/adaptor/reversed.hpp>
++#include <algorithm>
+ #include <list>
++#include <map>
++#include <tuple>
++#include <utility>
++#include <vector>
+ 
+ CONSTREF_FORWARD_DECL(Schedule);
+ 
+@@ -143,6 +148,16 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+    /// Create the solver for the scheduling problem.
+    /// In particular, we use the reverse constraint graph to obtain the ALAP version of the SDC scheduling problem.
+    sdc_solver solver;
++   /// Every difference constraint handed to the solver, kept because the solver does not hand its own
++   /// copy back and the slack redistribution at the end of this function has to know, for an operation
++   /// it wants to delay, how late the system still admits it. add_constraint(i, j, w) states
++   /// V_j - V_i <= w on the solver's variables; solve_SDCNeg negates them, so on the control steps it
++   /// returns the same constraint reads step(j) - step(i) >= -w.
++   std::vector<std::tuple<unsigned int, unsigned int, int>> sdc_constraints;
++   const auto add_constraint = [&](unsigned int i, unsigned int j, int weight) {
++      solver.add_constraint(i, j, weight);
++      sdc_constraints.emplace_back(i, j, weight);
++   };
+    /// Map operation-stage to variable index
+    CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> operation_to_varindex;
+ 
+@@ -178,7 +193,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+          {
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                            "---Added dependence constraint 0 " + op_info.vertex_name + "-" + tgt_info.vertex_name);
+-            solver.add_constraint(operation_to_varindex.at(operation), operation_to_varindex.at(tgt), 0);
++            add_constraint(operation_to_varindex.at(operation), operation_to_varindex.at(tgt), 0);
+          }
+          else
+          {
+@@ -188,21 +203,21 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+             {
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                               "---Added no-chaining constraint -1 " + op_info.vertex_name + "-" + tgt_info.vertex_name);
+-               solver.add_constraint(operation_to_varindex.at(operation), operation_to_varindex.at(tgt), -1);
++               add_constraint(operation_to_varindex.at(operation), operation_to_varindex.at(tgt), -1);
+             }
+             /// Not control dependence
+             else if(filtered_op_graph.GetSelector(oe) & ~CDG_SELECTOR)
+             {
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                               "---Added dependence constraint 0 " + op_info.vertex_name + "-" + tgt_info.vertex_name);
+-               solver.add_constraint(operation_to_varindex.at(operation), operation_to_varindex.at(tgt), 0);
++               add_constraint(operation_to_varindex.at(operation), operation_to_varindex.at(tgt), 0);
+             }
+             /// Operation cannot be moved across the control dependence
+             else if(!behavioral_helper->CanBeMovedAcrossControlDependence(tgt_info.GetNodeId()))
+             {
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                               "---Added dependence constraint -1 " + op_info.vertex_name + "-" + tgt_info.vertex_name);
+-               solver.add_constraint(operation_to_varindex.at(operation), operation_to_varindex.at(tgt), -1);
++               add_constraint(operation_to_varindex.at(operation), operation_to_varindex.at(tgt), -1);
+             }
+             else
+             {
+@@ -319,7 +334,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+             auto localDelay = del + op_timing.at(val_index) + setupDelay;
+             int w = static_cast<int>(std::ceil((localDelay) / clock_period)) - 1;
+             max_delay = std::max(max_delay, localDelay);
+-            solver.add_constraint(op_varindex, val_index, -w);
++            add_constraint(op_varindex, val_index, -w);
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                            "---timing constraint " + op_info.vertex_name + "-" + STR(val_index) + " " + STR(w) + " " +
+                                STR(localDelay));
+@@ -349,7 +364,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                continue;
+             }
+             auto laststmt_index = operation_to_varindex.at(laststmt);
+-            solver.add_constraint(op_varindex, laststmt_index, -w);
++            add_constraint(op_varindex, laststmt_index, -w);
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                            "---last statement constraint " + op_info.vertex_name + "-" + laststmt_info.vertex_name +
+                                " " + STR(w) + " " + STR(max_delay));
+@@ -458,7 +473,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                  "---Resource constraint " + filtered_op_graph.CGetNodeInfo(front).vertex_name + "-" +
+                                      filtered_op_graph.CGetNodeInfo(operation).vertex_name + " " + STR(w));
+-                  solver.add_constraint(operation_to_varindex.at(front), operation_to_varindex.at(operation), w);
++                  add_constraint(operation_to_varindex.at(front), operation_to_varindex.at(operation), w);
+                }
+                if(debug_level >= DEBUG_LEVEL_VERY_PEDANTIC)
+                {
+@@ -549,11 +564,11 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                   auto swap_cond = rel_position_map.at(op_varindex) < rel_position_map.at(op);
+                   if(swap_cond)
+                   {
+-                     solver.add_constraint(op_varindex, op, -1);
++                     add_constraint(op_varindex, op, -1);
+                   }
+                   else
+                   {
+-                     solver.add_constraint(op, op_varindex, -1);
++                     add_constraint(op, op_varindex, -1);
+                   }
+                   restart_sdc_solver = true;
+                   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+@@ -572,11 +587,11 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                   auto swap_cond = rel_position_map.at(op_varindex) < rel_position_map.at(op);
+                   if(swap_cond)
+                   {
+-                     solver.add_constraint(op_varindex, op, -1);
++                     add_constraint(op_varindex, op, -1);
+                   }
+                   else
+                   {
+-                     solver.add_constraint(op, op_varindex, -1);
++                     add_constraint(op, op_varindex, -1);
+                   }
+                   restart_sdc_solver = true;
+                   INDENT_DBG_MEX(
+@@ -623,11 +638,11 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                   auto swap_cond = rel_position_map.at(op_varindex) < rel_position_map.at(op);
+                   if(swap_cond)
+                   {
+-                     solver.add_constraint(op_varindex, op, -1);
++                     add_constraint(op_varindex, op, -1);
+                   }
+                   else
+                   {
+-                     solver.add_constraint(op, op_varindex, -1);
++                     add_constraint(op, op_varindex, -1);
+                   }
+                   restart_sdc_solver = true;
+                   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+@@ -640,6 +655,214 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+       }
+ 
+    } while(restart_sdc_solver);
++
++   /// Slack redistribution: produce each value as close to its last use as the solved system allows.
++   ///
++   /// solve_SDCNeg returns the pointwise-earliest solution of the system: every operation starts in
++   /// the first control step its dependences, its timing constraints and its resource sequencing
++   /// admit. That is the right answer for the length of the schedule and the wrong answer for
++   /// everything the schedule then hands to binding. An operation off the critical path has slack,
++   /// and the earliest solution spends all of it in front of the producer: the value is computed as
++   /// soon as it can be, then waits in a register for a consumer pinned several steps later by a
++   /// multi-cycle memory access or by the step its basic block ends in. Those waiting values are
++   /// exactly what register binding has to colour, and the FSM gives each basic block one state per
++   /// step of the window its operations span, from the earliest to the latest.
++   ///
++   /// Spend the slack on the lifetimes instead. Move each movable operation to the latest step that
++   ///   (a) satisfies every constraint already handed to the solver, read on the current steps, and
++   ///   (b) leaves the end of its operation inside the window of steps its own basic block already
++   ///       occupies,
++   /// and keep the move only where it retires more register-steps on the operation's own result than
++   /// it adds to the results feeding it. Condition (b) is what makes this free: the latest step of
++   /// every basic block is held by an operation that is already at its own bound and so cannot move,
++   /// so no block's window grows, the loop's last step and the number of control steps are the ones
++   /// the solver found, and where every operation at a block's earliest step turns out to have slack
++   /// the window shrinks by a state instead. Raising a step can never break a constraint that bounds
++   /// that step from below, and the bound a constraint puts on it only rises as its successors rise,
++   /// so the result satisfies the same system the solver solved, whatever order the moves are made
++   /// in; going over the operations from the latest to the earliest simply lets a producer see its
++   /// consumers already moved.
++   {
++      struct relaxation_info
++      {
++         unsigned int latency = 1;
++         int upper_bound = 0;
++         bool movable = false;
++         std::vector<unsigned int> consumers;
++         std::vector<unsigned int> producers;
++         std::vector<std::pair<unsigned int, int>> upper_constraints;
++      };
++      std::map<unsigned int, relaxation_info> relaxation;
++      std::map<unsigned int, unsigned int> varindex_bb;
++      std::map<unsigned int, int> bb_window_end;
++      auto steps = vals;
++
++      for(const auto operation : loop_operations)
++      {
++         const auto op_varindex = operation_to_varindex.at(operation);
++         if(steps.find(op_varindex) == steps.end())
++         {
++            continue;
++         }
++         const auto& op_info = filtered_dfg_graph.CGetNodeInfo(operation);
++         const auto node_type = op_info.node_type;
++         const auto node_id = op_info.GetNodeId();
++         auto& entry = relaxation[op_varindex];
++         entry.latency = allocation_information->GetCycleLatency(operation);
++         varindex_bb[op_varindex] = op_info.bb_index;
++         /// The window the FSM will see: buildFSM leaves goto and virtual phi operations out of the
++         /// span of states it builds for a basic block, so they must not widen the bound here either.
++         if((node_type & (TYPE_GOTO | TYPE_VPHI)) == 0)
++         {
++            const auto end_step = steps.at(op_varindex) + static_cast<int>(entry.latency) - 1;
++            const auto window = bb_window_end.find(op_info.bb_index);
++            if(window == bb_window_end.end())
++            {
++               bb_window_end[op_info.bb_index] = end_step;
++            }
++            else if(window->second < end_step)
++            {
++               window->second = end_step;
++            }
++         }
++         /// The operations bambu already treats as free to move: a phi belongs to the entry of its
++         /// block, a memory access, an unbounded operation and a call carry an order this schedule
++         /// has already fixed, and a terminator is the operation the block's last step is built on.
++         entry.movable = (node_type & (TYPE_PHI | TYPE_VPHI | TYPE_RET | TYPE_LABEL | TYPE_GOTO | TYPE_LOAD |
++                                       TYPE_STORE | TYPE_MEMCPY | TYPE_MULTIIF | TYPE_LAST_OP | TYPE_RW |
++                                       TYPE_EXTERNAL | TYPE_INIT)) == 0 &&
++                         node_id != ENTRY_ID && node_id != EXIT_ID &&
++                         allocation_information->is_operation_bounded(filtered_dfg_graph, operation,
++                                                                      allocation_information->GetFuType(operation));
++      }
++
++      for(const auto operation : loop_operations)
++      {
++         const auto op_varindex = operation_to_varindex.at(operation);
++         if(relaxation.find(op_varindex) == relaxation.end())
++         {
++            continue;
++         }
++         for(const auto& oe : filtered_dfg_graph.out_edges(operation))
++         {
++            if(filtered_dfg_graph.GetSelector(oe) & FB_DFG_SELECTOR)
++            {
++               continue;
++            }
++            const auto tgt = operation_to_varindex.find(filtered_dfg_graph.target(oe));
++            if(tgt == operation_to_varindex.end() || relaxation.find(tgt->second) == relaxation.end() ||
++               tgt->second == op_varindex)
++            {
++               continue;
++            }
++            relaxation.at(op_varindex).consumers.push_back(tgt->second);
++            relaxation.at(tgt->second).producers.push_back(op_varindex);
++         }
++      }
++      for(const auto& constraint : sdc_constraints)
++      {
++         const auto source = relaxation.find(std::get<0>(constraint));
++         if(source == relaxation.end() || steps.find(std::get<1>(constraint)) == steps.end())
++         {
++            continue;
++         }
++         source->second.upper_constraints.emplace_back(std::get<1>(constraint), std::get<2>(constraint));
++      }
++
++      std::vector<unsigned int> order;
++      order.reserve(relaxation.size());
++      for(auto& entry : relaxation)
++      {
++         auto& info = entry.second;
++         std::sort(info.consumers.begin(), info.consumers.end());
++         info.consumers.erase(std::unique(info.consumers.begin(), info.consumers.end()), info.consumers.end());
++         std::sort(info.producers.begin(), info.producers.end());
++         info.producers.erase(std::unique(info.producers.begin(), info.producers.end()), info.producers.end());
++         info.upper_bound = bb_window_end.at(varindex_bb.at(entry.first)) - static_cast<int>(info.latency) + 1;
++         order.push_back(entry.first);
++      }
++
++      /// How many control steps the result of an operation has to be held for, with the steps as they
++      /// stand: from the step the operation ends in to the step its last consumer starts in.
++      const auto lifetime = [&](unsigned int varindex) -> int {
++         const auto& info = relaxation.at(varindex);
++         const auto end_step = steps.at(varindex) + static_cast<int>(info.latency) - 1;
++         auto last_use = end_step;
++         for(const auto consumer : info.consumers)
++         {
++            last_use = std::max(last_use, steps.at(consumer));
++         }
++         return last_use - end_step;
++      };
++
++      auto moved = true;
++      auto moves = 0u;
++      for(auto pass = 0u; pass < 4u && moved; ++pass)
++      {
++         moved = false;
++         std::stable_sort(order.begin(), order.end(),
++                          [&](unsigned int left, unsigned int right) { return steps.at(left) > steps.at(right); });
++         for(const auto varindex : order)
++         {
++            const auto& info = relaxation.at(varindex);
++            if(!info.movable || info.consumers.empty())
++            {
++               continue;
++            }
++            auto limit = info.upper_bound;
++            for(const auto& constraint : info.upper_constraints)
++            {
++               limit = std::min(limit, steps.at(constraint.first) + constraint.second);
++            }
++            const auto original = steps.at(varindex);
++            if(limit <= original)
++            {
++               continue;
++            }
++            const auto own_before = lifetime(varindex);
++            std::vector<int> producers_before;
++            producers_before.reserve(info.producers.size());
++            for(const auto producer : info.producers)
++            {
++               producers_before.push_back(lifetime(producer));
++            }
++            auto best_step = original;
++            auto best_delta = 0;
++            for(auto candidate = original + 1; candidate <= limit; ++candidate)
++            {
++               steps.at(varindex) = candidate;
++               auto delta = lifetime(varindex) - own_before;
++               auto index = 0u;
++               for(const auto producer : info.producers)
++               {
++                  delta += lifetime(producer) - producers_before[index];
++                  ++index;
++               }
++               if(delta < best_delta)
++               {
++                  best_delta = delta;
++                  best_step = candidate;
++               }
++            }
++            steps.at(varindex) = best_step;
++            if(best_step != original)
++            {
++               moved = true;
++               ++moves;
++               INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                              "---Delayed operation " + STR(varindex) + " from step " + STR(original) + " to step " +
++                                  STR(best_step) + " saving " + STR(-best_delta) + " register steps");
++            }
++         }
++      }
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Slack redistribution delayed " + STR(moves) + " operations");
++      for(const auto& entry : relaxation)
++      {
++         vals.at(entry.first) = steps.at(entry.first);
++      }
++   }
++
+    for(const auto operation : loop_operations)
+    {
+       auto op_varindex = operation_to_varindex.at(operation);

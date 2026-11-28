@@ -1,0 +1,70 @@
+# covariance, generation 6
+# commit f54b6072dda55877297adf3e52988dbc001806f1
+
+experiment: polybench-lane-c__nangate45__covariance
+
+itr-count: 06
+
+summary: scheduling resolves the ASAP and ALAP bounds in whole control steps, so static mobility leads the list priority instead of the readiness bonus
+
+hypothesis: CTRL_STEP_MULTIPLIER is one parameter doing two jobs in the stock list scheduler, and the measured configuration uses scheduler=list0, which is DYNAMIC_MOBILITY. It is the grid ASLAP measures latency on -- GetCycleLatency returns ceil of et over period over m, and compute_ASAP divides the accumulated chain by m again -- and it is the bonus priority_dynamic_mobility::update adds to every ready node each round. At m=1000 a sub-period operation costs about a hundredth of a step, so a whole chain of address arithmetic collapses onto ASAP 0 and mobility, asap minus alap, is the same small integer for nearly every operation in a block, while the +1000 readiness bonus is three orders of magnitude larger than any mobility difference: the queue degenerates to oldest-ready-first. The pre-run shows the consequence directly -- list0, list1 as static fixed with all-zero priority, and list2 as static mobility all give identical RTL, so the priority metric decides nothing. At m=1 each operation costs at least one whole step, ASAP is its depth and ALAP its height in the dependence graph, mobility is its slack there, and the readiness bonus of +1 only breaks ties: critical-path-first order. No budget, chaining test or unit cycle latency moves, since those are computed from the exact delays and not from this grid, so only the pick order changes. Expected: the same 31 control steps reordered, with the FSM-state-to-adder path that is 3.74 ns of a 3.777 ns effective period shortened, at no cycle cost -- the one direction gen-02 and gen-03 left open, since both sides of the cycles-versus-period trade had already been swept and lost.
+
+suite fingerprint: 4788c5c85abead32be066eefdf253cacc9a3029ab62c95face76788733db8808
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 976535c6bba0217d6075cc9dcd6426ef3a1d1bd9
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.9,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"SRT4","inline_max_cost":100,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.681606258612; best 0.681606258612
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: inert where it was judged, and the best configuration this pair has ever measured one knob away. The attribution trial scores 0.681606258612 against a bar of 0.681606258612 -- 41033 cycles, 19812.744 area, 31 control steps, 35 states and a 3.777416542 ns effective period, every number identical to the incumbent run. At inline_max_cost 60 the basic blocks hold too few operations for an order to exist: mobility now discriminates, but there is nothing to sort, so the netlist does not move and the patch earns no credit. The flag search then found what the patch is worth. Proposal 4, inline_max_cost 100, scores 0.666528662670 -- 39241 cycles, down 4.4 percent, 29 control steps against 31, 33 states against 35, a 3.755506068 ns period, 20184.348 area, up 1.9 percent, latency 147363 ns against 155000, closing its clock with 5.744 ns slack. Proposal 5 at 150 gives the identical netlist and score, so the whole effect arrives between 60 and 100. The attribution trial is what decides, so this is a reject, but the interaction is attributable: on the stock compiler inline_max_cost 150 at the incumbent configuration cost 0.702182108375, gen-01 trial t005, measured at clock_scale 1.9982 and timing_model EC rather than 1.9 and SIMPLE, so raising the threshold alone was a loss of 3 percent, and with this patch the same move is a gain of 2.2 percent over the bar. The mechanism is visible in one number: scheduler_slack_ns falls from 1.4951932510 to 0.0384085053, so the reordered schedule fills the 9.5 ns modelled step to the last picosecond while the backend still builds 3.7555 ns -- the model pessimism gen-03 identified can be spent, but only by changing which ready operation is picked, not by changing the budget. II stays 2 and min_ii stays 2 on BB16 and BB18, so none of this came from the loop pipeliner. The rest of the search confirms the configuration is otherwise at a flat optimum: clock_scale 2.0 costs 0.692503918094 and 1.95 costs 0.811918830794, fsm_encoding one-hot 0.708512655454, inline_max_cost 150 with clock_scale 2.0 0.693208339686, no_chain_memories 0.741188118453, and cprf 0.95 reproduces the attribution trial exactly. The reference trial with stock low-level values is 0.981587777845. The next step is this same patch judged at inline_max_cost 100, where its order has operations to sort; a flip of inline_max_cost is the move that puts it there.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..7f9ff02a3 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -520,7 +520,28 @@ void parametric_list_based::CheckSchedulabilityConditions(
+ 
+ const double parametric_list_based::EPSILON = 0.000000001;
+ 
+-#define CTRL_STEP_MULTIPLIER 1000
++/// Resolution of the ASAP/ALAP bounds, and with it the weight of static
++/// mobility inside the list priority.
++///
++/// The parameter does two jobs at once. It is the grid ASLAP measures an
++/// operation's latency on -- GetCycleLatency returns ceil(et / (period / m))
++/// and compute_ASAP divides the accumulated chain by m again -- and it is the
++/// bonus priority_dynamic_mobility adds to every ready node on each round.
++///
++/// At m = 1000 a sub-period operation costs about a hundredth of a control
++/// step, so a whole chain of address arithmetic collapses onto ASAP 0 and
++/// mobility (asap - alap) is the same small integer for nearly every operation
++/// in a block; the +1000 readiness bonus is then three orders of magnitude
++/// larger than any mobility difference, so the ready queue degenerates to
++/// oldest-ready-first and the priority metric decides nothing. At m = 1 each
++/// operation costs at least one whole step, so ASAP is its depth and ALAP its
++/// height in the dependence graph, mobility is the operation's slack there,
++/// and the readiness bonus of +1 only breaks ties between equal slacks: the
++/// textbook critical-path-first order. Nothing else moves -- the chaining
++/// tests, the step budget and every unit's cycle latency are computed from the
++/// exact delays, not from this grid, so only the order in which ready
++/// operations are picked changes.
++#define CTRL_STEP_MULTIPLIER 1
+ 
+ enum ResourceAttribute
+ {

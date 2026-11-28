@@ -1,0 +1,68 @@
+# jacobi-2d, generation 71
+# commit 7c259cc011c3dcaf0a3daadf758fc483fd717640
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 71
+
+summary: give a multi-cycle operation the slack its last control step really leaves, instead of charging it the whole clock budget
+
+hypothesis: cdfc_module_binding decides whether two operations may share one functional unit from the slack each has left in its control step, because sharing adds an input multiplexer that eats into it. For a multi-cycle operation the binder refuses to read the schedule and charges it the whole clock budget, so its slack is exactly zero, and through the chaining relation every operation chained with it inherits that zero. The scheduler does not believe this: it sized the same operation as (n_cycles - 1) whole steps plus the stage period the library characterizes for the unit, and recorded that ending time, capping it at the full budget only when nothing is characterized. This is the categorical price charged in full that gen-47 and gen-37 were rewarded for correcting in module_allocation, still standing in the binder. The parent branch is where it should cost most: gen-49 leaves 2.43 ns of the 5 ns period unused, so the refusal to share buys no timing and costs area in the units chained around the multi-cycle BRAM loads. Take the ending time the schedule measured and keep the whole budget only where there is nothing to measure, so the conservative price survives exactly where it is the only one available; the slack is also floored at the operation own starting time, which keeps the ending time at or after it. It should cut area, weighted 0.4, by letting the binder share units it now refuses, and leave the cycle count alone, since binding runs after scheduling.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9d8ec81f8238b10495861ea3aa3eca9d387586aa
+
+parent commit: 4ff24815289d8776a48a66f62af071d6b8320397
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.4,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.665108915327; best 0.368113867191
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, costs 0.665109 against a bar of 0.368114, so the candidate rejects, and the tuned score 0.459761 does not approach it either; the winner was flags/t008, registered_inputs=no with clock_scale 1.4, worth 30.9 percent over the attribution trial, and the reference trial costs the same 0.665109 because every low-level knob in the incumbent configuration is already at its stock value. The mechanism did not fire: the attribution trial reproduces the parent digit for digit, 52502 cycles in 64 control steps, 25769.814 um2, 675 flip-flops, 24 registers at a lower bound of 24, 80 multiplexers and 2.428 ns of slack, and flags/t008 reproduces gen-70 flags/t006 at the same configuration, 23702 cycles in 34 control steps at 20731.242 um2. The patch is RTL-inert on this design, and the run says why: it only moves operations with initiation time 0 and more than one cycle, and on jacobi-2d every such operation belongs to a unit whose binding ignores slack entirely. The float adder and multiplier are proxy-library calls, so disabling_slack_based_binding holds and the mux time is minus infinity; the BRAM loads have channels, so disabling_slack_cond0 forces BIPARTITE_MATCHING; and the chaining relation only lowers a predecessor slack inside one chaining cluster, which no load here shares with its address arithmetic. Every remaining unit, the integer ui nodes, is single-cycle and never enters the branch. The correction is right and has no consumer here: the binder slack model is dead code on this pair, which is the finding to carry, since a later binding node should aim at which operations are offered to sharing, not at how much room the model thinks they have. The dense clock_scale sweep is the second finding: on this branch the curve is non-monotone and still falling at the top, 1.12 costing 0.4833, 1.15 0.4689, 1.18 0.4765, 1.25 0.4692 and 1.4 0.4598, unlike gen-68 where it bottomed at 1.15, while registered_inputs=no alone costs 0.5137 and needs the longer period; shared_input_registers=True is worth 1.7 percent at 1.15 (0.4609 against 0.4689) and fsm_encoding=binary costs 2.1 percent there (0.4790).
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..ced73cfde 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -1022,7 +1022,26 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+             }
+             else if(n_cycles > 1)
+             {
+-               current_ending_time = clock_budget - setup_hold_time;
++               /// A multi-cycle operation does not fill the whole of its last control step. The
++               /// scheduler sized it as (n_cycles - 1) whole steps plus the stage period the
++               /// library really characterizes for the unit, and recorded exactly that ending
++               /// time. Charging the operation the whole clock budget instead is a categorical
++               /// price: it leaves the operation, and through the chaining relation below every
++               /// operation chained with it, with no slack whatsoever, so the binder refuses every
++               /// share around a multi-cycle unit however much room the control step really has.
++               /// Take the ending time the schedule measured, and keep the whole budget only where
++               /// there is nothing to measure -- an uncharacterized unit falls back on the full
++               /// budget in the scheduler's own model too, so the conservative price survives
++               /// exactly where it is the only price available. The result is never ready before
++               /// the operation starts, which keeps the ending time at or after the starting time.
++               const auto measured_ending_time =
++                   delay + HLS->Rsch->GetEndingTime(statement_index) -
++                   (double(HLS->Rsch->get_cstep_end(statement_index).second) * actual_scheduling_clock_budget);
++               const auto full_budget_ending_time = clock_budget - setup_hold_time;
++               current_ending_time =
++                   (measured_ending_time > 0.0 && measured_ending_time < full_budget_ending_time) ?
++                       std::max(measured_ending_time, starting_time.find(operation)->second) :
++                       full_budget_ending_time;
+             }
+             else
+             {

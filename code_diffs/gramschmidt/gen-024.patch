@@ -1,0 +1,144 @@
+# gramschmidt, generation 24
+# commit 30bd89e6483722ec6ab9220cfba674c1f12ce515
+
+experiment: polybench-lane-b__nangate45__gramschmidt
+
+itr-count: 24
+
+summary: function_allocation: give a single-caller callee whose own body carries a loop the register boundary the stock pass only ever gives a callee two callers have to share
+
+hypothesis: the reference node gen-12 wanted a call to stop consuming a whole control step of its caller and attacked the price of the call in module_allocation; it was inert because estimate_call_delay reads the caller's own minimumSlack, not the callee's, and this pair's log shows the callee slacks are 5.62, 4.67, 1.92 and 1.92 ns on a 9.24 ns budget, not below one multiplexer. The structural form of the same idea is reachable only from this component. parametric_list_based's cannotBeChained3 refuses to chain a non-pipelined external operation of more than one cycle unless the callee registers its primary inputs, so such a call reserves a whole control step and nothing can be chained with it; where the inputs are registered, allocation_information prices the connection into the call as n_levels multiplexers of the call sites and nothing more, which is exactly the one layer gen-12 wanted to pay for. Registering a callee's parameters is decided here and nowhere else: buildFSM registers the parameters of a function this pass marked as a proxied function and add_library carries that to the caller as primary_inputs_registered. The stock pass marks a callee only when two or more callers must share one module, and says so itself by skipping a callee called by one other function, which leaves exactly the single-caller multi-cycle callees with no register boundary at all. So mark the single-caller callee too, selected by what its own control flow measures rather than by how many callers it happens to have: numLoops above the zero loop means a body with a loop, which is what makes the call multi-cycle. A straight-line callee is left alone because its call is already one cycle and already chainable, and the state the input registers add would only cost it a cycle on every call. On this kernel that selects the SRT4 divider and none of the three single-state soft-float callees, so it should cut the caller's critical path and its control steps for 600 extra cycles, one per division, latency at weight 0.6.
+
+suite fingerprint: 3ed2b2c7388755f46811ae7006b2fceb36381514623ef2c66807ca2284937b37
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: b19b4d1b98ff6ce9f9e739b5fa43c7fa74b1891d
+
+parent commit: 09fddcde1f853aaa130cc11f6631391272211a09
+
+operator: e2 d57c1cfa9831a48e09c02f33a0d4237915a696d4
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"area","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.643230933662; best 0.629520310816
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired on exactly the callee it was aimed at and the trade it bought is the wrong way round. In the attribution trial (flags/t001, the candidate under the incumbent flags) __float_divSRT4e8m23b_127nih is the only function the rule marks: its FSM goes from 3 states to 4 and the log prints Parameters are registered for it alone, while __float_mule8m23b_127nih, __float_sube8m23b_127nih and __float_adde8m23b_127nih keep their single state. The caller's model path did shorten as predicted: the top function's scheduler slack rises from 0.17026607399725435 to 0.84242791807173489 ns, 0.672 ns of critical path the collapsed connection time into the division gave back. But it bought nothing the score counts. The control steps stay at 29, the states at 39, the muxes at 69 and the registers at 16, so the freed path was never spent on a shorter schedule, while the extra input register state costs a cycle on each of the kernel's 600 divisions (M=20, N=30): cycles rise 22034 to 22376, only 342 of the 600 recovered elsewhere, and the register bank and proxy wrapper raise area 21119.336 to 22378.314, 6.0 per cent. At latency 0.6 and area 0.4 that is 0.643230933662 against the bar of 0.629520310816, so the decision is reject. The tuned score is 0.591053794378, the best configuration ever measured on this pair, and it is a flag win not credited to the compiler: the winner is proposal 2 (flags/t004, fsm_encoding=binary with clock_scale=2.0), 19469 cycles and 22477.0 area in 28 control steps, confirming the clock_scale=2.0 cycle cut that gen-22 and gen-23 already saw and that 1.95 does not reach. The reference trial (flags/t002, stock low-level values at the incumbent's high-level values) scores 0.757233376226. Neither registered_inputs proposal helped: yes (flags/t005) extends the same register boundary to the three single-cycle callees and no (flags/t007) switches the register half of this patch off while leaving the proxy wrapper, and both lose to the attribution trial. The lesson for this component is that the register boundary is real and cheap to place but idle: the caller has 0.84 ns of model slack it cannot spend, so what blocks a shorter schedule on this kernel is not the connection time into a call, and the next step has to be something that converts freed path into fewer control steps.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..5e0aac562 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -48,6 +48,7 @@
+ #include "ir_manager.hpp"
+ #include "ir_node.hpp"
+ #include "library_manager.hpp"
++#include "loops.hpp"
+ #include "op_graph.hpp"
+ #include "string_manipulation.hpp"
+ #include "technology_flow_step.hpp"
+@@ -563,6 +564,95 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+             }
+          }
+       }
++
++      /// A call to a callee whose own body carries a loop takes more than one cycle, and the list scheduler
++      /// refuses to chain a non-pipelined external operation of more than one cycle unless the callee registers
++      /// its primary inputs (cannotBeChained3 in parametric_list_based). So every such call reserves a whole
++      /// control step of its caller and nothing in the caller can be chained with it; where the inputs are
++      /// registered the caller instead pays the one multiplexer layer the call sites need, which is all the
++      /// connection time into the call can be.
++      /// Registering those parameters is decided here and nowhere else: buildFSM registers the parameters of a
++      /// function this pass marked as a proxied function, and add_library carries that to the caller's model as
++      /// primary_inputs_registered. The loop above only ever marks a callee reached from two or more callers,
++      /// because sharing one module is the only reason it has to mark anything, and it says so itself: a callee
++      /// called by one other function is skipped. That leaves exactly the callees whose call is unchainable with
++      /// no register boundary at all.
++      /// So mark the single-caller callee too, chosen by what its own control flow measures rather than by how
++      /// many callers it happens to have: a body with a loop is what makes the call multi-cycle. A straight-line
++      /// callee is left alone, because its call is already one cycle and already chainable, and the state the
++      /// input registers add would only cost it a cycle on every call.
++      for(const auto& called_fu_id : reached_from_top)
++      {
++         if(called_fu_id == top_fid || root_functions.count(called_fu_id))
++         {
++            continue;
++         }
++         const auto called_fu_name = functions::GetFUName(called_fu_id, HLSMgr);
++         if(HLSMgr->Rfuns->is_a_proxied_function(called_fu_name) || simple_functions.count(called_fu_name) ||
++            called_fu_name.find(STR_CST_interface_parameter_keyword) != std::string::npos)
++         {
++            continue;
++         }
++         const auto called_FB = HLSMgr->CGetFunctionBehavior(called_fu_id);
++         if(!called_FB || !called_FB->CGetBehavioralHelper()->has_implementation())
++         {
++            continue;
++         }
++         if(HLSMgr->hasToBeInterfaced(called_fu_id) || HLSMgr->isOmpLambdaFunction(called_fu_id))
++         {
++            continue;
++         }
++         /// a template is not a module this pass can place, as the allocation loop above also refuses
++         const auto called_library_name = TechM->get_library(called_fu_name);
++         if(called_library_name != "" &&
++            GetPointer<functional_unit_template>(TechM->get_library_manager(called_library_name)->get_fu(called_fu_name)))
++         {
++            continue;
++         }
++         /// the measurement: the callee's own control flow carries a loop, so its call cannot be one cycle.
++         /// numLoops counts the zero loop of the function itself, so a straight-line body measures one.
++         const auto called_loops = called_FB->getConstLoops();
++         if(!called_loops || called_loops->numLoops() < 2)
++         {
++            continue;
++         }
++         /// the one caller the module can live in: every call point of this callee is a direct call from the
++         /// same function, it is not reached through a function address, and that caller is itself allocated
++         /// once, so one module in it serves every call. Anything else is the case the loop above already
++         /// handles by walking the dominators.
++         unsigned int caller_id = 0;
++         auto single_direct_caller = true;
++         for(const auto& ie : subgraph.in_edges(CGM.GetVertex(called_fu_id)))
++         {
++            const auto& in_info = subgraph.CGetEdgeInfo(ie);
++            if(in_info.indirect_call_points.size() || in_info.function_addresses.size() ||
++               in_info.direct_call_points.empty())
++            {
++               single_direct_caller = false;
++               break;
++            }
++            const auto in_caller_id = CGM.get_function(subgraph.source(ie));
++            if(caller_id && caller_id != in_caller_id)
++            {
++               single_direct_caller = false;
++               break;
++            }
++            caller_id = in_caller_id;
++         }
++         if(!single_direct_caller || !caller_id || caller_id == called_fu_id)
++         {
++            continue;
++         }
++         const auto caller_fu_name = functions::GetFUName(caller_id, HLSMgr);
++         if(!num_instances.count(caller_fu_name) || num_instances.at(caller_fu_name) != 1)
++         {
++            continue;
++         }
++         INDENT_OUT_MEX(OUTPUT_LEVEL_VERBOSE, output_level,
++                        "---Registering the parameters of the multi-cycle callee " + called_fu_name + " in " +
++                            HLSMgr->CGetFunctionBehavior(caller_id)->CGetBehavioralHelper()->GetFunctionName());
++         HLSMgr->Rfuns->map_shared_function(caller_id, called_fu_name);
++      }
+       INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level, "<--");
+    }
+ 

@@ -1,0 +1,283 @@
+# jacobi-2d, generation 13
+# commit ffc67e80b4b047058a1effc70e6b89b03fd2b9f8
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 13
+
+summary: orient every commutative operation on its shared unit so the unit two input ports see as few distinct sources as possible
+
+hypothesis: operations bound to one functional unit reach its input ports in the order the IR lists their operands, and for a commutative operation that order carries no meaning while it decides which source lands on which port; each distinct source on a port is one more input of that port multiplexer tree, so two operations that read the same value on opposite sides pay two mux inputs where one would do. bambu already carries the whole mechanism and never uses it: fu_binding::ports_are_swapped is read by weight_computation mux estimate and by mux_connection_binding when it lays the connections down, but nothing sets the predicate. Set it after the clique covering has settled, walking each unit operations in node-id order and giving every commutative one the orientation that adds fewer new sources, counted exactly as estimate_muxes counts them: a bound unit instance, a register, or a raw variable. The parent netlist holds 76 multiplexer objects and 2012 MUX2_X1 cells, 24 percent of its 22251.4 um2, and its ten worst endpoints all start at Controller present_state and end at a float unit input register, so they run through the control decode and those multiplexers and nothing else; fewer mux inputs should cut the 0.4 area term and the effective period together. Module binding runs after scheduling, so cycles, states and the register count cannot move.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 0fc32913b823678c93112f42b66a65d2a2fdbfd4
+
+parent commit: f0d60008d9710348547f78affe1bbcf5d0ddf227
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.25,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.500388452031; best 0.471418935208
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism never fired and the generation rejects. The attribution trial, the candidate under the incumbent flags, costs 0.500388 against a bar of 0.471419, and it is also 0.000268 worse than the parent own 0.500120. The new report line reads "Number of commutative operations with swapped ports: 0" for all three functions, the adder, the multiplier and the kernel, so not one port was turned. The digest says why: the kernel instantiates 143 modules for its 158 operations, so almost every functional unit carries a single operation and there is no second operation to align it with; and the commutative integer work that is left, the index and address arithmetic, is add, and, eq and ne against constants, which the patch own guard excludes because it only offers a swap when both read values are SSA variables of equal width. The multiplexer inputs on this design do not come from two operations disagreeing about a port at all. They come from one operation reading a different register in each of the states it runs in, which is what con_rel per-state loop records and what the rtl.diff shows: selector_MUX_66_reg_0 alone carries seven inputs on one port, and the float unit port multiplexers each gain one. With no swap set the fu_binding is identical by construction, so the netlist that did move, muxes 76 to 77, area 22251.4 to 22212.3, effective period 3.3858 to 3.3997 at identical cycles 24982, states 104, registers 23 against a lower bound of 23 and 170 storage values, is the clique covering landing elsewhere: the extra initialize_connection_relation call perturbs the unordered containers the covering walks, which this file own TODO already warns about, and the binding loop converged one iteration earlier, three register-binding passes for the kernel instead of four. That is noise of the same size as the effect being hunted, so this run measures nothing about the idea. The flag search was the whole value of the generation: the winner is flags/t005, fsm_encoding=binary with clock_scale=1.25, tuned 0.484380, cutting states 104 to 66, control steps 40 to 34, cycles to 24022, multiplexers to 70, MUX2_X1 to 1835 and area to 21636.97; shared_input_registers=true with 1.25 is a close second at 0.485578, but the two together cost 0.509184, so they collect the same interconnect gain twice. clock_scale 1.4 collapsed on this branch, 0.519861 alone and 0.522493 with binary, against 0.480 on the parent. constmultdiv_score=area scored 0.493374, digest-identical to clock_scale=1.25 alone: it has no effect on this design and should not be proposed again. one-hot with 1.25 is 0.510489 and the reference trial sits at 0.729790. The lesson for the next node in this component: port assignment is the wrong lever on a kernel whose units are not shared, and the multiplexer mass sits on the register write ports and on single operations spread over many states, so the next step should change which register a value lands in per state, not which side of a unit an operand enters.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..3a0f386f3 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -73,7 +73,9 @@
+ #include <iosfwd>
+ #include <limits>
+ #include <list>
++#include <set>
+ #include <string>
++#include <tuple>
+ #include <utility>
+ #include <vector>
+ 
+@@ -814,6 +816,206 @@ static inline bool compute_condition2(bool cond1, unsigned long long fu_prec, do
+    return cond2;
+ }
+ 
++/**
++ * Commutativity-aware port assignment.
++ *
++ * Once a set of operations has been bound to one functional unit instance, each
++ * of them reaches the unit's input ports in the order the IR happens to list
++ * its operands. For a commutative operation that order carries no meaning: the
++ * result is the same either way. What it does decide is which source lands on
++ * which port, and that is paid for in the interconnect, because every distinct
++ * source arriving at a port is one more input of that port's multiplexer tree.
++ * Two operations that read the same value but list it on opposite sides pay two
++ * mux inputs where one would do.
++ *
++ * bambu already carries the whole mechanism for the fix and never uses it:
++ * fu_binding::ports_are_swapped is read by weight_computation's mux estimate
++ * here and by mux_connection_binding when it lays the connections down, but
++ * nothing ever sets the predicate. Set it: walk the operations of each shared
++ * unit in a fixed order and give every commutative one the orientation that
++ * adds fewer new sources to the two ports. The sources are counted exactly as
++ * estimate_muxes counts them -- a bound unit instance, a register, or a raw
++ * variable -- so the saving is the one the mux tree will actually see.
++ *
++ * Nothing about the schedule, the state count or the register binding can move:
++ * this runs after the clique covering, it changes no operation's unit and no
++ * operation's control step, only which side of that unit an operand enters.
++ *
++ * The orientation is only free when both operands are interchangeable at the
++ * port, so a swap is offered only to an operation whose two read values are
++ * both SSA variables, neither a vector, of exactly the same bit width. Port
++ * widths are specialised in fu_binding as the maximum width over the operations
++ * bound to the unit, port by port, computed from the unswapped order; equal
++ * widths leave that maximum untouched whichever way the pair is turned.
++ *
++ * @return the number of operations whose ports were swapped.
++ */
++static unsigned int assign_commutative_ports(const HLS_managerRef& HLSMgr, const hlsRef& HLS, unsigned int funId,
++                                             const OpGraph& fdfg, const connection_relation& con_rel,
++                                             const OpVertexSet& all_candidate_vertices)
++{
++   auto fu = HLS->Rfu;
++   const auto IRM = HLSMgr->get_ir_manager();
++   const auto has_register_done = HLS->Rreg && HLS->Rreg->size() != 0;
++
++   /// What one port of the unit sees, in the terms estimate_muxes counts:
++   /// 0 - a raw variable: a parameter, a constant, or a chained value whose
++   ///     defining operation is not bound to an instance
++   /// 1 - the output of a bound functional unit instance
++   /// 2 - a register
++   using source_key = std::tuple<unsigned int, unsigned int, unsigned int>;
++   const auto port_sources = [&](gc_vertex_descriptor v, unsigned int port) {
++      std::set<source_key> sources;
++      const auto rel = con_rel.find(v);
++      if(rel == con_rel.end() || port >= rel->second.size())
++      {
++         return sources;
++      }
++      for(const auto& triple : rel->second[port])
++      {
++         const auto first = triple.second.first;
++         const auto def_op = triple.second.second;
++         switch(triple.first)
++         {
++            case no_def:
++            {
++               sources.emplace(0u, first, 0u);
++               break;
++            }
++            case no_phi_chained:
++            {
++               if(fu->get_index(def_op) != INFINITE_UINT)
++               {
++                  sources.emplace(1u, fu->get_assign(def_op), fu->get_index(def_op));
++               }
++               else
++               {
++                  sources.emplace(0u, first, 0u);
++               }
++               break;
++            }
++            case no_phi_no_chained:
++            case phi:
++            {
++               if(has_register_done)
++               {
++                  sources.emplace(2u, HLS->Rreg->get_register(first), 0u);
++               }
++               else if(fu->get_index(def_op) != INFINITE_UINT)
++               {
++                  sources.emplace(1u, fu->get_assign(def_op), fu->get_index(def_op));
++               }
++               else
++               {
++                  sources.emplace(2u, first, 0u);
++               }
++               break;
++            }
++            default:
++            {
++               THROW_ERROR("unexpected connection code");
++            }
++         }
++      }
++      return sources;
++   };
++
++   /// is this operation's pair of operands free to be exchanged?
++   const auto may_be_swapped = [&](gc_vertex_descriptor v) {
++      const auto vars_read = HLSMgr->get_required_values(funId, v);
++      if(vars_read.size() != 2 || !std::get<0>(vars_read[0]) || !std::get<0>(vars_read[1]))
++      {
++         return false;
++      }
++      const auto& node = fdfg.CGetNodeInfo(v).node;
++      const auto ga = GetPointer<const assign_stmt>(node);
++      if(!ga || !ga->op1)
++      {
++         return false;
++      }
++      const auto op_kind = ga->op1->get_kind();
++      /// widen_mul is left out on purpose: its two ports are not interchangeable
++      /// once the unit has been specialised, and gep_node is not commutative at
++      /// all even though it reads two values.
++      if(!(op_kind == add_node_K || op_kind == mul_node_K || op_kind == and_node_K || op_kind == or_node_K ||
++           op_kind == xor_node_K || op_kind == eq_node_K || op_kind == ne_node_K))
++      {
++         return false;
++      }
++      const auto op0 = IRM->GetIRNode(std::get<0>(vars_read[0]));
++      const auto op1 = IRM->GetIRNode(std::get<0>(vars_read[1]));
++      return !ir_helper::IsVectorType(op0) && !ir_helper::IsVectorType(op1) &&
++             ir_helper::Size(op0) == ir_helper::Size(op1);
++   };
++
++   /// the operations bound to each functional unit instance
++   std::map<std::pair<unsigned int, unsigned int>, std::vector<gc_vertex_descriptor>> unit_members;
++   for(const auto v : all_candidate_vertices)
++   {
++      const auto unit_index = fu->get_index(v);
++      if(unit_index == INFINITE_UINT)
++      {
++         continue;
++      }
++      unit_members[std::make_pair(fu->get_assign(v), unit_index)].push_back(v);
++   }
++
++   const auto added = [](const std::set<source_key>& sources, const std::set<source_key>& already) {
++      unsigned int n = 0;
++      for(const auto& s : sources)
++      {
++         if(already.find(s) == already.end())
++         {
++            ++n;
++         }
++      }
++      return n;
++   };
++
++   unsigned int n_swapped = 0;
++   for(auto& unit : unit_members)
++   {
++      auto& members = unit.second;
++      if(members.size() < 2)
++      {
++         /// one operation alone needs no multiplexer, so its orientation is
++         /// free and worth nothing
++         continue;
++      }
++      /// a fixed order, so the same binding always yields the same assignment
++      std::sort(members.begin(), members.end(), [&fdfg](gc_vertex_descriptor a, gc_vertex_descriptor b) {
++         return fdfg.CGetNodeInfo(a).GetNodeId() < fdfg.CGetNodeInfo(b).GetNodeId();
++      });
++      std::set<source_key> seen_on_port0, seen_on_port1;
++      for(const auto v : members)
++      {
++         const auto sources0 = port_sources(v, 0);
++         const auto sources1 = port_sources(v, 1);
++         const auto keep_cost = added(sources0, seen_on_port0) + added(sources1, seen_on_port1);
++         auto swap_it = false;
++         if(may_be_swapped(v))
++         {
++            const auto swap_cost = added(sources1, seen_on_port0) + added(sources0, seen_on_port1);
++            /// a tie keeps the IR's order, so the stock result is the default
++            swap_it = swap_cost < keep_cost;
++         }
++         if(swap_it)
++         {
++            fu->set_ports_are_swapped(v, true);
++            ++n_swapped;
++            seen_on_port0.insert(sources1.begin(), sources1.end());
++            seen_on_port1.insert(sources0.begin(), sources0.end());
++         }
++         else
++         {
++            seen_on_port0.insert(sources0.begin(), sources0.end());
++            seen_on_port1.insert(sources1.begin(), sources1.end());
++         }
++      }
++   }
++   return n_swapped;
++}
++
+ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+ {
+    long step_time = 0;
+@@ -2294,6 +2496,16 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+       }
+    }
+ 
++   /// The binding is settled: orient every commutative operation on its unit so
++   /// that the unit's two input ports see as few distinct sources as possible.
++   unsigned int n_swapped_ports = 0;
++   if(!all_candidate_vertices.empty())
++   {
++      connection_relation port_con_rel;
++      initialize_connection_relation(port_con_rel, all_candidate_vertices);
++      n_swapped_ports = assign_commutative_ports(HLSMgr, HLS, funId, fdfg, port_con_rel, all_candidate_vertices);
++   }
++
+    if(output_level <= OUTPUT_LEVEL_PEDANTIC)
+    {
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level, "");
+@@ -2303,6 +2515,8 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+                       HLSMgr->CGetFunctionBehavior(funId)->CGetBehavioralHelper()->GetFunctionName() + ":");
+    INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                   "---Number of modules instantiated: " + STR(total_modules_allocated));
++   INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                  "---Number of commutative operations with swapped ports: " + STR(n_swapped_ports));
+    INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                   "---Number of performance conflicts: " + STR(n_performance_conflicts));
+    INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,

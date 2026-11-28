@@ -1,0 +1,59 @@
+# nussinov, generation 23
+# commit 40e6c3f20ba962979c9e222b209e4053b4135390
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 23
+
+summary: let two signed integers of different widths share a register when both fit the same power of two, the tolerance the gate already applies to every other integer
+
+hypothesis: are_storage_value_compatible is the only gate that decides whether a conflict graph edge exists between two storage values, and CHORDAL_COLORING, the incumbent register allocator and the largest single win the pre-run found at 0.917 against the default row, reads nothing but those edges. The gate carries one tolerance parameter: how closely two bit widths must agree. Unsigned and other values get a power of two bucket, ceil_pow2(size1) == ceil_pow2(size2); signed integers and reals get exact equality. The widths here are the bit-value narrowed ones, because ir_helper::Size returns the sign reduced bitstring of an ssa, so a signed index and the same index plus one differ by a single bit and exact equality spends two registers on a pair one register holds. Widen the signed integer tolerance to the bucket the gate already applies elsewhere and keep reals exact, because the bits of a float are a format and not a padded magnitude. A register is sized to the largest value bound to it, and a direct connection whose ends differ in width is built with conn_type INT for a signed variable, so the narrow value is sign extended on the way in and truncated on the way out. Register binding runs after scheduling, so the cycle count cannot move: this should cut flip-flops and so area, paying a deeper mux in front of the merged register. I did not tune the parent MODULE_BINDING_CRITICAL_CHAIN threshold, because gen-07 measured that gate inert on this pair, cond1 being false for the unbounded soft-float partitions that are the only shareable ones.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 48f093e3e0e2a43733af7b9ec2edd3f8c684a45c
+
+parent commit: d3691336b4040570e0072e3f0ad91635a3a7f012
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.75,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.788916771308; best 0.758468896477
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial scores 0.788916771308 against best 0.758468896477, so this rejects. The patch is inert on this design: its netlist matches gen-22 flags/t003, the same branch netlist at the same 35 step schedule, cell for cell - area 13926.696, DFF_X1 703, MUX2_X1 1011, HA_X1 620, INV_X1 872, AOI21_X1 881, XNOR2_X1 449, muxes 36, 138765 cycles, and registers 24 over storage_values 39 against registers_lower_bound 22. Not one conflict edge the relaxed rule removed changed the coloring. The digest says why. fu_counts is almost all unsigned nodes (ui_shl 53, ui_shr 51, ui_and 51, ui_select 32, ui_eq 22, ui_or 18, ui_gep 11) against a handful of signed ones (add_node 1, gt_node 2, lt_node 4, shl_node 4, shr_node 3, select_node 1), and table is float32, so the signed integer arm of are_storage_value_compatible that this patch widened governs almost no pair of storage values, while every unsigned value already took the ceil_pow2 bucket before the patch. Second, chordal coloring already lands 24 registers against a liveness lower bound of 22, so even a perfect relaxation has two registers to win and cannot pay for the mux each merge costs. The whole 0.0304 gap to the incumbent is the control step: the incumbent runs 125521 cycles in 34 steps at a 1.40 ns path, this runs 138765 cycles in 35 steps at 1.36 ns, and the areas are a tie at 13935.740 against 13926.696, so latency is the entire difference and it belongs to the gen-17 function_allocation change, which the gen-02 to gen-07 branch does not carry. The flag search added nothing on top: tuned is the attribution trial itself, 0.788916771308 at flags/t001, and no proposal beat it. inline_max_cost 30 (t003), inline_max_cost 10 (t004), constmul_kcm_enable false (t007), constmultdiv_score area (t009) and the pair of the last two (t010) each reproduced the attribution score to twelve digits and are inert on this pair; fsm_encoding one-hot cost 0.816535, registered_inputs yes 0.948130 and constmul_enable false 0.976263. The reference trial was 0.857562. Carry forward: storage value compatibility is a dead lever on nussinov, because the values are unsigned or float and the register conflict graph already sits within two of its liveness lower bound, so no register binding heuristic that only removes conflict edges can pay here; and no node on this branch reaches the incumbent without recovering the 35th control step.
+
+targeted files: src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+index 9b5e76b16..24580461c 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+@@ -373,9 +373,18 @@ bool StorageValueInformation::are_storage_value_compatible(unsigned int storage_
+    const auto isReal2 = varInfo2.isReal;
+    const auto size1 = varInfo1.size;
+    const auto size2 = varInfo2.size;
++   /// How closely two values' bit widths must agree before they may share a register. The sizes above are the
++   /// bit-value narrowed widths of the ssa, not the declared widths of their type, so a signed index and the
++   /// same index plus one routinely differ by a single bit. Exact equality then spends two registers on a pair
++   /// one register holds, and the flip-flops of the narrower one are pure area. A register is sized to the
++   /// largest value bound to it and a direct connection whose ends differ in width is built with conn_type INT
++   /// for a signed variable, so the narrow value is sign extended on the way in and truncated on the way out:
++   /// widening the tolerance for signed integers to the power of two bucket already used for every other
++   /// integer value is safe. Reals keep exact equality, because a float's bits are a format and not a padded
++   /// magnitude, so a narrower real in a wider register is a different number.
+    const auto are_value_bitsize_compatible =
+        isInt1 == isInt2 && isReal1 == isReal2 &&
+-       (((isInt1 && isInt2) || (isReal1 && isReal2)) ? size1 == size2 : ceil_pow2(size1) == ceil_pow2(size2));
++       ((isReal1 && isReal2) ? size1 == size2 : ceil_pow2(size1) == ceil_pow2(size2));
+ 
+    if(!are_value_bitsize_compatible)
+    {

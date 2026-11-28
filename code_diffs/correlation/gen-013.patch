@@ -1,0 +1,105 @@
+# correlation, generation 13
+# commit 0e0d8b944e9d36f6104a45567b0cdca9216346d0
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 13
+
+summary: give the true port of every datapath multiplexer to the input fewer distinct states activate, so each selector costs the controller at most half of its port transitions to decode
+
+hypothesis: interconnection binding builds every input mux network as a chain of 2:1 multiplexers, and only the true input of each one is decoded: input_logic records a selector activation for every transfer that passes through the true port and records nothing for the false port, which is the value the controller leaves the selector at. So the controller has to turn the present state into a one bit is-this-one-of-the-true-input-states function, and that decode gets deeper the more distinct states the true input transfers come from, which delays the selector against the data it chooses between. Which of the two inputs is decoded is free: the two inputs of a 2:1 multiplexer are interchangeable as long as the activations follow the one put on the true port. input_logic takes the earlier queued input first, and because a freshly built multiplexer is queued behind the raw sources, the upper multiplexers of a tree get an already merged subtree on the true port, which is exactly the input carrying the most transfers and so the widest decode. The parent measured critical path says what that costs: it starts at the controller present_state flip-flop and spends 0.46 ns in six gate levels of that decode plus 0.26 ns of buffering before it reaches a multiplexer sel pin, 16 percent of the 4.5641 ns period, and the selector it feeds there is asserted in seven of the 53 states. So compare the two inputs and decode the cheaper one, by distinct source states, with a tie keeping the queue order; every selector then covers at most half of its port transitions. The pairing order, the number of multiplexers and the width of each are untouched, so the datapath keeps its shape and the only logic that moves is the controller decode of the selectors, which can only get smaller. Binding runs after scheduling, so cycles cannot move: the gain has to come from the critical path, weighted 0.6 through latency, with area flat or slightly down.
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+parent commit: 9e61baa93711fbc0b85a6584d944365ca4bd9911
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.624569892743; best 0.604991743106
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, scores 0.624570 against the bar of 0.604992, so the patch is refused. It did to the logic what it was built to do and to the path the opposite. Cycles, control steps and states are frozen at 29648, 36 and 53, as a post-scheduling pass requires, and the datapath keeps its 80 multiplexer objects, 18 registers and 763 flip-flops, but the selection logic shrinks hard: 1770 synthesised MUX2 cells down to 1471, 22205 instances, and area 32521.16 down to 32127.48, 1.2 percent, the lowest area measured on this pair under the incumbent flags. The decode itself also got cheaper, exactly as predicted: the critical path still runs from present_state bit 1 through the selector decode into the float multiplier and on into the divider input stage, ending at p_float_divSRT4 reg_5 bit 24, and the candidate reaches the multiplier 0.05 ns earlier than the parent, 0.70 ns against 0.75 ns, with the multiplexer on that path mapped as a NAND2 plus an OAI21 instead of a MUX2 cell. The loss is all downstream: from the second multiplexer at 2.64 ns the candidate needs 2.11 ns to reach the register against the parent 1.94 ns, because inverting which input each selector asserts flips the polarity the whole selection network is mapped with and the divider input stage comes out worse. Effective period 4.5641 ns to 4.7767 ns, 4.7 percent, which the 0.6 latency weighting turns into 2.0 percent of score against the 0.5 percent area gives back. Two of the three proposals show the premise is still worth something once the chained path is cut elsewhere: enable_fsmx=true, trial t004, scores 0.598251 at area 32581.28 and period 4.3696 ns, and shared_input_registers=true, trial t005, scores 0.597904 at area 32262.34, period 4.4012 ns, 1567 MUX2 cells and 188 datapath modules against 201, so the tuned score is 0.597904, below the incumbent 0.604992, while on the incumbent compiler those same two knobs were losses at 0.609 and 0.618. fsm_encoding=one-hot, trial t003, loses again at 0.648524. The reference trial scores 0.896307. The next step in this component should keep the cheaper decode and attack the float multiply chained into the divider input stage that both winning trials shorten, not more selector logic.
+
+targeted files: src/HLS/binding/interconnection/mux_connection_binding.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/interconnection/mux_connection_binding.cpp b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+index bcaf78c71..a66ee3409 100644
+--- a/src/HLS/binding/interconnection/mux_connection_binding.cpp
++++ b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+@@ -68,6 +68,8 @@
+ #include "technology_node.hpp"
+ #include "utility.hpp"
+ 
++#include <set>
++
+ #define USE_ALIGNMENT_INFO 1
+ 
+ namespace
+@@ -1483,16 +1485,54 @@ unsigned int mux_connection_binding::input_logic(const conn_binding::ConnectionS
+    std::string tgt_string = tgt->get_string() + "_" + STR(op);
+    if(to_allocate.size() > 1)
+    {
++      /// Selector-cheapest input on the true port.
++      /// Each 2:1 multiplexer built below gets one selector, and only its true input is decoded:
++      /// an activation is recorded for every transfer that passes through the true input, while
++      /// the false input is the default the controller leaves the selector at. So the controller
++      /// has to turn the present state into a one bit "is this one of the true input's states"
++      /// function, and the cost of that decode grows with how many distinct states the true
++      /// input's transfers come from -- a single state is one state match, a dozen states is an
++      /// or of a dozen state matches, several gate levels deep, and the selector then arrives at
++      /// the sel pin that much later than the data it is choosing between. Which input is
++      /// decoded is pure freedom: the two inputs of a 2:1 multiplexer are interchangeable as
++      /// long as the activations follow the one put on the true port. The queue hands over the
++      /// earlier input first, and because a freshly built multiplexer is queued behind the raw
++      /// sources, the upper multiplexers of a tree take an already merged subtree as their first
++      /// input, which is exactly the input carrying the most transfers and therefore the widest
++      /// decode. So compare the two and decode the cheaper one: the true port goes to the input
++      /// whose transfers come from fewer distinct states, which bounds every selector by half of
++      /// its port's transitions, and a tie keeps the queue order. The pairing order, the number
++      /// of multiplexers and the width of each of them are untouched, so the datapath keeps the
++      /// shape it had and the only logic that moves is the controller's decode of the selectors,
++      /// which can only get smaller.
++      const auto selector_states = [&obj2var](const generic_objRef& input) -> size_t {
++         std::set<FSMInfo::state_descriptor> states;
++         const auto vars = obj2var.find(input);
++         if(vars != obj2var.end())
++         {
++            for(const auto& var : vars->second)
++            {
++               states.insert(std::get<2>(var));
++            }
++         }
++         return states.size();
++      };
++
+       unsigned int level = 0;
+       std::map<unsigned int, unsigned int> level_map;
+       do
+       {
+          /// all the inputs are connected with 2:1 multiplexers. Two inputs are taken at each time.
+-         generic_objRef first = to_allocate.front();
++         generic_objRef front = to_allocate.front();
+          to_allocate.pop_front();
+-         generic_objRef second = to_allocate.front();
++         generic_objRef next = to_allocate.front();
+          to_allocate.pop_front();
+ 
++         /// the true port is the decoded one, so give it to the input that is cheaper to decode
++         const auto decode_next = selector_states(next) < selector_states(front);
++         generic_objRef first = decode_next ? next : front;
++         generic_objRef second = decode_next ? front : next;
++
+          if(GetPointer<mux_obj>(first))
+          {
+             level = GetPointer<mux_obj>(first)->get_level() + 1;

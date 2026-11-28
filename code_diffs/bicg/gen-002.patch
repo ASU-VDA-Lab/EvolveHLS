@@ -1,0 +1,191 @@
+# bicg, generation 2
+# commit f753fc61ca5919d53ff0213c46eb84015759085a
+
+experiment: polybench-lane-c__nangate45__bicg
+
+itr-count: 02
+
+summary: module_allocation: a carry-propagating operation is credited its unit combinational delay scaled by its real bit width over the power-of-two width the unit was characterised at
+
+hypothesis: the technology library characterises arithmetic units only at the precisions resize_1_8_pow2 emits, 1, 8, 16, 32 and 64 bits, and GetTimeLatency charges every operation the full delay of the unit it was rounded up to, so a 24-bit mantissa add inside __float_add is charged a 32-bit adder carry chain and a 9-bit exponent compare a 16-bit one. The delay of an addition, a subtraction or an integer comparison is set by its carry length, which is the real width, so scale the corrected combinational execution time of exactly those node kinds by actual over characterised, a factor above one half by construction of resize_1_8_pow2 and exactly 1.0 at every width the library characterised directly. The incumbent reports __float_add filling 4 control steps with 0.41 ns left of an 8.11 ns budget and kernel_bicg at 0.08 ns of minimum slack, while the synthesised critical path is 3.53 ns against a 5.0 ns nominal clock, so the model is about 2.3x pessimistic. Recovering part of that should let __float_add drop a control step, which lowers the recurrence bound and the single-instance occupancy that pin the inner loop BB8 at II=5 against a resource bound of 3, cutting cycles and so latency at no extra area.
+
+suite fingerprint: 1ca8cf37056496bea1aff7042ff151f279befce3cb9a6bc0f71a963d4c7765ad
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.6225179176499092,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.720859115232; best 0.694731040747
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired exactly as designed and bought nothing, because the slack it reclaimed was already spent. The de-rating drained __float_add minimum slack from 0.410 ns to 0.0137 ns and kernel_bicg from 0.082 ns to 0.0137 ns, yet __float_add kept its 4 control steps and 2 states, the recurrence bound stayed at Minimum II=2 and the loop stayed at II=5; the only schedule change went the wrong way, iteration latency 6 to 7 and kernel control steps 17 to 18, so cycles rose 7293 to 7332. Area did fall 12860.6 to 12512.9, by 2.7 percent, but the real critical path rose 3.530 to 3.841 ns, by 8.8 percent, and it now runs from the controller present_state into the registers inside __float_add, so latency rose 25747 to 28166 ns, by 9.4 percent. The attribution score is 0.720859 against the incumbent bar of 0.694731, so the compiler change hurt by 3.8 percent. The lesson is that the gap between the bambu model, fmax 123 MHz or 8.1 ns, and the silicon at 3.5 ns is not reachable from the compiler side on this pair: the incumbent already harvests it with registered_inputs=no, which turned __float_add from 3 states into 2 and the loop from II=6 into II=5, and with clock_scale, which moves the ORFS clock target along with the schedule. De-rating the model packs the steps without moving that target, so the synthesiser keeps its effort and simply reports the longer path. The flag search added nothing on top: the tuned score is 0.720859, the attribution trial itself, and no proposal beat it. clock_scale 1.95 and 1.8 both scored 0.771642, identical to seven digits and identical to timing_model=SIMPLE at 0.771642, so on the de-rated compiler the schedule saturates and a longer clock only costs path; clock_scale 1.45 gave 0.755489, inline_max_cost=200 gave 0.784977 alone and 0.819990 with clock_scale 1.95, and registered_inputs=yes was worst at 0.837063 alone and 0.838104 with 1.95. The reference trial, stock low-level values at clock_scale 1.0, scored 0.933832. A later m2 wanting this direction must take a far smaller slice, a sub-linear law such as the width ratio raised to about 0.3 rather than 1.0, because the synthesised carry structure is a prefix adder and not a ripple one; but the numbers above suggest the direction has little room left on this pair.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp src/HLS/module_allocation/allocation_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..cb57ce420 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -1969,6 +1969,16 @@ std::pair<double, double> AllocationInformation::GetTimeLatency(const unsigned i
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "---Initial corrected execution time " + STR(initial_execution_time));
+       double op_execution_time = initial_execution_time;
++      /// The corrected execution time is the pure combinational delay of the unit the operation was mapped to.
++      /// For a carry-propagating operation that delay is set by the carry length, which is the operation's real
++      /// bit width and not the power-of-two width the unit was characterised at, so de-rate it by their ratio.
++      const auto carry_chain_ratio = CarryChainWidthRatio(time_operation_index, fu_type);
++      if(carry_chain_ratio < 1.0)
++      {
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---Carry chain width ratio " + STR(carry_chain_ratio) + " applied to execution time");
++         op_execution_time = op_execution_time * carry_chain_ratio;
++      }
+       if(op_execution_time <= 0.0)
+       {
+          op_execution_time = epsilon;
+@@ -2254,6 +2264,98 @@ double AllocationInformation::estimate_controller_delay_fb() const
+    return 0.5 * EstimateControllerDelay();
+ }
+ 
++unsigned long long AllocationInformation::OperationMaximumBitsize(const unsigned int operation_index) const
++{
++   if(operation_index == ENTRY_ID || operation_index == EXIT_ID)
++   {
++      return 0ULL;
++   }
++   const auto tn = IRM->GetIRNode(operation_index);
++   if(tn->get_kind() != assign_stmt_K)
++   {
++      return 0ULL;
++   }
++   const auto ga = GetPointerS<const assign_stmt>(tn);
++   if(!ga->op0 || !ga->op1)
++   {
++      return 0ULL;
++   }
++   const auto widest = [&](unsigned long long current, const ir_nodeRef& operand) -> unsigned long long {
++      return operand ? std::max(current, ir_helper::Size(operand)) : current;
++   };
++   auto res = ir_helper::Size(ga->op0);
++   if(const auto te = GetPointer<const ternary_node>(ga->op1))
++   {
++      res = widest(res, te->op0);
++      res = widest(res, te->op1);
++      res = widest(res, te->op2);
++   }
++   else if(const auto be = GetPointer<const binary_node>(ga->op1))
++   {
++      res = widest(res, be->op0);
++      res = widest(res, be->op1);
++   }
++   else if(const auto ue = GetPointer<const unary_node>(ga->op1))
++   {
++      res = widest(res, ue->op);
++   }
++   else
++   {
++      return 0ULL;
++   }
++   return res;
++}
++
++double AllocationInformation::CarryChainWidthRatio(const unsigned int operation_index,
++                                                   const unsigned int fu_type) const
++{
++   if(operation_index == ENTRY_ID || operation_index == EXIT_ID)
++   {
++      return 1.0;
++   }
++   const auto tn = IRM->GetIRNode(operation_index);
++   if(tn->get_kind() != assign_stmt_K)
++   {
++      return 1.0;
++   }
++   /// Only the operations whose delay is a carry chain: an addition, a subtraction, their ternary forms and
++   /// the integer comparisons, which are subtractions that keep nothing but the carry out. A bitwise
++   /// operation's delay does not grow with the width at all and a multiplier's grows with its logarithm, so
++   /// neither may be scaled linearly.
++   const auto op1_kind = GetPointerS<const assign_stmt>(tn)->op1->get_kind();
++   const bool is_carry_chain = op1_kind == add_node_K || op1_kind == sub_node_K || op1_kind == ternary_add_node_K ||
++                               op1_kind == ternary_as_node_K || op1_kind == ternary_sa_node_K ||
++                               op1_kind == ternary_ss_node_K || op1_kind == eq_node_K || op1_kind == ne_node_K ||
++                               op1_kind == gt_node_K || op1_kind == ge_node_K || op1_kind == lt_node_K ||
++                               op1_kind == le_node_K;
++   if(!is_carry_chain)
++   {
++      return 1.0;
++   }
++   /// A pipelined unit is governed by its stage period, which this does not touch.
++   if(get_initiation_time(fu_type, operation_index) > 0u)
++   {
++      return 1.0;
++   }
++   if(precision_map.find(fu_type) == precision_map.end())
++   {
++      return 1.0;
++   }
++   const auto characterized = get_prec(fu_type);
++   const auto actual = OperationMaximumBitsize(operation_index);
++   if(characterized == 0ULL || actual == 0ULL || actual >= characterized)
++   {
++      return 1.0;
++   }
++   /// resize_1_8_pow2 never rounds a width up by more than a factor of two, so a narrower unit than this one
++   /// would have carried the operation: trust the mapping and keep the ratio above one half.
++   if(2ULL * actual <= characterized)
++   {
++      return 1.0;
++   }
++   return static_cast<double>(actual) / static_cast<double>(characterized);
++}
++
+ double AllocationInformation::EstimateControllerDelay() const
+ {
+    const double states_number_normalization = parameters->IsParameter("StatesNumberNormalization") ?
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..e038cca51 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -727,6 +727,31 @@ class AllocationInformation
+     */
+    unsigned int get_number_channels(unsigned int fu_name) const;
+ 
++   /**
++    * @brief Maximum bit width really touched by an operation: the widest of its result and its operands.
++    *
++    * The technology library characterises arithmetic units only at the precisions resize_1_8_pow2 produces
++    * (1, 8, 16, 32, 64, ...), so an operation is always mapped to a unit at least as wide as it is. This
++    * returns the width the operation really needs, so that the rounding up can be accounted for.
++    * @param operation_index is the index of the operation
++    * @return the widest bit size among the result and the operands, or 0 when it cannot be established
++    */
++   unsigned long long OperationMaximumBitsize(const unsigned int operation_index) const;
++
++   /**
++    * @brief Ratio between an operation's real carry length and the characterised width of its unit.
++    *
++    * The delay of a carry-propagating operation (an addition, a subtraction or an integer comparison) is set
++    * by the length of its carry chain, which is the operation's real bit width, not the power-of-two width
++    * the unit was characterised at. This returns the factor the characterised combinational delay has to be
++    * scaled by, and exactly 1.0 for every operation that is not carry-propagating or whose width the library
++    * characterised directly.
++    * @param operation_index is the index of the operation
++    * @param fu_type is the functional unit the operation is mapped to
++    * @return a factor in (0.5, 1.0]
++    */
++   double CarryChainWidthRatio(const unsigned int operation_index, const unsigned int fu_type) const;
++
+    /**
+     * estimate the delay of the controller in straightforward mode
+     * @return the controller delay

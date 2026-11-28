@@ -1,0 +1,106 @@
+# syr2k, generation 69
+# commit a275b994aa068a3c6401654df34b2b1d69a802ef
+
+experiment: polybench-lane-e__nangate45__syr2k
+
+itr-count: 69
+
+summary: module_allocation amortizes a bounded callee call tail over its control steps plus one half, so a one-step callee pays two thirds of the clock budget and a two-step callee two fifths
+
+hypothesis: gen-02 amortized the charged call delay over the callee control steps, tail equals call_delay over minCycles floored at the callee controller delay, and applied it only when minCycles is above one. That rule is the s equals zero member of tail equals call_delay over steps plus s: at one step one over steps is one, so a single-step bounded callee still pays the whole clock budget and nothing can be chained into the cycle where it finishes. On syr2k that single-step callee is the soft-float multiplier __float_mule8m23b_127nih, beside the two-step adder __float_adde8m23b_127nih. Tuning the offset to one half charges the multiplier two thirds of the 7.97 ns budget instead of all of it and the adder two fifths instead of one half, while two one-step callees still cannot share a step because two thirds twice is above one. Cycles should fall as the chained consumer of a float call joins the call final state; area should move only through the states and storage values the shorter schedule drops. The risk is the real critical path: the netlist closes at 3.14 ns of the 5.0 ns nominal clock, and the freed room is model room, not real room.
+
+suite fingerprint: a53491eb0e96632d251d63f41ce99dd5978b53659b3a46724ea13aac2f21e66f
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9ccff91323fba137d66b77d6cdb0e5ed415bba1f
+
+parent commit: ac2cb384d5e89da3d0d18498be6745c3e21ee98d
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.77,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: FAIL
+
+verification: FAIL syr2k, nangate45: the attribution trial misses the 5.0 ns nominal clock, critical path 6.028 ns, so it has no result.json and nothing to score
+
+decision: reject
+
+reason: the mechanism did what it was meant to and broke timing doing it. The attribution trial, the patch under the incumbent flags, simulated correctly and cut cycles from 64822 to 57920, 10.6 percent, the best cycle count this pair has seen; but its netlist needs 6.028 ns where the design nominal clock is 5.0 ns, 1.028 ns of negative slack, so it is a FAIL and not a score, and area rose with it, 14401.8 to 15584.7. There is no tuned score and no winner: tuned config above is the incumbent configuration. The flag search draws the boundary sharply. Every proposal that kept a long scheduling period failed the same way, clock_scale 1.68 at 6.182 ns and 1.85, 1.95, 2.0 and 2.0 with binary encoding with no result at all; the two that closed the clock bought nothing, clock_scale 1.5 cost 0.591729 with 64822 cycles, 15629.6 area and a 3.280 ns path and clock_scale 1.6 cost 0.598436 with 64822 cycles and 15658.4 area, both above the 0.557475 bar because the shorter period gives the chaining back while the extra area stays; inline_max_cost 400 cost 0.701636 and the reference 0.821464. The reading is that one half is too large an offset for a one-step callee: two thirds of the budget under-prices the soft-float multiplier enough that the scheduler packed 6.03 ns of real logic into one state, while the two-step adder tail, two fifths instead of one half, is not what paid for the 6902 cycles. The next step in this direction is a smaller offset, or an offset that only applies where the callee has more than one step, so the tail shrinks without letting a one-step float call share its state with its consumer.
+
+targeted files: src/HLS/module_allocation/add_library.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/add_library.cpp b/src/HLS/module_allocation/add_library.cpp
+index b46ab5689..5322625e5 100644
+--- a/src/HLS/module_allocation/add_library.cpp
++++ b/src/HLS/module_allocation/add_library.cpp
+@@ -217,34 +217,40 @@ DesignFlowStep_Status add_library::InternalExec()
+          const auto minCycles = fsm_info->minCycles;
+          const auto maxCycles = fsm_info->maxCycles;
+          const auto exec_time = [&]() {
+-            if(minCycles > 1)
++            /// call_delay is one control step of the callee: estimate_call_delay() returns the
++            /// clock budget, minus the minimum slack over the callee's steps when function
++            /// proxies are disabled. The caller's scheduler reads back only the tail of this
++            /// execution time, as exec_time - (minCycles - 1) * clock_budget, so charging the
++            /// whole call_delay there pays that step a second time as if it were the *last* step
++            /// and leaves nothing of the clock for an operation chained into the cycle where the
++            /// call finishes. It is already paid by one of the clk * (minCycles - 1) full cycles
++            /// in front of the tail, so the tail is amortized over the callee's steps instead:
++            /// tail = call_delay / (steps + tail_steps_offset), floored at the callee's own
++            /// controller delay, which its last step must pay anyway, and capped at call_delay.
++            /// The offset tunes how optimistic that tail is. At 0 a single-step callee pays the
++            /// whole budget, because 1 / steps is 1 there, and nothing can be chained into the
++            /// cycle in which it finishes; at 1/2 a one-step callee pays two thirds of the budget
++            /// and a two-step callee two fifths instead of one half, while two one-step callees
++            /// still cannot share a step. The budget is the pessimistic side of this trade: the
++            /// measured netlist closes its worst path in 3.60 ns of the 5.0 ns nominal clock
++            /// while the model spends about 7.97 ns of budget on every control step.
++            constexpr double tail_steps_offset = 0.5;
++            const auto steps = minCycles > 1u ? minCycles : 1u;
++            auto tail_delay = call_delay / (static_cast<double>(steps) + tail_steps_offset);
++            const auto tail_floor =
++                HLS->allocation_information ? HLS->allocation_information->EstimateControllerDelay() : 0.0;
++            if(tail_delay < tail_floor)
+             {
+-               /// call_delay is the callee's *worst* control step: estimate_call_delay() returns
+-               /// the clock budget minus the minimum slack taken over all of the callee's steps.
+-               /// The caller's scheduler reads back only the tail of this execution time, as
+-               /// exec_time - (minCycles - 1) * clock_cycle, so charging call_delay here pays for
+-               /// the worst step a second time as if it were the *last* step, and leaves nothing
+-               /// of the clock for an operation chained into the cycle where the call finishes.
+-               /// The worst step is already paid by one of the clk * (minCycles - 1) full cycles
+-               /// in front of the tail; amortize it over the callee's steps instead, and never go
+-               /// below the callee's own controller delay, which its last step must pay anyway.
+-               auto tail_delay = call_delay / static_cast<double>(minCycles);
+-               const auto tail_floor =
+-                   HLS->allocation_information ? HLS->allocation_information->EstimateControllerDelay() : 0.0;
+-               if(tail_delay < tail_floor)
+-               {
+-                  tail_delay = tail_floor;
+-               }
+-               if(tail_delay > call_delay)
+-               {
+-                  tail_delay = call_delay;
+-               }
+-               INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+-                              "---Amortized call tail delay " + STR(tail_delay) + " over " + STR(minCycles) +
+-                                  " steps (worst step was " + STR(call_delay) + ")");
+-               return clk * (minCycles - 1) + tail_delay;
++               tail_delay = tail_floor;
+             }
+-            return call_delay;
++            if(tail_delay > call_delay)
++            {
++               tail_delay = call_delay;
++            }
++            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                           "---Amortized call tail delay " + STR(tail_delay) + " over " + STR(steps) + " + " +
++                               STR(tail_steps_offset) + " steps (one step was " + STR(call_delay) + ")");
++            return clk * (steps - 1) + tail_delay;
+          }();
+          op->time_m->set_execution_time(exec_time, minCycles);
+          if(maxCycles > 1)

@@ -1,0 +1,104 @@
+# adi, generation 5
+# commit 964044249cb94852fa7f06e46e4abf5a3dfb91e6
+
+experiment: polybench-lane-b__nangate45__adi
+
+itr-count: 05
+
+summary: module_allocation: charge a chained edge the input multiplexing of the consumer unit it feeds instead of the output multiplexing of the producer unit it leaves
+
+hypothesis: The implemented period is 2.18 ns against a 4.0 ns constraint while bambu reports minimum slack 0 and fmax 236 MHz for kernel_adi, so its timing model is about 1.9x pessimistic, and the one-knob evidence says the interconnect estimate is the part of it that costs cycles: timing_model=SIMPLE, which zeroes GetConnectionTime and EstimateControllerDelay outright, cut gen-02 cycles 136296 to 125860 and control steps 120 to 103 for 2 percent of path, rel 0.962. GetConnectionTime charges every chained edge a mux tree sized from the producer unit, estimate_muxNto1_delay(prec, max_number_of_operations(fu)/n_resources). But a chained pair runs inside one control step, so the result reaches the consumer combinationally and a functional unit drives exactly one output port: there is no multiplexer behind it. The tree this edge really crosses is the one mux_connection_binding::input_logic builds in front of the consumer input port, and its fan-in is set by how many operations share the consumer unit, not the producer. On adi the five soft-float operators are each held to one instance and serve every float operation in the function, so every value leaving one is charged a four or five level 32-bit mux tree it never crosses, which is more than the 0.24 ns its own last cycle leaves free, and that forbids chaining anything after a float operation at all. Moving the charge to the consumer end should let the consumers of float results use those last cycles, cutting control steps and iteration latency and so latency at weight 0.6, with the implemented path unchanged because the top function keeps 1.8 ns of slack.
+
+suite fingerprint: ecfebf112a6d6d694b7c5493d468eda41e2d0ff22ebcd686d734ff5cbb12220a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: e03ca18a5d366ead157cb764544842613702d1aa
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.8,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.755152295757; best 0.729672220137
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The chaining the mechanism was built to unlock arrived, and the loop pipeliner gave it straight back. Against the incumbent the attribution trial cut control steps 129 to 114, states 193 to 180, storage values 573 to 520, allocated multiplexers 192 to 172 and MUX2_X1 cells 3894 to 2735, and iteration latency fell in every loop, BB12 and BB14 28 to 24 and BB8 and BB11 12 to 11, with BB8 and BB11 II 10 down to 9: the producer-side charge was indeed what forbade chaining after a soft-float call. But BB12 and BB14, the two loops that hold the cycles, went II 17 to 19 although their resource bound never moved, 5 multiplies times 3 cycles and 3 subtractions times 4 on one instance each, so cycles rose 123180 to 124455 and the iteration-latency saving bought nothing. This is the failure gen-02 recorded from the other side: the II search is a first-fit scan upward from minII over the schedule it is handed, and packing more operations into each state leaves fewer feasible modulo placements, so denser states raise the II whether the density comes from an extra instance or from longer chains. Area went the way gen-04 went and for the same reason, 39630 to 41252: 398 fewer MUX2_X1 cells and 52 fewer storage values were paid for with 1748 more instances and 1946 more nets of selector and decode logic. The implemented path held, 2.183 to 2.228, and moved out of the float adder into the float multiplier, in_port_a_REG to reg_6 at 2.19 ns with 1.77 ns of slack, which confirms the top function never needed the mux delay it was charged. Attribution 0.755 against the incumbent bar 0.730, so this rejects; the tuned 0.747 on t009 is fsm_encoding=one-hot, the only proposal to beat the attribution trial, trading 180 more flip-flops and 42382 of area for a 2.148 ns path. Three findings. First, cycles on this pair are the pipeliner II of BB12 and BB14 and nothing else: this node and gen-02 both moved that II the wrong way without touching its resource bound, so a latency node has to leave per-state density alone or improve the modulo packing itself, which is scheduling work. Second, clock_scale 0.8 is a cliff and not a slope: 0.75 takes the soft-float units out of their state budget, II to 25 and cycles to 191968, cost 0.974, and 0.70 and 0.65 are worse still, so the pre-run knee is exact and that knob is spent. Third, registered_inputs=no now measures 0.792, worse than leaving the soft-float input registers in place, and fsm_encoding=one-hot at 0.747 is the one untried module_allocation value that helps, worth a proposal slot on a stronger compiler.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..c50829ac1 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3063,17 +3063,55 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+          }
+          else if(GetPointerS<const node_stmt>(first_operation_tn)->operation != "STORE")
+          {
+-            if(CanImplementSetNotEmpty(first_operation))
++            /// Charge the interconnect multiplexer of a shared unit where it
++            /// physically sits: in front of the *consumer's* input port.
++            ///
++            /// A chained pair runs inside one control step, so the producer's
++            /// result reaches the consumer combinationally -- no register and
++            /// no multiplexer behind the producer's output, a functional unit
++            /// drives exactly one. The multiplexer this edge really crosses is
++            /// the one conn_binding builds in front of the consumer's input
++            /// port, and mux_connection_binding::input_logic() spends a tree of
++            /// (n - 1) 2:1 multiplexers on the n distinct sources that port has
++            /// to select among. How many sources that is depends on how many
++            /// operations share the *consumer's* unit: a unit that executes k
++            /// operations on one instance has to steer k sets of operands into
++            /// it, while a unit left unconstrained gets an instance of its own
++            /// from module binding whenever sharing does not pay, so its input
++            /// selects among nothing.
++            ///
++            /// Stock bambu sizes that tree from the producer's sharing degree
++            /// instead. Every value leaving a heavily shared unit is then
++            /// charged a mux tree it never crosses, and the charge grows with
++            /// the number of operations the producer happens to serve across
++            /// the whole function, so nothing at all can be chained after such
++            /// a unit -- not even into the slack its own last cycle leaves.
++            /// Loads and stores keep their own address and data multiplexing,
++            /// charged above from the memory's references and channels.
++            const auto mux_ins = [&]() -> unsigned int {
++               if(is_load_store || second_operation == ENTRY_ID || second_operation == EXIT_ID ||
++                  !CanImplementSetNotEmpty(second_operation))
++               {
++                  return 1;
++               }
++               const auto second_fu_type = GetFuType(second_operation);
++               const auto second_n_resources = get_number_fu(second_fu_type);
++               if(second_n_resources == INFINITE_UINT || second_n_resources == 0)
++               {
++                  return 1;
++               }
++               return max_number_of_operations(second_fu_type) / second_n_resources;
++            }();
++            if(mux_ins > 1 && CanImplementSetNotEmpty(first_operation))
+             {
+                const auto fu_type = GetFuType(first_operation);
+-               const auto n_resources = get_number_fu(fu_type);
+-               if(n_resources != INFINITE_UINT)
++               const auto ret = estimate_muxNto1_delay(get_prec(fu_type), mux_ins);
++               if(ret != 0.0)
+                {
+-                  auto ret = estimate_muxNto1_delay(get_prec(fu_type), max_number_of_operations(fu_type) / n_resources);
+-                  if(ret != 0.0)
+-                  {
+-                     connection_time += ret;
+-                  }
++                  INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                 "---Connection time due to the consumer's input multiplexing (" + STR(mux_ins) +
++                                     " sources): " + STR(ret));
++                  connection_time += ret;
+                }
+             }
+          }

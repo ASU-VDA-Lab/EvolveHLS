@@ -1,0 +1,65 @@
+# gramschmidt, generation 73
+# commit 5d2da00f62df059d4844b0ab6fd375487cc2b0ba
+
+experiment: polybench-lane-b__nangate45__gramschmidt
+
+itr-count: 73
+
+summary: scheduling: measure the mobility the ready list is ordered by in dependence levels, one control step per operation, instead of at a thousandth of a stretched clock period, where every operation of a basic block ends up with the same mobility
+
+hypothesis: list0 is DYNAMIC_MOBILITY, so an operation's priority is its mobility ASAP minus ALAP plus CTRL_STEP_MULTIPLIER for every control step it has stayed ready without being scheduled, and the same constant is the resolution at which ASLAP measures time: GetCycleLatency charges an operation the ceiling of M times its execution time over the clock period in pieces of a control step, and compute_ASAP then divides the accumulated total back down by M, so M is exactly the smallest fraction of a step one operation may cost. At 1000, with clock_scale 2.0 stretching the scheduled clock to 10 ns and an operation costing about 1 ns, ten operations chain inside a step before the bounds move on, so the mobility of a whole basic block collapses onto one control step, and the 1000 a single step of waiting is worth then outweighs by a thousandfold whatever of the mobility survives: the ready list is ordered by how long an operation has waited and, among equals, by its vertex name, which is not the mobility order the code says it wants (priority.cpp: high priority means low mobility). Charge an operation one whole control step instead, M at 1: the bounds become its dependence level, their difference is its dependence slack, and one step of waiting buys exactly one step of slack, so the two uses of the constant are commensurate. gen-49 measured only 0.6387549759228079 ns left in the 10 ns window, so the windows are contended, and in a contended step the operations on the longest chain of the block should go in first while the ones with slack to give wait, rather than whichever of them happened to be ready first taking the room. The metric it should move is area at weight 0.4, by spreading the slack operations over more steps where the binder can share one instance between them instead of needing one per step-mate, with the cycles held because the longest chain of each block is untouched
+
+suite fingerprint: 3ed2b2c7388755f46811ae7006b2fceb36381514623ef2c66807ca2284937b37
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: bcc01683a3e01cda7ba7bac162b30c23e3551aca
+
+parent commit: be2f83724cef114cba49610146ff94e9c68162be
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"area","cprf":0.8,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.724632195126; best 0.523725556161
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert on this design, and why it is inert is worth more than the score. The attribution trial (flags/t001, the candidate under the incumbent flags) scores 0.724632195126 against the bar of 0.523725556161, 38.4 per cent worse, and every number of its digest is the parent's to the last digit: 28190 cycles, area 23477.691, 32 control steps, 38 states, 196 modules, 64 muxes, ui_add_node_FU 23, ui_gep_node_FU 17, scheduler slack 0.6387549759228079, 649 DFF, 1183 MUX2_X1. A different ready list built the same netlist. The cause is that the ready list cannot arbitrate anything here. CheckSchedulabilityConditions tests an operation against the step from the ending times of its own predecessors and the window left in the step, never against what else has already been placed in that step, and the one quantity the queue order competes for is the resource count, which gen-49 showed is INFINITE_UINT for every datapath type of this design; so for a datapath operation the answer does not depend on where in the queue it sits, and the two places the order does arbitrate, the one-load-or-store-per-step attribute and cstep_vuses_ARRAYs, are already totally ordered by their dependences in these blocks. The pre-run had said the same thing one row earlier, and it should be read as a verdict on the whole priority and not on one metric: list1 and list2, two other priority metrics over this same list scheduler, are both no effect, the same RTL as list0. priority.cpp and every parameter of it is therefore out of reach on this pair, and a scheduling lever has to change the feasibility test itself, the window, the chaining conditions or the bound a type is admitted under, not the order in which it is asked. The flags are where this generation paid: cprf is strongly non-monotonic on this compiler, 1.0 at 0.724632195126, 0.9 at 0.790502468092, 0.8 at 0.639893261380, 0.7 at 0.655581352879, so the valley at 0.8 is real and 0.9 is 9 per cent worse than either neighbour. Proposal 2 (flags/t004, cprf 0.8) won the search, tuned score 0.639893261380 at 25283 cycles and 24057.041 area, 31 control steps, 2.5449314552407714 ns of scheduler slack and 57 performance conflicts, and it reproduces gen-70 flags/t005 digit for digit, a third witness that the compiler change is not in the netlist; the reference trial (flags/t002) sits at 0.905148921075. The three values nothing had measured all cost: no_chain_memories over cprf 0.8 gives 0.788041943628, 23 per cent above 0.8 alone, registered_inputs=yes 0.870831290309, 20 per cent above auto, and constmultdiv_score=weighted reproduces the attribution trial to sixteen digits. Eight trials measured, none failed
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..fb4f61cea 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -520,7 +520,23 @@ void parametric_list_based::CheckSchedulabilityConditions(
+ 
+ const double parametric_list_based::EPSILON = 0.000000001;
+ 
+-#define CTRL_STEP_MULTIPLIER 1000
++/// Time resolution of the ASAP/ALAP bounds the ready list is prioritized by, as the number of pieces one control
++/// step is cut into. ASLAP charges an operation ceil(CTRL_STEP_MULTIPLIER * execution_time / clock_period) pieces
++/// and then divides the accumulated total back down by the same number, so this is exactly the smallest fraction of
++/// a control step one operation is allowed to cost: a value of N lets N operations chain inside a step before the
++/// bounds move on to the next one.
++///
++/// It is the same number priority_dynamic_mobility adds to every operation that stays ready for one control step,
++/// so it also fixes what one step of waiting is worth against one step of mobility. The two uses are only
++/// commensurate if an operation costs a step: a large value both flattens the mobility of every operation of a
++/// basic block to the same control step -- an operation is far shorter than a clock period, and more so the more
++/// the clock is stretched -- and then outweighs whatever is left of it by that same factor, which leaves the ready
++/// list ordered by how long an operation has waited and, among equals, by its name. At 1 an operation costs one
++/// whole control step, so the bounds are the operation's dependence level, their difference is its dependence
++/// slack, and a step of waiting buys exactly one step of slack: the operations on the longest chain of the block go
++/// into a contended control step first and the ones with slack to give wait, instead of whichever of them was ready
++/// first taking the room.
++#define CTRL_STEP_MULTIPLIER 1
+ 
+ enum ResourceAttribute
+ {

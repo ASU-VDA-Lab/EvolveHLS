@@ -1,0 +1,102 @@
+# symm, generation 27
+# commit 516e996ad659248338b11dbaee008aec72f1e6a3
+
+experiment: polybench-lane-b__nangate45__symm
+
+itr-count: 27
+
+summary: a callee the wildcard pattern caps at one instance is no longer hidden from the dominator analysis, and two or more direct call points make it a shared module of its single caller instead of a direct instance
+
+hypothesis: the parent keeps the cap of one wherever a callee has two or more direct call points, because from the second source up the parameter multiplexers of the shared module have something to multiplex and the cap is what buys the sharing. It then throws that sharing away twice over. The capped callee is put into functions_constrained, which excludes it from fun_dom_map, and even past that the allocate loop drops it when the one function that calls it is the scope it would be allocated in. One user is not one call point: on symm, kernel_symm is the only caller of __float_mule8m23b_127nih and __float_adde8m23b_127nih but calls each from several call points, so the cap is paid and the helper is still instantiated straight into the caller with its parameter ports fed from the caller datapath, one multiplexer source per call point and no single owner. This adds the mechanism: one instance is exactly what one shared module is, so a callee capped by the pattern stays visible to the dominator analysis, and from two call points up it becomes a shared module of that scope. The multiplexer in front of the helper should then be built once, which should cut MUX2 cells and area at equal cycles.
+
+suite fingerprint: c21da0913407fd8c7ef96af92e5c6f0e50598b06246ce4c0b3abce5919b8b08b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 44dec8e27a9f31ca51b81b8d819d50d688fe5152
+
+parent commit: 2bac8a1219df38aac86009ba3f0c2b243c297e4b
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.6,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.623018719858; best 0.623018719858
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: under the incumbent flags the mechanism cannot reach the netlist and the candidate is the incumbent to sixteen digits: attribution 0.6230187198580845 against the bar 0.6230187198580845, same area 15781.515, cycles 21890, 23 control steps, 1023 MUX2_X1 cells, 34 muxes, 21 registers, 47 storage values, 579 flip flops, 9673 instances, 11375 nets, slack 4.594 ns and the same BB2 loop at ii 4. The gate is in BambuParameter and not here: the default BAMBU-BALANCED-MP setup sets disable_function_proxy and, inside the same branch, function_constraints to the bare wildcard, so the wildcard cap and the io_proxies_only skip at fun_dominator_allocation.cpp line 554 always arrive together, and map_shared_function is never reached while function_proxy is false. tuned 0.623018719858 is the attribution trial itself: no proposal beat it, so the generation is a reject on a matched bar. The mechanism was measured anyway through function_proxy=true, which takes the other BambuParameter branch and leaves no constraints at all, so on this compiler the helper is shared rather than uncapped: t003 0.7233130168310372 at clock_scale 1.6, t004 0.6931578589307864 at 1.5, t005 0.6967206180358243 at 1.3. t003 against the attribution trial shows the mechanism doing exactly what it claimed on the multiplexers and nothing it claimed on the schedule: MUX2_X1 1023 to 894, muxes 34 to 33, and no instance explosion at all, 9673 to 9778 instances and area 15781.515 to 15983.408, against the 33751.941 area and 1.158 cost the gen-17 node paid for leaving the same helpers uncapped. The proxy wrapper holds them at one instance, as allocation constrains a PROXY_LIBRARY unit to one. The price is latency: cycles 21890 to 26507, control steps 23 to 25, storage values 47 to 56 and flip flops 579 to 611, because every call point now reaches the helper through one proxy port set and its selector. At weight 0.6 on latency the 129 MUX2 cells saved are buried, so the mechanism is sound and 11 percent too dear on symm, at its best 0.693 against 0.623. Three knob facts: constmultdiv_score=atp is inert here, bit-identical at 0.6230187198580845; constmul_enable=false costs 0.650792333199371 with area 16607.445 at unchanged 21890 cycles; enable_fsmx=false costs 0.6275394520308131 with area 15939.519 at unchanged cycles. The clock plateau is datapath-bound and not global: 1.6 is best on the incumbent netlist but 1.5 beats it by 4 percent on the proxy netlist. The component stands where the parent left it, with the proxy route now measured as well as the count: the wildcard count of one is still its best live output on this pair, and function_proxy is a flag-only move for it.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index 6d63c663a..b13ae7113 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -230,6 +230,17 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                      continue;
+                   }
+                   num_resources = 1;
++                  /// The cap of one was decided here and not by a count the user wrote: the
++                  /// pattern says which callees to constrain and says nothing about how many of
++                  /// each to build. One instance is exactly what one shared module is, so a
++                  /// callee capped by the pattern is not hidden from the dominator analysis
++                  /// below, the way a user's count of two or more has to be, where a module
++                  /// placed inside the scope would be replicated with it. Keeping it visible is
++                  /// what lets the cap buy the sharing it is paying for.
++                  if(wildcard_match)
++                  {
++                     functions_constrained.erase(funid);
++                  }
+                }
+                else if(splitted.size() == 2)
+                {
+@@ -328,6 +339,10 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       dominance<CallGraph> cg_dominators(subgraph, top_vertex, CallGraph::null_vertex());
+       CustomMap<std::string, CustomOrderedSet<CallGraph::vertex_descriptor>> fun_dom_map;
+       CustomMap<std::string, CustomOrderedSet<unsigned int>> where_used;
++      /// How many direct call points reach each callee inside this allocation thread: the
++      /// number of sources that arrive on the callee's parameter ports, which is what decides
++      /// whether there is a multiplexer in front of them at all.
++      CustomMap<std::string, size_t> n_direct_call_points;
+       CustomMap<std::string, bool> indirectlyCalled;
+ 
+       std::list<CallGraph::vertex_descriptor> topology_sorted_vertex;
+@@ -411,6 +426,8 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                   fun_dom_map[called_fu_name].insert(vert_dominator);
+                   const auto& info = subgraph.CGetEdgeInfo(eo);
+ 
++                  n_direct_call_points[called_fu_name] += info.direct_call_points.size();
++
+                   if(info.direct_call_points.size())
+                   {
+                      where_used[called_fu_name].insert(current_id);
+@@ -566,10 +583,21 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                                HLSMgr->CGetFunctionBehavior(funID)->CGetBehavioralHelper()->GetFunctionName());
+             THROW_ASSERT(where_used.at(fu_name).size() > 0 || indirectlyCalled.at(fu_name),
+                          fu_name + " not used anywhere");
+-            if(where_used.at(fu_name).size() == 1 && funID == *where_used.at(fu_name).begin())
++            /// One user is not one call point. Where the only function that calls this callee is
++            /// the scope its module is allocated in, the stock rule drops the sharing: the module
++            /// is instantiated straight into that function and every call point drives the
++            /// callee's parameter ports out of the caller's own datapath, so the multiplexer in
++            /// front of those ports has as many sources as there are call points and no single
++            /// owner. That reading is right with one call point, because one source is no
++            /// multiplexer. From two call points up the sources are there and the callee is held
++            /// at one instance anyway, so make it a shared module of that scope instead: one
++            /// module, one multiplexer in front of it, fed by the call points the schedule keeps
++            /// apart.
++            if(where_used.at(fu_name).size() == 1 && funID == *where_used.at(fu_name).begin() &&
++               n_direct_call_points[fu_name] < 2)
+             {
+                INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
+-                              "---Skipped because called only by one other function");
++                              "---Skipped because called from a single call point of one other function");
+                continue;
+             }
+             const auto fnode = HLSMgr->get_ir_manager()->GetFunction(fu_name);

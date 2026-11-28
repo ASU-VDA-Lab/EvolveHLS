@@ -1,0 +1,120 @@
+# jacobi-1d, generation 28
+# commit 025f63228305cabcc2fc68649ce2d073bc9588dd
+
+experiment: polybench-lane-b__nangate45__jacobi-1d
+
+itr-count: 28
+
+summary: calibrate the multiplexer delay module binding charges as the price of sharing a functional unit, from a flat 1.0 of a standalone multiplexer cell down to 0.5
+
+hypothesis: area carries 0.263 of the incumbent 0.349 cost against 0.088 for latency, so area is the lever on this pair, and the datapath of two loops that never run at the same time is built twice because module binding refuses to merge them. gen-18 settled one half of that question: binding rejects a pair when either operation holds less slack than one multiplexer delay, slack is the step budget less the modelled end of the chain, and cutting every credited delay with time_multiplier only handed the room to the list scheduler, which refills each step to whatever boundary the model concedes. Its verdict named two ways left, withhold the budget in scheduling or relax the gate itself, and the gate is a price set here: cdfc_module_binding zeroes the compatibility edge of a pair whenever either slack falls under estimate_mux_time, the clique covering keeps only edges above zero, so that one number decides which sharings are offered at all. It was pinned at a flat 1.0 times the characterised delay of a standalone, fully loaded 2-to-1 multiplexer cell less setup-hold, the delay of a multiplexer built on its own rather than one folded into the operand path of the unit it feeds, and it was never calibrated. Tuned to 0.5 each operation must hold half as much slack and edges that are zeroed today survive into the covering. This is the mirror image of gen-18: the weight reaches no execution time, no stage period, no connection time and no step budget, so the schedule that supplies the slack is untouched and the scheduler cannot take back room it was never given, only the price falls; the two memory corrections that read estimate_mux_time divide the weight out again, exactly as they already divide out mux_time_multiplier, so credited memory timing is invariant by construction. Area should fall as instances merge, at an achieved path that may rise where a shared unit picks up a real multiplexer.
+
+suite fingerprint: d35d6f0a0d73c586fb19dafb22ae792460e9c82759986a7cdfbe412dec6fbea3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: d5f14d3267d684706996f034983e7ca109e103fd
+
+parent commit: 624aaace4c713c03c25224f52733c1dbd8464dfd
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.75,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.85,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":400,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.371795994536; best 0.34864924763
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert and that is the result worth carrying. The attribution trial flags/t001, the candidate under the incumbent flags, costs 0.371796 against the incumbent bar 0.348649, and the tuned score is the same 0.371796 because the attribution trial won the search outright: none of the six proposals beat it. More precisely, the attribution trial reproduces the parent gen-26 to the last digit on every number in the digest, not only the cost: cycles 1442, control steps 22, states 167, registers 82 at a lower bound of 82, muxes 160, estimated mux area 16587, modules 1543, easy binding 275 of 1549, performance conflicts 3042, flip flops 1489, area 25092.312 um2 and an achieved period of 2.541 ns. Halving the sharing price moved no RTL at all, so the price is never read on any pair the covering would have decided differently, and the gate gen-18 pointed at is not the gate that binds here. The digest says why, and it closes the direction for this subtree: the fu_counts hold no floating point unit whatever. The soft float arithmetic is lowered and inlined into about 1549 tiny integer modules -- ui_shl_node_FU 242, ui_shr_node_FU 242, ui_and_node_FU 260, ui_select_node_FU 126, ui_or_node_FU 122 -- which synthesise to 1111 FA_X1, 815 HA_X1 and 1431 MUX2_X1 cells, and both loops report ii 1 with an iteration latency of 8. At ii 1 eight iterations are in flight at once, so every operation in the body is concurrent with every other, the 3042 performance conflicts are the execution frame test at the other gate, which never reads the mux price, and no sharing is admissible by construction however cheap the price is made. Area on this pair cannot be bought from module binding while ii stays at 1; it has to come from a smaller datapath or a larger ii. The flag search agrees that the configuration is at a local optimum: timing_model=SIMPLE costs 0.440541 and clock_scale 1.9 0.440541, clock_scale 1.8 0.466691, SIMPLE with clock_scale 1.5 0.518915, registered_inputs=yes 0.375376, and distram_threshold=64 reproduced the attribution trial exactly, which together with the BMEMORY_CTRLN unit in the digest confirms the two 30 element arrays are already controller mapped and the distram threshold cannot reach them from either side. The reference trial, the incumbent high level values with stock low level values, costs 0.990962, so the tuned configuration is still carrying this pair.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..7b8d2c406 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -977,11 +977,28 @@ double AllocationInformation::get_stage_period(const unsigned int fu_name, const
+    }
+ }
+ 
++/// The multiplexer delay charged as the price of sharing one functional unit between two
++/// operations. Module binding is its only consumer that reads it as a price: cdfc_module_binding
++/// zeroes the compatibility edge of a pair whenever either operation holds less slack than this
++/// value, and the clique covering keeps only the edges whose weight stayed above zero, so this
++/// number alone decides which sharings are offered to the covering at all.
++/// The price was pinned at a flat 1.0 times mux_time_unit, the characterised delay of a
++/// standalone, fully loaded 2-to-1 multiplexer cell of the unit's precision less the setup-hold
++/// time. That is the delay of a multiplexer built on its own, not of one folded into the operand
++/// path of the unit it feeds, where it is absorbed into a path the backend closes with room to
++/// spare, and it was never calibrated against the delay such a multiplexer actually costs.
++/// So the weight is tuned below one. Each operation then has to hold half as much slack to be
++/// allowed to share, and compatibility edges that are zeroed today survive into the covering.
++/// Nothing else moves: this weight reaches no operation execution time, no stage period, no
++/// connection time and no step budget, so the schedule that produces the slack is untouched and
++/// the list scheduler cannot take back room it was never given -- only the price of sharing
++/// falls. The two memory corrections that read estimate_mux_time divide it out again, exactly as
++/// they already divide out mux_time_multiplier, so the credited memory timing is invariant.
+ double AllocationInformation::estimate_mux_time(unsigned int fu_name) const
+ {
+    auto fu_prec = get_prec(fu_name);
+    fu_prec = resize_1_8_pow2(fu_prec);
+-   return mux_time_unit(fu_prec);
++   return mux_sharing_time_multiplier * mux_time_unit(fu_prec);
+ }
+ 
+ double AllocationInformation::estimate_muxNto1_delay(unsigned long long fu_prec, unsigned int mux_ins) const
+@@ -2707,14 +2724,19 @@ double AllocationInformation::get_correction_time(unsigned int fu, const std::st
+    if(is_proxied_correction)
+    {
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Applying proxy correction");
+-      res_value =
+-          res_value + memory_correction_coefficient * (estimate_mux_time(fu) / (mux_time_multiplier * time_multiplier));
++      /// the sharing price weight is divided out here, as mux_time_multiplier already is: this
++      /// correction wants the plain multiplexer delay, not the price module binding pays for one
++      res_value = res_value + memory_correction_coefficient * (estimate_mux_time(fu) / (mux_sharing_time_multiplier *
++                                                                                        mux_time_multiplier *
++                                                                                        time_multiplier));
+    }
+    if(is_private_correction)
+    {
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Applying private correction");
+-      res_value =
+-          res_value + memory_correction_coefficient * (estimate_mux_time(fu) / (mux_time_multiplier * time_multiplier));
++      /// same here: hold the credited memory timing invariant under the sharing price weight
++      res_value = res_value + memory_correction_coefficient * (estimate_mux_time(fu) / (mux_sharing_time_multiplier *
++                                                                                        mux_time_multiplier *
++                                                                                        time_multiplier));
+    }
+    if(is_single_variable)
+    {
+@@ -3395,6 +3417,10 @@ void AllocationInformation::Initialize()
+    time_multiplier = hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("time_multiplier", HLS_D, 1.0);
+    mux_time_multiplier =
+        hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("mux_time_multiplier", HLS_D, 1.0);
++   /// the price of one sharing multiplexer, as a fraction of a standalone multiplexer cell; see
++   /// estimate_mux_time for why a flat 1.0 overcharges a multiplexer folded into an operand path
++   mux_sharing_time_multiplier =
++       hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("mux_sharing_time_multiplier", HLS_D, 0.5);
+    memory_correction_coefficient =
+        hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("memory_correction_coefficient", HLS_D, 0.7);
+ 
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..05eeeb74e 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -114,6 +114,11 @@ class AllocationInformation
+ 
+    double mux_time_multiplier;
+ 
++   /// coefficient used to weight the multiplexer delay charged as the price of sharing a
++   /// functional unit: the slack module binding requires an operation to hold before its
++   /// compatibility edge is kept. See estimate_mux_time.
++   double mux_sharing_time_multiplier;
++
+    /// coefficient used to correct timing of memories
+    double memory_correction_coefficient;
+ 

@@ -1,0 +1,79 @@
+# jacobi-1d, generation 50
+# commit ecfcd1f1d70287e39631b2dc1319d10762fcd01c
+
+experiment: polybench-lane-b__nangate45__jacobi-1d
+
+itr-count: 50
+
+summary: charge the chained-edge connection offset the ASIC device data leaves at zero, at half the setup-hold time, so a step that chains many delay-bearing operations pays for the wires between them
+
+hypothesis: the score prices latency as cycles times the achieved period, not cycles alone. gen-47 proves it: its trial flags/t009 held cycles at 1442 and area at 23005 against the attribution trial 1442 and 22993, moved only the path, 2.87 against 2.60, and cost 0.361 against 0.352, which is 0.6 times the 0.1588 latency ratio times the 10.4 percent the path moved, to the digit. gen-25 flags/t007 confirms it in the other direction. This pair closes a 5.0 ns clock with a 2.60 ns path, so the period is 2.4 ns of free score. The chains that set that period are built in GetConnectionTime, whose last line is connection_time = max(connection_time, connection_offset) for every pair CanBeMerged refuses, and CanBeMerged refuses exactly the pairs where there is a wire to pay for: it excuses a second operation of zero delay (a shift by a constant, a nop, a converter) and a single-bit pair. connection_offset is read in Initialize from the device data, and nangate45-seed.xml carries neither ConnectionOffset nor RelativeConnectionOffset, so the fallback NUM_CST_allocation_default_connection_offset is taken and it is 0.0: the device files that do carry a ratio get the charge, this one prices every chained edge as a free wire. The model is then pessimistic on the cells and blind between them, and the error grows with the depth of the chain packed into a step, so the deepest step overshoots the most and the one step that overshoots sets the period every other step pays for. Charging half the setup-hold time, 0.0716 ns, per chained edge is the one correction that touches deep chains only, which is why it is not what a smaller clock period does: a step holding few chained operations keeps its contents. It should move the achieved period down at a nearly constant cycle count, and with it the latency term.
+
+suite fingerprint: d35d6f0a0d73c586fb19dafb22ae792460e9c82759986a7cdfbe412dec6fbea3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: d5f14d3267d684706996f034983e7ca109e103fd
+
+parent commit: b8ebe6b3f1c3996a5e0f043068aeadfd6a3a7754
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.95,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.85,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":400,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.425364559248; best 0.346642924877
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the charge lands, does exactly what it was built to do to the schedule, and the design answers by making the period worse instead of better, which refutes the premise and not the arithmetic. The attribution trial flags/t001, the candidate under the incumbent flags, costs 0.4253645592479839 against the incumbent bar 0.3466429248771955, 22.7 percent worse, so this rejects; the tuned score is 0.36176019375812946 on flags/t004, clock_scale 1.95, which recovers most of the loss but still does not reach the bar. The schedule moved as intended: control steps 24 against 22, iteration latency 9 against 8, cycles 1482 against 1442, so the offset really did make the scheduler give up operations in the steps that chained the most. The period went the wrong way, 2.941 ns against 2.60, and area went with it, 28340.172 um2 against 22993.309, plus 23.3 percent. The digest says why in one line: muxes 177 against 160 and storage values 156 with registers 72, so every chain the offset cut turned into a registered value and an input mux, and the critical path the timing report names is a register to register path, reg_38 to reg_33 at 2.91 ns, through that multiplexing. The mux a cut installs sits in the path, so cutting a chain buys logic depth back and spends it again on the mux, and on this design it spends more than it buys; it also spends MUX2_X1 1457 against 1190 and instances 18080 against 13767 of area. The flag half says the same thing from the other side and is the useful half of this generation: clock_scale 1.95, the largest compensation proposed, is the winner at 0.3618, and it lands at 22 control steps, 1442 cycles and area 22789.816, the lowest area yet measured on this pair, below the incumbent 22993 at identical cycles, and loses only on its 2.982 ns period; clock_scale 1.85 and 1.70 were both worse. So the offset is worth nothing as a period lever, but the direction clock_scale 1.95 opens, fewer registered values, is worth a node. The four knobs this pair had never measured all lost to the attribution trial in this generation, and bram_high_latency=3 was accepted as a string this time, 10 measured, 8 proposed, 0 failed, 0 dropped. The lesson for the next node here is that the period and the area are set by the same thing, the registered values and the input muxes binding puts in front of them, and not by the depth of a chain: a lever that adds a storage value pays twice, and the one worth looking for reduces them.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..c17bf3079 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3405,13 +3405,38 @@ void AllocationInformation::Initialize()
+    const bool has_connection_offset =
+        hls_manager->TryGetParameterFromParameterOrDevice<double>("ConnectionOffset", HLS_D, absolute_connection_offset);
+ 
++   /// The floor charged on a chained edge when the device data names no connection offset.
++   ///
++   /// GetConnectionTime ends with "if(!CanBeMerged(first, second)) connection_time =
++   /// std::max(connection_time, connection_offset)", so connection_offset is the interconnect delay
++   /// the scheduler charges for passing a value from one delay-bearing, multi-bit operation to the
++   /// next inside one control step. CanBeMerged already excuses the pairs where there is no wire to
++   /// pay for: a second operation of zero delay (a shift by a constant, a nop, a converter) and a
++   /// single-bit pair. What is left is exactly the chain that builds the critical path.
++   ///
++   /// The device files that carry a RelativeConnectionOffset get that charge; the ASIC device data
++   /// carries none, so the fallback NUM_CST_allocation_default_connection_offset is taken and it is
++   /// 0.0, which prices every such edge as a free wire. The model is then pessimistic on the cells
++   /// and blind on the wiring between them, and the error is not uniform: it grows with the depth of
++   /// the chain the scheduler packs into a step, so the deepest step overshoots the most. One step
++   /// sets the post-route period and every other step pays for it, which is why this design closes a
++   /// 5 ns clock with a 2.6 ns path and still spends the whole budget.
++   ///
++   /// Charging a per-edge offset is the one correction that touches the deep chains only: a step
++   /// holding few chained operations keeps its contents, a step holding many has to give some up. It
++   /// is therefore not what a smaller clock period does, which shortens every step alike and buys
++   /// registers in all of them. The offset is kept relative to the setup-hold time so it stays a
++   /// property of the device, and at half of it the charge is small against a single operation's own
++   /// delay but adds up over the chain. Any ConnectionOffset or RelativeConnectionOffset given in
++   /// the device data or on the command line still wins over this default.
++   static const double DEFAULT_RELATIVE_CONNECTION_OFFSET = 0.5;
+    connection_offset = parameters->IsParameter("ConnectionOffset") ?
+                            parameters->GetParameter<double>("ConnectionOffset") :
+                        parameters->IsParameter("RelativeConnectionOffset") ?
+                            parameters->GetParameter<double>("RelativeConnectionOffset") * get_setup_hold_time() :
+                        has_relative_connection_offset ? relative_connection_offset * get_setup_hold_time() :
+                        has_connection_offset          ? absolute_connection_offset :
+-                                                        NUM_CST_allocation_default_connection_offset;
++                                                        DEFAULT_RELATIVE_CONNECTION_OFFSET * get_setup_hold_time();
+ 
+    double output_dsp_connection_ratio = 0.0;
+    const bool has_output_dsp_connection_ratio = hls_manager->TryGetParameterFromParameterOrDevice<double>(

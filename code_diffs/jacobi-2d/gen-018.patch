@@ -1,0 +1,72 @@
+# jacobi-2d, generation 18
+# commit 4846115bf7a9127d3a50a4b8fb4dad22609a4e98
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 18
+
+summary: reserve a quarter of the modelled controller delay out of each control step and each sharing decision, instead of all of it
+
+hypothesis: EstimateControllerDelay() is not a delay on any one path but a fixed allowance for the FSM decode, scaled off a 16-bit multiplier delay by the state count. parametric_list_based.cpp subtracts it from the budget of every chaining decision (cannotBeChained3), and cdfc_module_binding.cpp subtracts it from the budget it checks a shared unit plus its multiplexer against, so this one coefficient sets how much of the clock neither the datapath chain nor a shared unit may use. Its only free parameter, controller_delay_multiplier, defaults to 1.0 in this component and is set in no device file, so 1.0 is what this pair runs. The measurement says the allowance is charged too dear: the scheduler puts its longest step at 5.356 ns inside a 5.618 ns budget while synthesis closes the same netlist at 3.33 ns with 2.29 ns of slack, 1.6x pessimistic, and the response to a wider budget is steep, eleven percent more period taking the schedule from 104 states to 66 and the area from 22370.6 to 21114.8. Bambu already zeroes this same quantity where it sizes a memory unit, commented "too overestimated". Cutting the multiplier to 0.25 should hand that allowance back to chaining and to the binder, so states, control logic and unit count fall while II, which the adder busy time sets and which gen-11 measured is not worth moving, stays at 4. The target is area, 0.306 of the parent cost of 0.4986, at flat execution time.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 0fc32913b823678c93112f42b66a65d2a2fdbfd4
+
+parent commit: e19e5358abe53e2b2b11fb6a343f219d237691d0
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.25,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.498575912455; best 0.471418935208
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the parameter is dead on this device and the patch is provably inert, which is the whole result. The attribution trial costs 0.498576 against a bar of 0.471419, so the candidate rejects, and it does not merely tie the parent, it reproduces it exactly: area 22370.6, cycles 24982, states 104, control steps 40, modules 122, muxes 78, registers 23, estimated area 123604, estimated multiplexer area 49761 and effective period 3.3309934311321423 are every one of them the parent digest, digit for digit. The arithmetic says why. EstimateControllerDelay() takes mul_node_FU_16_16_16_0 at 1.4234 ns, scales it by the state term ((1 - exp(-n/1000)) + n/20000) which at n=104 is 0.103975, giving 0.148 ns, and then floors the result at 1.5 times the setup-hold time, which nangate45 characterises as ASSIGN_SINGLE 0.143141 ns, so the floor is 0.21471 ns. 0.148 is already under that floor at multiplier 1.0, so the function returned 0.21471 ns before this patch and returns it after; the multiplier is a no-op for every value at or below 1.45, and the controller allowance on this device is the setup-hold floor, not the model. The lesson for this component: controller_delay_multiplier is one-sided here, only a change to the 1.5 times setup-hold floor or a multiplier past 1.45 can move that allowance at all, and 0.21 ns of a 5.618 ns budget is too small a prize to spend a node on either way. The flag search on the unchanged compiler still improved on the attribution: the winner was flags/t006, enable_fsmx=true with clock_scale=1.25, tuned 0.477015 at 20979.7 um2, 24022 cycles, 66 states and 2.83 ns of slack, beating clock_scale=1.25 alone at 0.482425 and clock_scale=1.4 alone at 0.480095, but short of the 0.471419 bar, so nothing is adopted. Two readings are worth keeping. fsm_encoding=binary with clock_scale=1.4 scored 0.480095, identical to clock_scale=1.4 alone, so auto already resolves to binary on this design and that knob has one live value, one-hot, which costs 6.5 percent at 0.513821. And clock_scale is not monotone: 1.55 gives back the gain at 0.512067 after 1.4 at 0.480095, so the budget sweet spot sits between 1.25 and 1.4, and the enable_fsmx gain only appears at 1.25, since enable_fsmx with 1.4 is 0.491786. timing_model=EC with 1.25 costs 0.486256. The reference trial sits at 0.704347, so none of this is a flag-baseline artifact.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..3b9a4f580 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3389,8 +3389,30 @@ bool AllocationInformation::CanBeChained(const unsigned int first_statement_inde
+ 
+ void AllocationInformation::Initialize()
+ {
++   /// How much of the modelled controller delay is reserved out of every control
++   /// step and out of every sharing decision.
++   ///
++   /// EstimateControllerDelay() is not a delay on any one path: it is a fixed
++   /// allowance for the FSM decode, scaled off a 16-bit multiplier's delay by the
++   /// state count. The list scheduler subtracts it from the budget of every
++   /// chaining decision it makes, and cdfc_module_binding subtracts it from the
++   /// budget it checks a shared unit plus its multiplexer against. So this one
++   /// coefficient sets how much of the clock neither the datapath chain nor a
++   /// shared unit is allowed to use.
++   ///
++   /// The measurement says the whole allowance is charged twice over. The
++   /// scheduler reports its longest step at 5.356 ns inside a 5.618 ns budget
++   /// while synthesis closes the same netlist at 3.33 ns with 2.29 ns of slack,
++   /// so the model is pessimistic by about 1.6x, and the response to a wider
++   /// budget is steep: eleven percent more period took the schedule from 104
++   /// states to 66 and the area from 22370.6 to 21114.8. Bambu already zeroes
++   /// this same quantity where it sizes a memory unit, with the comment "too
++   /// overestimated" (allocation.cpp). Reserving a quarter of it hands that
++   /// allowance back to the datapath and to the binder; the 1.5 * setup-hold
++   /// floor inside EstimateControllerDelay() keeps a real reserve underneath, so
++   /// the allowance cannot collapse to nothing.
+    controller_delay_multiplier =
+-       hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("controller_delay_multiplier", HLS_D, 1.0);
++       hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("controller_delay_multiplier", HLS_D, 0.25);
+    setup_multiplier = hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("setup_multiplier", HLS_D, 1.0);
+    time_multiplier = hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("time_multiplier", HLS_D, 1.0);
+    mux_time_multiplier =

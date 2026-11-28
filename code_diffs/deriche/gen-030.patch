@@ -1,0 +1,120 @@
+# deriche, generation 30
+# commit 5a608a38de74ea0d642dec24d689dc39b7a17e0b
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 30
+
+summary: function allocation prices sharing against the wrapper and proxies it costs, and leaves a function unshared when its body is cheaper to duplicate than to proxy
+
+hypothesis: sharing a function is priced at zero today. fun_dominator_allocation allocates every function it can reach at a dominator, wraps it there, and gives every other user a proxy, whatever the body is worth. That plumbing is not free: gen-27 measured one wrapper and one proxy at about 3270 units of area on this design, six percent of the netlist, against a design of roughly three thousand allocated operations. What the plumbing replaces is one extra copy of the body. So price both sides in operations: sharing saves every copy of the body but the first, and pays one wrapper at the allocation site plus one proxy for every user that is not that site, and the allocation is kept only when the saving is the larger. A function reached through its address, an interface parameter function and one with no body of its own are left to the stock decision. On deriche this should keep the four soft-float operators shared, where the body is worth more than its plumbing, and release the helpers with a single user that the dominator climb pushed above that user, where it is not. The metric it should move is area at weight 0.4, through the wrappers, proxies and selectors that disappear; cycles should not move, because no schedule and no unit count changes.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: bd1890c34db05e9673d42de4e4ff4da8b16e5856
+
+parent commit: 892a97dfb257bdfd3fbc0f2ae308999dc363ecef
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.25,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.579395373778; best 0.539762466244
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.579395 against a bar of 0.539762 and rejects; the tuned score is 0.551677, still above the bar, so nothing is adopted. The mechanism fired on exactly the functions it was aimed at, and on this lineage they are worth nothing. kernel_deriche.v now defines a WRAPPED_PROXY_PREF and a PROXY_PREF for the four soft-float operators only, where the parent defines them for six functions: the two it drops are __ieee754_expf and __int32_to_floate8m23b_127nih, each with one user and each allocated by the stock climb above that user, where the new test prices the saving at zero copies and refuses it. That is the same hierarchy gen-27 reached from the other side by capping num_instances; its netlist carries the identical four wrappers and four proxies. The two routes agree on the structure and disagree on its worth. On gen-27 lineage the change removed 5094 cell instances and 10.24 percent of area; here it removes none. Instances go 43010 to 43113, nets 48277 to 48379, area 63811.801 to 64023.277, up 0.33 percent, and everything the top function does is the parent number exactly: 57605 cycles, 80 control steps, 120 states, 272 modules, 239 muxes, 563 storage values, 35 registers, 0 performance conflicts, 0.975 ns of scheduler slack. Neither released function was ever instantiated in the top here, so the plumbing the patch deletes sits inside the expf subtree and is worth about a hundred cells, not the five thousand it was worth on the gen-06 lineage. The whole gain is a 0.41 percent shorter period, 4.069094 to 4.052296 ns, as the critical path moves off the shared float_sub wrapper onto the shared float_add one, and that is the 0.09 percent by which this beats the parent attribution score of 0.579924. The flag search won with proposal 2, flags/t004, clock_scale 1.25 at 0.551677, 4.8 percent under the attribution trial, area 61006.836 and period 3.856046. The ladder is 1.20 at 0.569609, 1.25 at 0.551677, 1.30 at 0.561489, 1.33 at 0.567675, 1.38 at 0.580038 and the incumbent 1.52 at 0.579395, a single optimum rather than the flat 1.20 to 1.30 the parent found, and it ties the parent best tuned score of 0.551886 without beating it. inline_max_cost is no use: 120 is worse at 1.33, 0.586543, and better at 1.38, 0.567341, while 30 scores 0.567675 at 1.33, the same number to ten digits as the default 60, so no function in this call graph has a body cost between 30 and 60 and inlining less cannot hand the new test more callees to decide. The reference trial is 0.761159. For the tree: the sharing price is correct and cheap, and the hierarchy it buys is known to be worth 10 percent on the gen-06 lineage, but it is worth nothing under the gen-21 delay model, so carrying gen-27 into this lineage is not a move worth another generation.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..936c3ce2c 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,17 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// What one piece of the sharing plumbing costs, measured in operations of an ordinary function body.
++///
++/// Sharing a function is not free. The instance that stays is wrapped at its allocation site, every other user
++/// gets a proxy module, and the shared unit gets the selector that lets those users reach it. That plumbing is
++/// paid whatever the function is worth: on a soft-float kernel one wrapper and one proxy measure about six
++/// percent of the whole netlist, against a design of roughly three thousand allocated operations, which puts one
++/// piece of plumbing at the scale of this constant and makes the break-even body of a two-user function about
++/// twice it. Below that the cheaper hierarchy is the one that gives every user its own copy: the body is small,
++/// the plumbing is not, and the copies cost less than the proxies they replace.
++static const unsigned int SHARED_FUNCTION_PLUMBING_COST = 85;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -278,6 +289,9 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       CustomMap<std::string, CustomOrderedSet<CallGraph::vertex_descriptor>> fun_dom_map;
+       CustomMap<std::string, CustomOrderedSet<unsigned int>> where_used;
+       CustomMap<std::string, bool> indirectlyCalled;
++      /// size of each candidate callee's own body, in operations: what one removed copy of it is worth.
++      /// Zero marks a function that has no body here, where the stock sharing decision stands unchanged.
++      CustomMap<std::string, unsigned int> body_cost;
+ 
+       std::list<CallGraph::vertex_descriptor> topology_sorted_vertex;
+       subgraph.TopologicalSort(topology_sorted_vertex);
+@@ -369,6 +383,12 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                      where_used[called_fu_name];
+                   }
+ 
++                  const auto called_FB = HLSMgr->CGetFunctionBehavior(called_fu_id);
++                  body_cost[called_fu_name] =
++                      called_FB->CGetBehavioralHelper()->has_implementation() ?
++                          static_cast<unsigned int>(called_FB->GetOpGraph(FunctionBehavior::CFG).num_vertices()) :
++                          0u;
++
+                   if(info.indirect_call_points.size() || info.function_addresses.size())
+                   {
+                      indirectlyCalled[called_fu_name] = true;
+@@ -543,6 +563,38 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                }
+             }
+ 
++            /// Weigh what sharing this function saves against what it costs, and give up on the ones it does not
++            /// pay for. Sharing keeps a single copy of the body where the hierarchy would otherwise hold one per
++            /// user, so it saves every copy but the first; it pays for that with a wrapper at the allocation site
++            /// and a proxy in every user that is not the site. Both sides are counted in operations here, the
++            /// copies by the callee's own body size and the plumbing by SHARED_FUNCTION_PLUMBING_COST, and the
++            /// allocation is kept only when the saving is the larger of the two. A function whose body is smaller
++            /// than its own plumbing is left unshared: each user then instantiates it directly, as a function
++            /// with a single user already is, and the wrapper, the proxies and their selector disappear.
++            ///
++            /// Three kinds of function are left to the stock decision whatever the arithmetic says: one that is
++            /// reached through its address, which needs the single instance the proxies point at; an interface
++            /// parameter function, the one kind that stays shared even when proxies are disabled outright; and
++            /// one with no body of its own to duplicate, for which the saving cannot be measured.
++            const auto body = body_cost.count(fu_name) ? body_cost.at(fu_name) : 0u;
++            if(body && !indirectlyCalled.at(fu_name) &&
++               fu_name.find(STR_CST_interface_parameter_keyword) == std::string::npos)
++            {
++               const auto users = where_used.at(fu_name).size();
++               /// the copies of the body that sharing removes: every user but the one that keeps the instance
++               const auto copies_saved = users > 1 ? users - 1 : 0;
++               /// the wrapper at the allocation site, plus one proxy for every user that is not that site
++               const auto plumbing = 1 + users - where_used.at(fu_name).count(funID);
++               if(copies_saved * body < plumbing * SHARED_FUNCTION_PLUMBING_COST)
++               {
++                  INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                                 "---Skipped because its body is cheaper to duplicate than to proxy: " + STR(body) +
++                                     " operations saved " + STR(copies_saved) + " times against " + STR(plumbing) +
++                                     " pieces of plumbing");
++                  continue;
++               }
++            }
++
+             HLSMgr->Rfuns->map_shared_function(funID, fu_name);
+ 
+             const auto cur_function_behavior = HLSMgr->CGetFunctionBehavior(funID);

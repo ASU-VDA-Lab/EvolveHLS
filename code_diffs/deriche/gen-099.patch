@@ -1,0 +1,99 @@
+# deriche, generation 99
+# commit 44fce283aff8b3f608cb14b382cf85fdd6687532
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 99
+
+summary: the computed list priority charges a multi-cycle operation its execution time, not the whole control steps it occupies
+
+hypothesis: The ready list order on this path is the gen-03 height, and the time it charges one operation is the larger of the execution time and the control steps the operation occupies. GetCycleLatency is the ceiling of the execution time over the clock period, so for a multi-cycle operation that second term is the larger one and the charge is a round-up of up to one whole period: a dependence chain is inflated by how many multi-cycle operations it holds rather than by how long it is. gen-16 measured that flooring the same priority to one level per control step leaves the netlist unchanged, so the order is decided by the coarse part of the height, and the round-up is what makes that part coarse. The round-up is also biased, because the floating point work of this design is multi-cycle and its address and integer work is not, so it lifts the float chains above the rest of the ready list, and lifting them is what charged the height order about 1.9 percent of area at gen-03 in the extra functional units and interconnect that early off-critical float work needed. Turn the round-up into a weight, MULTI_CYCLE_ROUNDUP_WEIGHT, and set it to zero, so an operation that heads a long chain still leaves the ready list first while two chains of equal real time are no longer separated by how many multi-cycle operations they hold. The metric this should move is area, through the multiplexer count, with cycles held at 60880.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f9298638d44c932576125046d040840707d11391
+
+parent commit: cba9e0a3a8ad9735522cd4ac97de68aa9deed30e
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.33,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.556024458128; best 0.539392698421
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The patch is inert. The attribution trial flags/t001 scores 0.556024458128 against a bar of 0.539392698421, which is the number of the parent to every digit, and its digest is the netlist of the parent throughout: area 58064.340, 4020 MUX2_X1, 3.79 ns path, 60880 cycles, 78 control steps, 92 states, 195 muxes, 35 registers against a lower bound of 34, 222 storage values, 272 modules and zero performance conflicts. flags/t006 at clock_scale 1.45 reproduces the 1.45 trial of the parent at 0.549746797605 to every digit as well, so the compiler change reaches no netlist at either clock and the generation rejects. Why it is inert is the finding, and it closes a lever. deriche carries no hard floating point unit: fu_counts holds integer nodes, data converters, 13 BRAM ports and the expf submodule and nothing else, because the float work is soft-float expanded into single-cycle integer operations. GetCycleLatency is therefore 1 for nearly every operation of the region, the multi-cycle branch of the height charge is almost never entered, and the round-up it applied was worth nothing to the order; the bias toward float chains the hypothesis argued for does not exist here, since those chains are integer chains. Together with the inert flooring to one level per control step at gen-16, that settles the computed priority as a whole on this design: neither the resolution of the priority nor the time it charges one operation moves a scheduling decision, so a later node in scheduling has to change which operations compete for a control step, not how the ready list ranks them. The flag search added 2.9 percent on top. flags/t003, clock_scale 1.33, won with 0.539787074404 at a 3.56 ns path, 3.056 ns slack and 59161.328 of area, missing the bar by 3.9e-4, and it too repeats the 1.33 result of the parent to every digit. The new measurements are the walls of that pocket. flags/t005 at 1.28 scores 0.545919311564, rel 0.982, so the pocket falls away gently below 1.33, while flags/t004 at 1.36 scores 0.591422247890, rel 1.064 and the worst clock of the generation, so the wall above 1.33 stands between 1.33 and 1.36 and the bad 1.38 readings of gen-97 and gen-98 sit on its far side; a later node should sample 1.28 to 1.33 and not the interval above it. enable_fsmx alone at flags/t007 is 0.549547645919, rel 0.988, which repeats what gen-98 measured for it, but the two do not add: flags/t008, enable_fsmx with clock_scale 1.33, is 0.572389189499, rel 1.029, worse than either alone, so they should not be proposed together again. Eight trials measured, zero failed, zero dropped. The reference trial is 0.772765725628.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index 33a409889..71898303e 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -520,6 +520,33 @@ void parametric_list_based::CheckSchedulabilityConditions(
+ 
+ const double parametric_list_based::EPSILON = 0.000000001;
+ 
++/// Weight of the round-up to whole control steps in the time the computed fixed priority charges a
++/// multi-cycle operation.
++///
++/// The computed priority is the height of an operation, the longest path in execution time from it to a
++/// sink of the region, and the time charged to one operation was the larger of its execution time and the
++/// control steps it occupies. GetCycleLatency is the ceiling of the execution time over the clock period,
++/// so for a multi-cycle operation the second term is the larger one and the charge is a round-up: the
++/// operation is credited with up to one whole period it does not take, and a dependence chain is inflated
++/// by how many multi-cycle operations it holds rather than by how long it is.
++///
++/// The round-up is the coarse part of the height, and the coarse part is the part that decides the order:
++/// flooring the same priority to one level per control step left the netlist unchanged, so the ranking
++/// below a control step never moves a scheduling decision, while the whole-period terms the round-up adds
++/// do. The inflation is not spread evenly over the region either. The floating point operations of this
++/// design are multi-cycle and its address and integer work is not, so the round-up systematically lifts
++/// the float chains above the rest of the ready list, and lifting them is what charged the height order
++/// about 1.9 percent of area in the functional units and the interconnect that the early, off-critical
++/// float work needed.
++///
++/// charged = execution time + MULTI_CYCLE_ROUNDUP_WEIGHT * (control steps occupied - execution time)
++///
++/// At one the charge is the control steps the operation occupies, which is what it was. At zero it is the
++/// execution time the operation really takes, so an operation that heads a long chain still leaves the
++/// ready list first and two chains of equal time are no longer separated by how many multi-cycle
++/// operations they hold.
++static const double MULTI_CYCLE_ROUNDUP_WEIGHT = 0.0;
++
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
+ enum ResourceAttribute
+@@ -1036,8 +1063,9 @@ bool parametric_list_based::exec(
+          /// step. A priority read from the constraints file always wins over the computed one.
+          CustomUnorderedMap<OpGraph::vertex_descriptor, double> op_height;
+          {
+-            /// Time charged to one operation: its execution time, or the control steps it occupies when it
+-            /// spans more than one.
++            /// Time charged to one operation: its execution time, plus the share
++            /// MULTI_CYCLE_ROUNDUP_WEIGHT of the round-up to the control steps it occupies when it spans
++            /// more than one.
+             const auto op_time = [&](const OpGraph::vertex_descriptor v) -> double {
+                const auto fu_type = HLS->allocation_information->GetFuType(v);
+                const auto time_latency = HLS->allocation_information->GetTimeLatency(v, fu_type);
+@@ -1045,7 +1073,11 @@ bool parametric_list_based::exec(
+                auto charged = time_latency.first;
+                if(cycles > 1)
+                {
+-                  charged = std::max(charged, static_cast<double>(cycles) * clock_cycle);
++                  const auto occupied = static_cast<double>(cycles) * clock_cycle;
++                  if(occupied > charged)
++                  {
++                     charged += MULTI_CYCLE_ROUNDUP_WEIGHT * (occupied - charged);
++                  }
+                }
+                return charged;
+             };

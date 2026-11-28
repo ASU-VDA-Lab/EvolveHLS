@@ -1,0 +1,102 @@
+# nussinov, generation 9
+# commit dff6ad5734d6c2cc62741a2cc8852694e36f5670
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 09
+
+summary: measure the branch constraint along the dependence path that reaches the branch instead of the longest path to anywhere in the loop
+
+hypothesis: sdc_scheduling2.cpp pins the multi-way branch that closes a basic block with an extra constraint laststmt >= operation + w, and w is ceil(max_delay / clock_period) - 1 where max_delay is the longest chained delay path from the operation to ANY operation the SSSP solver reaches in the whole loop. The branch consumes no value from those other paths: a path that leaves the block, or that ends in a multi-cycle memory read whose own consumer is already held back by its own timing constraint, is charged to the branch for nothing, and every control step that buys is paid on every iteration of the loop. The distance actually owed is the chained delay path from the operation to the branch, and the same SSSP solve already produced it as the branch entry of vals. This keeps the parent gen-03 idea, that a longest dependence path is the right key, and fixes what it is measured to. It should cut control steps, and so cycles, without lengthening any data path, which is the one direction the flag knobs cannot reach: on this pair every flag that removed a step lengthened the critical path and lost.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: ffaf5d951e18eb43c98a8023a244123b86fa8633
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.75,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.788508690645; best 0.788508690645
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The patch produced byte-identical RTL. The attribution trial flags/t001 scores 0.788508690645 against best 0.788508690645, and its rtl.sha a01aa3262affd387 is the same string as the incumbent run reproduced in gen-07 flags/t001, with the same 138765 cycles, 35 control steps, 34 states, area 14044.534, critical path 1.35 ns and slack 2.36563 ns. So on this kernel the longest chained path from an operation to anywhere in its loop and the longest chained path from it to its own blocks branch always land in the same clock-period bucket: ceil rounds both to the same w, and no branch was ever charged a step it did not owe. That closes the SDC timing formulation on this pair. gen-06 showed a 15 percent discount on the accumulated path delay crosses no ceil boundary, and this generation shows that replacing the whole max-over-all-targets measurement with the exact per-target one crosses none either. Both quantitative terms are slack, and with gen-03 having shown the resource constraints dead because allocation gives nussinov one vertex-bounded unit per operation, the only live levers left inside the scheduling component are the -1 constraints themselves, which come from CanBeChained returning false on a store source or an unbounded source, and the multi-cycle term a BRAM read contributes to an edge delay. The flag search added nothing: the attribution trial won outright, so the tuned score is also 0.788508690645 and no proposal beat it. The eight proposals mapped two unexplored knobs and settled them. constmul_enable=false in flags/t003 is the most informative loss: replacing the constant-multiply shift tree with a real multiplier cut cycles to 127370, the best cycle count any trial on this pair has reached at a cost under 1.0, but took area to 16175.46 and the path to 2.03 ns for cost 0.998959, which confirms again that this cost function is cycles times realized path and punishes any path growth. mux_margins 0.2 in flags/t008 is the other: reserving the controller delay in every operations budget took control steps from 35 to 50, states from 34 to 62 and cycles to 200944 for area 16185.303 and cost 1.060084, and it did not even shorten the path, slack falling from 2.36563 to 2.31816 ns. fsm_encoding=one-hot cost 0.843206 at a 1.52 ns path and enable_fsmx=false cost 0.788917, both losses already seen. constmul_kcm_enable=false, constmultdiv_score=area, constmultdiv_score=atp and the pair of them reproduced the attribution score exactly, flags/t004 at a different rtl.sha 07cc9d161619ca31 but identical 138765 cycles and 14044.534 area, so the KCM and unit-scoring knobs are inert on this kernel. Reject on the strict bar: the candidate ties the incumbent and is not below it. For later scheduling generations on this pair, do not spend one on any delay the SDC formulation reserves or on how it is measured; and do not spend flag proposals on mux_margins, cprf, no_chaining, no_chain_memories, constmul_kcm_enable or constmultdiv_score, all now measured and dead or losing.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..b2571ce32 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -309,7 +309,6 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+       const auto& op_info = filtered_dfg_graph.CGetNodeInfo(operation);
+       auto op_varindex = operation_to_varindex.at(operation);
+       ssspSolver.exec(op_varindex, vals);
+-      double max_delay = 0.0;
+       unsigned int val_index = 0;
+       for(auto v : vals)
+       {
+@@ -318,7 +317,6 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+          {
+             auto localDelay = del + op_timing.at(val_index) + setupDelay;
+             int w = static_cast<int>(std::ceil((localDelay) / clock_period)) - 1;
+-            max_delay = std::max(max_delay, localDelay);
+             solver.add_constraint(op_varindex, val_index, -w);
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                            "---timing constraint " + op_info.vertex_name + "-" + STR(val_index) + " " + STR(w) + " " +
+@@ -334,11 +332,6 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+          auto laststmt_type = laststmt_info.node_type;
+          if((laststmt_type & TYPE_MULTIIF) != 0)
+          {
+-            int w = 0;
+-            if(max_delay != 0.0)
+-            {
+-               w = static_cast<int>(std::ceil((max_delay) / clock_period)) - 1;
+-            }
+             if(operation_to_varindex.count(laststmt) == 0)
+             {
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+@@ -349,10 +342,33 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                continue;
+             }
+             auto laststmt_index = operation_to_varindex.at(laststmt);
++            /// The branch closing this basic block must not be evaluated before the operations of the block, so a
++            /// constraint is always added. How far behind it has to stay is a question about one path only: the
++            /// chained delay path that runs from this operation to that branch. ssspSolver already answered it,
++            /// because vals holds the longest chained delay from this operation to every other operation of the
++            /// loop, so the entry of the branch is exactly that path and nothing else.
++            ///
++            /// The branch consumes no value from any other path. Taking instead the longest path from this
++            /// operation to *any* reachable operation charges the branch for delay it never waits on: a path that
++            /// leaves the block, or that ends in a multi-cycle memory read whose own consumer is already held back
++            /// by its own timing constraint. Every control step that over-measurement adds is paid on every
++            /// execution of the block, and on a loop body it is paid on every iteration.
++            ///
++            /// So measure the path that reaches the branch. When no chained path reaches it the distance is zero
++            /// and the constraint keeps only its ordering role, which is what makes the branch the last operation
++            /// of the block's state.
++            const auto laststmt_delay = laststmt_index < vals.size() ? -vals.at(laststmt_index) : 0.0;
++            int w = 0;
++            double localDelay = 0.0;
++            if(laststmt_delay > 0.0)
++            {
++               localDelay = laststmt_delay + op_timing.at(laststmt_index) + setupDelay;
++               w = static_cast<int>(std::ceil((localDelay) / clock_period)) - 1;
++            }
+             solver.add_constraint(op_varindex, laststmt_index, -w);
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                            "---last statement constraint " + op_info.vertex_name + "-" + laststmt_info.vertex_name +
+-                               " " + STR(w) + " " + STR(max_delay));
++                               " " + STR(w) + " " + STR(localDelay));
+          }
+       }
+    }

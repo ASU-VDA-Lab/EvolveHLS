@@ -1,0 +1,160 @@
+# doitgen, generation 80
+# commit 77534d093711ca6ea2c9eab5e3ea1bb447c062b7
+
+experiment: polybench-lane-f__nangate45__doitgen
+
+itr-count: 80
+
+summary: the list scheduler slides every zero delay operation of a basic block down to the control step of its earliest consumer in that block, so the value it produces crosses no control step boundary and needs no register
+
+hypothesis: a value has to be held in a register for every control step boundary it crosses between the step its producer ends in and the step its consumer starts in; that is what storage value insertion counts and what BIPARTITE_MATCHING register binding then has to colour. The list loop puts every operation in the first step its predecessors and its resource allow, so an operation whose own modelled execution time is below the connection offset, an assignment, a bit concatenation, a data converter, a value that is only rewired, lands as early as the value it reads and then waits in a register for a consumer several steps later. The incumbent netlist carries 57 ASSIGN_GATEs and 66 UU data converters against 24 storage values, 14 registers and 340 DFF_X1 cells worth 1537 of its 12615 square micrometres, 12.2 percent of the area. Sliding such an operation down to the step of its earliest consumer should cost no time, because it adds less delay than the connection offset that step already reserves; it should add no control step, because it only moves into a step that already exists and already holds that consumer; and it should remove every boundary the value used to cross, so the value needs neither flip-flops nor the write multiplexer level in front of them. This carries the parent idea: the parent priced how late in its step a value arrives, because a late value has no room for the multiplexer in front of its register, and a value that never needs a register pays neither. Expected to move area down through flip-flops and multiplexers at unchanged cycles, since no operation leaves the step range the schedule already had.
+
+suite fingerprint: 1885dba8ecddb1abf15ae28ad9bbfc5cf9e1bc0879ae88b3d015d2f8d66532ea
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 37243dec84146c8e9f9af5e7541f1d496430dfed
+
+parent commit: 1c5c8036275ea4103fb9cafbce179008d5acaf7d
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.85,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.8,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"UNIQUE","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.814490870587; best 0.616291166991
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: attribution 0.814491 against a bar of 0.616291, so the compiler change hurt by 32.2 percent; tuned 0.807999, the winner being the proposal cprf=0.8, trial t003, which recovered 0.0065 of it by shortening the netlist path from 3.395 to 3.300 ns while adding 285 square micrometres; the reference trial was 1.085024. The mechanism fired and both of its predictions were wrong. It did not hold cycles: 9092 rose to 16022, up 76 percent, because the slide changed the loop pipeliner input, and BB12 went from II=1 with iteration latency 2 to II=2 with iteration latency 4 while BB8 stayed at II=1 and latency 3. Control steps went 15 to 17 and states 18 to 21. It did not cut registers either: storage values rose 24 to 30, registers 14 to 15, DFF_X1 cells 340 to 447, and area 12614.5 to 12982.4. The slide only shortens a lifetime when the moved operation reads one value and is read by one consumer; with fan-in above one, moving it later extends the lifetime of every operand it reads by exactly the steps it was moved, and taking the minimum over consumers leaves the later consumers still fed across boundaries, so the count goes up rather than down. The one prediction that held is that it buys time: the netlist path fell from 3.665 to 3.395 ns, and that is why a 76 percent cycle rise is only a 32 percent cost rise. The cost of that time shows in the modelled schedule, whose minimum slack collapsed from 4.485 to 0.210 ns: chaining a slid operation in front of its consumer without moving the consumer start time leaves the schedule time critical, which is what pushed BB12 to II=2. The reading to carry forward is that doitgen under this configuration is bound by dependences and by the 4 memory channels, not by the clock, with 48 percent of every control step unused; a mechanism that trades that unused time for structure must not feed back into the modulo scheduler, and lifetime shortening has to move a value consumer side, not producer side.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..4bd46d92d 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2223,6 +2223,120 @@ bool parametric_list_based::exec(
+       tabu_table.clear();
+       return false;
+    }
++
++   /// Slide the zero delay operations of this block down to the control step of their
++   /// earliest consumer in it.
++   ///
++   /// A value has to be held in a register for every control step boundary it crosses
++   /// between the step its producer ends in and the step its consumer starts in: that is
++   /// what storage value insertion counts and what register binding then has to colour.
++   /// The list loop above puts every operation in the first step its predecessors and its
++   /// resource allow, so an operation whose own modelled execution time is below the
++   /// connection offset -- an assignment, a bit concatenation, a data converter, a value
++   /// that is only rewired -- lands as early as the value it reads and then waits in a
++   /// register for a consumer several steps later. Moving such an operation down to the
++   /// step of its earliest consumer costs no time, because it adds less delay than the
++   /// connection offset that step already reserves, and it cannot add a control step,
++   /// because it only ever moves into a step that already exists and already holds that
++   /// consumer. What it removes is every boundary the value used to cross, so the value
++   /// needs no register, and with the register goes the multiplexer level in front of it.
++   /// The operation lands at its new step's boundary, the earliest point in that step, so
++   /// it adds nothing to how late the step's own values arrive.
++   {
++      /// an operation on either end of a feedback pair of a pipelined body carries the
++      /// loop pipelining constraint checked above: leave it, and anything feeding it, put
++      CustomUnorderedSet<OpGraph::vertex_descriptor> fb_pinned;
++      if(LPBB_predicate)
++      {
++         for(const auto& [last_vertex, first_vertex] : toBeScheduled)
++         {
++            if(last_vertex != OpGraph::null_vertex())
++            {
++               fb_pinned.insert(last_vertex);
++            }
++            if(first_vertex != OpGraph::null_vertex())
++            {
++               fb_pinned.insert(first_vertex);
++            }
++         }
++      }
++      const auto connection_offset = HLS->allocation_information->getConnectionOffset();
++      for(const auto v : Operations)
++      {
++         if(!schedule.is_scheduled(v) || fb_pinned.find(v) != fb_pinned.end())
++         {
++            continue;
++         }
++         const auto& v_info = flow_graph.CGetNodeInfo(v);
++         /// the control flow terminators keep the step the postponing rules gave them, the
++         /// phis the one the feedback legalisation gave them, and a memory or an external
++         /// operation is never zero delay in the first place
++         if(v_info.node_type & (TYPE_PHI | TYPE_VPHI | TYPE_RET | TYPE_GOTO | TYPE_MULTIIF | TYPE_LOAD | TYPE_STORE |
++                                TYPE_EXTERNAL | TYPE_RW))
++         {
++            continue;
++         }
++         const auto cs_v = schedule.get_cstep(v).second;
++         if(cs_v != schedule.get_cstep_end(v).second)
++         {
++            /// a multi cycle operation spans steps of its own: moving it is not free
++            continue;
++         }
++         const auto v_index = v_info.GetNodeId();
++         if((schedule.GetEndingTime(v_index) - schedule.GetStartingTime(v_index)) >= (connection_offset + 10 * EPSILON))
++         {
++            continue;
++         }
++         unsigned int v_fu_id;
++         if(HLS->allocation_information->is_vertex_bounded_with(v, v_fu_id) ||
++            HLS->allocation_information->min_number_of_resources(v) != INFINITE_UINT)
++         {
++            /// a constrained unit has a reservation per step: do not move its operations
++            continue;
++         }
++         /// the earliest step any consumer of this operation in this block was given. The
++         /// graph carries the anti and output dependences as well as the data ones, so the
++         /// minimum over all of its out edges respects each of them.
++         auto latest_cs = cs_v;
++         auto movable = false;
++         for(const auto& eo : flow_graph.out_edges(v))
++         {
++            const auto tgt = flow_graph.target(eo);
++            if(operations.find(tgt) == operations.end())
++            {
++               continue;
++            }
++            if(!schedule.is_scheduled(tgt) || fb_pinned.find(tgt) != fb_pinned.end())
++            {
++               movable = false;
++               break;
++            }
++            const auto cs_tgt = schedule.get_cstep(tgt).second;
++            if(!movable || cs_tgt < latest_cs)
++            {
++               latest_cs = cs_tgt;
++            }
++            movable = true;
++         }
++         /// with no consumer in this block the value leaves it and its lifetime is not
++         /// this block's to shorten
++         if(!movable || latest_cs <= cs_v || latest_cs >= steps)
++         {
++            continue;
++         }
++         const auto delta_time = (latest_cs - cs_v) * clock_cycle;
++         schedule.remove_sched(v);
++         schedule.set_execution(v, latest_cs);
++         schedule.set_execution_end(v, latest_cs);
++         schedule.starting_times[v_index] += delta_time;
++         schedule.ending_times[v_index] += delta_time;
++         ending_time[v] += delta_time;
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---zero delay vertex=" + v_info.vertex_name + " slid from pos=" + STR(cs_v) + " to pos=" +
++                            STR(latest_cs));
++      }
++   }
++
+    schedule.set_csteps(steps);
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "   List Based finished");
+    return true;

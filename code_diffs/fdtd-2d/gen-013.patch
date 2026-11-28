@@ -1,0 +1,178 @@
+# fdtd-2d, generation 13
+# commit 3a361a0aadf9d0600c045213a7873ea78e1d54e5
+
+experiment: polybench-lane-c__nangate45__fdtd-2d
+
+itr-count: 13
+
+summary: the affinity local search in chordal register colouring now charges every move the control decode it builds, as a convex penalty on the number of states in which each register is written
+
+hypothesis: gen-07 built this local search and gen-09 carries it. It does what it was built to do -- it cuts multiplexer hardware at a register, flip-flop, cycle and control-step count pinned by construction -- and gen-07 still lost 4 percent, because packing by producer affinity concentrates the writes of one functional unit into one register, so that register is written in more states and its write-enable decode from the state bits grows wider and deeper. gen-07 recorded the next step: enter that cost into the objective instead of maximising affinity alone. This patch does it. A value is written at the end of exactly those states where it is live out and not live in, which the liveness analysis already holds, so the write count of a storage value needs no IR access, and the write load of a register is the sum over its occupants. The penalty has to be convex in that load, not linear: every value is written in its own states wherever it is bound, so the sum of the loads over the registers does not depend on the partition at all and a linear charge would have no gradient. What the netlist pays is the decode of the worst register, so the charge is the sum of the squared loads, least when the writes are spread evenly over the registers the colouring opened and rising whenever a move piles writes onto one of them. A move is taken only when AFFINITY_GAIN_WEIGHT 2 times its affinity gain beats WRITE_LOAD_PENALTY_WEIGHT 1 times that rise, so a weight-5 pair, the same functional-unit instance and so a gain of 4, still buys a move into a register written in two more states, and no affinity buys unbounded concentration. It cannot move the cycle count, since register binding runs after scheduling, nor the register and flip-flop count, which the search pins. It should hold the gen-07 multiplexer saving where it is free of decode cost, drop the moves that bought it with control decode, and so move the achieved period and the area.
+
+suite fingerprint: d2429c20903fd1d29dd2ccc0b9c122ab01b4773088c26510b6e3ae0ed5531402
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: d474ad7ae5924d08e682230c9e72088e03ac0a55
+
+parent commit: d474ad7ae5924d08e682230c9e72088e03ac0a55
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.45,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":400,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.66296961747; best 0.631807211325
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the charge is right and the way it was applied is wrong, and the numbers say so precisely. Attribution 0.66296961747 against the bar of 0.631807211325, the incumbent compiler under the same flags, 4.9 percent worse. The pinning held exactly as designed: registers 39 against a lower bound of 37, flip flops 581, DFF_X1 660, sequential area 2989.84, cycles 59582, control steps 47, states 48 and storage values 99, every one identical to the incumbent, so this is a pure repartition of the same registers. But the partition it produced is less affine than the one it started from, not more: allocated multiplexers rose 98 to 107, estimated multiplexer area 33540 to 42900, MUX2_X1 cells 1407 to 1460 and instances 14702 to 15190. Area followed, 21673.945 to 22161.258, and the period followed, 2.9719 to 3.1787 ns, on the same path family gen-07 ended on, a controller state bit into the input register of the float subtractor, but now from present_state bit 3 at 3.15 ns where the incumbent ran from bit 0 at 2.94 ns. The decode got deeper, which is the opposite of what the penalty was for. The mistake is structural, not parametric: the penalty was added to the move score, so it does not only gate a move, it motivates one. A relocation into a lightly written register scores positive with zero affinity gain, purely because the squared-load term falls, so the sweep spends its passes scattering values across registers for balance and gives the producer affinity away. The inlining proposals confirm it from the other side: inline_max_cost 1000 scored 0.853535942402 here, where the same flag scored 0.632 in gen-11 and 0.615 in gen-04, because more storage values and more registers give this scatter far more room. A next step in this component must make the write load a veto and never a reward: require a strictly positive affinity gain as a precondition of every move and use the load rise only to refuse it, so the search can trade nothing away for balance. The tuned score 0.623040061796 came from flags/t008, proposal 6, clock_scale 1.45 alone, and does beat the bar by 1.4 percent: at the same 59582 cycles, 47 control steps and 39 registers it reaches a period of 2.8495 ns at an unchanged area of 22157.002, and its critical path leaves the controller altogether, running reg_0 bit 5 to reg_0 bit 14 at 2.81 ns inside the datapath. shared_input_registers alone, flags/t005 at 0.631059766025, also edged the bar; inline_max_cost 500 reproduced the attribution RTL exactly; and enable_fsmx with inlining at 0.820311028821 and the three inlining proposals were all far worse. No proposal rescued the compiler change itself, which is judged on the attribution trial alone. The reference trial scored 0.950011818233.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 49a6dd0ee..860483c1a 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -52,6 +52,14 @@ static const unsigned int MAX_VALUES_FOR_AFFINITY_SEARCH = 4096;
+ static const unsigned int MAX_VALUES_FOR_AFFINITY_SWAPS = 1024;
+ static const unsigned int AFFINITY_SEARCH_PASSES = 8;
+ 
++/// Price list of the objective the affinity search maximises: AFFINITY_GAIN_WEIGHT per unit of
++/// compatibility weight a move gains, less WRITE_LOAD_PENALTY_WEIGHT per unit of the convex
++/// write-load penalty it raises. At 2 against 1 a pair of values produced by the same functional
++/// unit instance, weight 5 and so a gain of 4, still buys a move into a register that is already
++/// written in two more states, and no affinity buys unbounded concentration.
++static const long long AFFINITY_GAIN_WEIGHT = 2;
++static const long long WRITE_LOAD_PENALTY_WEIGHT = 1;
++
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+                                                      unsigned int _funId, const DesignFlowManager& _design_flow_manager)
+     : conflict_based_register(_Param, _HLSMgr, _funId, _design_flow_manager,
+@@ -234,6 +242,71 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+          members[c].push_back(vindex);
+       }
+ 
++      /// The new mechanism of this generation: charge every move the control decode it builds.
++      ///
++      /// gen-07 ran this search on affinity alone and lost 4 percent at an unchanged register,
++      /// flip-flop, cycle and control-step count. It did cut multiplexer hardware, allocated
++      /// multiplexers 103 to 94 and MUX2_X1 cells 2012 to 1525, and still lost the period, 3.0114
++      /// to 3.2126 ns, on a path from a state bit into the input register of the float subtractor.
++      /// The reason is that packing by producer affinity concentrates the writes of one functional
++      /// unit into one register, and that register's write enable is then asserted in more states,
++      /// so its decode from the state bits grows wider and deeper. The data multiplexer in front of
++      /// a register is paid twice: once in the select network it saves, once in the control decode
++      /// it adds.
++      ///
++      /// So the objective now carries that second price. A value is written at the end of exactly
++      /// those states where it is live out and not live in, which the liveness analysis already
++      /// holds, so write_count below is the number of states in which a register holding only that
++      /// value is written, and the write load of a register is the sum over its occupants.
++      ///
++      /// The penalty has to be convex in that load, not linear. Every value is written in its own
++      /// states wherever it is bound, so the sum of the loads over the registers does not depend on
++      /// the partition at all and a linear charge would have no gradient and change nothing. What
++      /// the netlist pays is the decode of the worst register, so the charge is the sum of the
++      /// squared loads: it is least when the writes are spread evenly over the registers the
++      /// colouring opened and rises whenever a move piles writes onto one of them.
++      std::vector<long long> write_count(cg_num_vertices, 0);
++      {
++         const auto fsm_states = HLS->fsm_info->vertices();
++         for(const auto v : fsm_states)
++         {
++            const auto& live_in = HLS->Rliv->getLiveInFsmVariables(v);
++            const auto& live_out = HLS->Rliv->getLiveOutFsmVariables(v);
++            for(const auto& var_stage : live_out)
++            {
++               if(live_in.count(var_stage))
++               {
++                  continue;
++               }
++               if(!HLS->storage_value_information->is_a_storage_value(v, var_stage.first, var_stage.second))
++               {
++                  continue;
++               }
++               const auto written = HLS->storage_value_information->get_storage_value_index(v, var_stage.first,
++                                                                                            var_stage.second);
++               if(written < cg_num_vertices)
++               {
++                  ++write_count[written];
++               }
++            }
++         }
++      }
++      std::vector<long long> write_load(budget, 0);
++      for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
++      {
++         write_load[reg_of[vindex]] += write_count[vindex];
++      }
++
++      /// the rise in the convex write-load penalty when out_a writes leave reg_a for reg_b and
++      /// out_b writes leave reg_b for reg_a; a relocation is the case out_b == 0
++      const auto load_penalty_delta = [&](unsigned int reg_a, long long out_a, unsigned int reg_b,
++                                          long long out_b) -> long long {
++         const auto a_new = write_load[reg_a] - out_a + out_b;
++         const auto b_new = write_load[reg_b] - out_b + out_a;
++         return a_new * a_new + b_new * b_new - write_load[reg_a] * write_load[reg_a] -
++                write_load[reg_b] * write_load[reg_b];
++      };
++
+       /// the affinity a value carries towards the other occupants of a register
+       const auto affinity_to = [&](unsigned int value, unsigned int reg) -> int {
+          int total = 0;
+@@ -283,7 +356,7 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+             const auto from = reg_of[value];
+             const auto stay = affinity_to(value, from);
+             auto target = from;
+-            int best_gain = 0;
++            long long best_gain = 0;
+             for(unsigned int reg = 0; reg < budget; ++reg)
+             {
+                if(reg == from || members[reg].empty())
+@@ -294,7 +367,8 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                {
+                   continue;
+                }
+-               const auto gain = affinity_to(value, reg) - stay;
++               const auto gain = AFFINITY_GAIN_WEIGHT * static_cast<long long>(affinity_to(value, reg) - stay) -
++                                 WRITE_LOAD_PENALTY_WEIGHT * load_penalty_delta(from, write_count[value], reg, 0);
+                if(gain > best_gain)
+                {
+                   best_gain = gain;
+@@ -306,6 +380,8 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                erase_member(value, from);
+                members[target].push_back(value);
+                reg_of[value] = target;
++               write_load[from] -= write_count[value];
++               write_load[target] += write_count[value];
+                moved = true;
+             }
+          }
+@@ -326,8 +402,12 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                   {
+                      continue;
+                   }
+-                  const auto gain = affinity_to(first, reg_second) + affinity_to(second, reg_first) -
+-                                    affinity_to(first, reg_first) - affinity_to(second, reg_second);
++                  const auto affinity_gain = affinity_to(first, reg_second) + affinity_to(second, reg_first) -
++                                             affinity_to(first, reg_first) - affinity_to(second, reg_second);
++                  const auto gain =
++                      AFFINITY_GAIN_WEIGHT * static_cast<long long>(affinity_gain) -
++                      WRITE_LOAD_PENALTY_WEIGHT *
++                          load_penalty_delta(reg_first, write_count[first], reg_second, write_count[second]);
+                   if(gain > 0)
+                   {
+                      erase_member(first, reg_first);
+@@ -336,6 +416,8 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                      members[reg_first].push_back(second);
+                      reg_of[first] = reg_second;
+                      reg_of[second] = reg_first;
++                     write_load[reg_first] += write_count[second] - write_count[first];
++                     write_load[reg_second] += write_count[first] - write_count[second];
+                      moved = true;
+                   }
+                }

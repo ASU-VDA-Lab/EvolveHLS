@@ -1,0 +1,89 @@
+# symm, generation 82
+# commit e63e8321c26946388552f8846de885cce1afddee
+
+experiment: polybench-lane-b__nangate45__symm
+
+itr-count: 82
+
+summary: a call on a bounded function module is credited half its clock budget for its last control step instead of the whole budget
+
+hypothesis: this branch carries no module_allocation change, so its entire deficit against the incumbent is cycles: 26048 against 21890, with II=5 on BB2 against minII=3, and gen-36 fixed the whole remaining gap as cycles after measuring tuned area 1.55 percent below the incumbent. gen-14 established that what holds the loop is the float adder module two-cycle latency and not its instance count, and estimate_call_delay in allocation_information.cpp is where that latency is written: with mux_margins 0 the body reduces to call_delay = clock_budget, setMinimumSlack is never called anywhere in the tree so the slack subtraction is always skipped, and the clamp at the bottom returns exactly the budget. add_library.cpp, its only caller, then characterises the module at clk times minCycles minus one, plus clock_budget, that is clk times minCycles exactly, so nothing in a caller can ever be chained after a call whatever the module last state really costs. This is the one weight in the stock heuristic that decides whether a caller may chain at all, and this patch tunes it from the whole budget to half of it: a module last state is credited half the step it may not exceed, the caller keeps the other half for the operations that follow, and every stock floor, the controller delay, setup and hold and the unbounded-call correction, is left where it is. It should cut control steps out of the loop body at no area cost, which is the half of the score this kernel has never moved on this branch, and the risk runs the other way: the caller now believes a chained path shorter than it is and the netlist may miss its 5.0 ns nominal clock.
+
+suite fingerprint: c21da0913407fd8c7ef96af92e5c6f0e50598b06246ce4c0b3abce5919b8b08b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 44dec8e27a9f31ca51b81b8d819d50d688fe5152
+
+parent commit: 5914db2920d2dbc7ca140922547daf17473edff6
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.58,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.85,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: FAIL
+
+verification: FAIL symm, nangate45: the attribution trial left no result.json. Its netlist misses the 5.0 ns nominal clock, critical path 6.300420374857934 ns, while static timing reports 1.5995796251420669 ns of slack inside the 7.9 ns scheduling clock
+
+decision: reject
+
+reason: there is nothing to score and the generation is that FAIL: the attribution trial critical path is 6.300420374857934 ns against the 5.0 ns nominal clock with 1.5995796251420669 ns of slack inside the 7.9 ns scheduling clock, which is the exact signature gen-15 recorded for a credit that is now too generous. All nine trials on this compiler failed the same way and only the reference trial closed, at clock_scale 1.0 and cprf 1.0 with path 2.591842924753855 ns, slack 2.408157075246145 and score 0.8923527335778587. The patch did precisely what it was built to do and the hls.log says so: cycles fall 26048 to 20945, -19.6 percent, control steps 24 to 21, states 23, and II on BB2 moves 5 to 4 with minII 3 and maxII 5 unchanged, the same loop move gen-15 bought and one control step more, at area 16416.457 against the parent 15846.153, plus 3.6 percent. What fails is the unit the credit is written in. The worst path runs from Controller_i.present_state bit 4 into Datapath_i.p_float_adde8m23b_127nih_72_i0.Datapath_i.reg_5, the same two endpoints as the accepted gen-15 netlist, but at 6.26 ns of arrival instead of 3.63 to 3.66, because gen-15 credited the call a measured physical quantity, the real delay of the module last control step, and that quantity is about 3.5 ns whatever the clock is, so it stays under the nominal clock by construction. A share of the budget is not a physical quantity: at clock_scale 1.58 and cprf 0.85 the budget is 6.715 ns, half of it is 3.36 ns, and the scheduler spends all of it chaining after the adder own last state, which lands at the 6.3 ns measured. The consequence to record is a bound, not a tuning direction. On this pair the scheduling clock is 7.9 ns and the nominal clock 5.0, so on this kernel any call delay credit expressed as a fraction of the clock budget fails for every fraction that leaves room to chain, and clock_scale cannot rescue it because the failure is flat across the sweep: 1.40 gives 6.567, 1.50 6.399, 1.58 6.300 and EC at 1.70 6.399, all above 5.0, so 0.35 of clock_scale bought 0.27 ns of path while the gap to close is 1.3 ns. A later m2 in this component must clamp that credit at an absolute delay the technology library supplies, not at a fraction of a budget the clock_scale knob inflates; the mechanism itself is confirmed twice over, since this is the second independent measurement that releasing the last-state credit is worth 3 to 4 control steps of the symm loop. No proposal beat the attribution trial because none of them produced a scoreable result.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..98fb9feca 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2743,21 +2743,34 @@ double AllocationInformation::get_correction_time(unsigned int fu, const std::st
+    return res_value;
+ }
+ 
++/// the share of a module's clock budget that a call on it is credited with. The credit stands for
++/// the path that leaves the module's last control step, and the clock period is a maximum over
++/// paths while the budget is only the bound that step may not exceed, so the whole budget is the
++/// right credit only when that last step is full. At the whole budget the characterisation
++/// add_library.cpp writes is clk times minCycles exactly and no caller can ever chain anything
++/// after a call, whatever the module's last state really costs; at half of it a caller keeps half
++/// a step for the operations that follow, and the credit still covers a last step as long as every
++/// other step of the module
++static const double call_delay_budget_share = 0.5;
++
+ double AllocationInformation::estimate_call_delay() const
+ {
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Estimating call delay");
+    double clock_budget = HLS_C->get_clock_period_resource_fraction() * HLS_C->get_clock_period();
++   /// what the last control step of the called module is credited with, the budget it may not
++   /// exceed scaled by the share of it one call is charged for
++   double credited_budget = call_delay_budget_share * clock_budget;
+    double scheduling_mux_margins = parameters->getOption<double>(OPT_scheduling_mux_margins) * mux_time_unit(32);
+    auto dfp_P =
+        parameters->isOption(OPT_disable_function_proxy) && parameters->getOption<bool>(OPT_disable_function_proxy);
+    double call_delay;
+    if(!dfp_P)
+    {
+-      call_delay = clock_budget;
++      call_delay = credited_budget;
+    }
+    else
+    {
+-      call_delay = clock_budget;
++      call_delay = credited_budget;
+       INDENT_DBG_MEX(
+           DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+           "---Minimum slack " +
+@@ -2785,9 +2798,9 @@ double AllocationInformation::estimate_call_delay() const
+       /// first clock cycle and the registered input used in the following cycles
+       call_delay += EstimateControllerDelay();
+    }
+-   if(call_delay >= clock_budget - scheduling_mux_margins)
++   if(call_delay >= credited_budget - scheduling_mux_margins)
+    {
+-      call_delay = clock_budget - scheduling_mux_margins;
++      call_delay = credited_budget - scheduling_mux_margins;
+    }
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Estimated call delay " + STR(call_delay));
+    return call_delay;

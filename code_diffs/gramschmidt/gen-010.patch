@@ -1,0 +1,65 @@
+# gramschmidt, generation 10
+# commit e809cabd5d60236b4e36d12ed42ed4171f2f23f3
+
+experiment: polybench-lane-b__nangate45__gramschmidt
+
+itr-count: 10
+
+summary: binding: read the cheap-to-share bar at the median of this function own candidate units by normalized area instead of the 75th percentile, so that only a unit cheaper than its own multiplexer is refused
+
+hypothesis: gen-07 replaced the hard-coded bar of 2.0 multiplexers in compute_condition2 with the 0.75 quantile of this function own candidate units ranked by normalized area; the bar landed below 2.0, the binder shared more, and both scored axes improved. The population that change freed was the units whose normalized area sits between that bar and 2.0. The next population down is the snap pile compute_normalized_area creates: it rewrites resource_area to mux_area whenever a unit own area is above the area of its own multiplexer by less than 4, so every such unit reads exactly 1.0 while being in truth a little more expensive than the multiplexer a sharing of it needs, which means sharing it does save area. The rule own stated intent is to refuse a merge only when the unit is cheaper than its multiplexer, that is a normalized area below 1.0, so any bar above 1.0 protects that pile against the intent. So tune CHEAP_RESOURCE_AREA_QUANTILE from 0.75 to 0.50, which puts the bar on the pile and leaves the resource_area test selecting only the units genuinely cheaper than their own multiplexer. Expected more merges among the break-even integer units, estimated resource area down and multiplexer area up, cycles unchanged because module binding runs after scheduling, and the 0.4 weight area gain paid for with at most a few multiplexers of delay on the 0.6 weight latency.
+
+suite fingerprint: 3ed2b2c7388755f46811ae7006b2fceb36381514623ef2c66807ca2284937b37
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: b19b4d1b98ff6ce9f9e739b5fa43c7fa74b1891d
+
+parent commit: b19b4d1b98ff6ce9f9e739b5fa43c7fa74b1891d
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.84807182414547,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"area","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.69197443993; best 0.629520310816
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the median bar is worse than the 75th percentile, so the snap pile must stay unshared on this design. The attribution trial, flags/t001, the candidate under the incumbent flags, scores 0.69197443993 against the bar of 0.629520310816, 9.9 per cent worse, and the tuned score is 0.639080476566, still 1.5 per cent above the bar, so the generation rejects on both readings. The patch did change the RTL, so the lower bar was live: the binder merged the units sitting at exactly 1.0 that the 0.75 bar had refused. It bought almost nothing and it cost the path. Real area is 21550.787 against the bar run 21119.336, 2.0 per cent worse rather than better, with 1298 MUX2_X1 cells and an estimated multiplexer area of 55290 against the bar run 53447, while cycles are unchanged at 22034 over 29 control steps, 39 states, 16 registers, 51 storage values and 365 flip-flops, which is what module binding running after scheduling must leave alone. The critical path is where it was lost: 4.52 ns against 3.96, 15 per cent longer, and all ten worst paths now start at the controller present_state register and end in a datapath register, where the bar run and every faster trial here start at a datapath register. So the extra merges moved the multiplexer selects onto the controller to datapath path, driven by a 39 state one-hot decode, and the scored latency rose with it from 87175 to 100418. The flag search found the matching evidence rather than a rescue: fsm_encoding=binary, flags/t008, is the winning proposal at 0.639080476566, 7.6 per cent below the attribution trial, and it works by removing exactly that path, taking the critical path back to 4.01 ns starting at a datapath register, INV_X1 1874 to 1639 and DFF_X1 607 to 573 at the price of MUX2_X1 1298 to 1393. inline_max_cost=30, flags/t006, cut the attribution to 0.648200214311, the same reading gen-08 and gen-09 took. clock_scale 1.90, 1.95 and 2.00 reproduced the attribution score to seven digits, so the notch at 1.848 is flat here and the gen-09 pairing of one-hot with 1.95 did not survive one-hot becoming the incumbent; registered_inputs=no reproduced it exactly, no effect; enable_fsmx=true was 0.682010125320, better than the attribution and worse than binary. The stock low-level reference sat at 0.891311239688. The lesson for this component is that the 0.75 quantile is not an arbitrary notch: the bar must stay above the snap pile, because a unit whose area is within 4 of its own multiplexer saves nothing worth the select logic it adds to the controller path. The quantile is tuned out below 0.75, and the open questions beside it are the untouched precision test fu_prec of 8 or less, the threshold1 and threshold2 multiplexer counts that gate every refusal, and whether a quantile above 0.75 pays.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 9ae98edce..a1db7fe3f 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -87,13 +87,17 @@ struct spec_hierarchical_clustering : public hierarchical_clustering<>
+ #define DEFAULT_SMALL_NORMALIZED_RESOURCE_AREA 2.0
+ 
+ /// Quantile of this function's own candidate units, ranked by normalized area, that reads the bar below which a
+-/// unit is too cheap to be worth the multiplexer a sharing of it needs. 0.75 means the cheapest three quarters of
+-/// the units count as cheap. The bar is a rank and not an absolute number of multiplexers, so it carries from one
+-/// design to another, where a constant describes only the library it was tuned on. The quantile sits above the
+-/// median because compute_normalized_area collapses every unit within 4 area units of its own multiplexer to
+-/// exactly 1.0: on a library with such a pile a median bar lands on it and selects nothing a constant bar of 2.0
+-/// did not already select.
+-#define CHEAP_RESOURCE_AREA_QUANTILE 0.75
++/// unit is too cheap to be worth the multiplexer a sharing of it needs. 0.50 means the cheaper half of the units
++/// count as cheap. The bar is a rank and not an absolute number of multiplexers, so it carries from one design to
++/// another, where a constant describes only the library it was tuned on.
++///
++/// The quantile sits at the median so that the bar lands on the break-even of the currency it is read in.
++/// compute_normalized_area reports a unit as exactly 1.0 whenever its own area is above the area of its own
++/// multiplexer by less than 4, so a pile of units sits at 1.0 that are in truth a little more expensive than the
++/// multiplexer a sharing of them needs: sharing one of those still saves area. The rule refuses a merge when the
++/// unit is cheaper than its multiplexer, which is normalized area below 1.0, so a bar above 1.0 protects that
++/// pile against the rule's own intent. A median bar lands on the pile and leaves it shareable.
++#define CHEAP_RESOURCE_AREA_QUANTILE 0.50
+ 
+ #define MODULE_BINDING_MUX_MARGIN 1.0
+ #define DSP_MARGIN 1.0

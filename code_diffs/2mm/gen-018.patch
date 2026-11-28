@@ -1,0 +1,63 @@
+# 2mm, generation 18
+# commit 546f69063754107814508d072b98d97e3cd1877d
+
+experiment: polybench-lane-a__nangate45__2mm
+
+itr-count: 18
+
+summary: give the fallback connection offset the relative form the device data uses, so a chained pair of operations is charged a wire instead of nothing
+
+hypothesis: Initialize() falls back to NUM_CST_allocation_default_connection_offset, an absolute 0.0, for a device whose data names neither ConnectionOffset nor RelativeConnectionOffset. etc/libtech/asic/nangate45.xml names neither, so on this pair connection_offset is 0.0 and the floor GetConnectionTime() applies at the end of every non-mergeable connection is nothing at all: the list scheduler prices a chain of ten operations inside one control step by its ten functional units and no interconnect. The same class already contradicts that, since getConnectionOffset() floors at max(connection_offset, get_setup_hold_time()). The six devices that do carry the relative form set it at 2.0 to 3.0 setup-hold times; take the low end, so the fallback becomes two setup-hold times, which is 0.2863 ns on nangate45. The pair reads as period bound, not cycle bound: cycles sit at 31250 and control steps at 25 over the whole clock_scale 1.75 to 2.0 range, so cost tracks the realized path alone, and the ten worst paths of the incumbent run from the controller state register into a called soft-float datapath. Pricing each chained edge should shorten the longest chains first and with them the realized period.
+
+suite fingerprint: 9c7291e79716ac1bec89bba38caedeefd11943ae901710fbceae71626e75737e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 31aa6f41a1f480d717b5e0eaaf412533dfe651af
+
+parent commit: ab86bfc3d016946082daaaf6df2fb4a9f742235e
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.85,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.8,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.763541613286; best 0.588626937749
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The patch is not inert and the period half of the hypothesis holds, but it pays for the period with the initiation interval and loses by a wide margin. The attribution trial scores 0.7635416132859510 against a bar of 0.5886269377492073. Against the parent, which was inert and so reads as the stock compiler at these flags, the realized period falls from 3.5273498453847862 ns to 3.1518903101841094 ns, a 10.6 percent cut and far below the 3.32 ns that was the shortest path ever measured on this pair; the ten worst paths still start at Controller_i.present_state and still end inside a called soft-float datapath, but in p_float_mule8m23b now rather than the adder, and the top one is 3.11 ns. Everything else moves the wrong way. Control steps go 25 to 33, states 33 to 47, and the two inner loops go from ii 2 over min_ii 2 to ii 4 over min_ii 3 on BB14 and ii 3 over min_ii 3 on BB15. min_ii is the number that decides this: it is a recurrence and resource bound, not a chaining bound, so the floor is being charged on the loop-carried edge and one wire of 0.2863 ns is enough to tip a bound that sat exactly at 2. Cycles follow it from 31250 to 52754, up 68.8 percent, and latency from 110230 to 166275, up 50.8 percent, which the 10.6 percent shorter period cannot come near repaying. Area rises too, 17305.428 to 18593.135, up 7.4 percent, with muxes 44 to 55, storage values 48 to 73 and performance conflicts 15 to 25, while flip-flops fall 547 to 516. The tuned score is 0.7469954695533221, from t003, clock_scale 1.85 on the EC model: the winning proposal, giving 3.050675215458213 ns and 18441.779 area at the same 52754 cycles and 33 control steps. The flag search cannot undo the damage, and that is the second finding: cycles are 52754 at every clock_scale measured, 1.65, 1.7, 1.75, 1.85, 1.9, 1.95 and 2.0, so the new min_ii of 3 is completely insensitive to the scheduling budget and no amount of it buys the cycles back. The clock_scale ordering is otherwise the same as on the incumbent compiler, 1.85 best at 0.747, then 1.9 at 0.752, 1.65 at 0.758, 1.75 and 1.7 tied at 0.7635, 2.0 at 0.768 and 1.95 at 0.777, which confirms 1.85 as the value this pair prefers for a third time. 1.7 reproduces the attribution trial to seven digits, so the 1.7 and 1.75 budgets give identical RTL and the parent request to probe below 1.75 is answered: there is nothing new down there, and 1.65 is worse. registered_inputs=no at 1.85, t009, scores identically to t003, so it is a no-op on this pair. 9 trials measured, none failed, none dropped. The finding this component should carry forward: a flat connection floor is the wrong shape for 2mm. The direction is right, since nothing else tried on this pair has ever reached a 3.15 ns period, but min_ii sits exactly at 2 and any interconnect delay added to the recurrence edge tips it to 3 and costs 69 percent more cycles than the period saves. A later generation here should charge the floor only on edges outside the loop-carried recurrence, or make it conditional on the chain depth, and leave the recurrence priced as it is.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 860fe3425..b604bf6e0 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3490,13 +3490,22 @@ void AllocationInformation::Initialize()
+    const bool has_connection_offset =
+        hls_manager->TryGetParameterFromParameterOrDevice<double>("ConnectionOffset", HLS_D, absolute_connection_offset);
+ 
++   /// The fallback offset, for a device whose data names neither form. It is relative, as the device data's
++   /// own RelativeConnectionOffset is: the floor on a connection is a wire and a load, and both scale with
++   /// the setup-hold time the same library characterized. The absolute zero it replaces says that two
++   /// operations chained inside one control step are joined by no interconnect at all, so the scheduler
++   /// prices a chain of ten by its ten functional units and nothing else. That holds on a device whose
++   /// routing is prebuilt, and the devices that do carry the relative form set it at 2.0 to 3.0; take the
++   /// low end of their range, so the floor is charged where it was free and no higher than the data of a
++   /// device that states it.
++   static const double default_relative_connection_offset = 2.0;
+    connection_offset = parameters->IsParameter("ConnectionOffset") ?
+                            parameters->GetParameter<double>("ConnectionOffset") :
+                        parameters->IsParameter("RelativeConnectionOffset") ?
+                            parameters->GetParameter<double>("RelativeConnectionOffset") * get_setup_hold_time() :
+                        has_relative_connection_offset ? relative_connection_offset * get_setup_hold_time() :
+                        has_connection_offset          ? absolute_connection_offset :
+-                                                        NUM_CST_allocation_default_connection_offset;
++                                                        default_relative_connection_offset * get_setup_hold_time();
+ 
+    double output_dsp_connection_ratio = 0.0;
+    const bool has_output_dsp_connection_ratio = hls_manager->TryGetParameterFromParameterOrDevice<double>(

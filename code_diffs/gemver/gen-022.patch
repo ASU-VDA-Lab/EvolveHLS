@@ -1,0 +1,81 @@
+# gemver, generation 22
+# commit e050e4e9ca69bcfa0ecd54c658e656b212807c9f
+
+experiment: polybench-lane-a__nangate45__gemver
+
+itr-count: 22
+
+summary: retry an initiation interval whose loop-carried pair has a non-phi sink, by recording the control step that pair needs in the tabu table, instead of abandoning that II outright
+
+hypothesis: gemver sends four loops to the modulo scheduler and only two of them come out pipelined. The log prints minII=5 maxII=8 then "Loop pipelining not possible" for BB2, and minII=4 maxII=5 then the same for BB9, while BB15 and BB16 solve at II=2. A loop that loses every II in its window runs at its full iteration latency, which is the largest single cost a loop can pay on this pair, and cycles are 0.6 of the score at a ratio of 0.557 to the origin. The feedback verification in parametric_list_based walks every loop-carried pair and needs cs_first + LP_II >= cs_last + last_vertex_n_cycles. When the sink is a phi it moves the phi later and carries on; when the sink is not a phi it clears the tabu table and returns false, so the one list schedule that II happened to build is the only one it ever gets and a single pair placed too early loses the loop. The pair states its own fix: the sink has to reach step cs_last + last_vertex_n_cycles - LP_II, and the branch condition proves that step is later than the one it got. That is a lower bound on a vertex, which is exactly what the tabu table carries, so recording it once and returning false makes the caller re-run the list schedule with that bound instead of giving up. The hint only removes schedules from the search, every retry is put through the same feedback verification and every other feasibility test, and a sink already in the table has had its chance, so the retry is bounded the way the phi branch bounds its own. Cycles are the metric this should move: BB2 and BB9 pipelining would cut their iteration cost toward their minII.
+
+suite fingerprint: b89906b735fa86d57ed221f869ccabf2e43efb127dfc9d4b85d512de9facfe6c
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: bb97d2563988633c348daf283d325c34639f813c
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.4,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.588960104853; best 0.587762402016
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, flags/t001, the patch under the incumbent flags, scores 0.588960104853 against the incumbent 0.587762402016, a loss of 0.0012, and the tuned score is the same number because no proposal beat it. Under the incumbent flags the patch is inert: the netlist is the parent one to every count, cycles 17244, area 17146.359, control steps 36, states 52, registers 17, muxes 74, MUX2_X1 920, flip-flops 389, effective period 3.460833, and the score matches the parent to twelve digits, so the 0.0012 is the gen-04 register affinity patch this branch carries, not this one. It is inert at the neighbouring clocks too, flags/t003 at 1.5 scoring 0.604104 and flags/t004 at 1.6 scoring 0.602612, the parent own numbers, and flags/t010, enable_fsmx with clock_scale 1.5, scoring 0.598026, again the parent own. BB2 and BB9 still print "Loop pipelining not possible" in nine of the ten trials. The tenth is the finding. flags/t009, no_chain_memories, is the only configuration on this pair where all four loops pipeline: BB2 at II=8 against maxII=9 and BB9 at II=5 against maxII=6, each the last candidate its window holds, with BB15 and BB16 still at II=2. Whether the retry is what found them is not proved here, because no_chain_memories has never been measured on the stock compiler for this pair, and the one trial that would settle it is that run; both successes sitting at the top of their windows is what a retry that exhausts the window looks like, but it is consistent with stock behaviour too. What is settled is that the prize is not there. Pipelining all four loops left cycles higher, 17578 against 17244, because the windows are narrow at the top: BB2 at II=8 against an iteration latency of 9 saves one cycle in nine and BB9 at II=5 against 6 saves one in six, while no_chain_memories lengthened every body, control steps 36 to 46, BB15 and BB16 iteration latency 6 to 8, and states 52 to 96. Area rose 17106.461 to 18592.338 and the effective period 3.454566 to 3.650035, for a cost of 0.635537, 7.9 percent above the attribution trial. That is the generalizable result: on this pair minII already sits within one or two of maxII, so the whole value of making BB2 and BB9 pipeline is bounded by about a cycle an iteration on two loops, and the states a pipelined loop adds cost more than that. The clock sweep confirms the window cannot be widened into a win either: a shorter budget does lengthen the bodies, BB2 reaching maxII=9 at cprf 0.9, flags/t007, but it costs far more than it opens, 0.729960 at cprf 0.9, 0.681290 at cprf 0.85 with clock_scale 1.6, flags/t008, 0.717554 at clock_scale 1.25, flags/t005, and 0.696044 at 1.15, flags/t006. The reference trial, flags/t002, stock low-level values, scores 0.816543. A later generation in this component should leave loop pipelining alone: the four loops are already at or within one of the best II their resources allow, and the single two-cycle float adder that sets minII=2 is not something a scheduler can change.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..40c63b2da 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2121,6 +2121,40 @@ bool parametric_list_based::exec(
+                {
+                   if((first_info.node_type & (TYPE_PHI | TYPE_VPHI)) == 0)
+                   {
++                     /// The sink of this loop-carried pair is not a phi, so it cannot be moved in
++                     /// place the way the phi branch below moves one. The initiation interval was
++                     /// abandoned here, and with it the whole attempt: the list schedule that was
++                     /// just built is the only one this II ever gets, and one pair it placed too
++                     /// early is enough to lose the loop. A loop that loses every II in the window
++                     /// is not pipelined at all and runs at its full iteration latency, which is
++                     /// the largest single cost a loop can pay.
++                     ///
++                     /// The pair says exactly what it needs. It is satisfied when
++                     /// cs_first + LP_II >= cs_last + last_vertex_n_cycles, so the sink has to
++                     /// reach control step cs_last + last_vertex_n_cycles - LP_II, and the branch
++                     /// condition above proves that step is later than the one it got and that the
++                     /// subtraction does not wrap. That step is a lower bound for the sink, which
++                     /// is what the tabu table already carries: the scheduler refuses to place a
++                     /// tabu vertex before its step, and the caller re-runs the list schedule for
++                     /// as long as the table is not empty. So the attempt is retried with the one
++                     /// placement that can satisfy this pair, instead of being dropped.
++                     ///
++                     /// This hint only removes schedules from the search. Every schedule the retry
++                     /// produces is put through this same feedback verification and every other
++                     /// feasibility test, so a loop can still only pipeline at an II it is proved
++                     /// to meet. The retry is bounded the same way the phi branch bounds its own:
++                     /// a sink that is already in the table has had its chance, and the attempt is
++                     /// then abandoned as before. Each retry therefore adds at most one entry, and
++                     /// the table holds at most one entry per operation of the block.
++                     const auto required_cs = cs_last_vertex + last_vertex_n_cycles - LP_II;
++                     if(tabu_table.find(first_vertex) == tabu_table.end())
++                     {
++                        INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                       "tabu added, feedback sink is not a phi " + first_info.vertex_name + " " +
++                                           STR(required_cs));
++                        tabu_table[first_vertex] = required_cs;
++                        return false;
++                     }
+                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                     "operation pair " + first_info.vertex_name + " <- " + last_info.vertex_name +
+                                         " not satisfying the loop pipelining constraints-1");

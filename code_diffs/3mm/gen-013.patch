@@ -1,0 +1,212 @@
+# 3mm, generation 13
+# commit cb4a9fe28e6dfc62926f4cc199c8b391d0d58388
+
+experiment: polybench-lane-a__nangate45__3mm
+
+itr-count: 13
+
+summary: colour the register conflict graph widest value first, so each register is sized by the value that opened it, with the clique binder's compatibility weight as the tie-break
+
+hypothesis: reg_binding::compute_bitsize sizes every register at the maximum STD_GET_SIZE of the storage values bound to it and specialise_reg resizes the register module and its write port to that width, so the netlist is billed in register bits, not registers. dsatur2_coloring minimises the register count instead and is blind to width: are_storage_value_compatible only buckets unsigned values by ceil_pow2(size), so a 24-bit mantissa and a 32-bit word may share one 32-bit register and the narrow value's eight padding bits are real flip-flops and real multiplexer inputs. kernel_3mm holds 53 storage values in 17 registers and 327 flip-flops, all of it the inlined soft-float and address arithmetic the fu_counts show as ui_shl, ui_shr, ui_and and ui_or, so the ceil_pow2 bucket is where the waste would sit. Recolour the same conflict graph widest value first, first fit, so the value that opens a colour is the widest in it and narrow values only join colours already that wide, and break a tie between equally wide feasible colours by get_compatibility_weight, the affinity gen-04 showed only the weighted clique binder reads. Adopt the result only when it needs no more colours than DSATUR and strictly fewer total bits, so the plain colouring stays the register budget and only the flip-flop count and the write-mux width move. This is gen-04's budgeted recolouring and its weight function carried onto the parent's reading that one quantity is optimised for a job the netlist is not billed for.
+
+suite fingerprint: 97baef6aa35c5ace43ad547b8a12e709783f9f374dbbad8ccb2386d94659c873
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 60c7520e2f82deeff98ab698a4fe5c2f85f2a351
+
+parent commit: 3173fc0d4b0ef64435b101f30b427b70d531c6f9
+
+operator: e2 38977b7037bbb9717ed7b979bbb6d6c470789a66
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.3780796489; best 0.3780796489
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.3780796489001757 against 0.3780796489001757 for the incumbent, equal to every digit, and the tuned score is the same number because the attribution trial won the search. The patch is inert on this design. rtl_fingerprint a471247f6eb7603a is the incumbent's and every digest column is identical: 17900 cycles, 30 control steps, 40 states, 53 storage values, 17 register_SE, 327 flip-flops, 248 modules, 51 muxes, 365 MUX2_X1, 301 DFF_X1, 14422.521 um2, 3.635 ns effective period. The colouring in the netlist is therefore DSATUR's, so the guard kept the fallback. Two routes lead there and this flow separates neither: the greedy needed an eighteenth colour and bailed on the budget, or it fitted in seventeen and its bit total was not below 327. The counter that would say which prints at OUTPUT_LEVEL_PEDANTIC, which this flow does not emit, and the digest's registers and registers_lower_bound fields are null, so the next step in this component must put its counter where the log keeps it. The mechanism's own arithmetic already argues for the second route and against first fit either way: processing widest first makes the widest values the colour openers, and the bit total is the sum over colours of the width of the value that opened it, so spreading the wide values over more colours than they need raises the total that the narrow values can never bring back down. First fit is a far weaker colouring rule than saturation-degree selection, so it spreads them. The fix the measurement points at is to keep the width ordering but select within each width class by saturation degree, as DSATUR does, rather than by first fit; the width objective is sound and verified to the netlist, the search over it is not. The flag search added nothing: the winner was the attribution trial at 0.378080 and no proposal beat it. shared_input_registers=true (flags/t003) cost 1.8 percent at 0.384840, and its digest is the measurement that confirms the register binding never moved: 327 flip-flops and 17 register_SE, both the attribution trial's, with the weights lifted to 6 through 8 for two values driving the same complex-operation port, so the affinity tie-break changed no colour. What that knob did change is the other side it touches, cdfc_module_binding.cpp:1317, where module binding shared more: 228 modules and 43 muxes against 248 and 51, paid for with 401 MUX2_X1 against 365, 14665.112 um2 and 3.704 ns. fsm_encoding=one-hot (flags/t004) cost 2.9 percent at 0.389029, 34 state flip-flops and 80 multiplexer cells on a 40-state FSM for 15177.961 um2, and the pair of them (flags/t005) 2.6 percent at 0.387697, so gen-01's 0.4 percent one-hot win does not survive the move to 30 control steps. The reference trial scores 0.705003.
+
+targeted files: src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp b/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
+index aa191acdb..74ce6b0ce 100644
+--- a/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
+@@ -38,10 +38,23 @@
+ #include "liveVariables.hpp"
+ #include "reg_binding.hpp"
+ #include "storage_value_information.hpp"
++#include "structural_objects.hpp"
+ #include "utility.hpp"
+ 
++#include <algorithm>
++#include <limits>
++#include <numeric>
+ #include <vector>
+ 
++/// Upper bound on the number of storage values the width-aware recolouring is run on. The pass is
++/// quadratic in the number of storage values, like the conflict graph construction it reads.
++static const unsigned int WIDTH_AWARE_MAX_STORAGE_VALUES = 2048;
++
++/// Upper bound on the number of storage values the affinity tie-break is run on.
++/// StorageValueInformation::get_compatibility_weight walks the successors of both values, so it is
++/// much heavier per pair than the conflict test it refines.
++static const unsigned int WIDTH_AWARE_MAX_AFFINITY_VALUES = 512;
++
+ vertex_coloring_register::vertex_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+                                                    unsigned int _funId, const DesignFlowManager& _design_flow_manager)
+     : conflict_based_register(_Param, _HLSMgr, _funId, _design_flow_manager,
+@@ -62,7 +75,146 @@ DesignFlowStep_Status vertex_coloring_register::RegisterBinding()
+    create_conflict_graph(cg);
+ 
+    /// coloring based on DSATUR 2 heuristic
+-   const auto num_colors = dsatur2_coloring(cg, color);
++   auto num_colors = dsatur2_coloring(cg, color);
++
++   /// Width-aware recolouring. reg_binding::compute_bitsize sizes every register at the maximum
++   /// STD_GET_SIZE of the storage values bound to it and specialise_reg resizes the register module
++   /// and its write port to that width, so the netlist is billed in register bits. DSATUR minimises
++   /// the register count instead, and is blind to width: are_storage_value_compatible only buckets
++   /// unsigned values by ceil_pow2(size), so a narrow value is free to share a register with a much
++   /// wider one and its padding bits are real flip-flops and real multiplexer inputs. Colour the same
++   /// conflict graph widest value first, first fit, so the value that opens a colour is the widest in
++   /// it and narrow values only join colours already that wide; break a tie between equally wide
++   /// feasible colours by get_compatibility_weight, the affinity the weighted clique binder reads.
++   /// The result is adopted only when it needs no more colours than DSATUR and strictly fewer bits,
++   /// so the plain colouring stays the register budget and only the bits move.
++   auto width_aware_saving = 0ull;
++   if(cg_num_vertices > 1 && cg_num_vertices <= WIDTH_AWARE_MAX_STORAGE_VALUES)
++   {
++      const auto BH = HLSMgr->CGetFunctionBehavior(funId)->CGetBehavioralHelper();
++      std::vector<unsigned long long> width(cg_num_vertices, 0);
++      for(auto v = 0U; v < cg_num_vertices; ++v)
++      {
++         structural_type_descriptor node_type(HLS->storage_value_information->get_variable(v).first, BH);
++         width[v] = STD_GET_SIZE(&node_type);
++      }
++
++      /// sorted conflict neighbourhoods, for a cheap conflict test between a value and a colour
++      std::vector<std::vector<unsigned int>> conflicts(cg_num_vertices);
++      for(auto [ei, ei_end] = boost::edges(cg); ei != ei_end; ++ei)
++      {
++         const auto s = static_cast<unsigned int>(boost::source(*ei, cg));
++         const auto t = static_cast<unsigned int>(boost::target(*ei, cg));
++         if(s != t)
++         {
++            conflicts[s].push_back(t);
++            conflicts[t].push_back(s);
++         }
++      }
++      for(auto& nb : conflicts)
++      {
++         std::sort(nb.begin(), nb.end());
++         nb.erase(std::unique(nb.begin(), nb.end()), nb.end());
++      }
++
++      /// the bits the plain colouring costs: one register per colour, each as wide as its widest value
++      std::vector<unsigned long long> plain_color_width(num_colors, 0);
++      for(auto v = 0U; v < cg_num_vertices; ++v)
++      {
++         plain_color_width[color_vec[v]] = std::max(plain_color_width[color_vec[v]], width[v]);
++      }
++      const auto plain_bits = std::accumulate(plain_color_width.begin(), plain_color_width.end(), 0ull);
++
++      /// widest value first, then most constrained, then by index
++      std::vector<unsigned int> order(cg_num_vertices);
++      std::iota(order.begin(), order.end(), 0U);
++      std::stable_sort(order.begin(), order.end(), [&](unsigned int a, unsigned int b) {
++         if(width[a] != width[b])
++         {
++            return width[a] > width[b];
++         }
++         if(conflicts[a].size() != conflicts[b].size())
++         {
++            return conflicts[a].size() > conflicts[b].size();
++         }
++         return a < b;
++      });
++
++      static const auto no_color = std::numeric_limits<size_t>::max();
++      std::vector<std::vector<unsigned int>> members;
++      std::vector<unsigned long long> color_width;
++      std::vector<unsigned int> width_aware_color(cg_num_vertices, 0);
++      auto within_budget = true;
++      for(const auto v : order)
++      {
++         auto best_color = no_color;
++         auto best_added = std::numeric_limits<unsigned long long>::max();
++         auto best_affinity = -1;
++         for(size_t c = 0; c < members.size(); ++c)
++         {
++            auto feasible = true;
++            for(const auto u : members[c])
++            {
++               if(std::binary_search(conflicts[v].begin(), conflicts[v].end(), u))
++               {
++                  feasible = false;
++                  break;
++               }
++            }
++            if(!feasible)
++            {
++               continue;
++            }
++            /// bits this colour's register grows by if v joins it
++            const auto added = std::max(color_width[c], width[v]) - color_width[c];
++            auto affinity = 0;
++            if(cg_num_vertices <= WIDTH_AWARE_MAX_AFFINITY_VALUES)
++            {
++               for(const auto u : members[c])
++               {
++                  affinity = std::max(affinity, HLS->storage_value_information->get_compatibility_weight(v, u));
++               }
++            }
++            if(added < best_added || (added == best_added && affinity > best_affinity))
++            {
++               best_added = added;
++               best_affinity = affinity;
++               best_color = c;
++            }
++         }
++         if(best_color == no_color)
++         {
++            if(members.size() >= num_colors)
++            {
++               /// a colour more than DSATUR needed: the budget is the plain colouring's, so stop here
++               within_budget = false;
++               break;
++            }
++            best_color = members.size();
++            members.emplace_back();
++            color_width.push_back(0);
++         }
++         members[best_color].push_back(v);
++         color_width[best_color] = std::max(color_width[best_color], width[v]);
++         width_aware_color[v] = static_cast<unsigned int>(best_color);
++      }
++
++      if(within_budget)
++      {
++         const auto width_aware_bits = std::accumulate(color_width.begin(), color_width.end(), 0ull);
++         if(width_aware_bits < plain_bits)
++         {
++            for(auto v = 0U; v < cg_num_vertices; ++v)
++            {
++               color_vec[v] = width_aware_color[v];
++            }
++            num_colors = members.size();
++            width_aware_saving = plain_bits - width_aware_bits;
++         }
++      }
++   }
++   INDENT_OUT_MEX(OUTPUT_LEVEL_PEDANTIC, output_level,
++                  "---Width-aware register colouring saved " + STR(width_aware_saving) + " register bits");
+ 
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));

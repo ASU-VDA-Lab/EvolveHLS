@@ -1,0 +1,75 @@
+# trmm, generation 3
+# commit d45158a8fa47955e4c07655c502f39de644963be
+
+experiment: polybench-lane-b__nangate45__trmm
+
+itr-count: 03
+
+summary: scheduling: hold a basic block branch only for the longest path inside that block, not for paths into sibling blocks
+
+hypothesis: in the SDC scheduler the last-statement constraint holds a basic block closing multi-way-if back by ceil(max_delay/clock_period)-1 steps from every operation of that block, and max_delay is the longest modeled combinational path from the operation to any operation of the whole loop, sibling basic blocks included. A sibling block runs after the branch fires, so a path ending there has no claim on when the branch may be evaluated, and the per-pair timing constraints added for every reachable pair already carry that requirement where it belongs. Measuring max_delay only up to targets in the operation own basic block makes the guard say what it means. It can only lower the step count it asks for, never raise it, and the remaining w stays at or above zero, so every operation is still forced at or before its own branch. Fewer forced steps in the loops whose body spans several blocks should cut control steps and so cycles, which carry 0.6 of the cost here as cycles times the realized critical path.
+
+suite fingerprint: 879363efb887b0e02e28542a02a57098f14c0693758d4edb148f999f347a2dd2
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.616718414088906,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":300,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.712947309988; best 0.712947309988
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, flags t001, the candidate under the incumbent flags, cost 0.712947309988 against the incumbent 0.712947309988, exactly equal, so the patch produced the incumbent RTL and cannot clear a strictly-better bar. Every digest column agrees: cycles 18020, control steps 13, states 11, modules 624, muxes 12, registers 39, area 16035.809, realized path 2.6051 ns, and the scheduler own reported slack 0.0528 ns of its 8.08 ns modeled period. The relaxation is real but not binding, and the reason is structural. max_delay feeds that one constraint only, and it now ignores paths leaving the block. The innermost loop, which hls.log names by a single block, BB2, and where about 3800 of trmm roughly 4200 loop iterations and so nearly all 18020 cycles are spent, holds its whole inlined softfloat multiply-add chain inside that one block, so every target there was already same-block and max_delay is unchanged by construction: that loop schedule could not move. Only the i and j loops carry several blocks under one loop id, and their schedules did not shorten either, so the cross-block term was slack for them too. The lesson for this pair is that a scheduling change touching only cross-block paths cannot pay, because the cost sits in one block chain; a later scheduling generation has to shorten or balance that chain itself. The flag search added nothing, the winner being the attribution trial. clock_scale 1.70, flags t003, cost 0.798578424294, 12 percent worse, so the pre-run 1.6167 is a sharper optimum than the 1.75 probe in gen-02 suggested. mux_margins 0.25 and 0.5, flags t004 and t005, both scored 1.028669203245, 44 percent worse, and scoring identically to each other is itself the finding: under scheduler=sdc the knob is read only as the boolean addCtrlDelay in sdc_scheduling2, which charges every operation one controller delay, while the continuous GetClockPeriodMargin term it feeds into Schedule::UpdateTime moved nothing. mux_margins is therefore not a way to buy the module binder the schedule slack gen-02 asked for; with clock_scale 1.85 paying for it, flags t006, it recovers only to 0.875932827056. constmultdiv_score delay and atp, constmul_kcm_enable false and registered_inputs no, flags t007 to t010, each scored exactly the attribution trial, so those four knobs have no effect on trmm and are closed. The reference trial scored 1.009716089720, so the incumbent tuned low-level values are worth about 29 percent over stock.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..3a6a21f45 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -145,6 +145,11 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+    sdc_solver solver;
+    /// Map operation-stage to variable index
+    CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> operation_to_varindex;
++   /// Basic block of each variable index. The last-statement constraint below ties an operation to the branch
++   /// closing its own basic block, so it must measure the longest path only up to operations that run before
++   /// that branch, that is, the ones sharing the basic block.
++   std::vector<unsigned int> varindex_to_bb_index;
++   varindex_to_bb_index.reserve(loop_operations.size());
+ 
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Computing variables");
+    /// Compute variables
+@@ -158,6 +163,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                          allocation_information->get_fu_name(allocation_information->GetFuType(loop_operation)).first +
+                          ")  " + ": " + STR(next_var_index));
+       operation_to_varindex[loop_operation] = next_var_index;
++      varindex_to_bb_index.push_back(filtered_op_graph.CGetNodeInfo(loop_operation).bb_index);
+       next_var_index++;
+    }
+ 
+@@ -318,7 +324,14 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+          {
+             auto localDelay = del + op_timing.at(val_index) + setupDelay;
+             int w = static_cast<int>(std::ceil((localDelay) / clock_period)) - 1;
+-            max_delay = std::max(max_delay, localDelay);
++            /// max_delay feeds the last-statement constraint only, which holds back the branch closing this
++            /// operation's own basic block. A path leaving that basic block ends in a sibling block that runs
++            /// after the branch, so it must not push the branch back: measure the longest path intra-block.
++            if(val_index < varindex_to_bb_index.size() &&
++               varindex_to_bb_index[val_index] == varindex_to_bb_index[op_varindex])
++            {
++               max_delay = std::max(max_delay, localDelay);
++            }
+             solver.add_constraint(op_varindex, val_index, -w);
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                            "---timing constraint " + op_info.vertex_name + "-" + STR(val_index) + " " + STR(w) + " " +

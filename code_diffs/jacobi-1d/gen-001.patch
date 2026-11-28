@@ -1,0 +1,89 @@
+# jacobi-1d, generation 1
+# commit aff64fc2fc65b044016665c06ef898910dfa9541
+
+experiment: polybench-lane-b__nangate45__jacobi-1d
+
+itr-count: 01
+
+summary: give a called function one instance per direct call point of its busiest caller, capped at two, instead of a flat one
+
+hypothesis: the blanket wildcard constraint this step installs admits one instance of every called function, so a function invoked k times from one caller holds that instance for k times its own latency and sets that caller initiation interval even when the calls are independent. jacobi-1d calls the 2-cycle __float_adde8m23b_127nih twice per loop iteration, which pins II at 4, while the 3-cycle double multiplier alone would allow 3. Counting each callee direct call points from its busiest caller and admitting that many instances, capped at two, should cut cycles and pay for it in area.
+
+suite fingerprint: d35d6f0a0d73c586fb19dafb22ae792460e9c82759986a7cdfbe412dec6fbea3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":400,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.7393052641; best 0.809284709937
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: the mechanism landed as predicted. Under the incumbent flags the attribution trial flags/t001 gives the adder two instances, both pipelined loops move from II=4 to II=3, and cycles fall 4802 to 3722, down 22.5%, for latency 19552 to 15230 ns; area rises 28999 to 32316 um2, up 11.4%, for the second adder. At 0.6 latency and 0.4 area that is score 0.7393 against the incumbent bar 0.8093, so the compiler change alone earns the accept, and it also beats the reference trial at 0.7753. The flag search added more than the patch did: the winner is the proposal inline_max_cost=400, trial flags/t005, at tuned 0.4959, which dissolves the soft-float helpers into the kernel, takes II to 2 and cycles to 2482 while area drops to 25105 um2. Replication and inlining attack the same bottleneck, so the next step in this component should test whether the capped count still earns anything once the helpers are inlined.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..0ab2f6878 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -147,6 +147,32 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       }
+    }
+ 
++   /// A blanket constraint that admits a single instance of every called function makes that instance the resource
++   /// bound of its caller's pipelined loops: a function invoked k times from one caller holds its one instance for k
++   /// times the function's own latency, so the caller's initiation interval cannot go below that product even when the
++   /// calls are independent. Count, per called function, the largest number of direct call points any single caller
++   /// makes, and let the instance count below follow that number instead of being flat. The count is capped, because
++   /// replication is paid for in area and only the busiest caller gains from it.
++   constexpr unsigned int call_point_replication_cap = 2;
++   CustomMap<std::string, unsigned int> max_direct_call_points;
++   {
++      const auto& call_graph = CGM.GetCallGraph();
++      for(const auto caller_id : reached_from_all)
++      {
++         const auto caller_vertex = CGM.GetVertex(caller_id);
++         for(const auto& eo : call_graph.out_edges(caller_vertex))
++         {
++            const auto callee_fu_name = functions::GetFUName(CGM.get_function(call_graph.target(eo)), HLSMgr);
++            const auto n_call_points =
++                static_cast<unsigned int>(call_graph.CGetEdgeInfo(eo).direct_call_points.size());
++            if(max_direct_call_points[callee_fu_name] < n_call_points)
++            {
++               max_direct_call_points[callee_fu_name] = n_call_points;
++            }
++         }
++      }
++   }
++
+    // manage function constraints first
+    CustomOrderedSet<unsigned int> functions_constrained;
+    if(parameters->isOption(OPT_function_constraints))
+@@ -178,7 +204,15 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = 1;
++                  /// No explicit count was given: admit one instance per direct call point of the busiest caller,
++                  /// capped. A function called once from every caller stays single, as before; a function called
++                  /// repeatedly from the same caller gets the instances that caller can actually keep busy.
++                  const auto call_points =
++                      max_direct_call_points.count(fu_name) ? max_direct_call_points.at(fu_name) : 0u;
++                  num_resources = call_points < 1u ? 1u :
++                                                     (call_points > call_point_replication_cap ?
++                                                          call_point_replication_cap :
++                                                          call_points);
+                }
+                else if(splitted.size() == 2)
+                {

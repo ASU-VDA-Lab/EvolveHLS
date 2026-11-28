@@ -1,0 +1,69 @@
+# mvt, generation 12
+# commit 1c4c685eba8c24815a5f1b19936179e41d02581d
+
+experiment: polybench-lane-e__nangate45__mvt
+
+itr-count: 12
+
+summary: a bounded multi-cycle call is charged its callee s output delay, not the callee s worst internal control step
+
+hypothesis: the path says where the score now lives. gen-01 bought the latency by relieving the pipelined loop s resource bottleneck, and gen-08 showed cycles are floored: parametric_list_based takes minII from the adder s own 2-cycle latency, and a one-cycle soft-float adder could never close the 5 ns nominal clock. Normalised to the origin the incumbent s latency is 0.329 and its area 0.950, so the area term of the score is 0.380 against the latency term s 0.197 and area now moves the score twice as much per percent. Every area win measured in this component so far came from one place, removing delay-model pessimism so fewer control steps are needed: gen-02 s width discount took flip-flops from 715 to 609, and timing_model=SIMPLE took them to 544 and the area to 13505. The largest untouched block of that pessimism is in estimate_call_delay. A bounded call is charged clock_budget minus minimumSlack, which is the longest path inside the callee s own worst control step, 9.26 of the 10 ns step. That path runs between two of the callee s registers; the caller s next operation starts at the registers the callee s last step writes. Charging the worst internal step to the caller leaves nothing of the step the call ends in, so no operation can ever be chained after a call, and each of the four soft-float calls in mvt s fused loop body costs a control step of its own with a storage value and a register for every value crossing it. This patch charges instead what is really in front of the caller, the controller delay that enables the module, the setup and hold of the register its result is read from, and one level of interconnect multiplexer, and keeps the old figure as an upper bound, so a single-control-step callee, which is combinational in front of its caller, keeps its old charge. It should move area first, through control steps and registers, and cycles second. Path has room: the incumbent closes the 10 ns scheduled clock with a 3.79 ns critical path and the 5 ns nominal clock with 1.21 ns to spare.
+
+suite fingerprint: bbf7feed0ac431bb5b2ec3ecb833a4dee872c72c0874bba82e715a16205d14a3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: ee65608d0ba7fdf3dd56bdabad56f55ecc57dc95
+
+parent commit: e62fda6d2b1ad6311ac83d1ac85deb68b4f17a56
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"WEIGHTED_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.60598503505; best 0.577350829269
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the schedule moved exactly as predicted and the netlist charged for it. Chaining after calls now happens: control steps fell from 12 to 10, BB6 s iteration latency from 6 to 4 at the same II=2, cycles from 2999 to 2925, flip-flops from 715 to 609, registers from 21 to 20 and storage values to 30. Both halves of the score still got worse. Area rose from 16289 to 16615, because the 106 registers saved are worth less than the combinational logic and interconnect the fuller steps cost, MUX2_X1 cells going from 773 to 819: with ten control steps instead of twelve, operations that used to share a functional unit across two steps now collide and need their own. And the critical path rose from 3.79 ns to 4.33 ns, which more than ate the 2.5 per cent cycle saving, since latency is cycles times the achieved period: it went up from 11457 ns to 12679 ns. The attribution score is therefore 0.60598503505 against the incumbent bar of 0.577350829269. The finding generalises gen-08 s. The delay model is pessimistic in the aggregate, a 10 ns budget delivering a 4 ns netlist, but it is not pessimistic in a way that is free to spend: filling a step fuller lengthens the real period in rough proportion, so at a fixed II the cycles-times-period product is what matters and this schedule is already near its optimum on that product. Removing call pessimism alone is not the lever; it has to be paid for in area or period somewhere else. The flag search came within 0.0011 of the bar. The winner was proposal 1, timing_model=SIMPLE, at 0.578472229203: it keeps the 10 control steps and 2925 cycles this patch bought but holds the path to 3.87 ns, so latency lands at 11448 ns, marginally under the incumbent s 11457, and it loses only on area, 16344 against 16289. That is the same lead gen-02 recorded, where SIMPLE on top of the width discount scored 0.520 with area 13505, and it says the two compiler changes are not interchangeable: SIMPLE pays for itself when the units are charged narrower, not when the calls are charged cheaper. The other proposals are clean negatives for the trace: distram_threshold 1024 and 2048 and constmultdiv_score=area each scored exactly the attribution score on identical RTL, so mvt s arrays do not cross that threshold in either direction and its one constant multiply is not scored by that knob. The reference trial, stock low-level values, scored 1.029387181200. Slack is 5.67 ns against the 10 ns scheduled clock, 1.21 ns is left against the 5 ns nominal one, and simulation passed.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..adf895a16 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2785,6 +2785,29 @@ double AllocationInformation::estimate_call_delay() const
+       /// first clock cycle and the registered input used in the following cycles
+       call_delay += EstimateControllerDelay();
+    }
++   else if(hls->Rsch && hls->Rsch->get_csteps() > 1)
++   {
++      /// The charge above is clock_budget - minimumSlack, the longest path inside the callee's own worst control
++      /// step. For a callee that takes more than one control step that path is not the one in front of the caller:
++      /// it runs between two of the callee's own registers, and the caller's next operation starts at the registers
++      /// the callee's last step writes. Charging the worst internal step to the caller leaves almost nothing of the
++      /// step the call ends in -- the whole clock budget less the callee's slack -- so no operation can ever be
++      /// chained after a call, and every call costs a control step of its own, with a storage value and a register
++      /// for every value that has to cross it. What is really in front of the caller is getting out of the callee:
++      /// the controller delay that enables the module, the setup and hold of the register its result is read from,
++      /// and one level of interconnect multiplexer between the callee's output and the caller's next operation.
++      /// Charge that instead, and keep the worst-step figure as the upper bound, so the estimate can only tighten:
++      /// a single-control-step callee is combinational in front of the caller and keeps its old charge.
++      const auto out_delay = ctrl_delay + get_setup_hold_time() + mux_time_unit(32);
++      if(out_delay < call_delay)
++      {
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---Bounded callee of " + STR(hls->Rsch->get_csteps()) +
++                            " control steps: call delay reduced from " + STR(call_delay) + " to its output delay " +
++                            STR(out_delay));
++         call_delay = out_delay;
++      }
++   }
+    if(call_delay >= clock_budget - scheduling_mux_margins)
+    {
+       call_delay = clock_budget - scheduling_mux_margins;

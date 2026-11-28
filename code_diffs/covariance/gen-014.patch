@@ -1,0 +1,120 @@
+# covariance, generation 14
+# commit 75c7dcb6c435918f40c26dd384f2b660c1609e9c
+
+experiment: polybench-lane-c__nangate45__covariance
+
+itr-count: 14
+
+summary: function_allocation widens the duplicable body ceiling to admit the soft-float adder and caps any one callee at two modules, buying interconnect relief rather than concurrency
+
+hypothesis: the parent's 32-operation gate is so tight that the whole reuse-pressure pass is dead on covariance -- the log shows it rejecting both callees, 205 operations for __float_adde8m23b_127nih and 296 for __float_divSRT4e8m23b_127nih -- so its parameters have never been measured at the current incumbent flags. The parent read the gate as a concurrency test and that part is right: hls.log says 'Minimum II=2 for (BB16) due to multi-cycles operations: __float_adde8m23b_127nih_265' and the same for BB18, so the hot loops' initiation interval comes from the adder's own two-cycle latency and no module count can lower it. But a second module relieves a second thing that does not need concurrency: the sharing multiplexers every extra call point puts in front of the single module's inputs. That term is worth real money here -- gen-08 against gen-07 showed mux shape alone moving 698 um2 and 0.027 ns, about 0.010 of cost, and module binding still estimates 36860 of mux area with over a hundred performance conflicts. So tune the three parameters to the smallest non-inert setting: a duplicable body ceiling of 256 operations, which admits the 205-operation adder and excludes the 296-operation divider; a per-function cap of 2 modules; and a duplicated-operation budget of 256, exactly one adder body. Expect the area term to fall if the multiplexers the second adder removes outweigh its body, and the cycle count to stay at 39241 either way.
+
+suite fingerprint: 4788c5c85abead32be066eefdf253cacc9a3029ab62c95face76788733db8808
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: d06edb3cecc85f5f3c2ac01675f7c768a1e384b9
+
+parent commit: af7637f43f4a353200a55e1406f897f9b5025c8b
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.88,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"SRT4","inline_max_cost":100,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.674458962706; best 0.657936180141
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch did exactly what it was written to do and the netlist did not care. hls.log now reads 'Upgraded function constraints for kernel_covariance with 2 resources of __float_adde8m23b_127nih, before was INF' and 'Not duplicating function __float_divSRT4e8m23b_127nih: 296 operations exceed the duplicable body size', so the cap was written as 2 on the adder and the divider was excluded as designed. The attribution trial then scores 0.674458962706 against the bar 0.657936180141, losing by 0.0165, and that number is bit-identical to gen-13's -- same 19913.561 um2, same 302079 estimated area, same 36860 estimated mux area, same 500 modules, 52 muxes, 100 performance conflicts, 27 registers, 29 control steps, 33 states and 39241 cycles. gen-13 was measured inert against this same parent, so a cap of 2 on a multi-cycle callee produces the same RTL as a cap of 1, to the digit, in the HLS estimates as well as post-layout. That settles what gen-01 asserted and gen-08 inferred: on covariance the module-count cap is not a lever in either direction, because the binder only takes a second module when two calls are in flight and the adder's own 2-cycle latency means they never are. The interconnect argument for duplicating a multi-cycle callee is therefore refuted too -- the second module was declared and the binder still built one adder with the same multiplexers in front of it. The flag search is where this generation moved: the winner is proposal 3, enable_fsmx false alone, at 0.666082262471, worth 0.008377 over the attribution trial by cutting the achieved path from 3.8677 to 3.7996 ns (2673 ns of latency, 0.0070) and the area from 19913.561 to 19818.33 um2 (0.0013) at unchanged 39241 cycles; it is still 0.008 above the bar. Three results worth carrying: fsm_encoding auto and binary are the same setting on this design, proved twice -- binary alone reproduces the attribution trial to the digit (0.674458962706) and binary with enable_fsmx false reproduces the winner to the digit (0.666082262471) -- so only one-hot is a real third value, and it is worth 0.0045 alone (0.669997633687) but turns +0.0084 when stacked on enable_fsmx false (0.674502529778), so the two conflict and must not be proposed together again. inline_max_cost has a second flat region above the one at 100..250: 500 and 1000 both score 0.715003827597, worse by 0.0405, and the adder is still a separate module at the top of the domain, so no inline budget reachable from here removes the minII=2 floor. registered_inputs no is exactly inert. For the next node in this component: there is nothing left to tune here on a single-caller kernel whose only callees are multi-cycle -- the proxy path is skipped because each callee has one caller, and the cap is pinned by the schedule -- so spend the component's turns elsewhere.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index c40c76742..0d6e0620d 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -114,17 +114,25 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
+-/// How large a called function's body may be, in operations, for a second module of it to be able
+-/// to do any work. Two calls of a callee are in flight at once only when the callee retires inside
+-/// a single control step; a larger callee is scheduled over several states, and then it is its own
+-/// latency that sets the initiation interval of every loop calling it, which no number of modules
+-/// changes.
+-static const size_t SINGLE_STEP_OPERATIONS = 32;
++/// How large a called function's body may be, in operations, for the reuse-pressure heuristic to
++/// consider duplicating it. A second module relieves two different things, and only the first of
++/// them needs the callee to retire inside one control step: concurrency, which a multi-cycle callee
++/// never gets because its own latency sets the initiation interval of every loop calling it; and
++/// interconnect, the sharing multiplexers every extra call point adds in front of the single
++/// module's inputs, which a second module splits whatever the callee's latency is. The ceiling is
++/// therefore a bound on the area price of that interconnect relief, not a test of concurrency, and
++/// it is set to admit a soft-float adder body and to exclude the far larger soft dividers.
++static const size_t DUPLICABLE_BODY_OPERATIONS = 256;
+ 
+ /// The total body size, in operations, that the reuse-pressure heuristic may duplicate, summed over
+ /// the extra modules it grants. A module count is paid for in area whether the schedule uses it or
+-/// not, so sharing relief is bought in bounded amounts.
+-static const size_t DUPLICATION_OPERATION_BUDGET = 64;
++/// not, so sharing relief is bought in bounded amounts: one adder-sized body.
++static const size_t DUPLICATION_OPERATION_BUDGET = 256;
++
++/// The largest number of modules the reuse-pressure heuristic may grant one called function. The
++/// multiplexers in front of a shared module shrink fastest on the first split, so the extra
++/// instances past the second buy progressively less interconnect for the same body of area.
++static const unsigned int MAX_MODULES_PER_FUNCTION = 2;
+ 
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+@@ -221,15 +229,14 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ 
+    /// Reuse-pressure duplication, bounded by what a second module can actually do. The constraint
+    /// pass above pins every called function to a single module, so a callee reached from several
+-   /// call points is read through sharing multiplexers. A module count is a cap, though, not a
+-   /// request: the binder takes a second module only when the schedule holds two calls of the
+-   /// callee at once, and it holds two at once only when the callee retires inside one control
+-   /// step. For a multi-cycle callee the loops calling it take their minimum initiation interval
+-   /// from the callee's own latency, so a raised cap is area the schedule never uses and sharing
+-   /// multiplexers the second module never removes. So test the callee's body size first: a callee
+-   /// small enough to be single-step gets one module per call point, ordered by sharing relief per
+-   /// unit of area -- (call points - 1) / operations -- and bounded by a total duplicated body
+-   /// size; every larger callee keeps its single module.
++   /// call points is read through sharing multiplexers on its inputs. A second module splits that
++   /// multiplexing in two, and unlike concurrency it does so for a multi-cycle callee as well,
++   /// whose callers take their initiation interval from the callee's own latency however many
++   /// modules there are. What a second module cannot do is pay for itself on a large body, so test
++   /// the callee's body size first: a callee small enough to be worth the area gets up to
++   /// MAX_MODULES_PER_FUNCTION modules, ordered by sharing relief per unit of area --
++   /// (call points - 1) / operations -- and bounded by a total duplicated body size; every larger
++   /// callee keeps its single module.
+    {
+       struct duplication_candidate
+       {
+@@ -260,17 +267,16 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+             /// one call point can never hold two concurrent calls, and an empty body has no area
+             continue;
+          }
+-         if(operations > SINGLE_STEP_OPERATIONS)
++         if(operations > DUPLICABLE_BODY_OPERATIONS)
+          {
+-            /// scheduled over several states: the callers' initiation interval is this callee's own
+-            /// latency, and a second module of it would never be given a call to run
++            /// too much area for the interconnect a second module would relieve
+             INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
+                            "Not duplicating function " + fu_name + ": " + STR(operations) +
+-                               " operations do not retire in one control step");
++                               " operations exceed the duplicable body size");
+             continue;
+          }
+          candidates.push_back({static_cast<double>(call_points - 1) / static_cast<double>(operations), operations,
+-                               fu_name, call_points});
++                               fu_name, std::min(call_points, MAX_MODULES_PER_FUNCTION)});
+       }
+       std::sort(candidates.begin(), candidates.end(),
+                 [](const duplication_candidate& a, const duplication_candidate& b) {

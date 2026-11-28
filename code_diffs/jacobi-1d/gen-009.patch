@@ -1,0 +1,189 @@
+# jacobi-1d, generation 9
+# commit cc1d5d11c74bba9c6d5855f3af814309ea2c3e4c
+
+experiment: polybench-lane-b__nangate45__jacobi-1d
+
+itr-count: 09
+
+summary: in list scheduling delay the start of an operation that has slack and whose result nothing can consume yet, to shorten the live range of that result
+
+hypothesis: list based scheduling is asap: it starts an operation in the first control step where its predecessors are done and a unit is free, even when no consumer of the result can run in that step. The value then crosses at least one step boundary, so it costs a register and one more source on that register input mux, while starting the operation one step later would have produced the same value one step closer to its use. So a bounded, non memory, non control, non pipelined operation whose successors every one still wait on a predecessor other than this one is handed to the next control step instead. The deferral cannot lengthen the schedule: it is taken only once some operation is already scheduled in the step, so no step is ever left empty by it; at most as many times as the operation alap minus asap slack, so the operation stays inside its alap bound; and never on an operation of zero slack, which is every operation on a longest path or on a recurrence, nor on a feedback endpoint of a pipelined loop, so the initiation interval and the loop pipelining checks at the end of exec are untouched. That should cut registers, flip flops and mux count, hence the area term, which is 0.297 of the incumbent 0.464299 against 0.182 for latency, at unchanged 2562 cycles and II 2.
+
+suite fingerprint: d35d6f0a0d73c586fb19dafb22ae792460e9c82759986a7cdfbe412dec6fbea3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: cdecc46dd4cbdbae0e7e480bd95e6f2a2097669f
+
+parent commit: 115fb037a0670150345484544ac4015ab9e92219
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.7,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":400,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: FAIL
+
+verification: FAIL jacobi-1d, nangate45: scheduling aborted on the vertex map assertion expected a meaningful vertex; no RTL and no result.json on any of the ten trials
+
+decision: reject
+
+reason: the mechanism never reached the netlist, so there is no score. All ten trials were measured and all ten failed with exit 1 and no result.json: bambu died inside scheduling of kernel_jacobi_1d, after module allocation and before binding, on every configuration, with the error expected a meaningful vertex. The cause is mine and it is one line. The new predicate reads the scheduled predecessor counter for each successor of the candidate, but the vertex map call operator asserts that the key is present, and that counter only gains an entry for a vertex when one of its predecessors is scheduled, at the subscript inside the successor loop. The first candidate of the first basic block has successors with no entry yet, so the assertion fires at once. Every stock reader of that counter sits after the subscript that creates the entry, which is why the pattern looked safe when it was copied from the readiness test. The direction is therefore untested, not refuted: read the counter through find and treat a missing key as zero, and the same patch runs. It remains the right target in this component, because the flag trace rows decompose the incumbent 0.464299 into 0.182 of latency, 2562 cycles at an achieved 2.75 ns against an origin latency near 25218 ns, and 0.297 of area, 25617 um2 against an origin near 34540 um2, so area is the larger term and its 921 flip flops over 59 registers is exactly what a shorter live range attacks. Note also that latency here is cycles times achieved path, not cycles alone, so the path is worth as much as the cycle count. The eight proposals were all measured under the broken compiler and all failed, so mux_margins, no_chain_memories, cprf at 0.65 and 0.75, enable_fsmx and one-hot with cprf 0.65 are still untried on this pair.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..6fd09dfe5 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -1011,16 +1011,19 @@ bool parametric_list_based::exec(
+ 
+    /// Setting priority
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "   Setting priority...");
++   /// The asap and alap bounds, computed once: they set the priority and the slack each operation
++   /// has for the lazy start below.
++   const auto aslap_bounds = get_aslap();
+    refcount<priority_data<int>> Priority;
+    switch(parametric_list_based_metric)
+    {
+       case ParametricListBased_Metric::STATIC_MOBILITY:
+-         Priority = refcount<priority_data<int>>(new priority_static_mobility(get_aslap()));
++         Priority = refcount<priority_data<int>>(new priority_static_mobility(aslap_bounds));
+          break;
+       case ParametricListBased_Metric::DYNAMIC_MOBILITY:
+       {
+          Priority = refcount<priority_data<int>>(
+-             new priority_dynamic_mobility(get_aslap(), ready_vertices, CTRL_STEP_MULTIPLIER));
++             new priority_dynamic_mobility(aslap_bounds, ready_vertices, CTRL_STEP_MULTIPLIER));
+          break;
+       }
+       case ParametricListBased_Metric::STATIC_FIXED:
+@@ -1038,6 +1041,81 @@ bool parametric_list_based::exec(
+          THROW_UNREACHABLE("");
+    }
+ 
++   /// Slack of each operation in control steps, alap minus asap. Zero slack means the operation sits
++   /// on a longest path of this basic block, so it is never deferred by the lazy start below and the
++   /// recurrences, the exit condition and the schedule length are all left exactly where list based
++   /// put them.
++   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> static_slack;
++   {
++      const auto& bound_asap = aslap_bounds.CGetASAP();
++      const auto& bound_alap = aslap_bounds.CGetALAP();
++      for(const auto op : Operations)
++      {
++         if(!bound_asap.is_scheduled(op) || !bound_alap.is_scheduled(op))
++         {
++            continue;
++         }
++         const auto asap_cs = bound_asap.get_cstep(op).second;
++         const auto alap_cs = bound_alap.get_cstep(op).second;
++         if(alap_cs > asap_cs)
++         {
++            static_slack[op] = alap_cs - asap_cs;
++         }
++      }
++   }
++
++   /// Operations tied to a feedback edge of a pipelined loop. Their control step feeds the loop
++   /// pipelining checks at the end of this function, so the lazy start never touches them.
++   CustomUnorderedSet<OpGraph::vertex_descriptor> feedback_constrained;
++   for(const auto& [last_vertex, first_vertex] : toBeScheduled)
++   {
++      if(last_vertex != OpGraph::null_vertex())
++      {
++         feedback_constrained.insert(last_vertex);
++      }
++      if(first_vertex != OpGraph::null_vertex())
++      {
++         feedback_constrained.insert(first_vertex);
++      }
++   }
++
++   /// How many times each operation has already been deferred by the lazy start.
++   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> lazy_start_count;
++
++   /// True when no successor of v inside this basic block can run in the step v is a candidate for,
++   /// because every one of them still waits on a predecessor other than v. The result of v would
++   /// then have to be held in a register until some later step whatever happens, so starting v now
++   /// buys no chaining and only lengthens the live range of its result. An operation with no
++   /// successor here is not reported: its result leaves the basic block and the live range is not
++   /// ours to shorten.
++   const auto nothing_can_consume_yet = [&](OpGraph::vertex_descriptor v) -> bool {
++      bool has_successor = false;
++      for(const auto& eo : flow_graph.out_edges(v))
++      {
++         const auto target = flow_graph.target(eo);
++         if(operations.find(target) == operations.end())
++         {
++            continue;
++         }
++         has_successor = true;
++         CustomUnorderedSet<OpGraph::vertex_descriptor> in_set;
++         for(const auto ei : flow_graph.in_edges(target))
++         {
++            const auto source = flow_graph.source(ei);
++            if(operations.find(source) != operations.end())
++            {
++               in_set.insert(source);
++            }
++         }
++         /// v itself is one of those predecessors and is about to count as scheduled
++         if(in_set.size() <= scheduled_predecessors(target) + 1)
++         {
++            return false;
++         }
++      }
++      return has_successor;
++   };
++
+    /// priory queues set up
+    unsigned int n_resources = HLS->allocation_information->get_number_fu_types();
+ #if HAVE_UNORDERED
+@@ -1753,6 +1831,45 @@ bool parametric_list_based::exec(
+                   continue;
+                }
+ 
++               /// Lazy start of a slack operation nothing can consume yet.
++               /// List based is asap: it starts an operation in the first control step where its
++               /// predecessors are done and a unit is free, even when no consumer of the result can
++               /// run in that step. The value then crosses at least one step boundary, so it costs a
++               /// register and one more source on that register's input mux, while starting the
++               /// operation one step later would have produced the very same value one step closer
++               /// to its use. So an operation whose successors all still wait on another predecessor
++               /// is handed to the next control step instead, which shortens the live range of its
++               /// result by one step and thins the register conflict graph.
++               /// The deferral cannot lengthen the schedule. It is taken only once some operation is
++               /// already scheduled in this step, so no step is ever left empty by it; it is taken
++               /// at most as many times as the operation's slack, so the operation stays within its
++               /// alap bound; and an operation of zero slack, which is every operation on a longest
++               /// path and on a recurrence, is never deferred, so the loop pipelining constraints
++               /// and the initiation interval are untouched. Memory, control, call, phi, unbounded
++               /// and pipelined operations are left alone, because the conflict flags and the
++               /// reservation table of the step are keyed on them.
++               if(n_scheduled_ops != 0 && is_current_vertex_bounded &&
++                  !(curr_vertex_type & (TYPE_PHI | TYPE_VPHI | TYPE_RET | TYPE_GOTO | TYPE_MULTIIF | TYPE_LOAD |
++                                        TYPE_STORE | TYPE_EXTERNAL)) &&
++                  HLS->allocation_information->get_initiation_time(fu_type, current_vertex) == 0 &&
++                  feedback_constrained.find(current_vertex) == feedback_constrained.end() &&
++                  static_slack.find(current_vertex) != static_slack.end() &&
++                  lazy_start_count[current_vertex] < static_slack.at(current_vertex) &&
++                  nothing_can_consume_yet(current_vertex))
++               {
++                  ++lazy_start_count[current_vertex];
++                  PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                "                  Start of " + current_info.vertex_name +
++                                    " delayed to the next control step: nothing can consume its result in step " +
++                                    STR(current_cycle));
++                  if(black_list.find(fu_type) == black_list.end())
++                  {
++                     black_list.emplace(fu_type, OpVertexSet(&FB->GetOpGraphsCollection()));
++                  }
++                  black_list.at(fu_type).insert(current_vertex);
++                  continue;
++               }
++
+                /// scheduling is now possible
+                ++n_scheduled_ops;
+                /// update resource usage

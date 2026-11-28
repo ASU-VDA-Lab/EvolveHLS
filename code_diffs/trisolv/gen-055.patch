@@ -1,0 +1,65 @@
+# trisolv, generation 55
+# commit 13f9a6b1dbe190d97055e40e95952b105d747984
+
+experiment: polybench-lane-c__nangate45__trisolv
+
+itr-count: 55
+
+summary: register binding puts two values of the same width in one register whatever their declared C type, and two values of different width only while the dead bits of the wider bank do not exceed the bits the merge saves, instead of refusing every pair whose signedness or int-versus-float kind differs
+
+hypothesis: are_storage_value_compatible refuses a merge whenever two values differ in signedness or in int-versus-float kind, and for two values of one kind it demands exactly the same width, falling back to ceil_pow2 agreement only for the pairs that are neither signed nor real. This kernel is 32 bits wide throughout: DATA_TYPE_IS_FLOAT makes the data values 32-bit floats, the two counters are 32-bit signed ints and the row-major addresses are 32-bit unsigned, so that test splits one width into three pools which may not share a bank. The refusal is a type rule and not a cost rule. A register is a bank of flip-flops which nangate45 builds from one DFF_X1 per bit whatever the value in it is read as, and conn_binding::add_datapath_connection wires an equal-width source to an equal-width target with a plain signal and no converter, so a merge at equal width changes nothing in the datapath but which values land together. Price the refusal in flip-flops instead: merge freely at equal width whatever the declared type, and across widths only while the dead bits of the wider bank, wider minus narrower, do not exceed the narrower width the merge saves, which generalizes the stock ceil_pow2 case to that arithmetic; keep floats out of the mismatched case, where a width change on the connection is a floating-point format conversion and not padding. Binding runs after scheduling and cannot move the 2576 cycles, so this is an area move on the 13.5 per cent of the area the flip-flops hold, weight 0.4, with the write multiplexer as the risk: the latency term is measured at the achieved period, and a deeper multiplexer in front of a register lengthens it.
+
+suite fingerprint: ce0513ef687833d8b17e3d6c015517e3d14dda96980bd9e1f0f031d4c8a657bc
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 2fad945455de801510eba3bc0f027f943f205527
+
+parent commit: 1899f66a02cf5c94ea5943255e3a617500c77937
+
+operator: e2 7fa8f89c93173869643f9df81268fe14def20f1b
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"binary","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":600,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"yes","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.548078605619; best 0.528324137879
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch bound and the structure moved the way the mechanism says, but the register it saved cost more in multiplexer than it was worth. The attribution trial scored 0.548078605619 against the incumbent 0.528324137879, 3.7 per cent worse, so reject; unlike the seven siblings of this parent, which all rebuilt their parent RTL exactly, this one changed the netlist. register_SE went 29 to 28 against the same lower bound of 25 and the same 52 storage values, and the cross-type merges are visible in the datapath, UUdata_converter_FU 93 to 95 and MUX2_GATE 32 to 33. The merge did not even save flip-flops: one bank absorbed values narrower than itself, so DFF_X1 went the wrong way, 417 to 425, sequential area 1890.994 to 1927.170 and the sequential fraction 13.5 to 13.73. Area was flat, 14005.166 to 14033.096, 0.2 per cent, which moves the area term of the cost from 0.34276 to 0.34345 only. The whole loss is the clock: MUX2_X1 377 to 432, fifty-five more multiplexer cells, and the critical path, which both runs take from reg_2 to reg_1, 1.84 to 2.04 ns, so the achieved period went 1.8831 to 2.0766 ns, 10.3 per cent. Cycles stayed at 2576 and control steps at 14, as binding after scheduling must, so latency is cycles times that period and the latency term went 0.18557 to 0.20464. That is the conclusion gen-07 reached from the other side: at 29 registers against a bound of 25 the register file holds at most another tenth of a per cent, while every register taken out of it is paid for in write multiplexer depth on a path which already ends in a register. The flag search added almost nothing. The tuned score is 0.546933235514, proposal 2, registered_inputs=yes: it buys the period back, 2.0766 to 1.9601 ns, by registering the unit inputs, but pays 14033.096 to 14452.312 in area and one cycle, 2576 to 2577, for a net 0.2 per cent, and proposal 3, which adds shared_input_registers to it, reproduces it to sixteen digits. The other three proposals are inert, each reproducing the attribution score exactly: with the inputs unregistered there is nothing for shared_input_registers to share, and constmultdiv_score=area and constmul_kcm_enable=false leave the constant 40 of the row-major address built the same way, the closure gen-07 already found for those knobs. The reference trial scored 0.952060319779. What this closes: relaxing which values may share a register, in the chordal path as in the weighted one, is a dead direction for this pair. What it leaves open: the write multiplexers themselves, in binding interconnection mux_connection_binding.cpp, where the 432 multiplexer cells and the 2.04 ns path now sit.
+
+targeted files: src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+index 9b5e76b16..6a1fb77ee 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+@@ -373,9 +373,23 @@ bool StorageValueInformation::are_storage_value_compatible(unsigned int storage_
+    const auto isReal2 = varInfo2.isReal;
+    const auto size1 = varInfo1.size;
+    const auto size2 = varInfo2.size;
++   /// A register is a bank of flip-flops, and the library builds every bit of it from the same cell
++   /// whatever the value in it is meant to be read as. So refuse a merge only where it really costs
++   /// something, and size that cost in flip-flops rather than in declared types.
++   /// Two values of exactly the same width cost nothing to merge: the bank keeps its width and the
++   /// datapath wires them straight through, because add_datapath_connection builds a converter only
++   /// when the two sides differ in width. Their signedness, and whether one of them is a float, is
++   /// read by the operations around the register and not by the register.
++   /// Two values of different width share a bank as wide as the wider one, so the narrower one
++   /// leaves wider-narrower flip-flops of the bank dead while the merge saves narrower of them:
++   /// allow it only while the dead bits do not exceed the saved ones. Keep floats out of that case,
++   /// where the width change on the connection is a format conversion and not padding.
++   const auto same_signedness_and_kind = isInt1 == isInt2 && isReal1 == isReal2;
++   const auto wider_bank = std::max(size1, size2);
++   const auto narrower_value = std::min(size1, size2);
+    const auto are_value_bitsize_compatible =
+-       isInt1 == isInt2 && isReal1 == isReal2 &&
+-       (((isInt1 && isInt2) || (isReal1 && isReal2)) ? size1 == size2 : ceil_pow2(size1) == ceil_pow2(size2));
++       size1 == size2 ||
++       (same_signedness_and_kind && !isReal1 && wider_bank - narrower_value <= narrower_value);
+ 
+    if(!are_value_bitsize_compatible)
+    {

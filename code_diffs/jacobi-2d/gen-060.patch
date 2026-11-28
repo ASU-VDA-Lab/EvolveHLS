@@ -1,0 +1,69 @@
+# jacobi-2d, generation 60
+# commit 7ffa24fa9d68943fbb6588fec757b686cfe6bd14
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 60
+
+summary: size the multiplexer in front of a callee registered input from the call sites one instance of it can see, not from every call site of the callee in the program
+
+hypothesis: the parent narrowed one whole-scope multiplexer width in GetConnectionTime, the output width of a constrained unit, from every operation of its type in the function to the ones in the producer block. The same function carries a second whole-scope width nobody has touched, and on this design it is the larger of the two. When the second operation is a call whose inputs are registered, GetConnectionTime returns at once with ceil of log2 of the call sites in levels of 32-bit multiplexer, replacing every other connection term on that edge. The call sites counted are every call site of the callee anywhere in the program, as if all of them met on one port. They do not: a constrained callee has more than one instance and every call site is bound to one of them, so one instance input port selects among at most the sites divided by the instances. That divisor is the instance count, exactly the divisor the output width above already carries, and it is simply missing here. On jacobi-2d the float adder is reached from 8 call sites and gets 2 instances, BB2 and BB9 each holding 4 adds with minII=4 equal to 4 times 2 over 2, so the tree falls from 3 levels to 2 and one multiplexer level comes off every edge feeding the five-deep add chain that sets the control step boundaries. Cycles are pinned by the initiation interval and this does not touch the instance count, so the gain should be control steps and area.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9d8ec81f8238b10495861ea3aa3eca9d387586aa
+
+parent commit: 7a85272ef71df35273263f88d04ef3d8f1560eb1
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.12,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.839051274851; best 0.368113867191
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, costs 0.839051 against a bar of 0.368114, so the candidate rejects, and the tuned score is 0.560635: the winner was proposal 1, flags/t003, registered_inputs=no at clock_scale 1.12. The reference trial costs exactly the attribution 0.839051, because on this stage the incumbent low-level values already are the stock ones, so it is the same configuration and supplies no separate control. The 0.839 is the price of registered_inputs=auto and not of the patch. At auto the design schedules at II=19 against min_ii 4, 100502 cycles over 64 control steps and 100 states, 18742.4 um2, 515 flip-flops, and the trace rows say gens 57, 58 and 55 paid about 0.850, 0.840 and 0.855 for the same configuration on their own compilers, so this node sits at the good end of that band. Under registered_inputs=no the patched branch is never entered, and t003 lands exactly where every other branch lands, 43222 cycles, 36 control steps, 18308.2 um2 against their 17760.8 to 18383.0, the initiation interval back to 8, which confirms both that the patch is inert there and that the attribution trial is the only trial measuring it. The control that does show the patch is proposal 6. timing_model=SIMPLE returns zero from GetConnectionTime and so switches every connection charge off, the patched width included, and it costs 0.849026, worse than the patched EC at 0.839051. On the parent the same comparison ran the other way, SIMPLE 0.569700 against EC 0.583207, and the parent concluded that the full model ignored its block-local output width. The missing instance divisor is why: with 8 call sites on 2 adder instances the input tree falls from 3 levels to 2, and that alone is enough to make the full connection model the better of the two on this design. What it does not do is move the bound that costs the 0.84. The sibling gen-59, this same parent with a function_allocation patch that raises the instance count, pays 0.590 at auto with 20822 cycles, so the initiation interval is bought in another component and no delay-model width in this one reaches it. The rest of the search is a flag map of the auto configuration and carries one new result worth keeping: fsm_encoding=one-hot costs 0.824292, better than auto at 0.839051, where binary was verified a no-op in gen-34 and again in gen-58; enable_fsmx=True at clock_scale 1.25 costs 0.758127 and clock_scale 1.12 alone 0.717520, so the period is worth more than either encoding and all three are worth far less than registered_inputs=no, which remains the single largest flag on this pair.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 698294f65..a76745ea2 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3003,9 +3003,27 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+       const auto called_hls = hls_manager->get_HLS(called_function->index);
+       const auto called_sites_number = called_hls->call_sites_number;
+ 
++      /// How wide the multiplexer in front of the callee's registered input really is. It was
++      /// taken as the number of call sites of the callee anywhere in the program, as if all of
++      /// them met on one port. They do not: a constrained callee has more than one instance, and
++      /// every call site is bound to one of them, so one instance's input port selects among at
++      /// most ceil(sites / instances) of them. This is the same divisor the shared-unit *output*
++      /// width above already carries -- the instance count -- and it is simply missing on the
++      /// input width. Supplying it is the whole change: the tree is still sized from the call
++      /// sites, just from the ones that can reach this port.
++      auto sites_per_instance = called_sites_number;
++      if(CanImplementSetNotEmpty(second_operation))
++      {
++         const auto n_resources = get_number_fu(GetFuType(second_operation));
++         if(n_resources != INFINITE_UINT && n_resources > 1)
++         {
++            sites_per_instance = (called_sites_number + n_resources - 1) / n_resources;
++         }
++      }
++
+       double mux_delay = 0.0;
+       unsigned int n_levels = 0;
+-      for(; called_sites_number > (1u << n_levels); ++n_levels)
++      for(; sites_per_instance > (1u << n_levels); ++n_levels)
+       {
+          ;
+       }

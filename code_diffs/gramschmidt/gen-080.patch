@@ -1,0 +1,87 @@
+# gramschmidt, generation 80
+# commit 7356a133d2f4718eea528322550a7fc89c7b7790
+
+experiment: polybench-lane-b__nangate45__gramschmidt
+
+itr-count: 80
+
+summary: scheduling: serve the functional unit types of a control step in the order of the least mobility among their ready operations, instead of in the fixed order of unit speed and area
+
+hypothesis: within one control step parametric_list_based drains one functional unit type at a time, and the order comes from resource_ordering_functor, which ranks indirect memory units first, then the smallest worst execution time, then the smallest area, then the name. It never looks at the operations waiting. Some of what a control step can give it can give only once: the channels of one memory, the choice between an array access step and an other access step through cstep_vuses_ARRAYs against cstep_vuses_others, the room left before the end of the step for chaining. Whichever unit type is drained first takes them, so an operation with no mobility can lose a channel to a slack rich operation whose unit merely sorts earlier and has to wait a step. The patch picks instead, at each turn of the loop, the unit type whose first queue entry carries the highest priority, which under the dynamic mobility metric of list0 is the smallest asap minus alap plus the ageing the ready set collects, and keeps the static order as the tie break. It changes no schedulability condition: every operation still faces the same resource, chaining, memory and modulo tests where it is placed. The metric it should move is latency at weight 0.6, by placing the critical memory reads earlier and closing control steps sooner, which also shortens the state decode gen-06 identified as the measured path; area at weight 0.4 should barely move, since the same operations run on the same units and only the step each lands in changes. It is the complement of gen-06, which showed the modulo search persistence is not what limits this kernel: this attacks the order in which the step is claimed, not how long the search asks
+
+suite fingerprint: 3ed2b2c7388755f46811ae7006b2fceb36381514623ef2c66807ca2284937b37
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: bcc01683a3e01cda7ba7bac162b30c23e3551aca
+
+parent commit: 80e8e6b44eba2bc6102970e6aa7a0ca7e6e1b912
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"area","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":30,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.671018179832; best 0.523725556161
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert on this design, and the reason is in the resource summary rather than in the schedule. The attribution trial (flags/t001, the candidate under the incumbent flags) scores 0.671018179832 against the bar of 0.523725556161, and it reproduces the gen-02 lineage netlist in every digest field: 22034 cycles, 22853 is the tuned figure but the attribution area is 22633.674, 29 control steps, 39 states, 196 modules, 967 MUX2_X1, 365 flip-flops, 2601.746 sequential area, 51 storage values in 16 registers against a lower bound of 14, a 4.16 ns measured path and 5.798 ns slack inside the nominal clock. Those are the same numbers, and the same score to twelve digits, that gen-55 measured on this parent under these flags, which that generation had already matched to the untouched lineage rows gen-21 flags/t004, gen-24 flags/t004 and gen-25 flags/t009. So the new order never changed a placement. The cause is visible in the summary of resources: the kernel allocates one BMEMORY_CTRLN, so with memory_policy=ALL_BRAM every load and every store in gramschmidt is one single functional unit type, and the contention for the channels, for the array against other access choice and for the chaining room is entirely inside that one type, where the queue own priority already decides and this patch does not reach. Everything else allocated is combinational gate work with no bound to compete for, 155 ui_and_node_FU and 154 ui_shr_node_FU among them, so across the types there was nothing scarce left to award. That is the finding this component should keep: on a single memory controller design the inter unit type order in a control step is not a lever at all, and a scheduling patch here has to work inside one priority queue, on which memory operation of the many ready ones is picked, or on the conditions that refuse a placement, which is also where gen-06 left the question. The tuned score 0.618790751798 is 7.8 per cent better than the attribution and comes entirely from a flag. The search names proposal 2 at flags/t004, registered_inputs=no with inline_max_cost=30, but proposal 3 at flags/t005, inline_max_cost=30 alone, scores 0.6187907517981641 to sixteen digits identically, and proposal 1 at flags/t003, registered_inputs=no alone, reproduces the attribution score to sixteen digits, so the whole gain is inline_max_cost=30 and registered_inputs is shut on this design exactly as gen-51 and gen-55 found. inline_max_cost=30 takes the schedule to 27 control steps and 38 states and the measured path from 4.16 to 3.59 ns at 22052 cycles, 18 more than the attribution, which is the trade this pair has seen in gen-77 and gen-79 as well. enable_fsmx at flags/t006 gives 0.655514485373 and fsm_encoding=one-hot at flags/t007 gives 0.673341906583, both reproducing their gen-55 readings to twelve digits and both worse than inline_max_cost=30, and one-hot with registered_inputs=no at flags/t008 is identical to one-hot alone, so the encoding stays closed even though the winning trial path still starts at the controller present_state register. The reference trial flags/t002, the incumbent high level values with stock low level ones, scores 0.893600039466. Eight trials measured, none failed, no proposal error. Equal to the parent is not strictly better than the incumbent, so the decision is reject
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..f28337fb3 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -1200,8 +1200,44 @@ bool parametric_list_based::exec(
+          do_again = false;
+          while(ready_resources.size())
+          {
+-            const auto fu_type = *ready_resources.begin();
+-            ready_resources.erase(ready_resources.begin());
++            /// Serve the functional unit types of this control step in the order
++            /// the waiting work asks for, not in the order the library happens to
++            /// rank the units themselves. A control step can hand out some of its
++            /// resources only once -- the channels of one memory, the choice
++            /// between an array access step and an other-access step, the chaining
++            /// room left before the step's end -- and whichever unit type is
++            /// drained first takes them. resource_ordering_functor settles that by
++            /// unit speed and area alone, so an operation with no mobility can lose
++            /// a channel to a slack-rich operation on a unit that merely sorts
++            /// earlier, and has to wait for the next step. Pick instead the unit
++            /// type whose most urgent ready operation has the least mobility, and
++            /// keep the static order as the tie break. This changes no
++            /// schedulability condition: every operation still faces the same
++            /// resource, chaining and memory tests where it is placed.
++            auto selected = ready_resources.begin();
++            bool selected_has_work = false;
++            int selected_priority = 0;
++            for(auto it = ready_resources.begin(); it != ready_resources.end(); ++it)
++            {
++               auto& candidate_queue = priority_queues[*it];
++               if(!candidate_queue.size())
++               {
++                  continue;
++               }
++#if HAVE_UNORDERED
++               const auto candidate_priority = (*Priority)(candidate_queue.top());
++#else
++               const auto candidate_priority = (*Priority)(*(candidate_queue.begin()));
++#endif
++               if(!selected_has_work || candidate_priority > selected_priority)
++               {
++                  selected_has_work = true;
++                  selected_priority = candidate_priority;
++                  selected = it;
++               }
++            }
++            const auto fu_type = *selected;
++            ready_resources.erase(selected);
+             THROW_ASSERT(fu_type != static_cast<unsigned>(-1), "");
+ 
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,

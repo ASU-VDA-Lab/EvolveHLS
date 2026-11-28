@@ -1,0 +1,74 @@
+# ludcmp, generation 14
+# commit 96fb3e56479586697373d37aba7ea570a098ab24
+
+experiment: polybench-lane-a__nangate45__ludcmp
+
+itr-count: 14
+
+summary: a callee earns a shared allocation in its dominator from one using function, not two, so a single-caller callee is allocated once instead of left unconstrained
+
+hypothesis: fun_dominator_allocation picks a dominator for every callee and then skips it when where_used holds exactly one function and that function is the allocation scope itself. The skip is right about the proxy, since a proxy from the scope into the scope buys nothing, but it also drops the shared allocation, and the two are not the same thing: without map_shared_function the callee keeps no allocated instance of its own, so it stays an unconstrained unit that module binding may replicate and that the scope sees as a plain call instead of the wrapped proxy unit the allocator characterizes with its own area and delay. The threshold is the parameter: the stock code needs two users, this tunes it to one. ludcmp calls three soft-float units, __float_divSRT4e8m23b_127nih, __float_mule8m23b_127nih and __float_sube8m23b_127nih, each from kernel_ludcmp alone, which is also their dominator, so all three hit the skip. With one user each the three become one shared instance apiece under a wrapped proxy, which should hold area at or below the unconstrained binding, which already settled on one instance of each, and should move area first and cycles not at all.
+
+suite fingerprint: 32ed6bc127d8bc0235a81306b0ec940456e2865e26797def4a5b2cb09941a31d
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 7e09824bfe5273edc3848d2f033ae1e701a6ba12
+
+parent commit: 062729986ed63d5a2d309838b05298fd512f7e6e
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.3,"constdiv_lowering_mode":"llvm_magic","constmul_enable":false,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":true,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.550164208853; best 0.550164208853
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial costs 0.550164208853 against the incumbent bar of 0.550164208853, the same number to every digit, so the generation rejects with no margin at all: area 21245.42, 59051 cycles over 55 control steps and 87 states, effective period 2.937518 ns, 20 registers against a lower bound of 20, 98 muxes, 547 flip-flops, the four inner loops at II 2 and iteration latency 6. The patch is inert under the incumbent flags, and the reason is a gate upstream of it, not the threshold. function_proxy is false in the incumbent configuration, and the default BAMBU-BALANCED-MP setup answers that by setting the function constraints option to the wildcard, so every reached function lands in functions_constrained and is excluded from fun_dom_map before any dominator is chosen, io_proxies_only is true on top of that, and function_allocation_map stays empty. The skip this generation tuned is never reached, which the trial log confirms: the three soft-float callees are still constrained to 1 resource each and no proxy wrapper is added. Note for anyone reading the numbers against gen-13, whose attribution also reproduced this branch: the areas are not comparable, because constmul_enable became false in the incumbent configuration between the two generations and that alone moves area 23408.531 to 21245.42 and muxes 82 to 98. What the flag search did measure is the patch itself, through proposal 1, function_proxy true, the one open knob that drops the wildcard constraint and opens the sharing half: it cost 0.644376, 17.1 percent worse than the attribution trial, with cycles unchanged at 59051, area 21508.76 and the effective period stretched from 2.937518 to 3.780282 ns. In gen-11 that same knob on the stock compiler reproduced its attribution RTL exactly, since the skip gated it off, so the whole 28.7 percent period stretch is this patch: the three wrapped proxy units put a handshake and a layer of proxy muxing on the float datapath, buy no cycles because module binding had already settled on one instance of each, and lengthen the critical path. Proposals 3 and 4, the same knob at clock_scale 1.4 and 1.45, cost 0.694443 and 0.690683, and the same knob with registered_inputs auto cost 0.681234, so no clock scale recovers it. The direction is wrong on this design and the threshold should go back to two users. registered_inputs auto, the other gate this component feeds through global_resource_constraints, cost 0.658072 alone and 0.668431 at clock_scale 1.4, so it is no better than the yes value measured earlier. The flag search still beat the compiler: the tuned score is 0.537114673423 from proposal 6, clock_scale 1.3 alone, which is 2.4 percent below the bar, taking the period to 2.784313 ns and the area to 21241.963 for 59754 cycles instead of 59051, with 3.72 ns of slack against the nominal 5 ns clock and the scheduler at zero slack and 12 performance conflicts. That contradicts the plateau edge gen-10 reported at 1.4 under the old configuration: at the new one 1.3 beats 1.4, which cost 0.559157, and beats the incumbent scale of 1.62. The next scale worth probing is below 1.3. All 10 trials passed, none failed and none were dropped, and the reference trial at stock low-level values scored 0.766812.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..b686c2c7b 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -492,6 +492,22 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+          function_allocation_map[cur_id].push_back(dom_map.first);
+       }
+ 
++      /// How many functions have to use a callee before a shared allocation in
++      /// its dominator is worth making, counting the allocation scope itself as
++      /// one of them. The stock value is 2: a callee whose only user is the
++      /// scope is skipped below, because a proxy into the scope from the scope
++      /// buys nothing. That is true of the proxy, but the same skip also drops
++      /// the shared allocation, and the two are not the same thing. Without it
++      /// the callee keeps no allocated instance of its own at all: it stays an
++      /// unconstrained unit that module binding may replicate and that the
++      /// scope sees as a plain call, never as the wrapped proxy unit the
++      /// allocator characterizes and binds. The threshold is lowered to 1, so
++      /// one user is enough and a single-caller callee is allocated once in its
++      /// dominator. The proxy half stays switched off on its own: proxies are
++      /// added only for users other than the scope, and with one user there are
++      /// none.
++      const size_t MIN_USERS_FOR_SHARING = 1;
++
+       /// really allocate
+       for(const auto& funID : reached_from_top)
+       {
+@@ -515,7 +531,10 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                                HLSMgr->CGetFunctionBehavior(funID)->CGetBehavioralHelper()->GetFunctionName());
+             THROW_ASSERT(where_used.at(fu_name).size() > 0 || indirectlyCalled.at(fu_name),
+                          fu_name + " not used anywhere");
+-            if(where_used.at(fu_name).size() == 1 && funID == *where_used.at(fu_name).begin())
++            /// fewer users than the threshold, and the scope among them: the
++            /// stock threshold 2 makes this the single-user case, which is
++            /// exactly the one the skip was written for
++            if(where_used.at(fu_name).size() < MIN_USERS_FOR_SHARING && where_used.at(fu_name).count(funID))
+             {
+                INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
+                               "---Skipped because called only by one other function");

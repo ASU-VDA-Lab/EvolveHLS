@@ -1,0 +1,83 @@
+# correlation, generation 18
+# commit d2f150dcba7df33236cfbbb38f5e5b3b3f16c1b7
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 18
+
+summary: credit two register delays back to every single-cycle non-memory unit instead of one, so a chained operation stops paying the capture register window as well as the launching one
+
+hypothesis: gen-15 measured that the share cap CHAINING_OVERHEAD_FRACTION is invisible on this pair, and read it two ways: either the setup-hold term is always the smaller one, or every unit the credit reaches reports precision 32, where the priced share equals the flat half it replaced. Either way the untested parameter in this component's heuristic is the absolute term, how many register delays the credit gives back. One accounts for the launching register alone, while a register-to-register characterization also holds the capture register's own setup window and the load the characterization drove, neither of which a chained operation pays, so two is the quantity of overhead that measurement carries. The budget says the room is there: the incumbent's longest control step is estimated at 9.534 ns of the 10 ns budget that clock_scale 2.0 gives it, scheduler fmax 104.887 MHz with 0.466 ns of slack, while the synthesised path is 4.3873 ns, so the estimate is 2.2 times pessimistic and 5.6 ns of real slack sits unused. One more register delay per link should free about a nanosecond per step and let the list scheduler pack more into it, which moves cycles, the factor weighted 0.6, while the fraction cap still leaves every unit half of its own logic delay so the real path cannot run away.
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+parent commit: 5226d2a3394090e670d4907361ea4fcd578d0436
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.61590984357; best 0.604991743106
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, scores 0.615910 against the bar of 0.604992, so this is a reject, and under those flags the patch is inert: trial t001 produced rtl.sha 58db14c612008113, the parent attribution hash to every digit, with cycles 29648, 36 control steps, 53 states, 18 registers against a lower bound of 17, 761 flip-flops, 80 mux objects, 1890 MUX2 cells, area 32669.59 and effective period 4.5980 ns all identical. The patch did reach the delay model, and the estimate moved exactly as predicted: the longest control step falls from 9.534 ns to 8.405 ns of the 10 ns budget, scheduler fmax 104.887 MHz to 118.984 MHz and scheduler slack 0.466 ns to 1.596 ns. Not one scheduling decision followed it. That is the result worth keeping: under timing_model=SIMPLE the control step on this design is closed by dependences and resources, not by the clock budget, which gen-06 inferred from a boundary margin under a nanosecond and this measures from a whole nanosecond of freed budget, so the gen-02 credit direction is exhausted under SIMPLE however large the absolute term is made. The credit is not dead in general. Trial t008, timing_model=EC, is the winner at tuned 0.596337, below the incumbent bar, and under that model the doubled credit does reschedule: 37 control steps and 30402 cycles against the 39 steps and 30454 cycles every earlier EC trial on this pair reported, gen-12 t006 at 0.620910 and gen-15 t006 at 0.636490, with the critical path leaving the controller decode altogether, since the ten reported paths now run register to register inside the inlined sqrtf unit at 4.20 ns, for an effective period of 4.2466 ns, area 32485.8, the lowest measured on this pair, and 5.75 ns of slack. That gain belongs to the flag, on a netlist the patch leaves untouched under the incumbent model, so acceptance rightly does not follow. Of the other proposals, inline_max_cost=60 at t004 scores 0.610930, better than the attribution trial but not better than the bar, and inline_max_cost=120 at t006 reproduces it to twelve digits, so inlining saturates by 60; enable_fsmx=True at t003 costs 2.4 percent at 0.630857, which reverses the gain it carried in gen-13 through gen-16 and ties that knob to the base netlist rather than to this design; distram_threshold=1024 at t007 is inert, scoring exactly t003. The reference trial scores 1.034460. The next step in this component should spend itself on the share cap and not on the absolute term, because EC is where this credit is alive and under it 37 control steps are reached from 39.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 40fb92c80..8f1bb354a 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2329,6 +2329,17 @@ std::string AllocationInformation::get_latency_string(const std::string& lat) co
+ /// the credit can only matter where the characterization overhead dominates the logic.
+ static const double CHAINING_OVERHEAD_FRACTION = 0.5;
+ 
++/// How many register delays the chained-operation credit gives back, in units of the library's
++/// setup-and-hold time. This is the absolute term of the credit and, on a design whose units are
++/// wide enough that CHAINING_OVERHEAD_FRACTION never binds, the only one that decides anything.
++/// One register delay accounts for the launching register alone; the characterized time of a unit
++/// also carries the capture register's own setup window and the load the characterization drove,
++/// neither of which a chained operation ever pays, so two is the quantity of overhead a
++/// register-to-register measurement actually holds. The fraction above still caps it, so a unit
++/// whose delay is real logic keeps at least half of that delay however many register delays this
++/// asks for.
++static const double CHAINING_OVERHEAD_REGISTER_DELAYS = 2.0;
++
+ double AllocationInformation::get_correction_time(unsigned int fu, const std::string& operation_name,
+                                                   unsigned int n_ins) const
+ {
+@@ -2750,10 +2761,11 @@ double AllocationInformation::get_correction_time(unsigned int fu, const std::st
+    /// setup time removed above it still carries the launching register's clock-to-output delay and
+    /// the load the characterization drove. That overhead is paid once by the control step, not by
+    /// every operation chained inside it, so charging it per operation counts it again at each link
+-   /// of a chain. Credit one further register delay to the combinational, non-memory units, and
+-   /// never take more than CHAINING_OVERHEAD_FRACTION of the delay the unit is about to be credited
+-   /// with, so that a wide or deep unit -- whose time is real logic -- keeps its delay while the
+-   /// shallow bit-level operations stop paying the overhead over and over along a chain.
++   /// of a chain. Credit CHAINING_OVERHEAD_REGISTER_DELAYS register delays to the combinational,
++   /// non-memory units, and never take more than CHAINING_OVERHEAD_FRACTION of the delay the unit
++   /// is about to be credited with, so that a wide or deep unit -- whose time is real logic --
++   /// keeps at least half of its delay while the shallow bit-level operations stop paying the
++   /// overhead over and over along a chain.
+    if(memory_type.empty() && memory_ctrl_type.empty() && elmt_bitsize == 0 && !is_a_proxy && !is_single_variable &&
+       has_to_be_synthetized(fu))
+    {
+@@ -2767,7 +2779,8 @@ double AllocationInformation::get_correction_time(unsigned int fu, const std::st
+          if(credited_delay > 0.0)
+          {
+             const auto overhead_credit =
+-                std::min(get_setup_hold_time(), CHAINING_OVERHEAD_FRACTION * credited_delay);
++                std::min(CHAINING_OVERHEAD_REGISTER_DELAYS * get_setup_hold_time(),
++                         CHAINING_OVERHEAD_FRACTION * credited_delay);
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                            "---Applying chained-operation register overhead credit " + STR(overhead_credit));
+             res_value = res_value + overhead_credit;

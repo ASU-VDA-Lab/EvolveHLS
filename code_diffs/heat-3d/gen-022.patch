@@ -1,0 +1,119 @@
+# heat-3d, generation 22
+# commit c1d2e8a6f3ded54517a1a2cf39c781b697675c80
+
+experiment: polybench-lane-c__nangate45__heat-3d
+
+itr-count: 22
+
+summary: a control step budgets the memory accesses in flight in it by the ports the memory unit really has, instead of admitting one and failing the attempt on the second
+
+hypothesis: a new load or store is admitted to a step by the resource counter alone, which stops at get_number_fu(fu_type); add_tech_constraint sets that to the port count for every memory unit, so BMEMORY_CTRLN carries the 2 channels MEM_ACC_NN:2 asks for and two accesses may start in one step. A live one, in flight from an earlier step, was admitted by a flag instead: the first memory access to touch the step raised LOAD_STORE_OP, and the second live one returned false for the whole attempt. The two rules disagree by the port count, and under loop pipelining the flag should be the binding one, because getRefAttribute is indexed by the step modulo II, so the mark survives every later pass over the same slot and a slot that ever carried an access refuses one belonging to another stage. That would cap a pipelined slot at one memory access whatever resMII allows, which is where heat-3d sits: both loops hold ii 6 against minII 4 and maxII 16, and minII 4 is the memory bound, 8 accesses over 2 channels. So budget the live accesses by the ports instead of by the flag -- a live access on the unit that already claimed the step passes, left to the same get_number_fu bound the new accesses obey, while one on a different unit is still refused, which is the cross-unit case the flag was really guarding and which cstep_vuses already serializes. The metric is latency, the term worth 0.6: ii 6 to 4 would cut the 42642 cycles by about a third. The parent heuristic is untouched, the step is still served in most-urgent-head order, and the budget can never exceed the ports, so a step never holds more concurrent accesses than the hardware can serve.
+
+suite fingerprint: a620ab047ce83d55db7247ee97fffb166b92d1d40e969bca044d44b0fe286139
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 1388b92899e191e6e03445f31ef949b0e32ddbdf
+
+parent commit: 6ae282df8cb0a6cea0abdf6663ce4dc19ee4d00d
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.14,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.521102888571; best 0.521102888571
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: inert, and the premise is wrong in a way that closes the lever. The attribution trial, the candidate under the incumbent flags, costs 0.521102888571 against the bar of 0.521102888571; equal is not below, so the generation rejects, and the tuned score is the same number because best_trial is flags/t001 and none of the eight proposals beat it. There is no rtl.diff beside the attribution run: the Verilog is byte-identical to the incumbent's, so this patch, gen-19's service order and gen-15's instance budget are jointly inert under the current incumbent flags, and the whole digest is the incumbent's -- area 27548.291, cycles 42642, 48 control steps, 90 states, 36 registers at the lower bound of 36, 143 multiplexers, 2858 MUX2_X1, 1133 DFF_X1, 303 modules, 252 storage values, 188 performance conflicts, critical path 3.18 ns, effective period 3.219052 ns, slack 2.48095 ns, both loops still ii 6, iteration latency 16, minII 4, maxII 16. The reason is in the log and it is decisive: the only bounded multi-cycle operations in either pipelined block are the soft-float cores, nine 'Minimum II=2' lines per block for __float_adde8m23b_127nih_123 and __float_sube8m23b_127nih_125, and no memory operation appears among them. Every load and store therefore has latency 1, its ending_time never passes the end of its own control step, so it is never inserted into live_vertices and the live memory rule never sees a load or a store at all. The port budget had nothing to budget, and the flag it replaced was already dead code on this design, as cstep_vuses_others is here too, set for every indirect access and only ever read for a direct-access unit that ALL_BRAM never allocates. For the next node in this component: II=4 is the memory bound and reaching it needs the 8 accesses spread exactly 2 per modulo slot, a perfect packing the greedy per-step fill never aims at, so the open move is modulo-aware memory pressure in the priority or the ready order -- hold a load out of a slot whose 2 accesses are already spoken for before the step fills -- not another legality rule, since the live and vuses rules are both now proven dead here. The only live operations are the soft-float add and sub, which is also where MultiCond0's seeMulticycle exclusion and the per-slot UNBOUNDED mark bite, and that is the second untried lever. The flag search confirmed the ridge and cost nothing: the clock_scale optimum is still the incumbent 1.14, with 1.12 at 0.538146 and 1.16 at 0.546945, both shoulders steeper than they were under gen-19's flags because the incumbent now carries shared_input_registers. constmultdiv_score=delay with 1.12 came closest at 0.527940 and still lost; fsm_encoding=one-hot cost 0.549607, the first probe of one-hot here and no better than binary was; cprf=0.9 cost 0.592627 and no_chain_memories cost 0.574532, alone and 0.581649 with 1.12, so both are real losses rather than inert; mux_margins=0.1 cost 0.789486 and is the most expensive single knob measured on this design. The reference trial, the incumbent high-level values with stock low-level values, costs 0.680883, so the tuned low-level configuration is still worth 23 percent.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index 788d9f823..9b465d15f 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -535,7 +535,11 @@ enum ResourceAttribute
+ 
+ enum DConstraints
+ {
+-   cstep_vuses_others = 0
++   cstep_vuses_others = 0,
++   /// Which functional unit claimed this control step's memory attribute, stored as fu_type + 1 so
++   /// that zero means no memory access has been charged to the step yet. See the live memory budget
++   /// in parametric_list_based::exec.
++   mem_claim_fu = 1
+ };
+ 
+ /// definition of the data structure used to check if a resource is available given a vertex
+@@ -1207,14 +1211,46 @@ bool parametric_list_based::exec(
+                {
+                   attrib = attrib | ResourceAttribute::RW_F;
+                }
++               /// How many memory accesses may be in flight in one control step.
++               ///
++               /// A new load or store is admitted to a step by the resource counter alone:
++               /// BB_update_resources_use stops at get_number_fu(fu_type), which add_tech_constraint sets to
++               /// the unit's real port count for every memory unit -- the channels the design asked for. A
++               /// live one, in flight from an earlier step, was admitted by a flag instead: the first memory
++               /// access to touch the step raised LOAD_STORE_OP, and the second live one failed the whole
++               /// attempt. The two rules disagree by the port count, and under loop pipelining the flag is
++               /// the binding one: getRefAttribute is indexed by the step modulo II, so the mark survives
++               /// every later pass over the same slot and a slot that ever carried a memory access refuses a
++               /// live access belonging to another stage. That caps the memory accesses a pipelined slot can
++               /// overlap at one, whatever resMII said the ports allow.
++               ///
++               /// So budget the live accesses by the ports instead of by the flag: a live access on the unit
++               /// that already claimed this step passes, left to the same get_number_fu bound the new
++               /// accesses already obey, and an access on a different unit is still refused. The cross-unit
++               /// case is the one the flag was really guarding, a direct-access array and a memory
++               /// controller reaching the shared memory in the same step, and cstep_vuses already serializes
++               /// it. The budget can never exceed the ports the unit has, so a step never holds more
++               /// concurrent accesses than the hardware can serve.
+                auto is_LoadStoreOp = live_vertex_type & (TYPE_LOAD | TYPE_STORE);
+-               if((attrib & ResourceAttribute::LOAD_STORE_OP) && is_LoadStoreOp)
+-               {
+-                  schedulable = false;
+-               }
+-               else if(schedulable && is_LoadStoreOp)
+-               {
+-                  attrib = attrib | ResourceAttribute::LOAD_STORE_OP;
++               if(is_LoadStoreOp)
++               {
++                  const auto live_fu = res_binding->get_assign(*live_vertex_it);
++                  const auto mem_claim = used_resources.getDConstraint(DConstraints::mem_claim_fu);
++                  const auto claimed_by_same_unit = mem_claim == (live_fu + 1);
++                  const auto ports = std::min(HLS->allocation_information->get_number_fu(live_fu),
++                                              HLS->allocation_information->get_number_channels(live_fu));
++                  if((attrib & ResourceAttribute::LOAD_STORE_OP) && !(claimed_by_same_unit && ports > 1))
++                  {
++                     schedulable = false;
++                  }
++                  else if(schedulable)
++                  {
++                     attrib = attrib | ResourceAttribute::LOAD_STORE_OP;
++                     if(mem_claim == 0)
++                     {
++                        used_resources.setDConstraint(DConstraints::mem_claim_fu, live_fu + 1);
++                     }
++                  }
+                }
+ 
+                if(!schedulable)
+@@ -1867,6 +1903,12 @@ bool parametric_list_based::exec(
+                if((curr_vertex_type & (TYPE_LOAD | TYPE_STORE)))
+                {
+                   attrib_update = attrib_update | ResourceAttribute::LOAD_STORE_OP;
++                  /// Record which unit claimed the step, so a live access from another stage of the same
++                  /// unit is budgeted by its ports and one from another unit is still refused.
++                  if(used_resources.getDConstraint(DConstraints::mem_claim_fu) == 0)
++                  {
++                     used_resources.setDConstraint(DConstraints::mem_claim_fu, fu_type + 1);
++                  }
+                }
+ 
+                /// update cstep_vuses

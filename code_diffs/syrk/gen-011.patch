@@ -1,0 +1,148 @@
+# syrk, generation 11
+# commit 8320523ad2fe50760f0d7364eb8289aed063a2ea
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 11
+
+summary: fun_dominator_allocation leaves a called leaf function only half the clock period for its own cone, because a leaf has no registers of its own and its cone shares a state of its caller
+
+hypothesis: every function HLS_constraints is built from the one global clock period, so each function is scheduled as if it owned a register-to-register path of its own. A leaf function does not. It has no call to open a state for, so bambu collapses its body into a single combinational module with no flip-flops in it, and its cone is then one gate cone inside whichever state of the caller holds the call, beside the operands the caller fetches, the interconnect that reaches the call and the result it captures. One period covers both halves. The reference node found the same shape of mistake one level down -- the parent had gated a flattening credit on the function when the argument was about the state -- and the gate here is the same: estimate_call_delay hands the caller the callee internal path with that credit taken back out, capped at the callee own budget, so giving the callee the whole period means the cap never bites and the caller is charged 9.4122 ns of its 10 ns for the __float_adde call, the number that sets the 0.58773 minimum slack of kernel_syrk. Leave a leaf half the period and the charge becomes that share. __float_adde discounted path is 4.7061 ns and __float_mule 2.7142 ns, so both still fit one state of a 5.0 ns budget and neither module changes, while the caller charge for the adde call falls to 5.0 and for the mule call to 5.0 from 5.4284, which should let the store of the C element chain into the adde step as the gen-06 cprf 0.9 trial showed it does once the charge falls. Cycles down with the control step that comes out, latency with them, at flat area. The known coupling: the trim is a budget and not a report, so a leaf whose own cone needs more than half the period would be cut into more states instead, which is why only a loop-free leaf that is neither pipelined nor interfaced is trimmed.
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: bf3e3538164b35af1e5696091f9b1c4a8647aac1
+
+parent commit: 064668f45d446225b1446190d8004eaaa6ff7b5a
+
+operator: e2 4d01e0bcc7463a1ee1c570fada5aa3d74cd0fac4
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.574620490868; best 0.574620490868
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired exactly as aimed and arrived at the incumbent netlist by another road, so there is nothing left to win. The log shows both leaves apportioned, 10 ns becomes 5 ns, both still one state, __float_mule slack 2.2858 and __float_adde slack 0.29387, which are 5.0 minus the 2.7142 and 4.7061 paths they had on the parent, so neither module moved. kernel_syrk went 16 control steps to 15, 14 states to 13, cycles 30312 to 23410, and its modelled minimum slack 0.58773 to 2.6058 because the adde call is now charged 5.0 instead of 9.4122. Attribution 0.574620490868 against the bar 0.574620490868 is not strictly below, so this rejects. It is not merely equal, it is the same chip: area 13263.823, cycles 23410, path 3.401906186373811, slack 6.598093813626189, 13 states, 15 control steps, 26 storage values, 18 muxes, 452 flip-flops, 8402 instances, 9669 nets, MUX2_X1 516, MUX2_X2 3, DFF_X1 456 -- every digit of the incumbent run. Proposal 1, enable_fsmx false at flags/t003, scores 0.579125282461326, which is every digit of the incumbent attribution trial, so the equivalence holds at both values of that knob. The one number that differs anywhere is the scheduler minimum slack, 2.6058 here against 0.58773 there: the incumbent reaches the three-step BB8 by crediting the operation chained after a combinational call, leaving the call charge at 9.4122, while this reaches it by cutting the charge to 5.0, and the schedule is the same because the step that came out is the same one. Tuned 0.574620490868 is the attribution trial itself at flags/t001; no proposal beat it. fsm_encoding one-hot 0.585741 and one-hot with enable_fsmx false 0.583700 both cost more, which closes one-hot on the 15-step schedule as well as on the 16-step one. Proposal 4, clock_scale 1.9 at flags/t006, scores 0.574620495037 and is the diagnostic it was meant to be: the leaf budget was 4.75 ns, the adde held one state on 0.043865 ns of slack and the cycle count did not move, so the trim is safe to within 0.044 ns of the clock_scale ceiling and any lower scale would cut the adder into two states. Reference 0.953480. The reading for the tree: the three-step BB8 is a single optimum two components can reach, and function_allocation is now spent on this pair -- the instance cap is right at 1 by gen-01 measurement, the registered-inputs trigger does not arm at this slack by the gen-07 and gen-10 identical trials, and the call charge is the only other lever this component has and it has now been spent to the same place scheduling already took it. What is still open on this pair is the 4.7061 ns adder cone itself and the 516 MUX2_X1 cells, which lie in module_allocation and binding.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..2326f9884 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -48,6 +48,7 @@
+ #include "ir_manager.hpp"
+ #include "ir_node.hpp"
+ #include "library_manager.hpp"
++#include "loops.hpp"
+ #include "op_graph.hpp"
+ #include "string_manipulation.hpp"
+ #include "technology_flow_step.hpp"
+@@ -112,6 +113,18 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// Share of the clock period a called leaf function may claim for its own cone (see
++/// fun_dominator_allocation::ApportionClockPeriod). Every function's HLS_constraints is built from the one global
++/// clock period, so a called function is scheduled as if it owned a whole register-to-register path. A leaf function
++/// does not: it has no calls of its own, so bambu collapses its body into a combinational module with no registers
++/// inside it, and its cone stands between the registers of whichever state of the caller holds the call -- together
++/// with the operands the caller fetches or computes, the interconnect that reaches the call and the result the caller
++/// captures. One period has to cover both halves, so neither half may claim all of it. The caller is charged the
++/// callee's internal path with the flat datapath credit taken back out (AllocationInformation::estimate_call_delay,
++/// which caps the charge at the callee's own budget), and this is the complement of that credit: the same 0.5 the
++/// credit uses, for the same reason, so one number stands for one idea.
++static const double called_leaf_period_share = 0.5;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -252,6 +265,9 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level, "");
+    }
+ 
++   /// a leaf reachable from more than one top function must not have its budget trimmed twice
++   CustomOrderedSet<unsigned int> apportioned_functions;
++
+    for(const auto& top_fid : root_functions)
+    {
+       INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
+@@ -563,6 +579,70 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+             }
+          }
+       }
++
++      /// Apportion the clock period between a called leaf function and the state of its caller that holds the call.
++      ///
++      /// Every function's HLS_constraints carries the one global clock period, so each function is scheduled as if it
++      /// owned a register-to-register path of its own. For a leaf -- a reached function that calls nothing -- that is
++      /// not what the netlist does. A leaf has no call to open a state for, so bambu schedules its body into a single
++      /// combinational module with no registers inside it (add_library marks it COMBINATIONAL), and its cone is then
++      /// one gate cone inside whichever state of the caller holds the call, next to the operands the caller fetches or
++      /// computes, the interconnect that reaches the call and the result the caller captures. Those two halves share
++      /// one clock period. The caller is charged for the call what estimate_call_delay reports, the callee's internal
++      /// path with the flat datapath credit taken back out, capped at the callee's own budget: give the callee the
++      /// whole period and the cap never bites, and the caller is charged for a path measured as if nothing of its own
++      /// had to fit beside it. Leave the callee a share of the period and the charge becomes that share, which is what
++      /// the caller can actually afford to give the call.
++      ///
++      /// Only a leaf is trimmed. A function that calls is charged whole clock periods for the states its own calls
++      /// own, which are real state boundaries and not one flattened cone, and trimming its budget would cut those
++      /// states shorter for nothing. A function with a loop is left alone for the same reason: its body spans states
++      /// by construction. A pipelined or interfaced function stands between stage or interface registers of its own.
++      for(const auto& funID : reached_from_top)
++      {
++         if(funID == top_fid || root_functions.count(funID) || apportioned_functions.count(funID))
++         {
++            continue;
++         }
++         if(subgraph.out_degree(CGM.GetVertex(funID)) != 0)
++         {
++            continue;
++         }
++         const auto leaf_function_behavior = HLSMgr->CGetFunctionBehavior(funID);
++         const auto leaf_BH = leaf_function_behavior->CGetBehavioralHelper();
++         if(!leaf_BH->has_implementation() || leaf_function_behavior->is_function_pipelined())
++         {
++            continue;
++         }
++         const auto leaf_loops = leaf_function_behavior->getConstLoops();
++         /// the zero loop stands for the function body itself, so more than one loop means a real loop
++         if(!leaf_loops || leaf_loops->numLoops() > 1)
++         {
++            continue;
++         }
++         const auto leaf_fu_name = functions::GetFUName(funID, HLSMgr);
++         if(leaf_fu_name.find(STR_CST_interface_parameter_keyword) != std::string::npos ||
++            HLSMgr->hasToBeInterfaced(funID) || HLSMgr->isOmpLambdaFunction(funID))
++         {
++            continue;
++         }
++         const auto leaf_hls = HLSMgr->get_HLS(funID);
++         if(!leaf_hls || !leaf_hls->HLS_C)
++         {
++            continue;
++         }
++         const auto leaf_period = leaf_hls->HLS_C->get_clock_period();
++         if(leaf_period <= 0.0)
++         {
++            continue;
++         }
++         leaf_hls->HLS_C->set_clock_period(leaf_period * called_leaf_period_share);
++         apportioned_functions.insert(funID);
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                        "---Apportioned clock period of called leaf function " + leaf_fu_name + ": " +
++                            STR(leaf_period) + " ns becomes " + STR(leaf_period * called_leaf_period_share) +
++                            " ns, the share its cone may claim of the state of its caller");
++      }
+       INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level, "<--");
+    }
+ 

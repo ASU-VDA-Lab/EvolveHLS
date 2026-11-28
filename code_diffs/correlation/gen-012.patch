@@ -1,0 +1,73 @@
+# correlation, generation 12
+# commit cc02cde210f26f4c4444d5f3243dcca6d88abbe1
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 12
+
+summary: charge no delay to a shift by a constant amount, which the netlist wires instead of building a barrel shifter, so a chain through one keeps the control step the scheduler has already paid for
+
+hypothesis: the path from the origin rewards making the delay model match the hardware so the list scheduler packs more operations into a control step it has already paid for: gen-02 gave one register overhead back per single-cycle unit and cut cycles 28 percent for 12 percent more path, and gen-07 then took the path back down. GetTimeLatency already returns exactly zero delay for a shr_node or shl_node whose amount is constant when no unit is allocated to it, but the allocated case, the normal one, pays the library barrel shifter instead: 0.674 ns at 32 bits, the largest single per-operation delay in the bit-level chains the soft-float operators produce, where the field extractions and the rounding shifts are by constants. A constant-amount shift is wiring, so crediting it should cut control steps and cycles, the metric weighted 0.6, at no real path cost of its own.
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+parent commit: 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.604991743106; best 0.604991743106
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, scores 0.604992 against the bar of 0.604992, and the tuned score is the same 0.604992: the patch is inert. Every digest number is the incumbent one, cycles 29648, control steps 36, states 53, area 33224.996, effective period 4.387333, registers 18, muxes 78, 761 DFF and 1576 MUX2 cells, and the RTL hash is the same 4f2a4eeb3c12f880, so the credit never reached an operation the scheduler cared about. The premise is what failed: this design keeps 161 ui_shl_node_FU and 164 ui_shr_node_FU instances, but after the bit-level lowering those are the variable alignment and normalisation shifts of the soft-float operators, which the patch leaves alone by design, while the constant-amount shifts have already become wiring nodes that the model charges nothing for, so no over-charge was left to credit. None of the four proposals beat the attribution trial: clock_scale=1.9 scores 0.622581 and clock_scale=1.75 scores 0.621270, both still paying more cycles than the shorter path returns, and timing_model=EC scores 0.621270, about the same 4 percent it lost by at gen-02. The reference trial scores 0.932605. The informative loss is proposal 3, inline_max_cost=1000, trial t005: inlining the operators reaches 39450 cycles at a 6.1144 ns path, which closes the 10 ns period ORFS was given with 3.8856 ns of slack and is still rejected, because a result must close the 5.0 ns nominal clock. That corrects the slack ledger this generation reasoned from: the headroom on this pair is 5.0 minus 4.3873, so 0.61 ns, not the 5.61 ns the score file reports against the scaled period. A next step that buys cycles with path has about 14 percent of path to spend, not 128 percent.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 40fb92c80..50de66a8c 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -1973,6 +1973,33 @@ std::pair<double, double> AllocationInformation::GetTimeLatency(const unsigned i
+       {
+          op_execution_time = epsilon;
+       }
++      /// Constant-amount shift wiring credit.
++      /// A shift by a constant amount is not logic: the unit wires every input bit to a fixed
++      /// output position and ties the vacated ones to zero or to the sign bit, so the netlist pays
++      /// no gate delay for it. The library characterizes one barrel shifter per width and charges
++      /// that delay to every shift, which is the largest single per-operation delay in the
++      /// bit-level chains the soft-float operators produce, where the field extractions and the
++      /// rounding shifts are by constants. The time model below already returns zero delay for a
++      /// constant-amount shift that has no unit allocated to it; charge the allocated one the same
++      /// negligible delay, so that a chain through a constant shift keeps that much of the control
++      /// step the scheduler has already paid for. Only a combinational, non-pipelined unit is
++      /// credited, so a multi-cycle or pipelined shifter keeps its characterized time.
++      if(num_cycles == 1 && get_initiation_time(fu_type, time_operation_index) == 0)
++      {
++         const auto shift_stmt = IRM->GetIRNode(time_operation_index);
++         if(shift_stmt->get_kind() == assign_stmt_K)
++         {
++            const auto shift_ga = GetPointerS<const assign_stmt>(shift_stmt);
++            const auto shift_kind = shift_ga->op1->get_kind();
++            if((shift_kind == shr_node_K || shift_kind == shl_node_K) &&
++               GetPointerS<const binary_node>(shift_ga->op1)->op1->get_kind() == constant_int_val_node_K)
++            {
++               INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                              "---Applying constant-amount shift wiring credit: was " + STR(op_execution_time));
++               op_execution_time = epsilon;
++            }
++         }
++      }
+ 
+       /// The stage period
+       double actual_stage_period;

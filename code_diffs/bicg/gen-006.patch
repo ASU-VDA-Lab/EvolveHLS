@@ -1,0 +1,87 @@
+# bicg, generation 6
+# commit 1cf20f0503f6db88b0a29026d783f67b010d4a34
+
+experiment: polybench-lane-c__nangate45__bicg
+
+itr-count: 06
+
+summary: scheduling: the loop pipelining search spends four times the per-operation infeasibility budget on an initiation interval, and may push the source of a feedback edge four initiation intervals out instead of one, before it abandons that interval
+
+hypothesis: on bicg the whole latency is one loop. kernel_bicg:BB8 runs 1444 times at II=5, so 7220 of the 7293 cycles are that loop, and latency is cycles times the achieved path. hls.log reports minII=3 and maxII=6 and then an II=5 solution found for BB8, so the search tried II=3 and II=4 and gave up on both; one interval less is 20 percent of the whole latency term, worth 0.070 of the 0.667 score, an order more than any path or area move left in this component. The resource bound agrees that 4 is reachable: the single __float_adde8m23b_127nih instance, 4 control steps and 2 states, holds two operations at two cycles each, four cycle-slots, and recMII printed 3. The search abandons an interval on two hard-coded numbers rather than on a proof of infeasibility: exec gives up on an operation after max_iteration_latency plus LP_II infeasible visits, ten at II=4, where iterative modulo scheduling budgets a multiple of the body size; and the feedback-source tabu at the toBeScheduled check abandons the interval the second time any vertex must be pushed later, so each interval gets exactly one retry. Both are abandonment points only, consulted in no placement decision, so raising them is monotone: every schedule the old numbers found is still found the same way, II=5 included, and the search can only reach a lower interval or return the same one. Multiply the budget by four, and let the tabu push a vertex up to four intervals past the start of the body, giving up when a retry would not push it later than the last one, which bounds the retries and keeps termination. This should move cycles, through II, with no intended effect on area or path
+
+suite fingerprint: 1ca8cf37056496bea1aff7042ff151f279befce3cb9a6bc0f71a963d4c7765ad
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 662a2f1bf49b049a56a9585c4bc675be0323ea06
+
+parent commit: 662a2f1bf49b049a56a9585c4bc675be0323ea06
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.6225179176499092,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.66421865708; best 0.66421865708
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: inert, and the monotonicity argument held: nothing moved in either direction. The attribution trial is bit for bit the incumbent run, rtl.sha 9719e1afd9f02dd7 the same as gen-04 flags/t009, so area 12748.316 um2, 7293 cycles, 17 control steps, 20 states, 322 flip-flops, 12 registers, 38 storage values, 72 modules, 27 multiplexers, 524 MUX2_X1 cells, a 3.23 ns path and 4.846 ns of slack are all identical, as is every one of the sixty-odd cell counts. The attribution score is 0.66421865708 against the same bar, equal to every digit, so the compiler change helped by nothing, and the tuned score is also 0.66421865708 because none of the eight proposals beat the attribution trial. The loop report still gives BB8 ii=5, iteration_latency 6, min_ii 3 and max_ii 6, and hls.log still prints the same minII=3 and maxII=6 before settling on II=5, with scheduling still at 0.00 s, so the widened budget was never reached. That is the finding for this component: on bicg II=3 and II=4 are not abandoned for want of search effort. Four times the per-operation budget and four tabu pushes change neither verdict, so both intervals die on one of the hard exits instead: the live-vertex interval and resource conflicts at the top of exec, or the loop-carried pair check in the toBeScheduled loop, where the approximate computeLatestStep, which its own comment calls a function that works in most cases, cannot place the accumulator phi late enough for cs_first plus II to reach cs_last plus n_cycles. A later scheduling generation should go at computeLatestStep or at that four-cycle-slot adder occupancy, not at the search thresholds. The flag search marks the walls around the incumbent configuration, which is now a local optimum in clock_scale on both sides: 1.75 cost 0.716935, 1.90 cost 0.731607, 2.0 cost 0.731607, within 6e-9 of 1.90 and so the same schedule, and 1.50 cost 0.759932, every one worse than 0.664219. The 1.75 trial shows the mechanism: maxII rose 6 to 7 and the loop took 7332 cycles against 7293, so a longer scheduling period did not buy a lower II, it only loosened the synthesis target and lengthened the path, which multiplies the cycle count. registered_inputs confirms no: auto cost 0.740017, yes cost 0.789821, and yes with clock_scale 1.9 was the worst trial at 0.838549, so registering the float call inputs costs more in cycles and flip-flops than it returns on the Controller-to-adder path. fsm_encoding one-hot with 1.75 cost 0.708807, better than 1.75 alone but still 6.7 percent worse than the incumbent. The reference trial, stock low-level values at clock_scale 1.0, scored 0.924362
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..f16fe92c2 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -522,6 +522,23 @@ const double parametric_list_based::EPSILON = 0.000000001;
+ 
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
++/**
++ * Effort the loop pipelining search spends on one initiation interval before it abandons it.
++ *
++ * The search walks II from minII up and keeps the first II it can schedule, so every II it
++ * abandons early costs the loop one control step per iteration. Both numbers below are give-up
++ * points only: neither takes part in a scheduling decision, so raising them cannot lose a
++ * schedule that the previous values found, it can only let the search reach one they gave up on.
++ */
++/// Multiplies the per-operation budget of infeasible attempts, max_iteration_latency + II, that
++/// exec() spends before it declares the II infeasible. One body length of attempts is well below
++/// the budget an iterative modulo scheduler needs on a body whose operations outnumber it.
++static constexpr unsigned II_SEARCH_BUDGET_FACTOR = 4;
++/// How many initiation intervals past the start of the loop body the tabu table may push the
++/// source of a feedback edge. The tabu retry pushes it one II at a time, so this is also the
++/// number of retries an II gets; it used to get exactly one.
++static constexpr unsigned II_TABU_HORIZON_IIS = 4;
++
+ enum ResourceAttribute
+ {
+    NONE = 0,
+@@ -1265,7 +1282,7 @@ bool parametric_list_based::exec(
+                      ++infeasable_counter.at(current_vertex);
+                      infeasable_value = infeasable_counter.at(current_vertex);
+                   }
+-                  if(infeasable_value >= max_iteration_latency + LP_II)
++                  if(infeasable_value >= II_SEARCH_BUDGET_FACTOR * (max_iteration_latency + LP_II))
+                   {
+                      tabu_table.clear();
+                      return true;
+@@ -2189,7 +2206,13 @@ bool parametric_list_based::exec(
+                   else if(origlatest_cs + LP_II >= cs_last_vertex + last_vertex_n_cycles)
+                   {
+                      latest_cs = (cs_ratio + 1) * LP_II + initialCycle;
+-                     if(tabu_table.count(first_vertex))
++                     /// the retry forces this vertex no earlier than latest_cs, which pushes it one II
++                     /// further every time, so give up on this II once the push has gone past the
++                     /// horizon, or once a retry would not push the vertex any later than the last one
++                     const auto tabu_horizon = initialCycle + II_TABU_HORIZON_IIS * LP_II;
++                     const auto prev_tabu = tabu_table.find(first_vertex);
++                     if(prev_tabu != tabu_table.end() &&
++                        (latest_cs <= prev_tabu->second || latest_cs > tabu_horizon))
+                      {
+                         tabu_table.clear();
+                      }

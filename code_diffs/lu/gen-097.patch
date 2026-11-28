@@ -1,0 +1,150 @@
+# lu, generation 97
+# commit f5c20298e0fe54095f7e0e616a08d4234bec2f18
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 97
+
+summary: a large callee reached from more than one call point is given an instance budget of one, instead of being left free to be replicated once per concurrent call
+
+hypothesis: the dominator allocation decides where a callee is allocated but never bounds how many copies of it the design may build, so a WORK_LIBRARY callee left unconstrained keeps INFINITE_UINT instances and the scheduler may start every call point at once, leaving the binder to build one datapath per concurrent call. Before the dominator walk, count the direct call points of every callee over the whole reachable call graph and, for a callee of at least 32 operations reached from more than one call point, record a global resource constraint of one instance; the existing propagation carries it into each caller HLS_C and from there into the allocation, the list scheduler and the module binder. A small callee stays unconstrained because its copy is cheaper than the multiplexer a shared instance puts on its ports. This should cut area by removing a duplicated soft-float datapath, at a small cost in control steps.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: c0521b32ae6729bf6e1cb4a754b84f81830431fa
+
+parent commit: 36c08851fabc64c5369d43c9635e15eac1619393
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.7,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":160,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.612592452268; best 0.528315263918
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the premise did not hold on this design. The attribution trial, the patch under the incumbent flags, scores 0.612592 against the incumbent 0.528315, so the compiler change is clearly worse on its own. It did reach the netlist, but not in the direction hoped: area rose from 15421.6 to 16743.6 and cycles rose from 74276 to 89186, with control steps 24 to 26 and FSM states 23 to 25. The netlist holds a single p_float_sube8m23b_127nih_212 instance both before and after, so the duplicated soft-float datapath the budget was meant to remove was never built; the module binder was already sharing those callees. The budget therefore bought no area and only took scheduling freedom away, and the longer schedule paid in registers and control instead, register_SE 45 to 48 and storage values 64 to 68, which is why area moved the wrong way. The flag search recovered most of the latency but not the area: the winner was the proposal clock_scale=1.7 in flags/t003, tuned 0.560687, which restored cycles to 74276 and 24 control steps yet still left area at 15821.4 and the score above the incumbent. The inline_max_cost=130 and fsm_encoding=binary proposals, meant to expose more callees to the budget and to pay less per added state, did not beat it; the reference trial scored 0.768496. The lesson for this component is that an instance budget is only worth setting where the binder is actually replicating a callee, so a later move here needs evidence of replication rather than call-point count and body size alone.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..6dd83e07d 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,12 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// Smallest callee operation count that makes one shared instance cheaper than one copy per call
++/// point. A callee below it is a wrapper or a sign fix-up, whose copy costs less than the
++/// multiplexer and the extra control a shared instance needs; a callee at or above it is a real
++/// datapath, and every copy of it duplicates that datapath.
++static const size_t replicable_callee_ops = 32;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -204,6 +210,97 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+          }
+       }
+    }
++   /// Give every large replicated callee an instance budget of one.
++   /// The dominator analysis below decides where a function is allocated, but never how many copies
++   /// of it the design may build: a callee left without a constraint keeps INFINITE_UINT instances,
++   /// so the scheduler is free to start every call point at once and the binder then has to build
++   /// one datapath per concurrent call. That is the right trade for a small callee, whose copy is
++   /// cheaper than the multiplexer a shared instance puts on its ports, and the wrong one for a
++   /// large callee, where each copy duplicates a whole datapath to buy control steps the caller
++   /// often has no parallelism to use. So budget a large, multiply called callee at one instance
++   /// and leave every small one free to be replicated.
++   if(!io_proxies_only)
++   {
++      auto cg_function_ids = reached_from_all;
++      for(const auto f_id : root_functions)
++      {
++         cg_function_ids.insert(f_id);
++      }
++      CustomUnorderedSet<CallGraph::vertex_descriptor> cg_subset;
++      for(const auto f_id : cg_function_ids)
++      {
++         cg_subset.insert(CGM.GetVertex(f_id));
++      }
++      const auto whole_cg = CGM.CGetCallSubGraph(cg_subset);
++
++      /// count the call points of every callee over the whole reachable call graph, so the budget
++      /// is decided once per callee and not once per caller
++      CustomMap<unsigned int, unsigned int> callee_call_points;
++      CustomMap<unsigned int, bool> callee_indirect;
++      for(const auto f_id : cg_function_ids)
++      {
++         for(const auto& eo : whole_cg.out_edges(CGM.GetVertex(f_id)))
++         {
++            const auto callee_id = CGM.get_function(whole_cg.target(eo));
++            const auto& info = whole_cg.CGetEdgeInfo(eo);
++            callee_call_points[callee_id] += static_cast<unsigned int>(info.direct_call_points.size());
++            if(info.indirect_call_points.size() || info.function_addresses.size())
++            {
++               callee_indirect[callee_id] = true;
++            }
++         }
++      }
++
++      const auto IRM = HLSMgr->get_ir_manager();
++      for(const auto& callee : callee_call_points)
++      {
++         const auto callee_id = callee.first;
++         const auto call_points = callee.second;
++         /// a single call point builds a single instance already, and an indirect call may need
++         /// every copy the call graph cannot see
++         if(call_points < 2 || callee_indirect.count(callee_id))
++         {
++            continue;
++         }
++         /// never budget a root, and never overrule a budget somebody else already set
++         if(root_functions.count(callee_id) || functions_constrained.count(callee_id))
++         {
++            continue;
++         }
++         const auto callee_fu_name = functions::GetFUName(callee_id, HLSMgr);
++         if(callee_fu_name.find(STR_CST_interface_parameter_keyword) != std::string::npos ||
++            simple_functions.count(callee_fu_name))
++         {
++            continue;
++         }
++         if(HLSMgr->global_resource_constraints.count(std::make_pair(callee_fu_name, WORK_LIBRARY)) ||
++            HLSMgr->global_resource_constraints.count(std::make_pair(callee_fu_name, INTERFACE_LIBRARY)))
++         {
++            continue;
++         }
++         const auto callee_behavior = HLSMgr->CGetFunctionBehavior(callee_id);
++         if(!callee_behavior->CGetBehavioralHelper()->has_implementation() ||
++            ir_helper::is_a_nop_function_decl(GetPointerS<const function_val_node>(IRM->GetIRNode(callee_id))))
++         {
++            continue;
++         }
++         if(HLSMgr->hasToBeInterfaced(callee_id) || HLSMgr->isOmpLambdaFunction(callee_id))
++         {
++            continue;
++         }
++         /// the operation count of the callee body stands for the datapath a copy would duplicate
++         const auto callee_ops = callee_behavior->get_levels().size();
++         if(callee_ops < replicable_callee_ops)
++         {
++            continue;
++         }
++         HLSMgr->global_resource_constraints[std::make_pair(callee_fu_name, WORK_LIBRARY)] = std::make_pair(1U, 1U);
++         INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                        "---Instance budget of 1 for " + callee_fu_name + ": " + STR(callee_ops) +
++                            " operations over " + STR(call_points) + " call points");
++      }
++   }
++
+    if(!parameters->isOption(OPT_top_functions_names))
+    {
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,

@@ -1,0 +1,246 @@
+# seidel-2d, generation 21
+# commit fdf17cd3e982aff5b7db161e4aca1079fb8e7e7f
+
+experiment: polybench-lane-e__nangate45__seidel-2d
+
+itr-count: 21
+
+summary: the multiplexer charged on an edge entering a call with registered inputs follows the sources that actually reach the argument port, with the callee own results counted as one leg
+
+hypothesis: GetConnectionTime charges an edge entering a call whose inputs are registered a multiplexer tree sized by the callee call site count, which assumes every call site puts a distinct source on every argument port. That is wrong for a reduction chain. kernel_seidel_2d calls __float_adde8m23b_127nih from 8 call points over the left associated nine term stencil sum, so port 1 really does see 8 distinct loads while port 0 sees only the first load and the adder own output, seven times over. This crossover takes gen-01 call graph reading of direct_call_points into module_allocation, where gen-01 own lesson says an instance decision has to land; gen-02 principle that the real price of sharing a unit is the input multiplexer the merge needs; and gen-10 principle that a blanket per item charge has to be replaced by one that looks at how the items actually distribute. CallInputMuxLevels finds the argument ports the producer feeds, counts the distinct sources the callee call points put on them, folds every argument that is itself a result of the same callee into one leg because the callee is constrained to one instance and its calls run in disjoint windows, and clamps the result to the blanket depth so the charge can only fall. A PI registered consumer cannot be chained, so the charge lands in the producer control step: cutting the chain edge from 3 levels to 1 should let the producer share a step and shorten the 53 step schedule, moving cycles, the 0.6 weighted metric, while the netlist multiplexer is unchanged so area should not grow.
+
+suite fingerprint: 364f892acbac615df15a3573e87481332829878a3c9f7e07e38c2c5342a7d72a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: e1 67812e9b19514700a68cf2d2bb848ea2427c22f2 135e52e70ed443527159d977a3b6869eadf6e6c1 e6f77dd30b67a17873dfe69e54d98bbe77e7edf6
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.6991598354213517,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"yes","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.756528314524; best 0.756528314524
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is unreachable under the incumbent configuration, so the attribution trial ties the bar instead of beating it, and acceptance needs strictly below. Attribution 0.756528314524 equals best 0.756528314524 to every digit; the attribution run flags/t001 carries rtl_fingerprint 14f2225d610e505a, the incumbent fingerprint gen-02 also measured, so area 16077.57, cycles 120759, 53 states, 24 registers, 47 multiplexers, MUX2 1127, 978 DFFs, 1.31 ns path and 1.3532 ns effective period are the origin numbers. The premise failed one step earlier than the heuristic. buildFSM sets has_registered_inputs directly when registered_inputs is yes, which is the incumbent value, and only the else branch below it, taken when the option is auto, assigns HLS->call_sites_number. It therefore stays at the hls.cpp constructor 0 for every callee, the blanket loop in GetConnectionTime yields 0 levels, and the mux charge this patch set out to refine was already nothing. The new code returns 0 for a blanket depth of 0, so it is bit identical to the old path here, and the measurement agrees. The 3 level estimate is real only under registered_inputs=auto, where buildFSM computes its own copy to decide whether to register the inputs at all and then publishes call_sites_number for the model; a later generation that wants this lever has to flip registered_inputs to auto first, and the reference trial at auto and clock 1.0 costs 0.918886. The flag search found nothing on top either: the winner is the attribution trial itself, tuned 0.756528314524 against reference 0.918886, and all eight proposals were worse. The clock ladder on this compiler is 0.62 0.963570, 0.66 0.922070, 0.72 0.805320, 0.76 0.758283, 0.80 0.826941 and 0.86 0.806231, so the incumbent 0.6992 rung sits in a sharp local minimum and the two rungs below it are the worst rows of the generation, which records that this design cannot buy latency with a shorter period. Its 0.72 and 0.76 rows reproduce gen-10 0.72 and 0.78 rows to the digit, as they must on the same RTL. registered_inputs=no, never measured before under the sdc scheduler, costs 0.839160 at the incumbent rung and 0.831829 at 0.78, so the callee input registers are worth more than the paths they lengthen and removing them is not the lever either.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..3998e788d 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -36,6 +36,8 @@
+ #include "area_info.hpp"
+ #include "basic_block.hpp"
+ #include "behavioral_helper.hpp"
++#include "call_graph.hpp"
++#include "call_graph_manager.hpp"
+ #include "custom_map.hpp"
+ #include "custom_set.hpp"
+ #include "dbgPrintHelper.hpp"
+@@ -2190,6 +2192,150 @@ double AllocationInformation::GetPhiConnectionLatency(const unsigned int stateme
+    return mux_time;
+ }
+ 
++unsigned int AllocationInformation::CallInputMuxLevels(const unsigned int first_operation,
++                                                       const unsigned int second_operation,
++                                                       const unsigned int called_function_index,
++                                                       const std::string& called_operation,
++                                                       const size_t called_sites_number) const
++{
++   /// The blanket depth: every one of the callee's call sites is assumed to put its own source on
++   /// every argument port of the one shared instance.
++   unsigned int blanket_levels = 0;
++   for(auto sites = called_sites_number; sites > (1ull << blanket_levels); ++blanket_levels)
++   {
++      ;
++   }
++   if(blanket_levels == 0)
++   {
++      return 0;
++   }
++   /// The collapse below folds every value the callee produces into one multiplexer leg, which is
++   /// only sound while the callee has exactly one instance: then its call sites run in disjoint
++   /// time windows, all of its results leave through that one output port, and at most one of them
++   /// is waiting at the input multiplexer at a time.
++   if(!CanImplementSetNotEmpty(second_operation) || get_number_fu(GetFuType(second_operation)) != 1)
++   {
++      return blanket_levels;
++   }
++   const auto call_arguments = [&](const unsigned int stmt_index) -> const std::vector<ir_nodeRef>* {
++      const auto tn = IRM->GetIRNode(stmt_index);
++      if(!tn)
++      {
++         return nullptr;
++      }
++      if(tn->get_kind() == call_stmt_K)
++      {
++         return &GetPointerS<const call_stmt>(tn)->args;
++      }
++      if(tn->get_kind() == assign_stmt_K)
++      {
++         const auto ga = GetPointerS<const assign_stmt>(tn);
++         if(ga->op1 && ga->op1->get_kind() == call_node_K)
++         {
++            return &GetPointerS<const call_node>(ga->op1)->args;
++         }
++      }
++      return nullptr;
++   };
++   /// true for an argument that is itself a result of a call to the same callee: the accumulator
++   /// loop back of a reduction chain, one leg whatever the length of the chain
++   const auto is_loop_back = [&](const ir_nodeRef& arg) -> bool {
++      const auto sn = GetPointer<const ssa_node>(arg);
++      if(!sn)
++      {
++         return false;
++      }
++      const auto def_stmt = GetPointer<const node_stmt>(sn->GetDefStmt());
++      return def_stmt && def_stmt->operation == called_operation;
++   };
++
++   /// The argument ports this edge actually feeds. Charging this edge for the widest port of the
++   /// call, as the blanket estimate does, charges the reduction chain for the eight distinct
++   /// operands of the other port.
++   const auto consumer_args = call_arguments(second_operation);
++   const auto producer_tn = IRM->GetIRNode(first_operation);
++   const auto producer_ga = producer_tn ? GetPointer<const assign_stmt>(producer_tn) : nullptr;
++   if(!consumer_args || !producer_ga || !producer_ga->op0)
++   {
++      return blanket_levels;
++   }
++   const auto produced_index = producer_ga->op0->index;
++   CustomOrderedSet<size_t> ports;
++   for(size_t port = 0; port < consumer_args->size(); ++port)
++   {
++      if(consumer_args->at(port) && consumer_args->at(port)->index == produced_index)
++      {
++         ports.insert(port);
++      }
++   }
++   if(ports.empty())
++   {
++      return blanket_levels;
++   }
++   /// Every call point of the callee shares the one instance's input multiplexers, so the sources
++   /// of a port have to be collected over all of them. The call graph carries them; an indirect
++   /// call point has no argument list to read, and a count that disagrees with the one the FSM
++   /// step measured means this is not the whole picture. Either way, keep the blanket depth.
++   const auto& CGM = hls_manager->CGetCallGraphManager();
++   if(!CGM.IsVertex(called_function_index))
++   {
++      return blanket_levels;
++   }
++   const auto& call_graph = CGM.GetCallGraph();
++   const auto called_vertex = CGM.GetVertex(called_function_index);
++   CustomOrderedSet<unsigned int> call_points;
++   for(const auto& ie : call_graph.in_edges(called_vertex))
++   {
++      const auto& info = call_graph.CGetEdgeInfo(ie);
++      if(!info.indirect_call_points.empty())
++      {
++         return blanket_levels;
++      }
++      call_points.insert(info.direct_call_points.begin(), info.direct_call_points.end());
++   }
++   if(call_points.size() != called_sites_number)
++   {
++      return blanket_levels;
++   }
++   size_t widest = 0;
++   for(const auto port : ports)
++   {
++      CustomOrderedSet<unsigned int> sources;
++      bool loop_back_seen = false;
++      for(const auto call_point : call_points)
++      {
++         const auto point_args = call_arguments(call_point);
++         if(!point_args || port >= point_args->size() || !point_args->at(port))
++         {
++            return blanket_levels;
++         }
++         if(is_loop_back(point_args->at(port)))
++         {
++            loop_back_seen = true;
++         }
++         else
++         {
++            sources.insert(point_args->at(port)->index);
++         }
++      }
++      widest = std::max(widest, sources.size() + static_cast<size_t>(loop_back_seen ? 1 : 0));
++   }
++   if(widest == 0)
++   {
++      return blanket_levels;
++   }
++   unsigned int levels = 0;
++   for(auto sources = widest; sources > (1ull << levels); ++levels)
++   {
++      ;
++   }
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                  "---Input multiplexer of " + called_operation + " is " + STR(widest) + " wide on the port " +
++                      STR(first_operation) + " feeds, " + STR(levels) + " levels against the blanket " +
++                      STR(blanket_levels));
++   return std::min(levels, blanket_levels);
++}
++
+ unsigned int AllocationInformation::GetFuType(OpGraph::vertex_descriptor operation) const
+ {
+    return GetFuType(op_graph.CGetNodeInfo(operation).GetNodeId());
+@@ -2972,13 +3118,9 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+       const auto called_hls = hls_manager->get_HLS(called_function->index);
+       const auto called_sites_number = called_hls->call_sites_number;
+ 
+-      double mux_delay = 0.0;
+-      unsigned int n_levels = 0;
+-      for(; called_sites_number > (1u << n_levels); ++n_levels)
+-      {
+-         ;
+-      }
+-      mux_delay = (n_levels * mux_time_unit(32));
++      const auto n_levels = CallInputMuxLevels(first_operation, second_operation, called_function->index,
++                                               second_operation_name, called_sites_number);
++      const double mux_delay = (n_levels * mux_time_unit(32));
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "<--Got connection time " + STR(first_operation) + "-->" + STR(second_operation) + ": " +
+                          STR(mux_delay));
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..ee228e0fc 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -274,6 +274,24 @@ class AllocationInformation
+     */
+    double GetPhiConnectionLatency(const unsigned int statement_index) const;
+ 
++   /**
++    * Return the depth, in 2-to-1 multiplexer levels, of the input multiplexer an edge entering a
++    * call with registered inputs really has to cross. The blanket estimate is the depth implied by
++    * the callee's call site count, which assumes that every call site contributes a distinct source
++    * to every argument port. This counts, for the argument ports the producer actually feeds, the
++    * distinct sources the callee's call points put on them, and never returns more than the blanket
++    * depth.
++    * @param first_operation is the index of the operation producing the value entering the call
++    * @param second_operation is the index of the call statement
++    * @param called_function_index is the index of the called function
++    * @param called_operation is the operation name of a call to the called function
++    * @param called_sites_number is the number of call sites of the called function
++    * @return the number of multiplexer levels to charge
++    */
++   unsigned int CallInputMuxLevels(const unsigned int first_operation, const unsigned int second_operation,
++                                   const unsigned int called_function_index, const std::string& called_operation,
++                                   const size_t called_sites_number) const;
++
+    /**
+     * Return true if the two operations can be mapped on the same LUT
+     * @param first_operation is the index of the first operation

@@ -1,0 +1,141 @@
+# symm, generation 94
+# commit 9f6ba786fb7f1e8f6d55620b99ff13fa6dfca090
+
+experiment: polybench-lane-b__nangate45__symm
+
+itr-count: 94
+
+summary: the bare wildcard function constraint gives two instances to the single reachable callee with the smallest body and one to every other, instead of one instance to all of them
+
+hypothesis: on this kernel the constraint loop of fun_dominator_allocation is the one statement of this component that reaches the netlist. It writes the pair fu_name and WORK_LIBRARY to 1 for __float_mule8m23b_127nih and __float_adde8m23b_127nih, which HLS_manager create_HLS turns into set_number_fu of 1 in kernel_symm, and twelve complex operations then share two module instances. Every other branch of the file is dead because the wildcard puts both callees into functions_constrained, so the admission test at line 350 fails and fun_dom_map stays empty. That one instance buys every body it does not build and charges an input multiplexer tree over all the call points on each of its parameter ports, plus a resource bound on the pipelined inner loop, which the log reports as minII 3 and II 4 with __float_adde8m23b_127nih_72 named as the operation forcing II of at least 2. The stock rule is a flat one instance for every callee and never asks which callee is cheap to copy. The multiplier is the cheap one: its own synthesis reports one control step, one state and zero flip-flops against four control steps and 165 flip-flops for the adder. So this patch picks the single reachable callee with the smallest body, measured as the operation count of its control flow graph, requires it to have at least two direct call points to split, and gives it two instances. A second multiplier instance should cost one more combinational body and no state, and buy a level off each of its parameter-port multiplexer trees and one less resource bound on the loop, so area should rise a little and cycles should fall as II drops toward its minimum of 3. Only the bare pattern changes, and an explicit name and number constraint is still obeyed exactly as written.
+
+suite fingerprint: c21da0913407fd8c7ef96af92e5c6f0e50598b06246ce4c0b3abce5919b8b08b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 44dec8e27a9f31ca51b81b8d819d50d688fe5152
+
+parent commit: 902b371cb079bacb833dd65de36b37f98c069ba4
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.58,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.85,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.749191833007; best 0.621519313647
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired, it did to the interconnect exactly what it was meant to do, and both other terms went the wrong way by more. The patch picked __float_mule8m23b_127nih as the cheapest body and gave it two instances, and the netlist shows ui_mul_node_FU 2 against 1, modules 103 against 102 and states 26 against 25. The multiplexers did shrink: instances 34 to 32 and bambu estimated_mux_area 35017 to 27645, a fall of 21 percent, so estimated_area fell 84605 to 79233. The synthesized area did the opposite, 15824.873 to 19847.324, a rise of 25.4 percent, because a second float multiplier body is a second partial-product array, FA_X1 1078 and HA_X1 809 in the result, and costs far more in cells than the model credits the saved multiplexers. Worse, the modulo scheduler did not spend the extra instance on the loop: II rose 4 to 5 with minII still 3 and maxII 6, so cycles rose 21890 to 25562 and latency 74001 ns to 85683 ns at a period of 3.352 ns, slack 4.548 ns. Against origin latency 141117 ns and origin area 20626.703 under weights 0.6 latency and 0.4 area, the latency loss is worth 0.0497 and the area loss 0.0780, giving 0.749192 against the bar 0.621519, a reject. The flag search added nothing: the attribution trial won, so tuned 0.749192 equals it, against reference 1.037420. Three facts for the next step. First, the instance cap is monotone on this kernel and the stock flat 1 is its optimum: 1 instance costs 0.621519, 2 for the cheapest callee 0.749192, and no cap at all 0.887352 with area 22739.010 and 30206 cycles, measured by t007 with function_proxy true, which leaves OPT_function_constraints unset so the constraint loop never runs and, with a single caller, no shared module or proxy is created either. This closes the one live axis of function_allocation on symm, and no later generation should spend a node on the number of instances. Second, the clock plateau collapsed under this patch: clock_scale 1.66 and 1.70 cost 0.786402 and 1.74 costs 0.757663, all above 1.58, where on every earlier compiler 1.62 to 1.70 won about 2 percent. Cycles stayed 25562 in all of them, so with II pinned at 5 a longer HLS clock only buys area and path it cannot use. Third, three open knobs of this stage are inert on symm and should not be measured again: constmultdiv_score delay in t008 and registered_inputs auto in t010 both reproduced the attribution cost to every digit, so the buildFSM gate at line 289 that reads whether this component wrote a constraint entry never fires here, and constmultdiv_score atp with clock_scale 1.66 in t009 matched plain 1.66 exactly.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..6191aa1d3 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -57,6 +57,8 @@
+ #include "utility.hpp"
+ #include <boost/range/adaptor/reversed.hpp>
+ 
++#include <limits>
++
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+                                                    const HLSFlowStep_Type _hls_flow_step_type)
+@@ -117,6 +119,32 @@ bool fun_dominator_allocation::HasToBeExecuted() const
+    return !already_executed;
+ }
+ 
++/// Number of direct call points of a function over the whole call graph: how many call sites a
++/// single instance of it would have to serve through one input multiplexer tree per parameter port.
++static size_t direct_call_points_of(const CallGraphManager& CGM, unsigned int funid)
++{
++   const auto& CG = CGM.GetCallGraph();
++   size_t n_call_points = 0;
++   for(const auto& ie : CG.in_edges(CGM.GetVertex(funid)))
++   {
++      n_call_points += CG.CGetEdgeInfo(ie).direct_call_points.size();
++   }
++   return n_call_points;
++}
++
++/// Size of a function body, as the number of operations of its control flow graph: what one more
++/// instance of it costs. A function without a body cannot be duplicated, so it is reported as the
++/// most expensive one there is.
++static size_t body_size_of(const HLS_managerRef HLSMgr, unsigned int funid)
++{
++   const auto function_behavior = HLSMgr->CGetFunctionBehavior(funid);
++   if(!function_behavior->CGetBehavioralHelper()->has_implementation())
++   {
++      return std::numeric_limits<size_t>::max();
++   }
++   return function_behavior->GetOpGraph(FunctionBehavior::CFG).num_vertices();
++}
++
+ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ {
+    already_executed = true;
+@@ -147,6 +175,48 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       }
+    }
+ 
++   /// A bare constraint pattern caps every reachable callee at one instance. That one instance
++   /// buys every body it does not build and charges, on each of its parameter ports, an input
++   /// multiplexer tree over all of the callee's call points, and a resource bound on any
++   /// pipelined loop that calls it more than once. So the callee worth a second instance is the
++   /// one whose body is cheapest to copy, not the one that is called most: pick the single
++   /// reachable callee with the smallest body, and only when it has call points to split.
++   /// Every explicitly numbered constraint is left exactly as it was written.
++   unsigned int cheapest_shared_callee = 0;
++   {
++      const auto TM_sizes = HLSMgr->get_ir_manager();
++      auto cheapest_body = std::numeric_limits<size_t>::max();
++      for(const auto funid : reached_from_all)
++      {
++         const auto fu_name = functions::GetFUName(funid, HLSMgr);
++         auto* decl_node = GetPointer<function_val_node>(TM_sizes->GetIRNode(funid));
++         if(fu_name.find(STR_CST_interface_parameter_keyword) != std::string::npos ||
++            TM_sizes->is_top_function(decl_node))
++         {
++            continue;
++         }
++         if(direct_call_points_of(CGM, funid) < 2)
++         {
++            continue;
++         }
++         const auto this_body = body_size_of(HLSMgr, funid);
++         if(this_body < cheapest_body)
++         {
++            cheapest_body = this_body;
++            cheapest_shared_callee = funid;
++         }
++      }
++      if(cheapest_shared_callee)
++      {
++         INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                        "---Cheapest shared callee is " +
++                            HLSMgr->CGetFunctionBehavior(cheapest_shared_callee)
++                                ->CGetBehavioralHelper()
++                                ->GetFunctionName() +
++                            " with a body of " + STR(cheapest_body) + " operations");
++      }
++   }
++
+    // manage function constraints first
+    CustomOrderedSet<unsigned int> functions_constrained;
+    if(parameters->isOption(OPT_function_constraints))
+@@ -178,7 +248,9 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = 1;
++                  /// the bare pattern: one instance for every callee but the cheapest body, which
++                  /// gets a second one to split its call points over
++                  num_resources = funid == cheapest_shared_callee ? 2 : 1;
+                }
+                else if(splitted.size() == 2)
+                {

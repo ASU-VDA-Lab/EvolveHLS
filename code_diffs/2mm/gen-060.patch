@@ -1,0 +1,101 @@
+# 2mm, generation 60
+# commit 6572441b94e4f9dab577b743056a9f179e20b8fa
+
+experiment: polybench-lane-a__nangate45__2mm
+
+itr-count: 60
+
+summary: charge an edge into a call with registered inputs the output multiplexer of the unit that produced the operand as well as the call site multiplexer in front of the callee
+
+hypothesis: GetConnectionTime returns early for an edge whose second operation is a call with registered inputs, charging one call site multiplexer sized from the global call site count and nothing else, as if the operand reached the call straight out of a register. It does not. On 2mm every float operation is a call to a proxied soft float module, and buildFSM registers the inputs of every proxied callee whenever registered_inputs is not no, so every arithmetic edge in this kernel takes that early return. The operand leaves a BRAM load or another float call and crosses the output multiplexer of that producer first, and the generic path below the early return is what prices exactly those multiplexers. The call site multiplexer becomes the seed of the connection time rather than the whole of it, so the caller is charged the whole way from the producing unit to the registered input. With that path charged the list scheduler should refuse to chain into a call and register the operand instead, cutting the controller to datapath path that the incumbent digest names as the ten worst in the netlist, and lowering the realized period. The cycle count is pinned at ii 2 by the two control steps of the called adder, so a shorter period would be a latency cut on its own.
+
+suite fingerprint: 9c7291e79716ac1bec89bba38caedeefd11943ae901710fbceae71626e75737e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: cfe3317ab29406eb62c05b75f1fee70f6485c264
+
+parent commit: ab86bfc3d016946082daaaf6df2fb4a9f742235e
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.7,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.8,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.603525866741; best 0.532428269766
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The patch changes the netlist and loses on both metrics. The attribution trial scores 0.6035258667405564 against a bar of 0.532428269766, and against the parent at 0.595251829362, so it is a reject twice over. An rtl.diff was recorded, so this is not an inert node, but every structural count is the one the parent reported: 31250 cycles, 25 control steps, 33 states, 20 registers, 547 flip-flops, 44 muxes, 48 storage values, 15 performance conflicts, BB14 at ii 2 over min_ii 2 and BB15 at ii 2 over min_ii 2. What moved is 17404.379 area against the parent 17305.428 and a 3.6076536112946984 ns effective period against 3.5273498453847862. Charging the producer output multiplexer on top of the call site multiplexer therefore rebound the same number of multiplexers and registers onto different sources and paid for it in both area and period. The hypothesis fails on its own evidence: the ten worst paths still start at the controller present_state register and end in p_float_adde8m23b_127nih_80_i0.Datapath_i.reg_5, now at 3.57 ns, and scheduler_slack_ns is 3.3275503298072735 of the 8 ns budget, the parent figure to sixteen digits. The caller is not budget bound, so a connection charge worth a fraction of a nanosecond cannot move a schedule with three nanoseconds of room in every control step. Read with gen-05, which cheapened a call edge and was inert, this generation dearened one and moved only the binding: the component now has the result in both directions, and no price put on a call interface can shift this pair. The flag search answers the other open question. registered_inputs=no is exactly neutral here: t003 scores 0.6035258667405564, the attribution trial to sixteen digits, and t004, which is registered_inputs=no at clock_scale 1.9, scores 0.5953847815722336, the same number as t007, which is clock_scale 1.9 alone. The knob does not control the input latch state of the proxied soft float modules and cannot break ii 2; with gen-55 measuring registered_inputs=yes at 0.740 the knob is one-sided and can only cost. The tuned score is 0.5718594136557884, from t006, clock_scale 1.7 with every other value at the incumbent: the same 31250 cycles, 25 control steps, 33 states and 547 flip-flops, for a 3.231594139310123 ns period against 3.6076536112946984 and 17336.816 area against 17404.379. At 1.7 the worst path leaves the float adder and ends at a datapath register at 3.2 ns, scheduler_slack_ns falls to 2.1691699275845906 and performance conflicts rise from 15 to 105. So the clock_scale curve is still falling below the 1.75 gen-05 reached, and 1.7 is the best point measured in this pair. timing_model SIMPLE at clock_scale 1.75, t009, scores 0.6035258779804764, the attribution trial to eight digits, which repeats the gen-05 finding that SIMPLE buys nothing EC does not. constmultdiv_score=delay, t008, scores 0.6048096201974758 and is worse than the attribution trial on this compiler. fsm_encoding one-hot at 1.9, t010, scores 0.6136476569333642 against 0.5953847815722336 for clock_scale 1.9 alone, so a one-hot decode costs on this design instead of shortening the controller path. The reference trial is 0.9215594662679059. 10 trials measured, none failed, none dropped. The next generation in this component should stop pricing the call interface, and the clock_scale sweep should continue below 1.7.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 860fe3425..eb9eebe26 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3045,11 +3045,19 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+    {
+       return compute_end_delay();
+    }
+-   if(is_operation_PI_registered(second_operation))
+-   {
+-      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+-                     "-->Computing overall connection time " + STR(first_operation) + "-->" + STR(second_operation) +
+-                         " Second operation has registered inputs");
++   /// A callee whose primary inputs are registered is reached through the multiplexer its call sites build
++   /// in front of it. The stock model charged that multiplexer and returned, as if the operand reached the
++   /// call straight out of a register. It does not. It leaves the unit that produced it and crosses that
++   /// unit's own output multiplexer first, and on a kernel whose arithmetic is all soft-float calls the
++   /// producers are memory loads and other calls, whose output multiplexers the generic path below is what
++   /// prices. So the call-site multiplexer is the seed of the connection time here and no longer the whole
++   /// of it: it is charged on top of the producer's output path, not instead of it, and the caller sees the
++   /// whole way from the producing unit to the registered input.
++   const auto registered_call_mux_delay = [&]() -> double {
++      if(!is_operation_PI_registered(second_operation))
++      {
++         return 0.0;
++      }
+       const auto second_operation_tn = IRM->GetIRNode(second_operation);
+       const auto second_operation_name = GetPointerS<const node_stmt>(second_operation_tn)->operation;
+       const auto called_function = IRM->GetFunction(second_operation_name);
+@@ -3057,27 +3065,26 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+       const auto called_hls = hls_manager->get_HLS(called_function->index);
+       const auto called_sites_number = called_hls->call_sites_number;
+ 
+-      double mux_delay = 0.0;
+       unsigned int n_levels = 0;
+       for(; called_sites_number > (1u << n_levels); ++n_levels)
+       {
+          ;
+       }
+-      mux_delay = (n_levels * mux_time_unit(32));
++      const double mux_delay = n_levels * mux_time_unit(32);
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+-                     "<--Got connection time " + STR(first_operation) + "-->" + STR(second_operation) + ": " +
+-                         STR(mux_delay));
+-      return store_connection_time(mux_delay);
+-   }
+-   else if(first_operation != ENTRY_ID && first_operation != EXIT_ID && second_operation != ENTRY_ID &&
+-           second_operation != EXIT_ID &&
+-           (behavioral_helper->IsLut(first_operation) || behavioral_helper->IsLut(second_operation)))
++                     "---Call site multiplexer of " + second_operation_name + " over " + STR(called_sites_number) +
++                         " call sites costs " + STR(mux_delay));
++      return mux_delay;
++   }();
++   if(first_operation != ENTRY_ID && first_operation != EXIT_ID && second_operation != ENTRY_ID &&
++      second_operation != EXIT_ID &&
++      (behavioral_helper->IsLut(first_operation) || behavioral_helper->IsLut(second_operation)))
+    {
+       return store_connection_time(0);
+    }
+    else
+    {
+-      double connection_time = 0.0;
++      double connection_time = registered_call_mux_delay;
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "-->Computing overall connection time " + STR(first_operation) + "-->" + STR(second_operation));
+       const bool is_load_store =

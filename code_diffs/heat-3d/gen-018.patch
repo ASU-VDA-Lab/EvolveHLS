@@ -1,0 +1,76 @@
+# heat-3d, generation 18
+# commit 256fe4aecaf9c3494a0ba7ef0a4f1aea38731af8
+
+experiment: polybench-lane-c__nangate45__heat-3d
+
+itr-count: 18
+
+summary: a call to a bambu-generated module is credited half of one control step of combinational delay instead of the whole step
+
+hypothesis: of every delay this component credits, the call delay is the largest by an order of magnitude. add_library gives a bambu-generated function module an execution time built from estimate_call_delay, which returns the entire product of cprf and the clock period, so each soft float core of this design is charged a full control step of combinational delay. The consequence is structural, not a weight: nothing may share the step a call starts in, so every operand of a call is computed in an earlier step and held in a register until the call is issued. gen-12 36c9d6ce took the same lever with the callee own measurement, crediting the budget less the minimum slack the callee scheduling reported, and was inert, because the add and sub cores report five e-10 of slack and their states are genuinely full under the same model. So take the parameter instead of the measurement. The incumbent closes its 5.0 ns nominal clock at an achieved period of 3.32522 ns, 41 percent to spare, while a call is credited the 5.7 ns the schedule is built against at clock_scale 1.14, and the real path from the caller registers through this call site operand multiplexers into the first register of the callee is a multiplexer and a setup. Credit a call half the budget: half is the smallest step that fits a 32-bit address computation and its multiplexer into the launch step, and the controller-delay floor already in estimate_call_delay keeps a call from being credited less than the FSM that issues it. The initiation interval is set by the adder throughput outside this component, six calls of initiation time 2 over the 2 instances the function constraint grants, so cycles cannot move; the metric to move is area, the term worth 0.4, through the registers and register input multiplexers a value no longer needs when it is produced in the step it is consumed in.
+
+suite fingerprint: a620ab047ce83d55db7247ee97fffb166b92d1d40e969bca044d44b0fe286139
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 1388b92899e191e6e03445f31ef949b0e32ddbdf
+
+parent commit: f373e87b88e9338c47613332617a45a850935e0c
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.14,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: FAIL
+
+verification: FAIL heat-3d, nangate45: the attribution trial, the candidate under the incumbent flags, misses the 5.0 ns nominal clock at an achieved period of 5.01350511962709 ns, 0.0135 ns of negative slack, so flags/t001 left no result.json and the generation has no score
+
+decision: reject
+
+reason: the patch reached the netlist, did exactly what it was aimed at, and the cost model prices it as a loss of a kind worth recording. The area it was aimed at fell: the attribution trial synthesizes 26738.850 against the incumbent 28063.799 square micrometres, 4.7 percent, with 138 allocated multiplexers against 144, MUX21 estimated area 75563 against 86621, total estimated area 245381 against 256439, and 246 storage values against 252. Nothing else about the schedule moved, as the hypothesis predicted: 48 control steps, 90 states, 322 modules, 188 performance conflicts, 36 registers equal to their lower bound, both loops at II=6, 42642 cycles, simulation PASS with both checksums exact. What moved instead was the achieved period, 3.32522 to 5.01350512 ns, 51 percent, and that overshoots the 5.0 ns nominal clock by 0.0135 ns, so there is no result to score and the generation is a FAIL reject. The six proposals measure the same trade on the passing side of the clock and price it: every one closes the clock and every one is worse than the bar of 0.534635, the best being flags/t007, timing_model=SIMPLE with clock_scale 1.18, at 0.587511 with area 26409.545 and period 4.154453, then clock_scale 1.18 and 1.22 at 0.655543 both, period 4.918681 at the same 42642 cycles, then SIMPLE alone at 0.697221 and clock_scale 1.10 at 0.699213; fsm_encoding=binary with 1.18 is bit-exact with 1.18 alone, 0.655543, so a denser state encoding is inert on an unchanged 90-state FSM. The reference trial, the incumbent high-level values with stock low-level values, costs 0.627889. The lesson is the cost model and it corrects the premise this node and gen-12 were both built on. The latency term is cycles multiplied by the achieved period, not by the nominal clock, so the 2.27 ns of slack the incumbent carries is not headroom to spend: spending it multiplies the whole 0.6 weight term. gen-12 asserted that cutting the call charge cannot stretch the realized path past what the model budget already allows; this run disproves it, because the charge is what holds the path down. Every delay-pessimism parameter in this component is therefore priced at 0.6 times the period it adds against at most 0.4 times the area it saves, and here 5 percent of area bought 51 percent of period, losing by a factor of six before the clock check even applies. For the next node in this component: do not look for a delay the model overstates, because the model overstating a delay is what holds the achieved period down and the achieved period is six tenths of the score. Look for a decision that changes which units exist or how many operations share one at an unchanged critical path. Worth recording as well: the candidate is 0.0135 ns from a scored result, so the same patch at a fraction just above 0.5 would close the clock and would still lose on the period it buys.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..cd6ac944a 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2743,6 +2743,22 @@ double AllocationInformation::get_correction_time(unsigned int fu, const std::st
+    return res_value;
+ }
+ 
++/// Which part of one control step's budget a call to a bambu-generated module is credited with.
++///
++/// The combinational delay charged to a call is the delay from the caller's registers, through the
++/// multiplexers that select this call site's operands on a shared instance, to the first register
++/// inside the callee. Charging the whole budget asserts that path fills a control step by itself,
++/// so nothing may ever share a step with a call: every operand of the call is pushed into an
++/// earlier step and held in a register until the step the call starts in. The budget is a
++/// scheduling parameter and not a measurement, and the measurement disagrees with it by a factor
++/// of 1.7 on this target: the design closes its nominal clock with 2.275 ns of 5.6 ns to spare at
++/// a measured path of 3.29 ns, while the call is credited the full cprf * clock_period the
++/// schedule is built against. Credit a call half the budget instead. Half is the smallest step
++/// that fits a 32-bit address computation and its multiplexer into the step the call starts in,
++/// and it still reserves half of the step for the call's own operand path; the floor on the
++/// controller delay below keeps a call from ever being credited less than the FSM that issues it.
++#define CALL_DELAY_BUDGET_FRACTION 0.5
++
+ double AllocationInformation::estimate_call_delay() const
+ {
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Estimating call delay");
+@@ -2753,11 +2769,11 @@ double AllocationInformation::estimate_call_delay() const
+    double call_delay;
+    if(!dfp_P)
+    {
+-      call_delay = clock_budget;
++      call_delay = CALL_DELAY_BUDGET_FRACTION * clock_budget;
+    }
+    else
+    {
+-      call_delay = clock_budget;
++      call_delay = CALL_DELAY_BUDGET_FRACTION * clock_budget;
+       INDENT_DBG_MEX(
+           DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+           "---Minimum slack " +

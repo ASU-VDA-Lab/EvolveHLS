@@ -1,0 +1,72 @@
+# gemver, generation 3
+# commit d111417a06e53d912a4c2d32483597f180bcd92d
+
+experiment: polybench-lane-a__nangate45__gemver
+
+itr-count: 03
+
+summary: measure the modulo scheduler give-up budget in pipeline stages of LP_II control steps instead of in one non-pipelined body length plus one II
+
+hypothesis: two of the four inner loops of gemver never pipeline. BB2 has minII=5 and maxII=8, so II 5, 6 and 7 are all tried and all fail and the loop runs its full 8-step body on each of 1600 iterations; BB9 has minII=4 and maxII=5, so one attempt is made and fails. BB15 and BB16 reach II=2, the floor the 2-cycle soft-float adder sets, so the modulo scheduler works on this design and only gives up on the two loops with the tightest IIs. The give-up rule is update_Infeasible in parametric_list_based.cpp: an operation examined and refused max_iteration_latency + LP_II times abandons that II, where max_iteration_latency is maxII, the non-pipelined body length. That budget is self-defeating, because a modulo schedule at II spreads one iteration over about ceil(body/II) pipeline stages, so the tighter the II the more the iteration latency must stretch and the sooner a budget measured in un-stretched body lengths runs out. Measuring the budget in stages instead, that is (ceil(maxII/LP_II) + LP_EXTRA_STAGES) times LP_II, raises it where the II is tight and leaves it alone where it is not: BB2 goes from 13 to 15, 18 and 21 at II 5, 6 and 7, BB9 from 9 to 12, while BB15 and BB16 keep exactly 8. Every legality test is untouched, so this decides only how long the search looks, never what it accepts. It should cut cycles on the dominant loop and cost nothing if no new schedule is found.
+
+suite fingerprint: b89906b735fa86d57ed221f869ccabf2e43efb127dfc9d4b85d512de9facfe6c
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.4,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.587762402016; best 0.587762402016
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, flags/t001, the patch under the incumbent flags, scores 0.587762402016 against the incumbent 0.587762402016 - identical to sixteen digits. Cycles 17244, area 17106.461, 36 control steps, 52 states, 17 registers, 77 muxes, 1096 MUX2_X1, 389 flip-flops, effective period 3.4546 ns: every number reproduces the incumbent, so the patch is inert, not harmful. The cause is exact and is visible in the hls.log of t001. The mechanism fired and the budget did rise, but the verdicts did not move: BB2 still prints minII=5, maxII=8 and Loop pipelining not possible, BB9 still prints minII=4, maxII=5 and the same, and BB15 and BB16 still find II=2 with their budget deliberately unchanged at 8. The generalizable finding is therefore a negative one that narrows the next step in this component: these two loops are not lost to budget exhaustion, so the failure is one of the hard rejections in the LPBB branch of exec, which return false with no counter and no retry. Four of those exist: a live bounded operation whose cycle latency exceeds LP_II, at line 1126, not applicable here because the float adder is 2 cycles against II 4 and 5; the loop condition not scheduled inside the first stage, at line 2043; a loop-carried pair whose first vertex is not a PHI and violates the bound cs_first plus II against cs_last plus n_cycles, at line 2120, which gives up outright because only PHIs are legalized; and PHI legalization running out, at lines 2142 and 2211. The loop-carried pair is the one to attack next, because gemver BB2 writes and reads the same element of A, so its memory recurrence spans the whole 8-step body and forces an II of at least 8 even though no real cross-iteration dependence exists. The tuned score is 0.587762402016, the attribution trial itself: no proposal beat it, so the flag search added nothing and nothing is credited to the flags. It did settle one question precisely. clock_scale now has a measured curve on a fine grid around the incumbent - 1.3 scores 0.6073 at 17318 cycles, 64 states and 17842 um2; 1.4 scores 0.5878 at 17244 cycles, 52 states and 17106 um2; 1.5 scores 0.5892 at 17244 cycles and 17180 um2; 1.6 scores 0.5914; 1.8 scores 0.6175 at 17244 cycles and 16708 um2 - so 1.4 is a sharp local optimum, and cycles are frozen at 17244 for every scale from 1.4 to 1.8 while only the achieved period and the area move. Structure, not the clock, is what bounds this design now. Of the other knobs, fsm_encoding binary at flags/t007 and constmul_kcm_enable false at flags/t009 each reproduced the attribution score exactly, so auto already resolves to binary and the KCM expansion of the coeff=160 address multiplies does not reach the netlist; enable_fsmx true at flags/t008 cost 0.5985, a loss. The reference trial, flags/t002, stock low-level values, scores 0.8835775019.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..ed573ab78 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -522,6 +522,17 @@ const double parametric_list_based::EPSILON = 0.000000001;
+ 
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
++/// Modulo scheduling gives up on an initiation interval when a single operation has been examined and refused this
++/// many times in a row. The budget used to be the non-pipelined body length plus the initiation interval, which is
++/// self-defeating: a modulo schedule at II stretches its iteration latency over about ceil(body/II) pipeline stages,
++/// so the tighter the II the more stretch is needed and the sooner a budget measured in un-stretched body lengths
++/// runs out. The budget is now measured in pipeline stages instead: the number of stages the schedule is expected to
++/// span, plus LP_EXTRA_STAGES of head room, each stage worth LP_II control steps. Every legality test - the modulo
++/// resource table, the loop-carried feedback bound, the condition-in-the-first-stage rule - is unchanged, so this
++/// only decides how long the search looks, never what it accepts. LP_EXTRA_STAGES=1 leaves the budget of a loop that
++/// already pipelines at a stage-aligned body length exactly where it was.
++static constexpr unsigned LP_EXTRA_STAGES = 1;
++
+ enum ResourceAttribute
+ {
+    NONE = 0,
+@@ -1265,7 +1276,12 @@ bool parametric_list_based::exec(
+                      ++infeasable_counter.at(current_vertex);
+                      infeasable_value = infeasable_counter.at(current_vertex);
+                   }
+-                  if(infeasable_value >= max_iteration_latency + LP_II)
++                  /// Deferral budget in control steps: the pipeline stages this modulo schedule is expected to span,
++                  /// each worth LP_II control steps. max_iteration_latency is the non-pipelined body length.
++                  const auto stage_steps = std::max(1u, LP_II);
++                  const auto expected_stages = (max_iteration_latency + stage_steps - 1) / stage_steps;
++                  const auto deferral_budget = (expected_stages + LP_EXTRA_STAGES) * stage_steps;
++                  if(infeasable_value >= deferral_budget)
+                   {
+                      tabu_table.clear();
+                      return true;

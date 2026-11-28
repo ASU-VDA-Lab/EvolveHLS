@@ -1,0 +1,71 @@
+# gramschmidt, generation 14
+# commit 0de4b9974922094315983c82579a81bfdf0701f6
+
+experiment: polybench-lane-b__nangate45__gramschmidt
+
+itr-count: 14
+
+summary: function_allocation: keep one shared instance of a callee in its only caller, instead of handing the callee back whenever fewer than two functions call it
+
+hypothesis: this component's dominator allocation carries one threshold, in the really-allocate loop: it skips a callee when where_used holds exactly one function and that function is the allocation scope, so a callee with a single caller is handed back to that caller to instantiate. One caller is not one call site, and that is what the threshold misses -- a single function that calls a callee from several call sites holds one copy of the callee's body per call site unless something else caps the instance count. On this pair that something is the bare wildcard function constraint bambu injects at BambuParameter.cpp:2884, which the default BAMBU-BALANCED-MP setup pairs with --disable-function-proxy, and gen-11 measured what the design costs when that cap goes with no shared instance to replace it: area 21119 to 30040 with FA_X1 526 to 1535 and HA_X1 to 1305, one multiplier mantissa array per multiply call site. So tune SHARED_ALLOCATION_MIN_CALLERS from the stock 2 callers to 1 and let a callee's only caller hold the shared instance. Under the incumbent flags the patch cannot fire, and that is expected: disable_function_proxy is on, so io_proxies_only skips every non-interface name before the threshold is read, and the injected wildcard puts all four soft float callees in functions_constrained, which empties fun_dom_map as well. So the attribution trial should tie the bar, and what the generation buys is the first measurement of the proxy route with sharing restored, as the function_proxy true proposals. The metric at stake there is area at weight 0.4 -- one body per callee instead of one per call site -- against whatever the proxy handshake costs in cycles at weight 0.6.
+
+suite fingerprint: 3ed2b2c7388755f46811ae7006b2fceb36381514623ef2c66807ca2284937b37
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: b19b4d1b98ff6ce9f9e739b5fa43c7fa74b1891d
+
+parent commit: d57c1cfa9831a48e09c02f33a0d4237915a696d4
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.84807182414547,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"area","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.629520310816; best 0.629520310816
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert under the incumbent flags, exactly as the hypothesis said, and the proposals that activate it price the proxy route for the first time on this pair. The attribution trial, flags/t001, the candidate under the incumbent flags, scores 0.629520310816 against the bar of 0.629520310816 and writes rtl_fingerprint 1c01db473844699a, the same bits as gen-12's attribution trial and as the incumbent run: 22034 cycles, 21119.336 area, 29 control steps, 39 states, 16 registers, 365 flip-flops, 69 muxes, 51 storage values, a 3.91 ns measured path inside a 3.956 ns effective period and a scheduler slack of 0.25707720550678914. Equal is not strictly below, so the decision is reject, and the tuned score is that same 0.629520310816 from the attribution trial itself: no proposal beat it. The numbers worth keeping are the two trials that turned the proxy on, where the patched threshold fires four times: the log prints Parameters are registered for all four soft float callees, which is buildFSM.cpp:241 recognising each as a proxied function, and prints no Constraining function line at all, since --enable-function-proxy stops bambu injecting the wildcard. flags/t003 closes and costs 0.844961372140, 34 per cent above the bar: FA_X1 526 and HA_X1 911 against the bar's 526 and 939, so every callee body stands exactly once and the area is 21 per cent below gen-11's 30040 for uncapping one callee alone, but area still rises to 23693.152 and cycles to 31781 over 37 control steps and 55 states, so the proxy handshake and its input register stage cost 44 per cent of the latency to save an area the cap was already saving. flags/t004 took that register stage away, function_proxy with registered_inputs no, and the netlist stopped closing: a 5.196 ns critical path against the design's 5.0 ns nominal clock, no result, which is why the proxied-function branch registers those inputs. The other six proposals are no-ops of the flag space rather than of the patch, and that is worth recording too: constmul_kcm_enable false at flags/t005, constmultdiv_score delay at t006 and atp at t007, atp with the KCM off at t008 and inline_max_cost 80 at t009 each write rtl_fingerprint 1c01db473844699a, the attribution trial's own bits, so the constant mult and div lowering selection has no reachable effect on this design and the inline cost threshold does not step between 60 and 80; inline_max_cost 45 at t010 costs 0.642697851341 on rtl_fingerprint edb3f37f608e347c, which is gen-12's inline 30 netlist, so that step sits between 45 and 60 and 60 stays the optimum. The reference trial sat at 0.896575754461. The lesson for this component is that it has no lever left on a single caller kernel under this setup: the wildcard cap is measured at its optimum in both directions by gen-01 and gen-11, the dominator allocation is switched off twice over by --disable-function-proxy and the wildcard that comes with it, and the one route that still reaches the netlist from here, the proxy with sharing restored, is now measured at 34 per cent above the bar and bounded below by the nominal clock.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..f889cfbe4 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,15 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// How many distinct functions must call a callee before the dominator allocation keeps one shared instance of it
++/// in their common dominator and reaches it from every other caller through a proxy. Stock is 2: a callee called
++/// from a single function is handed back to that function, on the assumption that one caller has nobody to share
++/// with. One caller is not one call site, and that is what the assumption misses -- a single function that calls a
++/// callee from several call sites is instantiated once per call site unless something else caps the instance count,
++/// so the shared instance the dominator allocation was going to build is exactly what that caller needs. At 1 the
++/// callee's only caller holds the shared instance; at 2 the stock heuristic is restored.
++static constexpr size_t SHARED_ALLOCATION_MIN_CALLERS = 1;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -515,10 +524,12 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                                HLSMgr->CGetFunctionBehavior(funID)->CGetBehavioralHelper()->GetFunctionName());
+             THROW_ASSERT(where_used.at(fu_name).size() > 0 || indirectlyCalled.at(fu_name),
+                          fu_name + " not used anywhere");
+-            if(where_used.at(fu_name).size() == 1 && funID == *where_used.at(fu_name).begin())
++            const auto& callers = where_used.at(fu_name);
++            if(!callers.empty() && callers.size() < SHARED_ALLOCATION_MIN_CALLERS && funID == *callers.begin())
+             {
+                INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
+-                              "---Skipped because called only by one other function");
++                              "---Skipped because fewer than " + STR(SHARED_ALLOCATION_MIN_CALLERS) +
++                                  " functions call it");
+                continue;
+             }
+             const auto fnode = HLSMgr->get_ir_manager()->GetFunction(fu_name);

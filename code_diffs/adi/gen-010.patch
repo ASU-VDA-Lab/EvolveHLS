@@ -1,0 +1,85 @@
+# adi, generation 10
+# commit e1f2176f76ef6a77ec05159dd8f9818d9f3262f7
+
+experiment: polybench-lane-b__nangate45__adi
+
+itr-count: 10
+
+summary: binding: raise the bar the compatibility weight must clear before a storage value leaves its stock register, from any band to the same-producer-instance band
+
+hypothesis: The parent chooses a storage value's register by the maximum of StorageValueInformation::get_compatibility_weight over the colour's members, and that weight never returns less than 1, so the rule is never actually indifferent: a colour holding one member at band 2, 3 or 4 outscores a colour whose members all sit at band 1, and the value leaves its stock lowest-free-colour placement for it. Only some bands buy a multiplexer. conn_binding::add_data_transfer keys a register input port's sources by the producing (unit, instance) pair and mux_connection_binding::input_logic spends a tree of n-1 2:1 multiplexers on n distinct sources, so a merge is free exactly when that pair matches, which is band 5; bands 6, 7 and 8 are the consumer-side case, both values driving the same input port of a mul or a ternary add, so one register feeds that port instead of two. Bands 2, 3 and 4 are reached only when fu_unit_index is INFINITE_UINT, no producer instance known, and band 1 when the producing units differ outright or the value is a parameter: in each the merged value arrives from a different source object, so the register gains a multiplexer input and its write select becomes the union of two activation lists over 193 states, paying the select decode without removing anything. Tune that one threshold: clamp every band below 5 to zero, leaving those free colours tied so the stock lowest-index placement holds, and let only bands 5 to 8 pull a value onto a different register. Registers, cycles and states must not move, since a new colour still opens only when every existing colour conflicts and binding runs after scheduling. The win should land in area at weight 0.4, with instances and nets falling back toward the stock 25940 and 29349 that gen-04 recorded, as gen-04 finding three and gen-07 finding three both asked.
+
+suite fingerprint: ecfebf112a6d6d694b7c5493d468eda41e2d0ff22ebcd686d734ff5cbb12220a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: fe08f9e385e73432d920631aee45dce4fad5f458
+
+parent commit: fe08f9e385e73432d920631aee45dce4fad5f458
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.8,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.732144432114; best 0.729253574978
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The threshold was real and it pointed the wrong way: the bands it silenced were doing useful work. Cycles 123180, control steps 129, states 193, storage values 573 and registers 39 against the lower bound 36 are identical to the incumbent to the digit, so this was a binding-only change as designed. But MUX2_X1 went 2711 to 2971, giving back 260 of the chooser's cut, instances 26560 to 26900 and nets 30195 to 30535, exactly 340 of each, and area 40434.7 to 40858.1. The achieved period held, 2.1520 to 2.15092 ns with slack 1.849 and the top path still inside p_float_mule8m23b_206 from in_port_b_REG to its reg_6, so the clamp bought nothing in timing either. Against the origin latency 149742 cycles at 2.45085 ns and area 54663.8, the candidate splits as a latency term 0.4331 and an area term 0.2990 against the incumbent 0.4334 and 0.2959: the area loss is 0.0031 and the timing gain 0.0002, so attribution is 0.7321 against the incumbent bar 0.7293 and this rejects. The tuned score is the same 0.7321, because the winner was the attribution trial itself and no proposal beat it; the reference trial sat at 0.7927. The finding that matters is the inversion. Bands 2, 3 and 4 do not name a shared producer instance, yet clamping them cost 260 multiplexer cells and 340 nets, so on this design they are not noise standing in for nothing: they are a consolidation signal that correlates with the instance the module binder went on to choose, and preferring a colour on them pulls values together more cheaply than the lowest free colour does. The register-input multiplexer count is also not what sets area here, which is now measured twice from both directions: gen-04 cut MUX2_X1 21 percent and area rose, this node restored 9.6 percent of them and area rose again, so the next binding node must stop trying to trade mux fan-in and attack the 340-net step directly. Four flag results, three of them reversals. clock_scale 0.82 is 0.7390 and 0.85 is 0.7378, both clearly worse than the incumbent 0.80 at 0.7321, so the 0.82-beats-0.80 preference gen-04 and gen-07 each measured does not survive this compiler and should not take another trial. registered_inputs=yes is 0.7684 alone and 0.7708 with 0.82, so gen-09 relative 0.966 does not carry over either. fsm_encoding=one-hot is 0.7509. And constmultdiv_score=area reproduced the attribution score to all sixteen digits, so it joins inline_max_cost as a knob now measured inert on adi.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 070cdc48a..69ef75881 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -187,8 +187,31 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    /// index so an indifferent vertex keeps the stock left-edge placement. A new colour
+    /// still opens only when no existing colour is free, so the register count is
+    /// bounded as before and only the choice of register changes.
++   ///
++   /// That weight never returns less than 1, so the rule above is never actually
++   /// indifferent: a colour holding one member at band 2, 3 or 4 outscores a colour
++   /// whose members all sit at band 1, and the value leaves its stock placement for
++   /// it. Only some of those bands buy a multiplexer, though.
++   /// conn_binding::add_data_transfer() keys a register input port's sources by the
++   /// producing (unit, instance) pair, so a merge is free exactly when that pair
++   /// matches, which is band 5; bands 6, 7 and 8 are the consumer-side case, both
++   /// values driving the same input port of a mul or a ternary add, so one register
++   /// feeds that port instead of two. Bands 2, 3 and 4 are reached only when
++   /// fu_unit_index is INFINITE_UINT -- no producer instance is known -- and band 1
++   /// when the producing units differ outright or the value is a parameter. In every
++   /// one of those the merged value arrives from a different source object, so the
++   /// register gains a multiplexer input *and* its write select becomes the union of
++   /// two activation lists over the whole state space: it pays the select decode
++   /// without removing anything.
++   ///
++   /// So raise the bar the signal has to clear. Treat every band below
++   /// min_preferred_weight as indifferent, which leaves those free colours tied and
++   /// the stock lowest-index placement in force, and let only bands 5 to 8 pull a
++   /// value onto a different register.
+    const auto NO_COLOR = std::numeric_limits<cg_vertices_size_type>::max();
+    const auto max_weight = HLS->storage_value_information->get_max_weight();
++   /// the lowest band that removes a multiplexer input: the same producer instance
++   const int min_preferred_weight = 5;
+    for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
+    {
+       color[boost::vertex(vindex, cg)] = NO_COLOR;
+@@ -227,6 +250,12 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                break;
+             }
+          }
++         if(weight < min_preferred_weight)
++         {
++            /// below the bar: this colour removes no multiplexer input, so it must not
++            /// outscore a lower one and widen a write select for nothing
++            weight = 0;
++         }
+          if(weight > best_weight)
+          {
+             best_weight = weight;

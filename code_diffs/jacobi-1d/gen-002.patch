@@ -1,0 +1,105 @@
+# jacobi-1d, generation 2
+# commit 8e97328701646b5b85360eb380dc1052129110f0
+
+experiment: polybench-lane-b__nangate45__jacobi-1d
+
+itr-count: 02
+
+summary: price a shift by a constant amount as wiring in the allocated branch of the delay model too
+
+hypothesis: the delay model already treats a shift by a compile-time constant as free, but only when the operation has no allocated functional unit. GetTimeLatency's unallocated branch and GetStatementArea both return zero for shr and shl whose second operand is a constant, while the allocated branch charges the library's variable barrel shifter instead, 0.565 ns at 32 bits and 0.662 ns at 64 bits on nangate45. The incumbent holds 240 ui_shl_node_FU and 242 ui_shr_node_FU instances once the soft-float add and multiply are inlined, and its scheduler reports 0.025 ns of slack against its 10 ns target while the placed netlist closes in 3.49 ns, so phantom shifter delay looked like the term filling the control steps. Carrying the existing wiring rule into the allocated branch should cut control steps, iteration latency and cycles at no real path cost, moving latency first and area second through the registers between the steps. New helper IsWiringOnlyOperation, consulted once in GetTimeLatency.
+
+suite fingerprint: d35d6f0a0d73c586fb19dafb22ae792460e9c82759986a7cdfbe412dec6fbea3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: aff64fc2fc65b044016665c06ef898910dfa9541
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":400,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.495886048288; best 0.495886048288
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution score is 0.495886048288 against a bar of 0.495886048288, equal and not strictly below, so the compiler change earned nothing. It earned nothing because it changed nothing. The attribution trial's rtl_fingerprint 43fa86523b1f5b37 is the incumbent's, and every digest metric matches to the last digit, cycles 2482, area 25104.814, critical path 3.4916 ns, 18 control steps, 32 states, estimated area 838784. The predicate matched no operation. The 240 ui_shl_node_FU and 242 ui_shr_node_FU instances shift by a runtime amount, not a constant one. They align mantissas by the exponent difference inside the inlined soft-float add and multiply, so they are real barrel shifters and the model is right to charge them. The kernel's constant-amount shifts have no allocated unit, and the unallocated branch already prices those at zero, so the rule this patch carried across had nothing left to carry. The lesson for this component is that the scheduler's 10 ns against 3.49 ns gap is not made of phantom shifter delay. It has to be looked for in the connection and controller terms, or in the units that are genuinely shareable. The flag search added nothing either. The tuned score 0.495886048288 equals the attribution score, best_trial is t001, the attribution trial itself, and none of the eight proposals beat it over 10 measured trials with none failed and none dropped. The reference trial, the incumbent's high-level values with stock low-level ones, scored 1.02215898937, which is what the low-level tuning the incumbent already carries is worth.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..4f6e57efd 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -569,6 +569,29 @@ double AllocationInformation::get_area(const unsigned int fu_name) const
+    return area_estimation::get_lut_equivalent_area(HLS_D, a_m);
+ }
+ 
++bool AllocationInformation::IsWiringOnlyOperation(const unsigned int statement_index) const
++{
++   if(statement_index == ENTRY_ID || statement_index == EXIT_ID)
++   {
++      return false;
++   }
++   const auto stmt = IRM->GetIRNode(statement_index);
++   if(stmt->get_kind() != assign_stmt_K)
++   {
++      return false;
++   }
++   const auto ga = GetPointerS<const assign_stmt>(stmt);
++   const auto op1_kind = ga->op1->get_kind();
++   if(op1_kind != shr_node_K && op1_kind != shl_node_K)
++   {
++      return false;
++   }
++   /// The shift amount is a compile-time constant: the result is a selection of the input
++   /// bits, so the unit degenerates to wires whatever barrel shifter was allocated for it.
++   const auto bn = GetPointer<const binary_node>(ga->op1);
++   return bn && bn->op1 && bn->op1->get_kind() == constant_int_val_node_K;
++}
++
+ double AllocationInformation::GetStatementArea(const unsigned int statement_index) const
+ {
+    if(CanImplementSetNotEmpty(statement_index))
+@@ -1900,6 +1923,15 @@ std::pair<double, double> AllocationInformation::GetTimeLatency(const unsigned i
+       return std::pair<double, double>(ret_value, ret_value);
+    }
+ 
++   /// A shift by a constant amount is wiring. The unallocated branch below already gives it
++   /// no delay; charge it nothing here too, so that binding an operation to a barrel shifter
++   /// does not make the schedule pay for wires.
++   if(IsWiringOnlyOperation(time_operation_index))
++   {
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Time is 0.0,0.0: wiring only");
++      return std::pair<double, double>(0.0, 0.0);
++   }
++
+    if(CanImplementSetNotEmpty(time_operation_index))
+    {
+       unsigned int fu_type;
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..3b16d312c 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -474,6 +474,15 @@ class AllocationInformation
+     */
+    double GetStatementArea(const unsigned int statement_index) const;
+ 
++   /**
++    * Returns true when the operation is realized by wiring only, so that no delay may be
++    * charged for it: a shift by a compile-time constant amount renames bits, it does not
++    * build a barrel shifter.
++    * @param statement_index is the index of the statement
++    * @return true if the statement costs no delay
++    */
++   bool IsWiringOnlyOperation(const unsigned int statement_index) const;
++
+    /**
+     * return the precision of the given functional unit
+     * @param fu_name is the id of the functional unit.

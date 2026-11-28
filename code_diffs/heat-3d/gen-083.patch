@@ -1,0 +1,114 @@
+# heat-3d, generation 83
+# commit 2af6a412a0c7696034e7b819da80a3dfeeb3fa99
+
+experiment: polybench-lane-c__nangate45__heat-3d
+
+itr-count: 83
+
+summary: the list scheduler ranks the producer of a loop-carried value, and its ancestors in the block, above every other operation of a pipelined basic block, instead of by a mobility that cannot see the feedback edge
+
+hypothesis: a pipelined attempt at an II survives only if every producer of a loop-carried value lands within LP_II steps of the PHI that reads it back, which is the check that refuses the attempt when cs_first plus LP_II is below cs_last plus the last vertex cycle count. The ready list is ranked by the mobility of the acyclic graph, where a feedback edge does not exist. The induction increment is the worst case: its only acyclic consumer is the loop exit test, which is itself held to the last step of the stage, so the increment is credited with the whole iteration latency as slack and the greedy pass hands it the last free step. Its step then sits an iteration away from the PHI and the attempt dies at an II the recurrence itself does not need: this loop settles at ii 6 while its own resource bound is min_ii 4. Hoisting those producers, and their ancestors in the block, above every other operation should place the recurrence in the earliest steps the data flow allows and let the feedback constraint hold at a smaller II. The metric that moves is latency, the 0.6 term: cycles here are proportional to the II, and latency is cycles times the achieved period. The boost is one offset applied to every member, so the recurrence keeps its internal mobility order and nothing outside it is reordered, and the whole rule is guarded by the pipelined predicate, so the non-pipelined pass stays bit identical.
+
+suite fingerprint: a620ab047ce83d55db7247ee97fffb166b92d1d40e969bca044d44b0fe286139
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: e2ab1bc787f2ed27da59caf927c0728fcf03d376
+
+parent commit: 099e9b8dc15c5e0293263f18cef443e22daaa878
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.3,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.543364843644; best 0.493063253346
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, costs 0.543364843644 against the bar 0.493063253346, so the generation rejects. The hoist is inert on this design. The attribution digest reproduces the parent node field by field: area 27423.537 square micrometres, 42642 cycles, 48 control steps, both loops at ii 6 against min_ii 4 at iteration latency 16, 132 multiplexer trees, 90 states, 252 storage values, 1001 flip flops, scheduler slack 0.060185391 ns and an achieved period of 3.503598649 ns. The cost lands on the parent 0.543364843644 to twelve digits, so the netlist is exactly where the parent left it and the priority change bought no schedule change at all. The II search still returns 6, so the loop-carried feedback constraint is not what refuses II 4 and II 5 on this loop: either those producers already sat early enough for the check, or the pairs carry no producer this rule can hoist, and under either reading the order the ready list is served is not the lever here. What refuses the smaller II has to be the per step rules an attempt gives up on, the infeasible counter in update_Infeasible and the memory and attribute conflicts that drive it, not the placement of the recurrence. The flag search added 0.015072 on top of the compiler: the winner was the first proposal, clock_scale 1.3 at flags/t003, tuned 0.528292883013, which chained the iteration into 46 control steps and 26203.395 of area at an achieved period of 3.474610198 ns, with the II still 6. The four clock_scale points above the incumbent 1.15 were the only proposals to move anything, and 1.3 is the same value that won the parent search, so that ridge has not moved on this compiler. The reference trial, the incumbent high level values with stock low level values, costs 0.711691980108, so the tuned low level configuration is worth 24 percent on this compiler. No proposal reached the incumbent bar either, which is consistent with the compiler change contributing nothing.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index 9c5c85a0a..a5d85881b 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -1038,6 +1038,74 @@ bool parametric_list_based::exec(
+          THROW_UNREACHABLE("");
+    }
+ 
++   if(LPBB_predicate)
++   {
++      /// Hoist the loop-carried recurrence above everything else in this basic block.
++      ///
++      /// A pipelined attempt at this II survives only if every producer of a loop-carried value
++      /// lands within LP_II steps of the PHI that reads it back: the check below this loop refuses
++      /// the attempt whenever cs_first + LP_II < cs_last + last_vertex_n_cycles. The priority the
++      /// ready list is ranked by is the mobility of the *acyclic* graph, and a feedback edge is not
++      /// in it, so a producer of a loop-carried value is ranked as if nothing waited on it. The
++      /// induction increment is the worst case: its only acyclic consumer is the loop exit test,
++      /// which is itself held to the last step of the stage, so the increment is credited with the
++      /// whole iteration latency as slack and the greedy pass hands it the last free step. cs_last
++      /// then sits a whole iteration away from the PHI and the attempt dies at an II the recurrence
++      /// itself does not need -- the loop settles at an II above its own resource bound, and the
++      /// hold escalation can only re-probe the same late placement.
++      ///
++      /// So raise every one of those producers, and its ancestors in this block, above every other
++      /// operation here: the recurrence is then placed in the earliest steps the data flow allows
++      /// and the feedback constraint is met at a smaller II. Only the pairs with both ends set are
++      /// taken, which are exactly the ones the feedback check prices; the exit test entry, whose
++      /// constraint is the weaker "before the last stage", is left where its mobility puts it.
++      ///
++      /// The boost is one offset applied to every member, so the recurrence keeps its internal
++      /// mobility order, and no operation outside it is moved at all: the rest of the ready list is
++      /// ranked exactly as before, which keeps the non-pipelined pass bit-identical.
++      auto min_priority = std::numeric_limits<int>::max();
++      auto max_priority = std::numeric_limits<int>::min();
++      for(const auto op : Operations)
++      {
++         const auto op_priority = (*Priority)(op);
++         min_priority = std::min(min_priority, op_priority);
++         max_priority = std::max(max_priority, op_priority);
++      }
++      CustomUnorderedSet<OpGraph::vertex_descriptor> recurrence;
++      std::list<OpGraph::vertex_descriptor> to_visit;
++      for(const auto& [last_vertex, first_vertex] : toBeScheduled)
++      {
++         if(last_vertex != OpGraph::null_vertex() && first_vertex != OpGraph::null_vertex())
++         {
++            to_visit.push_back(last_vertex);
++         }
++      }
++      while(!to_visit.empty())
++      {
++         const auto current = to_visit.front();
++         to_visit.pop_front();
++         if(operations.find(current) == operations.end() || !recurrence.insert(current).second)
++         {
++            continue;
++         }
++         for(const auto ei : flow_graph.in_edges(current))
++         {
++            to_visit.push_back(flow_graph.source(ei));
++         }
++      }
++      if(!recurrence.empty() && max_priority >= min_priority)
++      {
++         const auto boost = max_priority - min_priority + 1;
++         for(const auto op : recurrence)
++         {
++            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                           "---loop-carried recurrence " + flow_graph.CGetNodeInfo(op).vertex_name + " priority " +
++                               STR((*Priority)(op)) + " -> " + STR((*Priority)(op) + boost));
++            Priority->operator[](op) = (*Priority)(op) + boost;
++         }
++      }
++   }
++
+    /// priory queues set up
+    unsigned int n_resources = HLS->allocation_information->get_number_fu_types();
+ #if HAVE_UNORDERED

@@ -1,0 +1,157 @@
+# doitgen, generation 38
+# commit 9808c43b21d5ae43610e1f10a0da231bb81c267d
+
+experiment: polybench-lane-f__nangate45__doitgen
+
+itr-count: 38
+
+summary: the list scheduler holds back a bounded combinational operation by one control step when every operand it reads is already registered and still has another unscheduled reader, so that its result is produced closer to its own readers
+
+hypothesis: at the incumbent clock_scale=1.85 this design schedule is bound by structure and not by the clock. The incumbent run is scheduled against a 9.25 ns step and reports a minimum slack of 4.485 ns, so no timing condition in CheckSchedulabilityConditions ever fires; what fixes the control steps is that an unbounded bus load has its modeled ending time pinned to the step boundary by the clamp at the end of the scheduling loop, so nothing can be chained after it, and that check_non_direct_operation_chaining forbids a second memory access behind a load in the same step. Both are physically right and the loop bodies are already minimal at II=1. That leaves area, 0.4 of the cost, and the one degree of freedom scheduling still owns: which step a bounded operation with mobility lands in. With the resources of this design loose, the pre-run measures list0, list1 and list2 as the same netlist, the list scheduler places every such operation in the earliest step that admits it, the schedule that makes each value cross the most step boundaries, and every boundary a value crosses is a storage value, a register writer and, by the gen-04 measurement, one more multiplexer level in series with the chain feeding that register. Holding the operation back one step shortens its result crossing. The rule fires only where the move provably costs no register lifetime: every scalar operand was produced in an earlier step so it is already in a register, and every one of those operands still has another unscheduled reader in the block so its register is live past this step anyway; the current step already holds work; some unscheduled operation of the block is not ready, so a step after this one exists; and each operation may be held back once. Loop-pipelined blocks are excluded because there a postponement is answered by a larger initiation interval. It should cut storage values, flip-flops and MUX2 cells at unchanged cycles.
+
+suite fingerprint: 1885dba8ecddb1abf15ae28ad9bbfc5cf9e1bc0879ae88b3d015d2f8d66532ea
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 37243dec84146c8e9f9af5e7541f1d496430dfed
+
+parent commit: 1c5c8036275ea4103fb9cafbce179008d5acaf7d
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.85,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"UNIQUE","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 1.11851871421; best 0.616291166991
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: attribution 1.118519 against a bar of 0.616291, so the compiler change hurt by 81.5 percent and is the worst scored node on this path; tuned is the same 1.118519 because the winner was the attribution trial itself and none of the eight proposals beat it, with the reference trial at 1.161794. The mechanism fired and the refutation is unambiguous, because it lost on every term it was built to win. Storage values rose 24 to 38, registers 14 to 17, register_SE 14 to 26, flip-flops 341 to 451, MUX2_X1 to 592 and area 12710.543 to 14540.358; cycles rose 9092 to 23583. Two causes, and the second is the one worth carrying forward. First the postponements cascade: the cap of one per operation bounds each operation and not the chain, so a chain of held-back operations stretches the block, and control steps went 15 to 23 with states 18 to 26. Second the register-pressure argument was locally sound and globally wrong, because the operand lifetimes it protects are not where the pressure is. On this design the pressure is set by the number of step boundaries in the block and not by how many steps any one value spans, so lengthening the block creates a new boundary for every other live value and adds far more storage values than the held-back results save. The guard on the pipelined blocks did not protect them either: BB12 is scheduled plainly first to bound its initiation interval, so the longer plain body raised maxII from 2 to 6 and the search settled on II=3 with iteration latency 6 instead of II=1 with latency 2, which is the whole 2.59x in cycles. The scheduler own view confirms the stretch rather than any timing gain, modeled slack falling 4.485 to 0.210 ns and modeled fmax 209.87 to 110.61 MHz while the measured path barely moved, 3.64 to 3.56 ns at 5.69 ns of real slack. The findings for the tree are that on this pair the ASAP-greedy list schedule is also the minimum-register schedule; that any lengthening of a loop body plain schedule is inherited by the II search as a larger maxII and is therefore the most expensive mistake available in this component; and that at clock_scale 1.85 the control step count is structural, set by the unbounded-load clamp and the memory chaining rule, so a successor in scheduling should not move operations between steps but should ask what makes a bus access unbounded in the first place. None of the eight proposals helped: the four constmultdiv_score values and both constmul switches left the netlist where it was, registered_inputs=no did not recover the loop, and clock_scale=1.95 cannot buy back an initiation interval.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..bb87c8386 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -520,6 +520,12 @@ void parametric_list_based::CheckSchedulabilityConditions(
+ 
+ const double parametric_list_based::EPSILON = 0.000000001;
+ 
++/// How many times the register-lifetime rule may postpone one operation. The rule moves an
++/// operation one control step later when doing so cannot lengthen a register lifetime and
++/// cannot lengthen the schedule; the cap keeps a single operation from walking to the end of
++/// its basic block one step at a time.
++static constexpr unsigned int LIFETIME_POSTPONE_LIMIT = 1;
++
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
+ enum ResourceAttribute
+@@ -1064,6 +1070,8 @@ bool parametric_list_based::exec(
+    unsigned int already_sch = schedule.num_scheduled();
+    auto initialCycle = current_cycle;
+    CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> infeasable_counter;
++   /// How many times the register-lifetime rule has already postponed each operation.
++   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> lifetime_postponed;
+    while((schedule.num_scheduled() - already_sch) != operations_number)
+    {
+       used_resources.init(current_cycle - initialCycle, LP_II);
+@@ -1753,6 +1761,94 @@ bool parametric_list_based::exec(
+                   continue;
+                }
+ 
++               /// Register-lifetime rule. Every value whose producer and consumer sit in
++               /// different control steps has to be held in a register, and every writer a
++               /// register already has puts one more multiplexer level in series with the
++               /// chain that feeds it, because mux_connection_binding gives a register port
++               /// with a single source a direct connection and a port with several sources a
++               /// multiplexer tree. With the resources of this design loose -- the three
++               /// priority metrics give the same netlist -- the list scheduler places every
++               /// operation in the earliest step that admits it, which is the schedule that
++               /// makes each value cross the most step boundaries. Move such an operation one
++               /// step later when the move provably costs no register lifetime:
++               ///   - every operand it reads was produced in an earlier step, so the operand
++               ///     is already in a register, and every one of those operands still has
++               ///     another unscheduled reader in this block, so its register is needed past
++               ///     this step whatever this operation does;
++               ///   - the current step already holds scheduled work, so no step is wasted;
++               ///   - some unscheduled operation of this block is not ready, so it cannot be
++               ///     placed before its own unscheduled predecessor and a step after this one
++               ///     exists whatever this operation does: the schedule cannot grow.
++               /// The result is produced one step closer to its own readers, so it crosses one
++               /// boundary fewer and needs one register, or one writer of a register, fewer.
++               /// Loop-pipelined blocks are left alone: there a postponement is answered by a
++               /// larger initiation interval, which costs far more cycles than a register.
++               if(!LPBB_predicate && n_scheduled_ops > 0 && is_current_vertex_bounded && n_cycles == 0 &&
++                  !(curr_vertex_type & (TYPE_OPAQUE | TYPE_EXTERNAL | TYPE_PHI | TYPE_RET | TYPE_LABEL | TYPE_GOTO |
++                                        TYPE_VPHI | TYPE_INIT | TYPE_LOAD | TYPE_STORE | TYPE_MEMCPY | TYPE_FIRST_OP |
++                                        TYPE_LAST_OP | TYPE_MULTIIF | TYPE_NOP | TYPE_RW)) &&
++                  (lifetime_postponed.find(current_vertex) == lifetime_postponed.end() ||
++                   lifetime_postponed.at(current_vertex) < LIFETIME_POSTPONE_LIMIT) &&
++                  current_starting_time <= current_cycle_starting_time + (10 * EPSILON) &&
++                  (operations_number - (schedule.num_scheduled() - already_sch)) > ready_vertices.size())
++               {
++                  /// every scalar operand is already registered and is read again later
++                  bool operands_are_free = true;
++                  for(const auto ei : flow_graph.in_edges(current_vertex))
++                  {
++                     const auto from_vertex = flow_graph.source(ei);
++                     if(operations.find(from_vertex) == operations.end())
++                     {
++                        continue;
++                     }
++                     if(!(flow_graph_with_feedbacks.GetSelector(ei) & (DFG_SCA_SELECTOR | FB_DFG_SCA_SELECTOR)))
++                     {
++                        continue;
++                     }
++                     if(!schedule.is_scheduled(from_vertex) ||
++                        schedule.get_cstep_end(from_vertex).second >= current_cycle)
++                     {
++                        operands_are_free = false;
++                        break;
++                     }
++                     bool has_another_reader = false;
++                     for(const auto eo : flow_graph.out_edges(from_vertex))
++                     {
++                        const auto target = flow_graph.target(eo);
++                        if(target != current_vertex && operations.find(target) != operations.end() &&
++                           !schedule.is_scheduled(target))
++                        {
++                           has_another_reader = true;
++                           break;
++                        }
++                     }
++                     if(!has_another_reader)
++                     {
++                        operands_are_free = false;
++                        break;
++                     }
++                  }
++                  if(operands_are_free)
++                  {
++                     PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                   "                  Postponed to shorten the lifetime of its result");
++                     if(lifetime_postponed.find(current_vertex) == lifetime_postponed.end())
++                     {
++                        lifetime_postponed[current_vertex] = 1;
++                     }
++                     else
++                     {
++                        ++lifetime_postponed.at(current_vertex);
++                     }
++                     if(black_list.find(fu_type) == black_list.end())
++                     {
++                        black_list.emplace(fu_type, OpVertexSet(&FB->GetOpGraphsCollection()));
++                     }
++                     black_list.at(fu_type).insert(current_vertex);
++                     continue;
++                  }
++               }
++
+                /// scheduling is now possible
+                ++n_scheduled_ops;
+                /// update resource usage

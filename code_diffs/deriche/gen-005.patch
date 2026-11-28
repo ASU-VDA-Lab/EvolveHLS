@@ -1,0 +1,125 @@
+# deriche, generation 5
+# commit 55e604fb125751fce2eb9296f315480ebd1077c9
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 05
+
+summary: module binding weighs a share against the mux tree the shared instance will really carry, not against one two-to-one mux
+
+hypothesis: cdfc_module_binding decides which compatibility edges exist, not what they cost: cond1 deletes the edge between two operations when the pair saves few muxes and either one has less slack than estimate_mux_time of their functional unit. estimate_mux_time is the delay of a single two-to-one multiplexer of the unit width, whatever the unit ends up hosting, so the yardstick is the same for a unit bound to two operations and for one bound to twelve, even though the second carries a four level tree in front of it. The patch adds estimate_shared_mux_inputs, which reads the schedule that is already final when module binding runs and returns how many operations one instance has to host if the schedule spreads that unit type evenly over its control steps, clamped to the stock two at the bottom and to eight at the top, and estimate_mux_time now charges estimate_muxNto1_delay over that count. The two memory corrections inside get_correction_time keep the one level value by calling mux_time_unit directly, so the schedule, and with it the cycle count, cannot move and the patch is judged on area and on the achieved period alone. deriche loses on the period: the incumbent critical path runs from the controller present_state into a register data input, so trading a share for an instance on the operations whose slack is tight should shorten that path, and gen-04 showed the mirror trade, 2.2 percent of area bought with 5.2 percent of period, costs 1.7 percent, so the same trade reversed should pay it back.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: b200f8ea31bf46a49febb89a107b3a2c264f4174
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.45,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":true,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.593463543204; best 0.583470637028
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The mechanism is inert. The attribution trial flags/t001 scores 0.593463543204 against a bar of 0.583470637028 and reproduces the parent to twelve digits: 62663 cycles, 77 control steps, effective period 3.694268158769447 ns, area 68297.094, 272 modules, 196 muxes, 4524 MUX2_X1 and 12 performance conflicts, every one identical to gen-04 flags/t001. The clock ladder repeats the parent as well, 1.40 at 0.583661, 1.45 at 0.584407, 1.52 at 0.586688, so the new yardstick changed no binding decision anywhere in the design. The code says why, and the reason is structural rather than a slip. estimate_shared_mux_inputs returns the stock two unless a unit type carries more than twice as many operations as its function has control steps, and at two inputs the new expression is bit identical to the old one. kernel_deriche is scheduled into 77 control steps and no unit type in it has more than 154 candidate operations, so the estimate collapses to two there; the functions where it would be large, __ieee754_powf with 506 modules in 18 control steps, __float_sube with 206 in four, __float_adde with 205, __float_mule with 173, are exactly the functions whose module binding already reports an estimated MUX21 area of zero, because their operations are concurrent and the compatibility edges are not there to be deleted. A sharing degree averaged over control steps cannot bite: where sharing happens the average is low, and where the average is high nothing is shared. The next step in this component has to change what a pair is weighed against, or the width of the units themselves, not how deep the mux in front of them is assumed to be. The tuned score is 0.573334, from proposal 5, rom_duplication true with clock_scale 1.45, measured at flags/t007: 60893 cycles over 76 control steps, 68074.984 area, 192 muxes, 4424 MUX2_X1, effective period 3.5764908436018787 ns and zero performance conflicts. That is 1.74 percent below the incumbent bar and the best configuration measured on this pair so far, ahead of gen-04 flags/t005 at 0.582120, and because the compiler change is inert it belongs to the flags and to the parent patch underneath them. rom_duplication alone at the incumbent clock is worse, 0.597112 at flags/t006, so it pays only once the clock budget is relaxed, the same shape gen-04 found for shared_input_registers. timing_model SIMPLE at 1.45 cut cycles to 57598, the fewest ever seen on this pair, but took area to 72862.992 and muxes to 226 and scored 0.588890. inline_max_cost 30 at flags/t009 and constmul_kcm_enable false at flags/t010 are both inert, 0.593464 to twelve digits. The reference trial is 0.818559.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp src/HLS/module_allocation/allocation_information.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..ed7bff25e 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -977,11 +977,42 @@ double AllocationInformation::get_stage_period(const unsigned int fu_name, const
+    }
+ }
+ 
++unsigned int AllocationInformation::estimate_shared_mux_inputs(unsigned int fu_name) const
++{
++   /// What the stock yardstick assumes: one two-to-one multiplexer, whatever the unit is shared by.
++   const unsigned int stock_mux_ins = 2;
++   /// Three levels of multiplexing is as deep as an average can be trusted to predict.
++   const unsigned int max_mux_ins = 8;
++   if(!hls || !hls->Rsch)
++   {
++      return stock_mux_ins;
++   }
++   const auto n_csteps = hls->Rsch->get_csteps();
++   if(n_csteps == 0)
++   {
++      return stock_mux_ins;
++   }
++   const auto fu_ops = fus_to_node_id.find(fu_name);
++   if(fu_ops == fus_to_node_id.end())
++   {
++      return stock_mux_ins;
++   }
++   const auto n_ops = static_cast<unsigned int>(fu_ops->second.size());
++   /// How many operations one instance has to host when the schedule spreads the operations of this
++   /// unit evenly over its control steps. Every operation past the first adds one input to the
++   /// multiplexer module binding puts in front of the instance.
++   const auto mux_ins = (n_ops + n_csteps - 1) / n_csteps;
++   return std::min(max_mux_ins, std::max(stock_mux_ins, mux_ins));
++}
++
+ double AllocationInformation::estimate_mux_time(unsigned int fu_name) const
+ {
+    auto fu_prec = get_prec(fu_name);
+    fu_prec = resize_1_8_pow2(fu_prec);
+-   return mux_time_unit(fu_prec);
++   /// The multiplexer module binding weighs a share against is the one the sharing really builds: a
++   /// tree over every operation the instance has to host, not a single two-to-one mux. mux_time_unit
++   /// keeps the one-level value for the callers that must not see the schedule.
++   return estimate_muxNto1_delay(fu_prec, estimate_shared_mux_inputs(fu_name));
+ }
+ 
+ double AllocationInformation::estimate_muxNto1_delay(unsigned long long fu_prec, unsigned int mux_ins) const
+@@ -2707,14 +2738,17 @@ double AllocationInformation::get_correction_time(unsigned int fu, const std::st
+    if(is_proxied_correction)
+    {
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Applying proxy correction");
+-      res_value =
+-          res_value + memory_correction_coefficient * (estimate_mux_time(fu) / (mux_time_multiplier * time_multiplier));
++      /// One mux level, the stock yardstick: this correction feeds the schedule, which must not see
++      /// the sharing estimate estimate_mux_time now carries for module binding.
++      res_value = res_value + memory_correction_coefficient *
++                                  (mux_time_unit(get_prec(fu)) / (mux_time_multiplier * time_multiplier));
+    }
+    if(is_private_correction)
+    {
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Applying private correction");
+-      res_value =
+-          res_value + memory_correction_coefficient * (estimate_mux_time(fu) / (mux_time_multiplier * time_multiplier));
++      /// One mux level, the stock yardstick, for the same reason as the proxy correction above.
++      res_value = res_value + memory_correction_coefficient *
++                                  (mux_time_unit(get_prec(fu)) / (mux_time_multiplier * time_multiplier));
+    }
+    if(is_single_variable)
+    {
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..17521e65d 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -672,6 +672,14 @@ class AllocationInformation
+     */
+    double estimate_mux_time(unsigned int fu_name) const;
+ 
++   /**
++    * estimate how many inputs the multiplexer in front of one instance of the given functional unit
++    * will carry once module binding has shared that unit
++    * @param fu_name is the functional unit id
++    * @return the number of mux inputs, never below the two-to-one yardstick
++    */
++   unsigned int estimate_shared_mux_inputs(unsigned int fu_name) const;
++
+    /**
+     * Return the delay due to mux with n-inputs
+     * @param fu_prec is the bitsize of the data

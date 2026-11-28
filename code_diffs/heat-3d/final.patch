@@ -1,0 +1,324 @@
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..e95b187bd 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -31,16 +31,23 @@
+ #include "behavioral_helper.hpp"
+ #include "cpu_time.hpp"
+ #include "dbgPrintHelper.hpp"
++#include "fu_binding.hpp"
+ #include "function_behavior.hpp"
+ #include "hls.hpp"
+ #include "hls_manager.hpp"
+ #include "liveVariables.hpp"
++#include "op_graph.hpp"
+ #include "reg_binding.hpp"
+ #include "storage_value_information.hpp"
+ #include "utility.hpp"
+ 
+ #include <boost/graph/sequential_vertex_coloring.hpp>
+ 
++#include <algorithm>
++#include <limits>
++#include <map>
++#include <set>
++#include <tuple>
+ #include <vector>
+ 
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+@@ -165,12 +172,108 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+       }
+    }
+ 
+-   /// sequential vertex coloring based on left edge sorting
+-   auto num_colors = boost::sequential_vertex_coloring(
+-       cg,
+-       boost::make_iterator_property_map(vertex_order.begin(), boost::identity_property_map(),
+-                                         boost::graph_traits<conflict_graph>::null_vertex()),
+-       color);
++   /// The functional unit input ports every storage value is read at. A functional unit input port
++   /// carries one multiplexer input per distinct register among the storage values read at it, so
++   /// two values read at the same port cost that port two inputs when they sit in different
++   /// registers and one when they share a register. Module binding has already run, so the unit
++   /// instance each operation is bound to is known here, and get_required_values gives the operand
++   /// position every variable is read at.
++   using read_port = std::tuple<unsigned int, unsigned int, unsigned int>;
++   std::vector<std::set<read_port>> sv_read_ports(cg_num_vertices);
++   if(HLS->Rfu)
++   {
++      std::map<unsigned int, std::set<read_port>> var_read_ports;
++      const auto FB = HLSMgr->CGetFunctionBehavior(funId);
++      const auto cfg = FB->GetOpGraph(FunctionBehavior::CFG);
++      for(const auto op : cfg.vertices())
++      {
++         if(cfg.CGetNodeInfo(op).node_type & (TYPE_ENTRY | TYPE_EXIT))
++         {
++            continue;
++         }
++         const auto fu_unit_index = HLS->Rfu->get_index(op);
++         if(fu_unit_index == INFINITE_UINT)
++         {
++            continue;
++         }
++         const auto fu_unit = HLS->Rfu->get_assign(op);
++         const auto var_read = HLSMgr->get_required_values(funId, op);
++         for(unsigned int port_index = 0; port_index < var_read.size(); ++port_index)
++         {
++            const auto var = std::get<0>(var_read[port_index]);
++            if(var)
++            {
++               var_read_ports[var].insert(read_port(fu_unit, fu_unit_index, port_index));
++            }
++         }
++      }
++      for(unsigned int sv = 0; sv < cg_num_vertices; ++sv)
++      {
++         const auto var_it = var_read_ports.find(HLS->storage_value_information->get_variable(sv).first);
++         if(var_it != var_read_ports.end())
++         {
++            sv_read_ports[sv] = var_it->second;
++         }
++      }
++   }
++
++   /// Greedy coloring in the perfect elimination order computed above, as the stock left edge
++   /// coloring is, except for which of the free colors it takes: among the colors no conflicting
++   /// storage value holds, take the one already read at the most of the input ports this value is
++   /// read at, so the merge removes multiplexer inputs from those ports instead of leaving them on
++   /// two registers. Ties keep the smallest color index, so where no read port is shared the
++   /// coloring is the stock one value for value, and a new color opens only when every open color
++   /// conflicts, which is the stock greedy rule: the already colored neighbors of a vertex in this
++   /// order form a clique, so the color count stays at the clique number and the register count
++   /// cannot grow by this choice.
++   const auto NO_COLOR = std::numeric_limits<cg_vertices_size_type>::max();
++   std::fill(color_vec.begin(), color_vec.end(), NO_COLOR);
++   std::vector<std::set<read_port>> color_read_ports;
++   cg_vertices_size_type num_colors = 0;
++   for(unsigned int index = 0; index < cg_num_vertices; ++index)
++   {
++      const auto vx = vertex_order[index];
++      const auto sv = static_cast<unsigned int>(get(boost::vertex_index, cg, vx));
++      std::vector<bool> conflicting(num_colors, false);
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         const auto adj_color = color[adj];
++         if(adj_color < num_colors)
++         {
++            conflicting[adj_color] = true;
++         }
++      }
++      auto chosen = NO_COLOR;
++      long best_shared_ports = -1;
++      for(cg_vertices_size_type c = 0; c < num_colors; ++c)
++      {
++         if(conflicting[c])
++         {
++            continue;
++         }
++         long shared_ports = 0;
++         for(const auto& port : sv_read_ports[sv])
++         {
++            if(color_read_ports[c].count(port))
++            {
++               ++shared_ports;
++            }
++         }
++         if(shared_ports > best_shared_ports)
++         {
++            best_shared_ports = shared_ports;
++            chosen = c;
++         }
++      }
++      if(chosen == NO_COLOR)
++      {
++         chosen = num_colors;
++         ++num_colors;
++         color_read_ports.push_back(std::set<read_port>());
++      }
++      color[vx] = chosen;
++      color_read_ports[chosen].insert(sv_read_ports[sv].begin(), sv_read_ports[sv].end());
++   }
+ 
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..d5788588c 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -147,6 +147,77 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       }
+    }
+ 
++   /// Where a callee is called from, not just how often. Two calls sitting in one basic block
++   /// are the ones the scheduler can put in overlapping control steps; calls spread over
++   /// different basic blocks are already in different states, so a second instance of the
++   /// callee can never serve two of them at once and would be pure area. Count, for every
++   /// reachable function, the largest number of direct call points it has inside a single
++   /// basic block of a single caller, and record which callees may be replicated at all.
++   const auto& whole_call_graph = CGM.GetCallGraph();
++   CustomMap<unsigned int, unsigned int> max_overlapping_calls;
++   CustomOrderedSet<unsigned int> replicable_functions;
++   {
++      const auto stmt_manager = HLSMgr->get_ir_manager();
++      for(const auto f_id : reached_from_all)
++      {
++         const auto f_vertex = CGM.GetVertex(f_id);
++         CustomOrderedMap<std::pair<unsigned int, unsigned int>, unsigned int> calls_per_block;
++         for(const auto& ie : whole_call_graph.in_edges(f_vertex))
++         {
++            const auto caller_id = CGM.get_function(whole_call_graph.source(ie));
++            for(const auto call_id : whole_call_graph.CGetEdgeInfo(ie).direct_call_points)
++            {
++               const auto call_stmt = GetPointer<const node_stmt>(stmt_manager->GetIRNode(call_id));
++               if(!call_stmt)
++               {
++                  /// a call point that is not a statement cannot be proven to overlap anything
++                  continue;
++               }
++               ++calls_per_block[std::make_pair(caller_id, call_stmt->bb_index)];
++            }
++         }
++         unsigned int overlapping = 0;
++         for(const auto& block_calls : calls_per_block)
++         {
++            overlapping = block_calls.second > overlapping ? block_calls.second : overlapping;
++         }
++         max_overlapping_calls[f_id] = overlapping;
++         /// Only a call-graph leaf is cheap to replicate: a callee that calls further functions
++         /// would drag its own callees into every copy. A leaf that reads or writes a global
++         /// would take its memory ports along, so it stays single as well.
++         const auto f_behavior = HLSMgr->CGetFunctionBehavior(f_id);
++         if(whole_call_graph.out_degree(f_vertex) == 0 && !f_behavior->get_has_globals())
++         {
++            replicable_functions.insert(f_id);
++         }
++      }
++   }
++
++   /// A wildcard constraint is a blanket policy, not a count asked for one function, and
++   /// reading it as "one instance of every called function" is a decision taken before
++   /// anything is known about where the calls are: every call to a multi-cycle leaf helper
++   /// then queues through one module, and the operands of the expression around it stay live
++   /// across that queue. Grant a second instance only where the calls can actually overlap,
++   /// one instance per CALLS_PER_INSTANCE call points in the same basic block, and stop at
++   /// MAX_LEAF_INSTANCES: a further module is bought with area that the shorter live ranges
++   /// no longer give back. An explicit per-function constraint still gets exactly what it
++   /// asked for.
++   constexpr unsigned int CALLS_PER_INSTANCE = 3;
++   constexpr unsigned int MAX_LEAF_INSTANCES = 2;
++   const auto blanket_instance_budget = [&](unsigned int f_id) -> unsigned int {
++      if(!replicable_functions.count(f_id))
++      {
++         return 1;
++      }
++      const auto overlapping = max_overlapping_calls.count(f_id) ? max_overlapping_calls.at(f_id) : 0u;
++      const auto budget = overlapping / CALLS_PER_INSTANCE;
++      if(budget < 1)
++      {
++         return 1;
++      }
++      return budget > MAX_LEAF_INSTANCES ? MAX_LEAF_INSTANCES : budget;
++   };
++
+    // manage function constraints first
+    CustomOrderedSet<unsigned int> functions_constrained;
+    if(parameters->isOption(OPT_function_constraints))
+@@ -160,6 +231,8 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+             fun_resources = fun_resources.substr(1);
+          }
+          const auto splitted = string_to_container<std::vector<std::string>>(fun_resources, "=");
++         /// a pattern, so a policy over whatever it matches, not a count for one function
++         const auto is_blanket = !splitted.empty() && !splitted.at(0).empty() && splitted.at(0).at(0) == '*';
+          auto TM = HLSMgr->get_ir_manager();
+          for(auto funid : reached_from_all)
+          {
+@@ -178,7 +251,7 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = 1;
++                  num_resources = is_blanket ? blanket_instance_budget(funid) : 1;
+                }
+                else if(splitted.size() == 2)
+                {
+diff --git a/src/HLS/scheduling/ASLAP.cpp b/src/HLS/scheduling/ASLAP.cpp
+index 7c17f9488..8030b1d65 100644
+--- a/src/HLS/scheduling/ASLAP.cpp
++++ b/src/HLS/scheduling/ASLAP.cpp
+@@ -445,9 +445,19 @@ void ASLAP::compute_ALAP_fast(bool* feasible)
+    {
+       const auto op_cycles = GetCycleLatency(*i, Allocation_MinMax::MIN);
+       cur_rev_start = 0.0;
+-      for(const auto& ei : beh_graph.in_edges(*i))
++      /// The reverse pass must read the successors of *i, which the reverse topological order of
++      /// levels has already visited: an in-edge of *i has *i itself as its target, so taking
++      /// target() there read Rev_finish_time[*i] back while it still held its initial 0 and left
++      /// the bound equal to the operation's own latency, carrying no information about the graph
++      /// below it. With the real successors the ALAP bound is a longest path to the sinks again,
++      /// so asap-alap is the slack the list-based priority is meant to be.
++      for(const auto& ei : beh_graph.out_edges(*i))
+       {
+          const auto vi = beh_graph.target(ei);
++         if(!operations.count(vi))
++         {
++            continue;
++         }
+          cur_rev_start = Rev_finish_time.at(vi) < cur_rev_start ? cur_rev_start : Rev_finish_time.at(vi);
+       }
+       Rev_finish_time.at(*i) = cur_rev_start + op_cycles;
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..9c5c85a0a 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2189,16 +2189,46 @@ bool parametric_list_based::exec(
+                   else if(origlatest_cs + LP_II >= cs_last_vertex + last_vertex_n_cycles)
+                   {
+                      latest_cs = (cs_ratio + 1) * LP_II + initialCycle;
+-                     if(tabu_table.count(first_vertex))
+-                     {
+-                        tabu_table.clear();
+-                     }
+-                     else
++                     /// How long this II attempt keeps looking for a place to hold a loop-carried
++                     /// first vertex.
++                     ///
++                     /// The hold stored below is one probe, not a search. The caller retries this II
++                     /// only while tabu_table is not empty, so clearing it the second time the same
++                     /// vertex fails ends the attempt and steps to II+1. And the second failure is
++                     /// the expected outcome of the first probe rather than evidence against the II:
++                     /// the retried pass starts from the hold, which stretches the whole schedule,
++                     /// so cs_last_vertex moves later with the held vertex and the pair can violate
++                     /// again at the very next boundary the probe has not reached yet. The attempt
++                     /// then dies with the stage boundary above the probe never tried.
++                     ///
++                     /// Escalate instead: while the freshly computed boundary lies strictly beyond
++                     /// the current hold, raise the hold to it and retry. Holds are stage
++                     /// boundaries, so each escalation advances by at least LP_II, and the window is
++                     /// max_iteration_latency, the iteration latency this attempt already budgets
++                     /// for and the same bound update_Infeasible charges its per-operation counter
++                     /// against; a hold outside that window is refused for more control steps than
++                     /// the attempt itself tolerates. That caps the escalations at
++                     /// max_iteration_latency / LP_II per vertex, so the retry loop still
++                     /// terminates. Abandon the II only when the hold stops advancing or leaves the
++                     /// window, which is the real evidence that no placement of this vertex works.
++                     const auto held = tabu_table.find(first_vertex);
++                     if(held == tabu_table.end())
+                      {
+                         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                        "tabu added " + first_info.vertex_name + " " + STR(latest_cs));
+                         tabu_table[first_vertex] = latest_cs;
+                      }
++                     else if(latest_cs > held->second && (latest_cs - initialCycle) < max_iteration_latency)
++                     {
++                        INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                       "tabu raised " + first_info.vertex_name + " " + STR(held->second) + " -> " +
++                                           STR(latest_cs));
++                        held->second = latest_cs;
++                     }
++                     else
++                     {
++                        tabu_table.clear();
++                     }
+                      return false;
+                   }
+                   else

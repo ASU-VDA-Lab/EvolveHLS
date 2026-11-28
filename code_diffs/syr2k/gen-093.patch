@@ -1,0 +1,183 @@
+# syr2k, generation 93
+# commit 4251e91dafe80866351fc442603e93b2b3c2f2d3
+
+experiment: polybench-lane-e__nangate45__syr2k
+
+itr-count: 93
+
+summary: binding colours a storage value into the register that already feeds the operand port the value is read on, among the registers the conflict graph allows, instead of into the smallest free colour whatever port it feeds
+
+hypothesis: the datapath allocates one multiplexer input per distinct source reaching one operand port of one functional unit instance: conn_binding keys its data transfers on exactly that triple and estimate_muxes counts the registers reaching a port the same way. So two storage values read on the same operand port of the same instance present that port two mux inputs when they sit in different registers and one input when they share a register, and each such pairing deletes one 2:1 multiplexer of the port full width. The stock chordal colouring is blind to this: it takes the smallest free colour, packing by conflict alone, so of two registers that could hold a value it cannot see that one of them already feeds the port the value is read on, where joining it removes a mux input, while the other feeds a different port, where joining it removes nothing. The mechanism is a choice among the colours the conflict graph already allows, in the same maximum cardinality search order, by the number of consumer ports the candidate colour shares with the value; a new colour is opened only when every colour in use conflicts, which is the one case where the stock rule opens one too, so the register count stays inside the bound the stock greedy works to. The metric to move is area: the 28 multiplexers of this design are 919 of its MUX2_X1 cells, about a sixth of 14401.772, and the register count and the cycle count are both untouched by construction, the first by the bound and the second because binding runs after the schedule is fixed
+
+suite fingerprint: a53491eb0e96632d251d63f41ce99dd5978b53659b3a46724ea13aac2f21e66f
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9ccff91323fba137d66b77d6cdb0e5ed415bba1f
+
+parent commit: 3a5486187ec3340f93d39078ddb1dc68b969d0de
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.745,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.576337513517; best 0.557475244613
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism did exactly what it was built to do and the design paid for it elsewhere, which is the finding. The attribution trial scored 0.576337513517 against a bar of 0.557475244613, worse by 0.0189, and the tuned score is the same number because the winner is the attribution trial itself and no proposal beat it. On its own target the affinity worked: multiplexers fall from 28 to 27 and MUX2_X1 cells from 919 to 897, 22 cells of mux gone, at 21 registers against the same lower bound of 20, the same 34 storage values, the same 19 states, the same 21 control steps and the same 64822 cycles, so the bound held and the schedule was untouched as predicted. But area rose from 14401.772 to 14568.555 and instances from 8668 to 8747: the 22 mux cells came back as about 100 cells of control logic, and the critical path lengthened from 3.1713062260310894 ns to 3.3586745743933273 ns at unchanged cycles, which is the whole of the 0.0189 since latency here is cycles times the achieved path. Every one of the ten worst paths still starts at Controller_i.present_state and now ends at a reg_0 write enable, and that says why: packing the values that feed one operand port into one register scatters that register write states, so its enable decode deepens, and on this design the binding cost that the clock pays is the enable decode, not the operand multiplexer. The direction is therefore closed on this pair and the next step in this component should cut enable terms, not mux inputs. The flag search bought three closing facts and one that supports the mechanism. registered_inputs, never moved before on this pair, is now mapped: no is bit identical to auto to sixteen digits and yes costs 0.699212637543, plus 0.123, so the knob has one live value. constmul_enable=False costs 0.594919857883, plus 0.019, so unlike its two companion knobs, which are inert, the constant multiplication lowering is load bearing and already on its best value. And clock_scale 1.79, which cost plus 0.031 over the parent compiler, costs only plus 0.010 over this one, 0.586345157922 against 0.576337513517: two thirds of that penalty was the operand mux depth this patch shortened, which confirms the mux side of the mechanism while the enable side overwhelms it. The reference trial with stock low level values cost 0.814746095185
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..05f684f0f 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -31,18 +31,34 @@
+ #include "behavioral_helper.hpp"
+ #include "cpu_time.hpp"
+ #include "dbgPrintHelper.hpp"
++#include "fu_binding.hpp"
+ #include "function_behavior.hpp"
+ #include "hls.hpp"
+ #include "hls_manager.hpp"
+ #include "liveVariables.hpp"
++#include "op_graph.hpp"
+ #include "reg_binding.hpp"
+ #include "storage_value_information.hpp"
+ #include "utility.hpp"
+ 
+ #include <boost/graph/sequential_vertex_coloring.hpp>
+ 
++#include <map>
++#include <set>
++#include <tuple>
+ #include <vector>
+ 
++namespace
++{
++   /// One consumer port of a storage value: the functional unit, the instance of that unit the reading operation
++   /// was bound to, and the operand index the value is read on. The datapath allocates one multiplexer input per
++   /// distinct source reaching such a port -- conn_binding keys its data transfers on exactly this triple and
++   /// estimate_muxes counts the registers reaching a port the same way -- so two storage values that share a
++   /// triple present that port two inputs when they sit in different registers and one input when they share a
++   /// register.
++   using consumer_port = std::tuple<unsigned int, unsigned int, unsigned int>;
++} // namespace
++
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+                                                      unsigned int _funId, const DesignFlowManager& _design_flow_manager)
+     : conflict_based_register(_Param, _HLSMgr, _funId, _design_flow_manager,
+@@ -165,12 +181,102 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+       }
+    }
+ 
+-   /// sequential vertex coloring based on left edge sorting
+-   auto num_colors = boost::sequential_vertex_coloring(
+-       cg,
+-       boost::make_iterator_property_map(vertex_order.begin(), boost::identity_property_map(),
+-                                         boost::graph_traits<conflict_graph>::null_vertex()),
+-       color);
++   /// Which operand port of which functional unit instance reads each variable. A constant operand is wired
++   /// straight into the gate and never multiplexed out of a register, so it is not a consumer port; the swapped
++   /// ports of a commutative operation are recorded the way the interconnection binding will see them.
++   std::map<unsigned int, std::set<consumer_port>> var2consumer_ports;
++   if(HLS->Rfu)
++   {
++      const auto op_graph = HLSMgr->CGetFunctionBehavior(funId)->GetOpGraph(FunctionBehavior::FDFG);
++      for(const auto op : boost::make_iterator_range(boost::vertices(op_graph)))
++      {
++         if(!HLS->Rfu->is_assigned(op))
++         {
++            continue;
++         }
++         const auto vars_read = HLSMgr->get_required_values(funId, op);
++         const auto unit = HLS->Rfu->get_assign(op);
++         const auto instance = HLS->Rfu->get_index(op);
++         const auto swapped = HLS->Rfu->get_ports_are_swapped(op);
++         for(unsigned int port = 0; port < vars_read.size(); ++port)
++         {
++            const auto var = std::get<0>(vars_read[port]);
++            if(!var)
++            {
++               continue;
++            }
++            const auto operand = (swapped && port < 2) ? (1U - port) : port;
++            var2consumer_ports[var].insert(std::make_tuple(unit, instance, operand));
++         }
++      }
++   }
++
++   /// Colouring in the maximum cardinality search order, choosing among the colours the conflict graph already
++   /// allows the one that shares the most consumer ports with the storage value being coloured. The stock rule
++   /// takes the smallest free colour, which packs by conflict alone: of two registers that could hold a value it
++   /// cannot see that one of them already feeds the operand port the value is read on, where joining it removes a
++   /// multiplexer input, while the other feeds a different port, where joining it removes nothing.
++   ///
++   /// A new colour is opened only when every colour in use conflicts with the value, which is the one case in
++   /// which the smallest free colour opens one too, so the register count stays inside the bound the stock greedy
++   /// works to: if all k colours in use are forbidden then the forbidden set has at least k members, and the
++   /// colour opened, the k+1-th, is no further out than the smallest free colour the stock rule would have taken.
++   std::vector<std::set<consumer_port>> colored_ports;
++   std::vector<bool> is_colored(cg_num_vertices, false);
++   cg_vertices_size_type num_colors = 0;
++   for(unsigned int i = 0; i < cg_num_vertices; ++i)
++   {
++      const auto vx = vertex_order[i];
++      const auto vx_index = static_cast<unsigned int>(get(boost::vertex_index, cg, vx));
++      std::vector<bool> forbidden(num_colors, false);
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         const auto adj_index = static_cast<unsigned int>(get(boost::vertex_index, cg, adj));
++         if(is_colored[adj_index] && color[adj] < num_colors)
++         {
++            forbidden[color[adj]] = true;
++         }
++      }
++      const auto ports_it = var2consumer_ports.find(HLS->storage_value_information->get_variable(vx_index).first);
++      const std::set<consumer_port>* vx_ports =
++          ports_it == var2consumer_ports.end() ? nullptr : &ports_it->second;
++      auto chosen = num_colors;
++      size_t best_affinity = 0;
++      for(cg_vertices_size_type candidate = 0; candidate < num_colors; ++candidate)
++      {
++         if(forbidden[candidate])
++         {
++            continue;
++         }
++         size_t affinity = 0;
++         if(vx_ports)
++         {
++            for(const auto& port : *vx_ports)
++            {
++               if(colored_ports[candidate].count(port))
++               {
++                  ++affinity;
++               }
++            }
++         }
++         if(chosen == num_colors || affinity > best_affinity)
++         {
++            chosen = candidate;
++            best_affinity = affinity;
++         }
++      }
++      color[vx] = chosen;
++      is_colored[vx_index] = true;
++      if(chosen == num_colors)
++      {
++         colored_ports.emplace_back();
++         ++num_colors;
++      }
++      if(vx_ports)
++      {
++         colored_ports[chosen].insert(vx_ports->begin(), vx_ports->end());
++      }
++   }
+ 
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));

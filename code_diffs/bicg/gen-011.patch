@@ -1,0 +1,240 @@
+# bicg, generation 11
+# commit 2ac27917717605df08e81aa4bdaf1af45a948253
+
+experiment: polybench-lane-c__nangate45__bicg
+
+itr-count: 11
+
+summary: function_allocation: a wildcard function constraint spends one instance more than its flat number on at most one callee per caller, the callee whose single instance is forced to take turns between recurrences that cannot reach each other, ranked by its own longest dependence chain times the number of couplings
+
+hypothesis: the incumbents hls.log shows the inner loop BB8 at II=4 against minII=3, and one shared 2-cycle __float_add serving two call points occupies exactly 4 of those 4 cycles, so the flat single-instance constraint this pass writes looked like what bounds the loop. gen-01 and the inline_max_cost=400 trial both bought parallelism here indiscriminately, every leaf callee or every call inlined, and paid 44 to 57 percent area for it; neither asked whether a shared instance serializes recurrences that were independent or one recurrence that serializes itself anyway, and a second instance of the latter buys no cycle and still costs a whole module. The reference node gen-08 built the measure that answers that question, recurrence membership in the feedback graph and dependence height, but spent it on the order of the queue, where bicgs two symmetric calls tie and the node came out inert. This generation spends the same measure on the count instead of the order: coupled_recurrences groups a callees call points by mutual reachability in FFLSAODG, a group of one meaning the calls already take turns by dependence, and only a callee on two or more mutually unreachable cycles is a candidate; dependence_depth stands in for how long one call holds the instance, since the callee is not scheduled yet; and exactly one callee per caller, the dearest by depth times couplings, gets 2 instead of 1, which holds the price to a single module per caller. It should cut cycles by letting the loop reach minII=3 and cost one adder of area, which at 2.51e-5 per um2 against 1.44e-5 per ns is near break-even on this pair
+
+suite fingerprint: 1ca8cf37056496bea1aff7042ff151f279befce3cb9a6bc0f71a963d4c7765ad
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 662a2f1bf49b049a56a9585c4bc675be0323ea06
+
+parent commit: 1cf20f0503f6db88b0a29026d783f67b010d4a34
+
+operator: e2 61084c0b9a26d88be878361815d52f739f7575a0
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.75,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.75,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.656186191821; best 0.613741319389
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the heuristic fired exactly as designed and the answer is no. The hls.log reads Constraining function __float_adde8m23b_127nih with 2 resources and leaves the mul at 1, so of the two soft-float callees it picked the one whose calls couple two recurrences at the greater dependence depth, and the netlist moved: modules 72 to 73, DFF_X1 373 to 419, MUX2_X1 562 to 762, muxes 25 to 22. What it bought is almost nothing. II stayed at 4 with minII still 3; only maxII fell 6 to 5, the iteration latency 6 to 5, the control steps 17 to 16 and the states 19 to 18, for cycles 5928 to 5889, down 0.66 percent, and with the path at 3.35 against 3.36 ns the latency went 19918 to 19728 ns, down 0.95 percent. Area went 12848.07 to 14641.97 um2, up 13.96 percent. The attribution score is 0.656186 against the bar of 0.613741, 6.9 percent above it, so this is a reject, and the tuned score is the same number because no proposal beat the attribution trial. The useful part is why II did not move: the single shared adder was never the resource that bound the loop. Two adders removed the adders own 4-cycle occupancy of a 4-cycle interval and the loop still would not go below 4, so the bound is elsewhere. With channels=MEM_ACC_NN:2 the inner loop issues more than six memory accesses per iteration over two ports, a floor of 4 on its own, and that is the wall the next node here should treat as fixed. Together with gen-01, gen-08 and the inline_max_cost=400 trial this closes function_allocation on bicg: the pass has exactly two live handles on this design, the instance count of the two soft-float callees and the scheduling priority of their call points; the count is now measured in both directions and 1 is the only value that pays, and the priority ties on two symmetric calls. The flag search mapped the rest of this stage and found nothing either: constmul_kcm_enable=false was RTL-identical to the attribution trial, so the KCM form is not what lowers bicgs address multiplies; constmul_enable=false cost 0.680777 and constmultdiv_score=delay and =atp both cost 0.688616, identical to each other, so all three live constant-multiply alternatives are worse than weighted; inline_max_cost=250 cost 0.760166 and 0.731451 at clock_scale 1.9, putting the inlining threshold of the soft-float bodies below 250 and confirming once more that inlining them is bought at an area price this pair will not pay; clock_scale=1.6 cost 0.677601, so 1.75 holds even against two adders. The reference trial, stock low-level values at clock_scale 1.0, scored 1.071867
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..3f7fe3684 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -57,6 +57,178 @@
+ #include "utility.hpp"
+ #include <boost/range/adaptor/reversed.hpp>
+ 
++#include <algorithm>
++#include <list>
++#include <string>
++#include <vector>
++
++/**
++ * @brief Longest dependence chain, counted in operations, inside one function.
++ *
++ * It stands for how long one call to that function occupies the instance it is bound to: the
++ * number of cycles is not known when function allocation runs, because the callee has not been
++ * scheduled yet, but the chain that scheduling has to lay out is already there. The graph must
++ * carry no feedback edge, so FLSAODG and not FFLSAODG.
++ * @param dependences is the acyclic dependence graph of one function
++ * @return the number of operations on the longest chain in it
++ */
++static size_t dependence_depth(const OpGraph& dependences)
++{
++   std::list<gc_vertex_descriptor> sinks_first;
++   dependences.ReverseTopologicalSort(sinks_first);
++   CustomOrderedMap<gc_vertex_descriptor, size_t> height;
++   size_t deepest = 0;
++   for(const auto current : sinks_first)
++   {
++      size_t below = 0;
++      for(const auto& oe : dependences.out_edges(current))
++      {
++         below = std::max(below, 1 + height.at(dependences.target(oe)));
++      }
++      height[current] = below;
++      deepest = std::max(deepest, below);
++   }
++   return deepest;
++}
++
++/**
++ * @brief How many separate recurrences the calls to one callee are forced to take turns on.
++ *
++ * Two calls that sit on the same recurrence cycle are already serialized by the dependence
++ * itself, so one instance between them costs nothing: a second instance could not be used. Two
++ * calls on cycles that cannot reach each other are independent, and one instance between them
++ * couples two recurrences that the specification left apart, which every iteration of the loop
++ * pays for again. A call on no cycle at all is paid for once, so it is not counted here.
++ * @param with_feedback is the dependence graph of the caller including its feedback edges
++ * @param calls are the operations of the caller that call the callee
++ * @return the number of mutually unreachable recurrence cycles the calls fall on
++ */
++static size_t coupled_recurrences(const OpGraph& with_feedback, const std::vector<gc_vertex_descriptor>& calls)
++{
++   std::vector<gc_vertex_descriptor> one_per_cycle;
++   for(const auto call : calls)
++   {
++      if(!with_feedback.IsReachable(call, call))
++      {
++         continue;
++      }
++      const auto same_cycle = [&](gc_vertex_descriptor seen) {
++         return with_feedback.IsReachable(call, seen) && with_feedback.IsReachable(seen, call);
++      };
++      if(std::none_of(one_per_cycle.begin(), one_per_cycle.end(), same_cycle))
++      {
++         one_per_cycle.push_back(call);
++      }
++   }
++   return one_per_cycle.size();
++}
++
++/**
++ * @brief Picks the callees whose single instance is worth breaking into two.
++ *
++ * A wildcard function constraint says how many instances of a called function the design may
++ * build, and it says the same flat number for every callee it matches. That flat number decides
++ * the resource bound of every loop that issues the calls, and spending it blindly is what makes
++ * replication expensive: a second instance of a callee whose calls already take turns on one
++ * recurrence buys no cycle and still costs a whole module. So the extra instance goes only where
++ * sharing couples recurrences that were independent, and only to one callee per caller -- the one
++ * whose longest dependence chain, times the number of couplings it is forced into, is the largest
++ * -- which holds the price of the whole heuristic to a single module per caller.
++ * @param HLSMgr is the HLS manager
++ * @param CGM is the call graph manager
++ * @param root_functions are the functions no other function in the design calls
++ * @param reached are the functions reachable from the roots
++ * @return the names of the functional units that get one instance more than the wildcard asked for
++ */
++static CustomOrderedSet<std::string>
++callees_worth_a_second_instance(const HLS_managerRef& HLSMgr, const CallGraphManager& CGM,
++                                const CustomSet<unsigned int>& root_functions,
++                                const CustomOrderedSet<unsigned int>& reached)
++{
++   CustomOrderedSet<std::string> chosen;
++   CustomUnorderedSet<CallGraph::vertex_descriptor> subset;
++   for(const auto f_id : root_functions)
++   {
++      subset.insert(CGM.GetVertex(f_id));
++   }
++   for(const auto f_id : reached)
++   {
++      subset.insert(CGM.GetVertex(f_id));
++   }
++   const auto call_graph = CGM.CGetCallSubGraph(subset);
++   CustomOrderedMap<std::string, size_t> depth_of;
++   for(const auto caller_v : call_graph.vertices())
++   {
++      if(!call_graph.out_degree(caller_v))
++      {
++         continue;
++      }
++      const auto caller_id = CGM.get_function(caller_v);
++      const auto caller_FB = HLSMgr->CGetFunctionBehavior(caller_id);
++      if(!caller_FB->CGetBehavioralHelper()->has_implementation())
++      {
++         continue;
++      }
++      const auto with_feedback = caller_FB->GetOpGraph(FunctionBehavior::FFLSAODG);
++      const auto& stmt_to_op = with_feedback.CGetGraphInfo().ir_node_to_operation;
++      std::string dearest_name;
++      size_t dearest_price = 0;
++      for(const auto& eo : call_graph.out_edges(caller_v))
++      {
++         const auto callee_id = CGM.get_function(call_graph.target(eo));
++         if(callee_id == caller_id || root_functions.count(callee_id))
++         {
++            continue;
++         }
++         /// one call cannot take turns with itself
++         const auto& call_points = call_graph.CGetEdgeInfo(eo).direct_call_points;
++         if(call_points.size() < 2)
++         {
++            continue;
++         }
++         const auto callee_name = functions::GetFUName(callee_id, HLSMgr);
++         if(callee_name.find(STR_CST_interface_parameter_keyword) != std::string::npos)
++         {
++            continue;
++         }
++         std::vector<gc_vertex_descriptor> calls;
++         for(const auto call_point : call_points)
++         {
++            const auto op_it = stmt_to_op.find(call_point);
++            if(op_it != stmt_to_op.end())
++            {
++               calls.push_back(op_it->second);
++            }
++         }
++         const auto recurrences = coupled_recurrences(with_feedback, calls);
++         if(recurrences < 2)
++         {
++            continue;
++         }
++         const auto callee_FB = HLSMgr->CGetFunctionBehavior(callee_id);
++         if(!callee_FB->CGetBehavioralHelper()->has_implementation())
++         {
++            continue;
++         }
++         if(!depth_of.count(callee_name))
++         {
++            depth_of[callee_name] = dependence_depth(callee_FB->GetOpGraph(FunctionBehavior::FLSAODG));
++         }
++         const auto price = depth_of.at(callee_name) * (recurrences - 1);
++         if(price > dearest_price)
++         {
++            dearest_price = price;
++            dearest_name = callee_name;
++         }
++      }
++      if(dearest_price)
++      {
++         chosen.insert(dearest_name);
++      }
++   }
++   return chosen;
++}
++
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+                                                    const HLSFlowStep_Type _hls_flow_step_type)
+@@ -153,6 +325,9 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+    {
+       auto tmp_string = parameters->getOption<std::string>(OPT_function_constraints);
+       const auto funcs_values = string_to_container<std::vector<std::string>>(tmp_string, ",");
++      /// where a constraint names no number of its own, this pass says what that number is
++      const auto second_instance_callees =
++          callees_worth_a_second_instance(HLSMgr, CGM, root_functions, reached_from_all);
+       for(auto fun_resources : funcs_values)
+       {
+          if(!fun_resources.empty() && fun_resources.at(0) == '=')
+@@ -178,7 +353,10 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = 1;
++                  /// the flat 1 holds wherever sharing serializes a recurrence that serializes
++                  /// itself anyway; it becomes 2 only for the one callee per caller whose single
++                  /// instance couples recurrences the specification left independent
++                  num_resources = second_instance_callees.count(fu_name) ? 2 : 1;
+                }
+                else if(splitted.size() == 2)
+                {

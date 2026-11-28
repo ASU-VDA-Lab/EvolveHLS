@@ -1,0 +1,82 @@
+# floyd-warshall, generation 40
+# commit aa1f50e96158004e720fe50b8b5523598ef4021e
+
+experiment: polybench-lane-b__nangate45__floyd-warshall
+
+itr-count: 40
+
+summary: weigh the copies a shared function instance removes against the scope that would hold them, instead of sharing a callee on the user count alone
+
+hypothesis: the path from the origin rewards one move, replacing an unconditional structural rule with one that consults the quantity that rule is really worried about, and paying area for cycles under the 0.6 latency and 0.4 area weights. gen-03 replaced the standalone sum of a chain of delays with a sub-additive law and cut cost 48 percent; gen-06 charged a chain harder, got the registers back, and paid 5.9 percent of area for 0.9 percent of period; the incumbent gen-16, also s1, took the same step on another rule and made the refusal to chain a store after a load consult the control step budget instead of refusing outright. In function_allocation the rule of that shape is the sharing decision: a callee used by two or more functions is always collapsed to one instance behind a proxy wrapper, whatever the copies would have cost and whatever the serialization costs. This patch makes that decision consult the size it trades. The copies a shared instance removes are (users - 1) callee bodies, counted in operations of the callee topological level list; the scope that would otherwise hold them is the allocation scope body in the same unit; the shared instance is kept only when those copies reach an eighth of that scope, so a callee small against its scope stays duplicated and barrier free. A callee reached indirectly keeps its single instance whatever its size, and an unknown size falls back to sharing. On a multi-function design this should cut cycles by taking small helpers out of the proxy queue and pay their duplicated area. On this design, whose only callees are two soft-float functions, it should change nothing, and that tie is the measurement this generation contributes.
+
+suite fingerprint: 9ddfca34be52c259dd3b8e697a568854536d20e18c8bf49638956a8504bbaf2b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: de7dd3738542202845c950c9bb1ee1fadce6072d
+
+parent commit: c393b38f3239d98331c45e9b7814240c6fe2e47e
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":1000,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.527316541291; best 0.447575786975
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert on this design, and the trials pin that down instead of inferring it. The attribution trial flags/t001, the candidate under the incumbent flags, carries rtl_fingerprint c21496f2bd442046, the fingerprint of the parent attribution trial gen-28 flags/t001, so the netlist is byte identical to the parent: score 0.527316541291, the parent score to six digits, against the bar 0.447575786975, reject. The cause is in the hls log of that trial. At inline_max_cost 1000 the frontend reports that the call to __float_adde8m23b_127nih is inlined in kernel_floyd_warshall, and the same for __float_lte8m23b_127nih, so the functions to be synthesized are kernel_floyd_warshall alone, the call subgraph holds one vertex, and Exec takes its early exit for a subgraph under two vertices before any sharing decision is made. Proposal 8 measured the only regime in which this component runs at all, inline_max_cost 10, which keeps both callees as the modules p_float_adde8m23b_127nih and p_float_lte8m23b_127nih with one instance and one user each: flags/t010 scores 0.523197827858 at fingerprint 6278ff453429565f, the fingerprint of the equivalent row on the parent compiler, gen-37 flags/t008, so the pre-existing single user skip fires before the new size rule there too. The new rule is unreachable on this design in either inlining regime, so the component is out of reach here, not merely untried. The tuned score 0.513680255506 is 2.6 percent under the attribution score, and the proposal that won is enable_fsmx false alone, flags/t004, where cycles stay 82862, flip flops stay 289, control steps stay 11, and area falls 7340.004 to 7137.578. Three further findings for the pair: clock_scale is inert between 1.0 and 2.0 on this netlist, since t003, t004 and t005 share fingerprint 8a4459bd623298dc and differ in the seventh decimal of cost, which matches the 8.60 ns slack left on the 10 ns step; registered_inputs no is byte identical to auto, as t006 repeats the attribution fingerprint and score exactly, while registered_inputs yes builds a different netlist and costs 1.2 percent at 0.519879791850; and one-hot with FSMX off, 0.514944412256, is worse than binary with FSMX off. The reference trial, stock low-level values at inline_max_cost 60 and clock_scale 1.0, is 0.514511361716.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..1187c2861 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,11 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// The share of the allocation scope that the copies a shared instance removes have to reach
++/// before the proxy barrier is worth paying for: the copies are kept when they are at least a
++/// SHARING_RECOVERY_SHARE-th of the scope's own operations.
++static constexpr size_t SHARING_RECOVERY_SHARE = 8;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -522,6 +527,29 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                continue;
+             }
+             const auto fnode = HLSMgr->get_ir_manager()->GetFunction(fu_name);
++            /// One shared instance is a barrier: every user reaches the callee through the proxy
++            /// wrapper and waits for the users ahead of it. The barrier buys back the copies the
++            /// duplicated callee would have cost, so weigh one against the other instead of
++            /// sharing on the user count alone. The copies removed are (users - 1) callee bodies;
++            /// the scope that would hold them is the allocation scope's own body. Keep the shared
++            /// instance when those copies are at least a SHARING_RECOVERY_SHARE-th of that scope,
++            /// and leave a callee small against its scope duplicated and barrier-free. A callee
++            /// reached indirectly has to stay single, whatever its size, and an unknown size falls
++            /// back to sharing.
++            if(fnode && !indirectlyCalled.at(fu_name) && where_used.at(fu_name).size() >= 1)
++            {
++               const auto callee_ops = HLSMgr->CGetFunctionBehavior(fnode->index)->get_levels().size();
++               const auto scope_ops = HLSMgr->CGetFunctionBehavior(funID)->get_levels().size();
++               const auto removed_copies = where_used.at(fu_name).size() - 1;
++               if(removed_copies * callee_ops * SHARING_RECOVERY_SHARE < scope_ops)
++               {
++                  INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                                 "---Skipped because the " + STR(removed_copies) + " copies of " + STR(callee_ops) +
++                                     " operations it would remove are small against the " + STR(scope_ops) +
++                                     " operations of its scope");
++                  continue;
++               }
++            }
+             if(fnode && HLSMgr->hasToBeInterfaced(fnode->index))
+             {
+                INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level, "---Skipped because it has to be interfaced");

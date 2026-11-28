@@ -1,0 +1,570 @@
+diff --git a/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp b/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
+index aa191acdb..157a8d4aa 100644
+--- a/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/vertex_coloring_register.cpp
+@@ -32,16 +32,191 @@
+ #include "cpu_time.hpp"
+ #include "dbgPrintHelper.hpp"
+ #include "dsatur2_coloring.hpp"
++#include "fu_binding.hpp"
+ #include "function_behavior.hpp"
+ #include "hls.hpp"
+ #include "hls_manager.hpp"
+ #include "liveVariables.hpp"
++#include "op_graph.hpp"
+ #include "reg_binding.hpp"
+ #include "storage_value_information.hpp"
+ #include "utility.hpp"
+ 
++#include <algorithm>
++#include <limits>
++#include <map>
++#include <set>
+ #include <vector>
+ 
++/// no color yet, and the empty slot of the compaction map
++static const unsigned int NO_COLOR = std::numeric_limits<unsigned int>::max();
++
++/**
++ * @brief Recolor the conflict graph by register affinity, under the DSATUR register count.
++ *
++ * DSATUR minimizes the number of registers and nothing else: among the many colorings that use
++ * the same number of colors it keeps whichever one its greedy order reaches first, always the
++ * lowest free color index. That decides which values share a register without looking at where
++ * those values come from or where they go, and the interconnect pays for it.
++ *
++ * StorageValueInformation::get_compatibility_weight already grades every shareable pair: 1 means
++ * sharing buys nothing, while 2..8 mean the two values are written by the same functional unit,
++ * read common inputs, or drive the same port of the same complex operation, so holding them in
++ * one register needs no extra multiplexing and may remove some.
++ *
++ * This pass keeps the DSATUR vertex order (most saturated value first) but chooses, among the
++ * colors that no conflicting neighbour holds, the one whose current members have the highest
++ * total affinity with the value being colored. max_colors caps the palette at the register count
++ * DSATUR reached, so the number of registers can never grow: the only thing that moves is which
++ * values share one.
++ *
++ * Affinity alone decides little here, because get_compatibility_weight is a pairwise grade that is
++ * flat at 1 for most pairs, so the tie-break decides nearly every binding. The tie-break is a
++ * register fan-in model over writer identity. mux_connection_binding adds one data transfer per
++ * (writing functional-unit instance -> register) pair, each one an input of that register input
++ * multiplexer and each one a select net the controller decodes out of the present state. So the
++ * number of distinct writers of a register, not the number of values in it, is what the
++ * interconnect and the controller pay for. Among the colors of equal affinity this takes, in
++ * order: a color that already holds a value written by the same functional-unit instance, which
++ * adds no multiplexer input and no new select; then the color with the most distinct writers,
++ * which concentrates the selects that must exist and leaves every other register single-writer and
++ * multiplexer-free; then the lowest color index.
++ *
++ * Any free color is a legal color: create_conflict_graph puts an edge between every incompatible
++ * pair, so a color free of conflicts holds only values this one may share a register with.
++ *
++ * @param sv_writer the writer of every storage value, an id per functional-unit instance; a value
++ *        with no single driving unit, a parameter or a phi, carries an id of its own that matches
++ *        nothing, because its register input is wired from each of its sources separately
++ * @return the number of registers used, already compacted to 0..n-1, or 0 when the affinity order
++ *         does not fit under max_colors and the caller must keep the DSATUR coloring.
++ */
++static unsigned int recolor_by_affinity(const std::vector<std::vector<unsigned int>>& conflicts,
++                                        const StorageValueInformation& svi,
++                                        const std::vector<unsigned int>& sv_writer, const unsigned int num_vertices,
++                                        const unsigned int max_colors, std::vector<unsigned int>& assignment)
++{
++   assignment.assign(num_vertices, NO_COLOR);
++   std::vector<std::set<unsigned int>> writers(max_colors);
++   std::vector<bool> seen(max_colors, false);
++
++   for(auto step = 0U; step < num_vertices; ++step)
++   {
++      /// DSATUR vertex order: the most constrained value first, the highest conflict degree to break a tie
++      auto next = NO_COLOR;
++      auto best_saturation = 0U;
++      auto best_degree = 0UL;
++      for(auto v = 0U; v < num_vertices; ++v)
++      {
++         if(assignment[v] != NO_COLOR)
++         {
++            continue;
++         }
++         std::fill(seen.begin(), seen.end(), false);
++         auto saturation = 0U;
++         for(const auto u : conflicts[v])
++         {
++            const auto cu = assignment[u];
++            if(cu != NO_COLOR && !seen[cu])
++            {
++               seen[cu] = true;
++               ++saturation;
++            }
++         }
++         const auto degree = static_cast<unsigned long>(conflicts[v].size());
++         if(next == NO_COLOR || saturation > best_saturation || (saturation == best_saturation && degree > best_degree))
++         {
++            next = v;
++            best_saturation = saturation;
++            best_degree = degree;
++         }
++      }
++      THROW_ASSERT(next != NO_COLOR, "an uncolored storage value was expected");
++
++      /// the colors no conflicting neighbour of the value holds
++      std::vector<bool> taken(max_colors, false);
++      for(const auto u : conflicts[next])
++      {
++         const auto cu = assignment[u];
++         if(cu != NO_COLOR)
++         {
++            taken[cu] = true;
++         }
++      }
++
++      /// how much this value gains from joining the values already in each open color
++      std::vector<long long> affinity(max_colors, 0);
++      for(auto u = 0U; u < num_vertices; ++u)
++      {
++         const auto cu = assignment[u];
++         if(cu == NO_COLOR || taken[cu])
++         {
++            continue;
++         }
++         affinity[cu] += svi.get_compatibility_weight(next, u) - 1;
++      }
++
++      /// the highest affinity first; then the register that already has this writer, so the value
++      /// costs no multiplexer input and no new select; then the register with the most writers, so
++      /// the selects stay concentrated and the other registers stay single-writer
++      auto chosen = NO_COLOR;
++      auto chosen_new_writer = 0U;
++      auto chosen_writers = 0U;
++      for(auto c = 0U; c < max_colors; ++c)
++      {
++         if(taken[c])
++         {
++            continue;
++         }
++         const auto new_writer = writers[c].count(sv_writer[next]) ? 0U : 1U;
++         const auto distinct_writers = static_cast<unsigned int>(writers[c].size());
++         const auto better = [&]() {
++            if(chosen == NO_COLOR || affinity[c] > affinity[chosen])
++            {
++               return true;
++            }
++            if(affinity[c] < affinity[chosen])
++            {
++               return false;
++            }
++            if(new_writer != chosen_new_writer)
++            {
++               return new_writer < chosen_new_writer;
++            }
++            return distinct_writers > chosen_writers;
++         }();
++         if(better)
++         {
++            chosen = c;
++            chosen_new_writer = new_writer;
++            chosen_writers = distinct_writers;
++         }
++      }
++      if(chosen == NO_COLOR)
++      {
++         /// this order needs more registers than DSATUR reached: keep the DSATUR coloring
++         return 0;
++      }
++      assignment[next] = chosen;
++      writers[chosen].insert(sv_writer[next]);
++   }
++
++   /// reg_binding::add_registers walks the colors from 0 to used_regs - 1, so the palette has to
++   /// stay contiguous even when the affinity order leaves one of them empty
++   std::vector<unsigned int> remap(max_colors, NO_COLOR);
++   auto used = 0U;
++   for(auto v = 0U; v < num_vertices; ++v)
++   {
++      auto& slot = remap[assignment[v]];
++      if(slot == NO_COLOR)
++      {
++         slot = used++;
++      }
++      assignment[v] = slot;
++   }
++   return used;
++}
++
+ vertex_coloring_register::vertex_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+                                                    unsigned int _funId, const DesignFlowManager& _design_flow_manager)
+     : conflict_based_register(_Param, _HLSMgr, _funId, _design_flow_manager,
+@@ -64,14 +239,90 @@ DesignFlowStep_Status vertex_coloring_register::RegisterBinding()
+    /// coloring based on DSATUR 2 heuristic
+    const auto num_colors = dsatur2_coloring(cg, color);
+ 
++   /// the conflict adjacency of every storage value, deduplicated: create_conflict_graph adds one
++   /// edge per state a pair is live in, so the same neighbour shows up many times
++   std::vector<std::vector<unsigned int>> conflicts(cg_num_vertices);
++   for(auto v = 0U; v < cg_num_vertices; ++v)
++   {
++      const auto neighbours = boost::adjacent_vertices(boost::vertex(v, cg), cg);
++      for(auto it = neighbours.first; it != neighbours.second; ++it)
++      {
++         const auto u = static_cast<unsigned int>(*it);
++         if(u != v)
++         {
++            conflicts[v].push_back(u);
++         }
++      }
++      std::sort(conflicts[v].begin(), conflicts[v].end());
++      conflicts[v].erase(std::unique(conflicts[v].begin(), conflicts[v].end()), conflicts[v].end());
++   }
++
++   /// the writer of every storage value: the functional-unit instance whose output is wired to the
++   /// register holding it. Two values written by the same instance share one multiplexer input and
++   /// one select, so this is the register fan-in the interconnect and the controller pay for
++   std::vector<unsigned int> sv_writer(cg_num_vertices, 0);
++   {
++      const auto FB = HLSMgr->CGetFunctionBehavior(funId);
++      const auto op_data = FB->GetOpGraph(FunctionBehavior::DFG);
++      /// the functional-unit instance that defines each variable
++      std::map<unsigned int, std::pair<unsigned int, unsigned int>> var2unit;
++      for(const auto op : op_data.vertices())
++      {
++         const auto& scalar_defs = getVariablesScalarDef(op_data, op);
++         if(scalar_defs.empty() || (op_data.CGetNodeInfo(op).node_type & TYPE_PHI))
++         {
++            /// a phi drives no unit output into the register: mux_connection_binding wires every
++            /// def edge of the phi separately, so a phi value shares no input with anything
++            continue;
++         }
++         const auto unit = std::make_pair(HLS->Rfu->get_assign(op), HLS->Rfu->get_index(op));
++         for(const auto def : scalar_defs)
++         {
++            var2unit[def] = unit;
++         }
++      }
++      /// one id per instance; a value with no instance behind it gets an id of its own, matching
++      /// nothing, so the fan-in rule never groups it by a writer it does not have
++      std::map<std::pair<unsigned int, unsigned int>, unsigned int> unit_id;
++      auto next_id = 0U;
++      for(auto vi = 0U; vi < cg_num_vertices; ++vi)
++      {
++         const auto unit = var2unit.find(HLS->storage_value_information->get_variable(vi).first);
++         if(unit == var2unit.end())
++         {
++            sv_writer[vi] = next_id++;
++            continue;
++         }
++         const auto known = unit_id.find(unit->second);
++         if(known == unit_id.end())
++         {
++            unit_id[unit->second] = next_id;
++            sv_writer[vi] = next_id++;
++         }
++         else
++         {
++            sv_writer[vi] = known->second;
++         }
++      }
++   }
++
++   /// keep the DSATUR register count, but spend it on the sharings the interconnect likes
++   std::vector<unsigned int> assignment;
++   const auto affinity_colors =
++       (cg_num_vertices > 0 && num_colors > 1) ?
++           recolor_by_affinity(conflicts, *HLS->storage_value_information, sv_writer, cg_num_vertices,
++                               static_cast<unsigned int>(num_colors), assignment) :
++           0U;
++   const auto used_regs = affinity_colors ? affinity_colors : static_cast<unsigned int>(num_colors);
++
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));
+    auto number_of_storage_values = HLS->storage_value_information->get_number_of_storage_values();
+    for(auto vi = 0U; vi < number_of_storage_values; ++vi)
+    {
+-      HLS->Rreg->bind(vi, static_cast<unsigned int>(color[vi]));
++      HLS->Rreg->bind(vi, affinity_colors ? assignment[vi] : static_cast<unsigned int>(color[vi]));
+    }
+-   HLS->Rreg->set_used_regs(static_cast<unsigned int>(num_colors));
++   HLS->Rreg->set_used_regs(used_regs);
+    if(output_level >= OUTPUT_LEVEL_MINIMUM and output_level <= OUTPUT_LEVEL_PEDANTIC)
+    {
+       STOP_TIME(step_time);
+@@ -85,9 +336,9 @@ DesignFlowStep_Status vertex_coloring_register::RegisterBinding()
+                       HLSMgr->CGetFunctionBehavior(funId)->CGetBehavioralHelper()->GetFunctionName() + ":");
+    INDENT_OUT_MEX(OUTPUT_LEVEL_PEDANTIC, output_level,
+                   std::string("---Register allocation algorithm obtains ") +
+-                      (num_colors == register_lower_bound ? "an optimal" : "a sub-optimal") +
+-                      " result: " + std::to_string(num_colors) + " registers" +
+-                      (num_colors == register_lower_bound ? "" : ("(LB:" + STR(register_lower_bound) + ")")));
++                      (used_regs == register_lower_bound ? "an optimal" : "a sub-optimal") +
++                      " result: " + std::to_string(used_regs) + " registers" +
++                      (used_regs == register_lower_bound ? "" : ("(LB:" + STR(register_lower_bound) + ")")));
+    if(output_level >= OUTPUT_LEVEL_VERY_PEDANTIC)
+    {
+       HLS->Rreg->print();
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..e4cd90206 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -64,7 +64,10 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <limits>
++#include <set>
+ #include <tuple>
++#include <utility>
++#include <vector>
+ 
+ const std::tuple<const std::vector<unsigned int>&, const std::vector<unsigned int>&>
+ AllocationInformation::InitializeDSPDB(const AllocationInformation* allocation_information)
+@@ -2748,22 +2751,28 @@ double AllocationInformation::estimate_call_delay() const
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Estimating call delay");
+    double clock_budget = HLS_C->get_clock_period_resource_fraction() * HLS_C->get_clock_period();
+    double scheduling_mux_margins = parameters->getOption<double>(OPT_scheduling_mux_margins) * mux_time_unit(32);
+-   auto dfp_P =
+-       parameters->isOption(OPT_disable_function_proxy) && parameters->getOption<bool>(OPT_disable_function_proxy);
+-   double call_delay;
+-   if(!dfp_P)
+-   {
+-      call_delay = clock_budget;
+-   }
+-   else
+-   {
+-      call_delay = clock_budget;
+-      INDENT_DBG_MEX(
+-          DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+-          "---Minimum slack " +
+-              STR(minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0));
+-      call_delay -= minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0;
+-   }
++   /// The clock budget on its own is a placeholder, not a measurement: it says that a call fills the
++   /// control step it sits in, so nothing of the caller may be chained with it, whatever the callee
++   /// really leaves unused at the end of its last state. It is also proportional to the clock period,
++   /// so lengthening the clock lengthens the call by the same factor and never buys a caller the room
++   /// to chain into a call's step.
++   ///
++   /// This callee has already been scheduled, and that schedule measured what the placeholder guesses:
++   /// minimumSlack, the smallest unused clock over all its states, which parametric_list_based computes
++   /// as the clock left after the worst ending time and the setup and hold time. A caller's operation
++   /// chained after the call result crosses the callee's last state and then its own logic, so it stays
++   /// inside the clock exactly while its own delay fits in the clock the callee does not use, and the
++   /// minimum over the callee's states is a lower bound on what its last state leaves. So the measured
++   /// spare clock is subtracted from the placeholder and the placeholder becomes the ceiling: the
++   /// credited call delay may only fall and never rise, because minimumSlack is never negative, and the
++   /// room the scheduler then has inside a call's step is exactly the clock the callee proved it never
++   /// uses. The subtraction was already made for a disabled function proxy; nothing in the measurement
++   /// depends on the proxy, since a proxied callee is scheduled the same way and is the one whose step
++   /// repeats at every call site, so it is made in both cases.
++   const auto measured_spare =
++       (minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max()) ? minimumSlack : 0.0;
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Minimum slack " + STR(measured_spare));
++   double call_delay = std::min(clock_budget, clock_budget - measured_spare);
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Call delay without slack " + STR(call_delay));
+    if(call_delay < 0.0)
+    {
+@@ -2897,6 +2906,115 @@ double AllocationInformation::GetClockPeriodMargin() const
+    return clock_period - ((clock_period * clock_period_resource_fraction) - scheduling_mux_margins - setup_hold_time);
+ }
+ 
++unsigned int AllocationInformation::NamedFuType(const unsigned int statement_index) const
++{
++   if(!statement_index || statement_index == ENTRY_ID || statement_index == EXIT_ID)
++   {
++      return 0;
++   }
++   if(!GetPointer<const node_stmt>(IRM->GetIRNode(statement_index)))
++   {
++      return 0;
++   }
++   if(!CanImplementSetNotEmpty(statement_index))
++   {
++      return 0;
++   }
++   const auto& fu_set = can_implement_set(statement_index);
++   /// an operation with a choice of units may land on any of them, so it names no slot here
++   if(fu_set.size() != 1)
++   {
++      return 0;
++   }
++   return *(fu_set.begin()) + 1;
++}
++
++std::pair<unsigned int, unsigned int> AllocationInformation::ValueSourceKey(const unsigned int value_index) const
++{
++   if(value_index)
++   {
++      const auto sn = GetPointer<const ssa_node>(IRM->GetIRNode(value_index));
++      if(sn)
++      {
++         const auto def_stmt = sn->GetDefStmt();
++         /// a value written by a phi is wired into its target register from each source separately, so it
++         /// shares no multiplexer input with anything and keeps an identity of its own
++         if(def_stmt && def_stmt->get_kind() != phi_stmt_K)
++         {
++            const auto writer = NamedFuType(def_stmt->index);
++            if(writer)
++            {
++               return std::make_pair(0U, writer);
++            }
++         }
++      }
++   }
++   return std::make_pair(1U, value_index);
++}
++
++unsigned int AllocationInformation::OperandSlotMuxInputs(const unsigned int consumer_index,
++                                                         const unsigned int value_index) const
++{
++   if(!value_index)
++   {
++      return 0;
++   }
++   const auto consumer_fu = NamedFuType(consumer_index);
++   if(!consumer_fu)
++   {
++      return 0;
++   }
++   const auto consumer_tn = IRM->GetIRNode(consumer_index);
++   /// a phi reads into its target register and not into an operand port: the multiplexer it shares is the
++   /// one register binding decides, not a slot of this kind
++   if(consumer_tn->get_kind() == phi_stmt_K)
++   {
++      return 0;
++   }
++   std::vector<std::tuple<unsigned int, unsigned int>> required;
++   ir_helper::get_required_values(required, consumer_tn);
++   auto inputs = 0U;
++   for(auto port = 0U; port < required.size(); ++port)
++   {
++      if(std::get<0>(required[port]) != value_index)
++      {
++         continue;
++      }
++      const auto key = std::make_pair(consumer_fu, port);
++      const auto cached = slot_mux_inputs.find(key);
++      if(cached != slot_mux_inputs.end())
++      {
++         inputs = std::max(inputs, cached->second);
++         continue;
++      }
++      /// the distinct sources every operation that may sit on this unit reads at this port: exactly the
++      /// inputs the multiplexer of that slot is built over
++      std::set<std::pair<unsigned int, unsigned int>> sources;
++      const auto peers = fus_to_node_id.find(consumer_fu - 1);
++      if(peers != fus_to_node_id.end())
++      {
++         for(const auto peer : peers->second)
++         {
++            if(NamedFuType(peer) != consumer_fu)
++            {
++               continue;
++            }
++            std::vector<std::tuple<unsigned int, unsigned int>> peer_required;
++            ir_helper::get_required_values(peer_required, IRM->GetIRNode(peer));
++            if(peer_required.size() <= port)
++            {
++               continue;
++            }
++            sources.insert(ValueSourceKey(std::get<0>(peer_required[port])));
++         }
++      }
++      const auto counted = static_cast<unsigned int>(sources.size());
++      slot_mux_inputs[key] = counted;
++      inputs = std::max(inputs, counted);
++   }
++   return inputs;
++}
++
+ double AllocationInformation::GetConnectionTime(OpGraph::vertex_descriptor first_operation,
+                                                 OpGraph::vertex_descriptor second_operation, bool readP) const
+ {
+@@ -3069,7 +3187,29 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+                const auto n_resources = get_number_fu(fu_type);
+                if(n_resources != INFINITE_UINT)
+                {
+-                  auto ret = estimate_muxNto1_delay(get_prec(fu_type), max_number_of_operations(fu_type) / n_resources);
++                  /// The multiplexer this result really crosses is the one at the operand port it is read at,
++                  /// and that port has one input per distinct source, so counting the sources of that slot is
++                  /// the figure. max_number_of_operations / n_resources is the average that figure was
++                  /// estimated by: it charges one input for every operation sharing the unit that wrote the
++                  /// value, whatever the port it goes to and whatever else arrives there. The average is the
++                  /// ceiling of the charge and the count may only lower it: the slot count sums the distinct
++                  /// sources arriving at one port over every operation that may sit on the consumer unit, so
++                  /// on a unit with few instances and many call sites it names more inputs than the average
++                  /// does and would charge the schedule for a multiplexer level the average never saw. Taking
++                  /// the smaller of the two leaves the model able to remove a phantom level and unable to
++                  /// invent one, so a chain the average already allowed is never broken.
++                  const auto produced = [&]() -> unsigned int {
++                     if(first_operation_tn->get_kind() != assign_stmt_K)
++                     {
++                        return 0;
++                     }
++                     const auto ga = GetPointerS<const assign_stmt>(first_operation_tn);
++                     return ga->op0->get_kind() == ssa_node_K ? ga->op0->index : 0;
++                  }();
++                  const auto averaged = max_number_of_operations(fu_type) / n_resources;
++                  const auto counted = OperandSlotMuxInputs(second_operation, produced);
++                  const auto mux_ins = counted ? std::min(counted, averaged) : averaged;
++                  auto ret = estimate_muxNto1_delay(get_prec(fu_type), mux_ins);
+                   if(ret != 0.0)
+                   {
+                      connection_time += ret;
+@@ -3475,6 +3615,7 @@ void AllocationInformation::Initialize()
+    single_bool_test_select_node_units.clear();
+    simple_gep_node.clear();
+    connection_times.clear();
++   slot_mux_inputs.clear();
+    std::tie(DSP_x_db, DSP_y_db) = InitializeDSPDB(this);
+ }
+ 
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..ef384130a 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -208,6 +208,10 @@ class AllocationInformation
+    /// Cached connection times between scheduled operations.
+    mutable CustomMap<std::pair<unsigned int, unsigned int>, double> connection_times;
+ 
++   /// Cached multiplexer inputs of an operand slot, the pair of a functional unit and an operand port,
++   /// see OperandSlotMuxInputs.
++   mutable CustomMap<std::pair<unsigned int, unsigned int>, unsigned int> slot_mux_inputs;
++
+    /// store DSP x sizes
+    std::vector<unsigned int> DSP_x_db;
+ 
+@@ -274,6 +278,37 @@ class AllocationInformation
+     */
+    double GetPhiConnectionLatency(const unsigned int statement_index) const;
+ 
++   /**
++    * Return the functional unit one operation certainly sits on. GetFuType throws when the candidate set is
++    * ambiguous; here an operation that may land on more than one unit names no unit at all, because the slot
++    * its operands arrive at is then not known either.
++    * @param statement_index is the index of the operation
++    * @return the functional unit id plus one, or 0 when no single unit can be named
++    */
++   unsigned int NamedFuType(const unsigned int statement_index) const;
++
++   /**
++    * Return the source one value arrives from, as the key one multiplexer input belongs to: (0, unit type plus
++    * one) when the unit writing the value can be named, (1, value index) otherwise, so that a constant, a
++    * parameter and a value written by a phi each own their input and match nothing. Two values written by the
++    * same unit reach an operand port over one input and cost that port no extra multiplexer level.
++    * @param value_index is the index of the value
++    * @return the source key of the value
++    */
++   std::pair<unsigned int, unsigned int> ValueSourceKey(const unsigned int value_index) const;
++
++   /**
++    * Return the number of multiplexer inputs of the operand slot a value is read at. A multiplexer input
++    * belongs to one slot, the pair of a consumer functional unit and an operand port, and one distinct source:
++    * mux_connection_binding builds over the distinct sources of one such slot a multiplexer tree and a direct
++    * wire when there is only one. So the levels a value really crosses on its way into an operation are set by
++    * the sources read at that port, not by how many operations share the unit that wrote it.
++    * @param consumer_index is the index of the operation reading the value
++    * @param value_index is the index of the value being read
++    * @return the counted inputs of the slot, or 0 when no slot of the consumer can be named
++    */
++   unsigned int OperandSlotMuxInputs(const unsigned int consumer_index, const unsigned int value_index) const;
++
+    /**
+     * Return true if the two operations can be mapped on the same LUT
+     * @param first_operation is the index of the first operation

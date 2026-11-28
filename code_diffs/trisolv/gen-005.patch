@@ -1,0 +1,84 @@
+# trisolv, generation 5
+# commit 8212b5572a99529ad0a6a0f0746de57c0dab5d2a
+
+experiment: polybench-lane-c__nangate45__trisolv
+
+itr-count: 05
+
+summary: a store may share its control step with a successor that reads registers it does not write, instead of ending the step unconditionally
+
+hypothesis: the schedule is no longer limited by the per-step delay budget. clock_scale 1.8 (9 ns) and 2.0 (10 ns) both give 15 control steps and 3206 cycles, and the knob is at its domain maximum of 2.0, so what sets the step count is the chaining rules and not the delay numbers. CanBeChained refuses flatly every chain whose first operation is a store. A store produces no value, so the only thing a successor can need from it is ordering, and ordering inside one control step is what the starting and ending times along the dependence edge already give; this memory controller STORE is bounded and one cycle. The careful rule bambu intended sits thirty lines below in the same function and is dead code behind the blanket one: refuse when the successor unit registers its primary inputs, which is gen-01 registered-inputs idea applied inside a control step instead of across a call port. This makes that the rule, and keeps the refusal where sharing the step is genuinely not enough, for a successor that is itself a load or a store and has to see the write already performed. The inner loop runs 780 times at three cycles each out of 3206, so one state off the store there is about 24 per cent of latency at weight 0.6, for no extra functional unit.
+
+suite fingerprint: ce0513ef687833d8b17e3d6c015517e3d14dda96980bd9e1f0f031d4c8a657bc
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: fc7d5c35f1d2f646aae2ee94bfa0b6642621193e
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":600,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"WEIGHTED_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.674184650752; best 0.674184650752
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the relaxation is inert, and the schedulers show it is inert by construction. The attribution trial scored 0.674184650752, the incumbent score to every digit, and carries the incumbent rtl fingerprint 57d89dab7ee84f36: 3206 cycles, 15 control steps, 13 states, effective_period_ns 2.5696, area 14670.166, the same cell counts and the same ten critical paths from reg_19 bit 0 into reg_8. No scheduling decision changed, and the two callers say why. Both parametric_list_based and sdc_scheduling2 ask CanBeChained only while walking an operation data-flow out-edges. A store defines no value, so its only out-edges are the memory dependence edges to later accesses of the same memory, which is exactly the case the refined rule still refuses. The blanket rule and the refined rule therefore agree on every pair the schedulers ever query, and the refusal never decided anything on this kernel. That settles the store chaining rule as unreachable from this component and is the useful result of the generation: the next step must change which dependence edges exist or what they cost, not what may be chained after a store. The flag search paid heavily and says where the lever is. timing_model=SIMPLE (t003) won with 0.547747320281, 18.8 per cent below the incumbent, and it moved both terms at once: 3206 to 2576 cycles over 14 control steps and 12 states, effective_period_ns 2.5696 to 1.9185, latency 8238 to 4942 ns, area 14670.166 to 14656.068. That is the EC delay model, which this generation measured as 3.85 times pessimistic (its worst control step is modelled at 9.887 of 10 ns while post-synthesis STA measures 2.53 ns), being replaced wholesale by the simple one; replacing it cuts the real path by a quarter as well as the schedule by a fifth, so the pessimism was buying nothing anywhere. clock_scale 2.0 is confirmed optimal under EC from both sides: 1.8 scored 0.680790644907 and 1.6 scored 0.718719480131. Two proposals were inert with the attribution number exactly, fsm_encoding=binary (t005), which is what auto already picks here, and inline_max_cost=1000 (t008), which shows nothing is left outside kernel_trisolv above 600. Two gave small gains, fsm_encoding=one-hot 0.671850481559 and registered_inputs=yes 0.667168673178, and one-hot with clock_scale 1.8 lost at 0.699829765798. The reference trial scored 1.1276268156.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..a6b85a5c3 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3331,8 +3331,29 @@ bool AllocationInformation::CanBeChained(const unsigned int first_statement_inde
+    auto first_store = behavioral_helper->IsStore(first_statement_index);
+    if(first_store)
+    {
+-      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--No because first is a store");
+-      return false;
++      /// A store produces no value: nothing is read out of it, so the only thing a successor can need
++      /// from it is ordering, and ordering inside one control step is given by the starting and ending
++      /// times the scheduler already computes along the dependence edge. Refusing every chain after a
++      /// store therefore spends a state on it even when the successor only reads registers the store
++      /// never touches. Keep the refusal exactly where sharing the step is not enough:
++      ///  - the successor is itself a load or a store: it has to see the write already performed, and
++      ///    the memory controller performs it at the end of the state the store owns;
++      ///  - the successor's functional unit registers its primary inputs: it captures its operands on
++      ///    the state edge the store is still driving its address and data lines across, so the two
++      ///    cannot be the same edge.
++      /// The second of these is the condition this function already spells out thirty lines below, where
++      /// it is unreachable behind the blanket refusal; this makes it the rule instead of dead code. An
++      /// unbounded store is left to the boundedness test right after, which refuses it anyway.
++      const auto second_is_memory_access = behavioral_helper->IsLoad(second_statement_index) ||
++                                           behavioral_helper->IsStore(second_statement_index);
++      if(second_is_memory_access || is_operation_PI_registered(second_statement_index))
++      {
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "<--No because first is a store and the second one cannot share its control step");
++         return false;
++      }
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---First is a store, but the second one only reads registers it does not write");
+    }
+    if(not is_operation_bounded(first_statement_index))
+    {
+@@ -3359,8 +3380,10 @@ bool AllocationInformation::CanBeChained(const unsigned int first_statement_inde
+    }
+    auto second_store = behavioral_helper->IsStore(second_statement_index);
+ 
+-   if(first_store && !(!is_operation_bounded(second_statement_index)) &&
+-      is_operation_PI_registered(second_statement_index, GetFuType(second_statement_index)))
++   /// Reachable now that a store is no longer refused outright: the one-argument overload is used so
++   /// that a successor with no allocated functional unit answers false instead of asking for its type.
++   if(first_store && is_operation_bounded(second_statement_index) &&
++      is_operation_PI_registered(second_statement_index))
+    {
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--");
+       return false;

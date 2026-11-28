@@ -1,0 +1,164 @@
+# adi, generation 9
+# commit ba7865120b77e1fc2809e43992df3c2314904bee
+
+experiment: polybench-lane-b__nangate45__adi
+
+itr-count: 09
+
+summary: scheduling: put the operations that lie on a recurrence circuit one priority class ahead of the rest of a loop-pipelined block, instead of ordering every operation by a mobility the feedback edges were taken out of
+
+hypothesis: exec<true> builds the whole-block list schedule with the STATIC_MOBILITY priority that --parametric-list-based=2 selects, and ASLAP computes that mobility on flow_graph -- FLSAODG, the graph the feedback edges have already been removed from. An operation that produces a loop-carried value therefore takes its ALAP from the end of the block rather than from the deadline the feedback edge imposes on it, is credited with mobility it does not have, and is allowed to slip to a late control step whenever a unit is contended. Nothing catches that until the verification at the end of exec(), where cs_first_vertex + LP_II < cs_last_vertex + last_vertex_n_cycles rejects the attempt, and the first-fit upward scan at line 2762 simply tries the next II: gen-06 measured BB12 and BB14 at II=17 against minII=10. This patch reconstructs each recurrence circuit from toBeScheduled -- the forward cone of a feedback target intersected with the backward cone of its feedback source, both taken in flow_graph and restricted to the block, so both terminate on an acyclic graph -- and adds the block mobility spread plus one to every operation in it, which puts the recurrence one class ahead while mobility still orders each class. The asymmetry is the point: a late non-recurrence operation costs control steps, paid once per block, while a late recurrence operation costs II, paid by every iteration. maxII is not narrowed the way gen-03 narrowed it, because compute_minmaxII measures maxII with the exec<false> instantiation, which never reaches this code. Expect cycles down at weight 0.6 through a lower II in the two dominant loops, with the parent unit-selection order left intact.
+
+suite fingerprint: ecfebf112a6d6d694b7c5493d468eda41e2d0ff22ebcd686d734ff5cbb12220a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: fe08f9e385e73432d920631aee45dce4fad5f458
+
+parent commit: fe08f9e385e73432d920631aee45dce4fad5f458
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.8,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"yes","rom_duplication":false,"scheduler":"list2","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.782241966034; best 0.729253574978
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The boost did move the schedule, and it moved it the wrong way at the only place that is priced. Attribution 0.782242 against the incumbent bar 0.729254; the tuned score is 0.755447, trial t006, won by registered_inputs=yes, and the reference trial (stock low-level values at clock_scale 1.0) sat at 0.878905. Both numbers are above the bar, so this rejects. What happened is visible in the loop table: the incumbent pipelines four loops, BB8 and BB11 at II=10 and BB12 and BB14 at II=17, while the attribution trial reports only BB8 and BB11, both still at II=10. BB12 and BB14 lost loop pipelining entirely -- no II in the whole window passed the feedback test, so the driver fell back to exec<false> for them -- and cycles went 123180 to 144300, up 17.1 percent, which is the whole regression. Everything else improved and was not worth enough to pay for it: area 40435 to 38042 (down 5.9 percent, MUX2_X1 2711 to 2434, estimated mux area down, muxes 177 to 149), states 193 to 155, storage values 246, and the achieved period 2.152 to 2.136 ns with slack 1.864, the top paths still register to register inside the soft-float multiplier and adder cores this patch never touches. Four findings for the next node. First, the mechanism is too blunt in the direction it was aimed: making the recurrence a strict priority class starves the non-recurrence operations of the contended units, and since every feedback pair in the block has to satisfy cs_first + II >= cs_last + n_cycles, delaying the operations that are not on one circuit breaks the pairs of the others. A bounded boost -- a deadline derived from the feedback edge and folded into the existing mobility, not a class above it -- is the version of this idea still untried. Second, the test is all-or-nothing: losing pipelining on a loop costs far more than settling one II higher, so any future move on this priority must be gated so that it can only ever be tried after the stock order has failed, or applied only to the feedback source rather than the whole circuit. Third, this is the third node to confirm that II, not control steps, prices this design: states fell 38 and csteps held at 129 while cycles still rose 17 percent. Fourth, registered_inputs=yes reversed sign again, 0.755 against the 0.782 attribution here, and under it BB8 and BB11 pipeline at II=9 with minII 7 -- it relaxes the same chaining gate gen-03 found, and on a compiler that has lost two pipelined loops it is the best flag available, which is a property of the broken schedule and not a lead.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index 7b57bd81f..bf0851393 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -63,6 +63,9 @@
+ #include "utility.hpp"
+ #include "xml_document.hpp"
+ 
++#include <algorithm>
++#include <limits>
++#include <list>
+ #include <utility>
+ 
+ #if !HAVE_UNORDERED
+@@ -1068,6 +1071,113 @@ bool parametric_list_based::exec(
+          THROW_UNREACHABLE("");
+    }
+ 
++   /// Recurrence-aware priority, applied only inside a loop-pipelined basic block.
++   ///
++   /// Every metric above comes from ASLAP, and ASLAP runs on flow_graph -- FLSAODG, the
++   /// graph the feedback edges have already been taken out of. An operation that produces a
++   /// loop-carried value therefore gets its ALAP from the end of the block instead of from
++   /// the deadline the feedback edge actually imposes on it, so it is credited with mobility
++   /// it does not have and the list scheduler lets it slip to a late control step whenever a
++   /// unit is contended. Nothing catches that until the verification at the end of this
++   /// function, where `cs_first_vertex + LP_II < cs_last_vertex + last_vertex_n_cycles`
++   /// rejects the whole attempt, and the first-fit upward scan over II simply tries the next
++   /// II up. That is why the two dominant loops of this design settle well above their minII.
++   ///
++   /// The recurrence is reconstructed here from `toBeScheduled`, which compute_minmaxII()
++   /// filled with one (feedback source, feedback target) pair per back edge of this block: an
++   /// operation lies on a recurrence circuit when it is in the forward cone of a feedback
++   /// target and in the backward cone of that same feedback source, both cones taken in
++   /// flow_graph and restricted to this block, so both terminate on an acyclic graph.
++   ///
++   /// Those operations are then put one class ahead of every other operation of the block,
++   /// the offset being the block's own mobility spread plus one, so that mobility still
++   /// orders the operations inside each class and the order stays strict and reproducible.
++   /// The asymmetry is the point: a late non-recurrence operation costs control steps, which
++   /// are paid once per block, while a late recurrence operation costs II, which is paid by
++   /// every iteration of the loop. maxII is not affected, since compute_minmaxII() measures
++   /// it with the exec<false> instantiation, which never reaches this code.
++   if(LPBB_predicate && !toBeScheduled.empty())
++   {
++      CustomUnorderedSet<OpGraph::vertex_descriptor> on_recurrence;
++      for(const auto& [last_vertex, first_vertex] : toBeScheduled)
++      {
++         /// the TYPE_MULTIIF entry and the unfilled phi slots carry a null vertex
++         if(last_vertex == OpGraph::null_vertex() || first_vertex == OpGraph::null_vertex())
++         {
++            continue;
++         }
++         if(Operations.find(last_vertex) == Operations.end() || Operations.find(first_vertex) == Operations.end())
++         {
++            continue;
++         }
++         std::list<OpGraph::vertex_descriptor> to_visit;
++         /// forward cone of the feedback target
++         CustomUnorderedSet<OpGraph::vertex_descriptor> forward_cone;
++         forward_cone.insert(first_vertex);
++         to_visit.push_back(first_vertex);
++         while(!to_visit.empty())
++         {
++            const auto curr = to_visit.front();
++            to_visit.pop_front();
++            for(const auto& oe : flow_graph.out_edges(curr))
++            {
++               const auto tgt = flow_graph.target(oe);
++               if(Operations.find(tgt) != Operations.end() && forward_cone.count(tgt) == 0)
++               {
++                  forward_cone.insert(tgt);
++                  to_visit.push_back(tgt);
++               }
++            }
++         }
++         /// backward cone of the feedback source
++         CustomUnorderedSet<OpGraph::vertex_descriptor> backward_cone;
++         backward_cone.insert(last_vertex);
++         to_visit.push_back(last_vertex);
++         while(!to_visit.empty())
++         {
++            const auto curr = to_visit.front();
++            to_visit.pop_front();
++            for(const auto& ie : flow_graph.in_edges(curr))
++            {
++               const auto src = flow_graph.source(ie);
++               if(Operations.find(src) != Operations.end() && backward_cone.count(src) == 0)
++               {
++                  backward_cone.insert(src);
++                  to_visit.push_back(src);
++               }
++            }
++         }
++         for(const auto v : backward_cone)
++         {
++            if(forward_cone.count(v))
++            {
++               on_recurrence.insert(v);
++            }
++         }
++      }
++      /// a uniform offset would change nothing, so the boost is only worth applying when the
++      /// recurrence is a proper part of the block
++      if(!on_recurrence.empty() && on_recurrence.size() < operations_number)
++      {
++         auto min_priority = std::numeric_limits<int>::max();
++         auto max_priority = std::numeric_limits<int>::min();
++         for(const auto op : Operations)
++         {
++            const auto op_priority = (*Priority)(op);
++            min_priority = std::min(min_priority, op_priority);
++            max_priority = std::max(max_priority, op_priority);
++         }
++         const auto recurrence_boost = max_priority - min_priority + 1;
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---recurrence-aware priority: " + STR(on_recurrence.size()) + "/" + STR(operations_number) +
++                            " operations boosted by " + STR(recurrence_boost));
++         for(const auto v : on_recurrence)
++         {
++            Priority->operator[](v) += recurrence_boost;
++         }
++      }
++   }
++
+    /// priory queues set up
+    unsigned int n_resources = HLS->allocation_information->get_number_fu_types();
+ #if HAVE_UNORDERED

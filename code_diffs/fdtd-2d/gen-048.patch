@@ -1,0 +1,153 @@
+# fdtd-2d, generation 48
+# commit e777a22ddd06a21d7ee8d5abe9d53e080593cad7
+
+experiment: polybench-lane-c__nangate45__fdtd-2d
+
+itr-count: 48
+
+summary: the unit reuse descent in list scheduling keeps a cap only while the block also holds the minimum slack the scheduler credits it with
+
+hypothesis: the parent spends a block schedule slack on functional unit reuse and keeps a cap only while the control step count of the block holds, so cycles are frozen and the only axes left are the period and the area. The parent measurement says its whole gain was the period, 3.0114 to 2.9719 ns, that its area went slightly backwards, and that clock_scale was the one proposal to beat the bar, so the period is the live axis of this pair. The descent, though, cannot see the period: its accept test counts control steps only. The excess starts a cap moves into a later control step are chained behind whatever already sits there, so a cap can hold the step count and still lengthen the longest path inside a step, and the descent keeps it anyway. New mechanism BlockMinimumSlack and a period side to the bar: after each cap step the block is measured with the same slack InternalExec reduces to setMinimumSlack and to the estimated maximum frequency, the free part of the last control step of every operation once its ending time and the setup and hold time are paid, and a cap is kept only when the block both fits in the stock control steps and holds the slack already banked; a cap step that raises the slack raises the bar with it, so the descent never gives back a period gain it has won. By construction the control step count is still the stock one or shorter, so the cycle count cannot grow; what this should move is the achieved period, by refusing the caps that spend slack and keeping the ones, like the soft float subtractor caps of the parent, that win it.
+
+suite fingerprint: d2429c20903fd1d29dd2ccc0b9c122ab01b4773088c26510b6e3ae0ed5531402
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 32426bfefd48f313817c6e7a7a426c54ceb48130
+
+parent commit: d474ad7ae5924d08e682230c9e72088e03ac0a55
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.55,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":1000,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: FAIL
+
+verification: FAIL fdtd-2d, nangate45: the attribution trial misses the nominal clock, achieved critical path 5.3557 ns against the 5.0 ns clock, so it finished with ppa.txt and timing.rpt and no result.json
+
+decision: reject
+
+reason: the mechanism did exactly what it promised inside the scheduler and the gates said the opposite, so this is a FAIL reject with nothing to score. The attribution trial flags/t001, the candidate under the incumbent configuration, holds the invariant: 40826 cycles, 38 control steps and 39 states, identical to the incumbent. The scheduler own figure of merit moved the way the guard was built to move it: minimum slack 0.039706 to 0.205643 ns, estimated maximum frequency 129.70 to 132.55 MHz, registers 43 to 42, two-to-one equivalent multiplexers 192 to 189, flip-flops 718 to 708, modules 2112 to 2114. The chip then contradicted it: area falls 27906.33 to 26269.10, 5.9 percent, but the achieved critical path goes 2.9541 to 5.3557 ns and misses the 5.0 ns nominal clock by 0.356 ns. The worst path is register to register inside the datapath, reg_17 into bit 25 of reg_1 at 5.32 ns of data arrival, against bit 1 of reg_30 into the same reg_1 at 2.91 ns in the incumbent. That is the finding and it is a strong one: on this design the EC model per control step slack ranks two schedules in the opposite order from the gates, crediting the capped schedule with 0.166 ns more slack while it carries 2.40 ns more path, so metering the reuse descent with that slack is worse than not metering it at all. The flags could not rescue it and were not asked to, since the decision rests on the attribution trial, which has no number; for the record the best proposal was clock_scale=1.6 at 0.652533 in flags/t006, with one-hot and clock_scale=1.6 at 0.652054 in flags/t008 and clock_scale=1.5 at 0.673670 in flags/t005, all far above the incumbent 0.606224, and the reference trial scored 0.794200. Three proposals failed the same timing check as the attribution trial: fsm_encoding=one-hot alone, fsm_encoding=binary alone and constmultdiv_score=delay. Two flag results are settled for the rest of this pair. cprf=0.85 is bad here, 0.796858 alone and 0.817890 with one-hot. fsm_encoding is answered: at clock_scale 1.6 one-hot 0.652054 and auto 0.652533 agree to three digits, so the state encoding is not on the critical path of this design even though gen-09 measured a path that started at the state register. For the next step in this component, keep the gen-09 control step test, which is sound, and do not meter the descent with the EC model slack; a second guard has to be one the gates track, such as the count of operations chained into one control step or the depth of the datapath cone feeding the sink register, not the model own per step slack.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp, src/HLS/scheduling/parametric_list_based.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index ff84bc7e9..2669ceffc 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2612,6 +2612,33 @@ void parametric_list_based::compute_function_topological_order()
+    }
+ }
+ 
++double parametric_list_based::BlockMinimumSlack(const OpVertexSet& operations) const
++{
++   const auto realClock = HLS->HLS_C->get_clock_period();
++   const auto setup_hold_time = HLS->allocation_information->get_setup_hold_time();
++   auto min_slack = std::numeric_limits<double>::max();
++   auto measured = false;
++   for(const auto& op : operations)
++   {
++      if(!HLS->Rsch->is_scheduled(op))
++      {
++         continue;
++      }
++      const auto et = ending_time.find(op);
++      if(et == ending_time.end())
++      {
++         continue;
++      }
++      /// the same slack InternalExec computes for the whole function, for one operation of this block
++      const auto endControlStep = HLS->Rsch->get_cstep_end(op).second;
++      const auto slack =
++          double(endControlStep + 1) * clock_cycle - et->second + realClock - clock_cycle - setup_hold_time;
++      min_slack = std::min(min_slack, slack);
++      measured = true;
++   }
++   return measured ? min_slack : 0.0;
++}
++
+ void parametric_list_based::ScheduleWithUnitReuse(const OpVertexSet& operations, unsigned int ctrl_steps)
+ {
+    std::vector<std::pair<OpGraph::vertex_descriptor, OpGraph::vertex_descriptor>> emptyVector;
+@@ -2640,11 +2667,18 @@ void parametric_list_based::ScheduleWithUnitReuse(const OpVertexSet& operations,
+    }
+    const auto base_span = base.second;
+    auto reached_peak = fu_type_peak;
++   /// The period side of the bar: the minimum slack this block has banked, starting from the stock schedule's.
++   /// Control steps alone say nothing about the period, because the excess starts a cap moves into a later
++   /// control step are chained behind what already sits there, so a cap can hold the step count and still
++   /// lengthen the longest path inside a step. A cap step that lowers this number is refused, and a cap step
++   /// that raises it raises the bar with it, so the descent never gives back a period gain it has won.
++   auto banked_slack = BlockMinimumSlack(operations);
+ 
+    /// Walk the cap of one unit type down at a time, most replicated type first, and keep a cap only while
+-   /// the block still fits in the control steps the stock schedule used. The control step count of the block
+-   /// is therefore never worse than the stock one, so the cycle count of the design cannot grow; what the cap
+-   /// buys is a lower number of instances of the capped type for the module binding that follows.
++   /// the block still fits in the control steps the stock schedule used and holds its banked minimum slack.
++   /// The control step count of the block is therefore never worse than the stock one, so the cycle count of
++   /// the design cannot grow, and its estimated period is never worse either; what the cap buys is a lower
++   /// number of instances of the capped type for the module binding that follows.
+    CustomOrderedSet<unsigned int> closed;
+    while(true)
+    {
+@@ -2666,13 +2700,26 @@ void parametric_list_based::ScheduleWithUnitReuse(const OpVertexSet& operations,
+       const auto saved_cap = fu_type_cap;
+       fu_type_cap[target] = target_peak - 1;
+       const auto trial = schedule_once();
+-      if(trial.first && trial.second <= base_span)
++      const auto trial_slack = trial.first ? BlockMinimumSlack(operations) : 0.0;
++      if(trial.first && trial.second <= base_span && trial_slack >= banked_slack - EPSILON)
+       {
+          reached_peak = fu_type_peak;
++         banked_slack = std::max(banked_slack, trial_slack);
+          INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, output_level,
+                         "---   unit reuse: " + HLS->allocation_information->get_fu_name(target).first + "-" +
+                             HLS->allocation_information->get_fu_name(target).second + " held to " +
+-                            STR(target_peak - 1) + " starts per control step in " + STR(base_span) + " steps");
++                            STR(target_peak - 1) + " starts per control step in " + STR(base_span) +
++                            " steps, minimum slack " + STR(trial_slack));
++      }
++      else if(trial.first && trial.second <= base_span)
++      {
++         fu_type_cap = saved_cap;
++         closed.insert(target);
++         INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, output_level,
++                        "---   unit reuse refused: " + HLS->allocation_information->get_fu_name(target).first + "-" +
++                            HLS->allocation_information->get_fu_name(target).second + " at " +
++                            STR(target_peak - 1) + " starts per control step costs the period, minimum slack " +
++                            STR(trial_slack) + " against " + STR(banked_slack));
+       }
+       else
+       {
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index 03ff27ab2..6546a1dab 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -161,10 +161,23 @@ class parametric_list_based : public SchedulingStep
+    /// is forced to open, because operations sharing a control step are never compatible.
+    CustomMap<unsigned int, unsigned int> fu_type_peak;
+ 
++   /**
++    * The minimum slack of one basic block in the schedule currently held: for every scheduled operation of
++    * the block, how much of its last control step is still free once its ending time and the setup/hold time
++    * are paid. This is the same figure of merit InternalExec reduces over the whole function to
++    * setMinimumSlack and to the estimated maximum frequency, so it is the period the design will be asked to
++    * run at. It is not clamped at zero, so a schedule that makes an already-tight operation tighter is
++    * visible to the caller.
++    * @param operations are the operations of the basic block
++    * @return the smallest slack in ns over those operations, or 0 when none of them is scheduled
++    */
++   double BlockMinimumSlack(const OpVertexSet& operations) const;
++
+    /**
+     * Schedule one basic block with the list based heuristic, then spend the schedule's slack on functional
+     * unit reuse instead of parallelism: lower the per-control-step cap of the most replicated unconstrained
+-    * unit type by one and schedule again, keeping the result only while the control step count does not grow.
++    * unit type by one and schedule again, keeping the result only while the control step count does not grow
++    * and the block's minimum slack does not fall below the slack already banked.
+     * @param operations are the operations of the basic block
+     * @param ctrl_steps is the first control step available to this basic block
+     */

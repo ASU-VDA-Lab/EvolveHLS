@@ -1,0 +1,56 @@
+# floyd-warshall, generation 10
+# commit f017c95852c3834ed68ae2d0060ee2900fb42b42
+
+experiment: polybench-lane-b__nangate45__floyd-warshall
+
+itr-count: 10
+
+summary: credit an empty register the weight of the weakest pairing that still forces a write multiplexer, so only same-instance values share one
+
+hypothesis: the parent rates a register by its weakest pairing and credits an empty register the neutral weight 3, so it packs a value into any register whose weakest member pairs at weight 4 or 5. Those two weights are not the same thing in the netlist. Weight 5 is "both values come from the same functional unit instance", so the register write port stays single-producer and carries no multiplexer. Weight 4 is "two instances of one functional unit that share an input", and on this kernel the adders and comparators are vertex-bounded, so their fu_unit_index is INFINITE_UINT and weight 4 is exactly the case that fires for them; packing those puts a 2-input multiplexer between an adder output and a register input, on the path that must close in one period. That is the trade the parent measured, area 1.8 percent down and the achieved path 1.41ns against 1.36ns. Raising the neutral weight one notch to 4 confines the rule to weight 5 pairings, so grouping never adds a multiplexer in front of a register. It should give back the period the parent lost and keep part of its area win.
+
+suite fingerprint: 9ddfca34be52c259dd3b8e697a568854536d20e18c8bf49638956a8504bbaf2b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: bfaf7e93f3c713c9e6c50a2cc54590b73cf9ac6b
+
+parent commit: d9801840008643c9d64307ddd4092b95305bddd9
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":100,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 1.06445383111; best 0.511048479548
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the threshold move is worse than the parent on both trials that can be compared, and the attribution trial rejects it by a wide margin: 1.06445383111 against the bar 0.511048479548. The patch is not inert, rtl.diff sits in the attribution trial flags/t001. Read the attribution trial carefully, because the incumbent flag configuration has moved to inline_max_cost=10 since the parent was measured and that is a non-inlined operating point: 136862 cycles, 13 control steps, 11 states, 49 modules, 18 storage values, 13 registers, 6 multiplexers, area 7796.993 and an achieved path of 3.19ns at an effective period of 3.2260ns. The parent commit cannot be compared at its own 0.524775, which was measured at inline_max_cost=1000; what can be compared is gen-09, whose scheduling patch left the RTL equal to its parent gen-04 and which therefore measures gen-04 compiler under exactly these flags at 1.03025. Against that, crediting an empty register weight 4 instead of 3 costs 3.3 percent here. The tuned trial is where the hypothesis can be read: proposal 4, inline_max_cost=100, flags/t006, 0.513718797896739, crosses the inlining threshold and returns to 82862 cycles, 11 control steps, 9 states and 4 multiplexers. There the prediction half held. The path is 1.30ns at an effective period of 1.3336ns, against 1.33ns on the bar run and 1.41ns on the parent, so refusing the weight 4 pairings did take the multiplexer off the register write path. The area paid for it: the same refusal spreads 33 storage values over 30 registers where the incumbent uses 10, and area is 7229.083 against the 7073.738 of the run whose 0.511 cost is the bar. Under the 0.6 latency and 0.4 area weights that is 0.513718797896739 against 0.511048479548, a 0.5 percent miss, so even the best configuration of this compiler does not reach the incumbent. The flag search measured 9 trials, 7 proposed, 0 failed, 0 dropped, and the winner is proposal 4 and not the attribution trial. Five proposals returned the attribution score to the last digit: inline_max_cost=20 and 30 (flags/t003, t004), fsm_encoding=binary with inline_max_cost=20 (t007), registered_inputs=no (t008) and the two together (t009). This design therefore inlines its body somewhere between 50 and 100, fsm_encoding=binary is what auto already picks, and registered_inputs=no is what auto already picks; inline_max_cost=50 was worse again at 1.09005512818. The reference trial, stock low-level values at inline_max_cost=60 and clock_scale 1.0, is 0.865919041191. Timing closes everywhere, 6.774ns of slack on the nominal clock in the attribution trial and 8.666ns in the tuned trial. The lesson for the next step in this component is that the weight 4 pairings are worth keeping: the multiplexer they force costs less than the extra registers refusing them buys, so a rule that prices the write multiplexer should charge for it rather than refuse the pairing outright.
+
+targeted files: src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+index 4994416b9..93c099ccd 100644
+--- a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
++++ b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+@@ -45,9 +45,12 @@
+ template <typename vertex_type>
+ struct register_filter_clique : public filter_clique<vertex_type>
+ {
+-   /// Compatibility weight credited to an empty register, between "one value reads the other" (3) and
+-   /// "both values come from the same functional unit instance" (5).
+-   static constexpr int NEUTRAL_WEIGHT = 3;
++   /// Compatibility weight credited to an empty register. 4 is "the two values come from two instances of
++   /// one functional unit that share an input", the weakest pairing that still puts a multiplexer on the
++   /// register write port, and 5 is "both values come from the same functional unit instance", which puts
++   /// none there. Crediting an empty register 4 keeps only the weight 5 pairings, so grouping never adds a
++   /// multiplexer in front of a register.
++   static constexpr int NEUTRAL_WEIGHT = 4;
+    /// Separates the two terms of the sharing cost: the pairing weight decides, the number of values
+    /// already bound breaks ties.
+    static constexpr size_t SHARING_COST_SCALE = 64;

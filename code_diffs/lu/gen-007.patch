@@ -1,0 +1,175 @@
+# lu, generation 7
+# commit 893abdb9e4cf451539ca6944365fe99e4df75c31
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 07
+
+summary: module binding charges a sharing pair the multiplexer delay estimate_muxes measured on that very pair, in place of the blanket one-level mux delay, for units large enough for sharing to pay
+
+hypothesis: in cdfc_module_binding an edge of the compatibility graph is the whole sharing decision, because weight_computation zeroes _w and the pair is then never shared. Its cond1 rule zeroes _w whenever either operand's slack falls under mux_time, a blanket one-level 2-to-1 mux delay charged to every pair of a given unit however much multiplexing that pair would really need. estimate_muxes has already walked this very pair's input ports in the same call, so the real charge is in hand: a pair that draws every operand from the same sources needs no mux and pays nothing, while a pair whose port would see three or more distinct sources pays two levels, not one. Ask estimate_muxes for the delay as well and spend the measured figure. That is gen-02's principle, price by what was measured on the object rather than by a conservative stand-in, moved out of estimate_call_delay and into the binder. Carrying gen-01's principle that size decides and only modules large enough for sharing to pay get the special treatment, the measured charge is taken only where compute_normalized_area reaches small_normalized_resource_area, the same measured size compute_condition2 already uses the other way round to send cheap logic back to replication. The metrics to move are area, through units that stop being replicated once the phantom mux charge is gone, and latency through effective_period_ns, because a pair whose port needs a three-input mux now loses its edge instead of putting two mux levels on the path. Cycles should not move, since binding runs after scheduling and does not change the control steps.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: 79b2bbf11b07513a6b68e885a8bc35f67634147c
+
+operator: e2 4415af1fcf94d58e9368977927be3a650859d35e
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.659048430921938,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":160,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.602100547112; best 0.560330758973
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.602100547112 against an incumbent of 0.560330758973, so the compiler change does not beat the bar. It is also inert. Under the incumbent flags it gives 89186 cycles, area 15984.206, critical path 2.82 ns, effective period 2.856904698653 ns, 26 control steps, 25 states, 31 registers, 49 muxes and 577 MUX2_X1 cells, which is column for column the netlist the flag trace already records for this exact configuration at gen-03 flags/t008 and at gen-04 flags/t008 and t010. The size gate is why. compute_normalized_area divides a unit's area by the mux area at its own precision and clamps the numerator down to that mux area whenever the two sit within 4, so every bit-level unit normalizes to 1.0 or less and never reaches the 2.0 gate, and kernel_lu's module binding is made almost entirely of those: ui_shr_node_FU 115, ui_and_node_FU 114, ui_shl_node_FU 113, ui_or_node_FU 81, ui_select_node_FU 54 and ui_eq_node_FU 52, against 19 adders and a single multiplier. Carrying gen-01's size principle through normalized area therefore admitted almost nothing and the measured mux charge never replaced the blanket one. That repeats gen-01's own failure in a new place, where the size test selects modules that are not the ones the pass decides about. A later generation in this component should drop the gate and charge the measured mux delay on every unit cond1 admits, or gate on something that separates these units from each other, such as operand bit width, port fan-in, or the pair's own total_muxes, but never on normalized area. The distance to the incumbent is gen-05's accepted module_allocation change, which this branch, cut from gen-02, does not carry, and rtl.diff against the incumbent is one extra multiplexer leg, selector_MUX_88_reg_0_0_0_6. The flag search added nothing on top. The attribution trial won the search at 0.602100547112 against a reference trial of 0.957323232353, and no proposal beat it: the best was constmul_enable=false at flags/t009 with 0.608287360763, constmultdiv_score=atp returned the attribution trial's number to the last digit, shared_input_registers=true cost 0.617152177654, clock_scale=1.6 cost 0.663718401633, and registered_inputs=yes was worst at 0.740297916301.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp, src/HLS/binding/module/cdfc_module_binding.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..9a770e100 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -1362,6 +1362,8 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+          const auto fu_prec = allocation_information->get_prec(fu_s1);
+          const auto cond1 = compute_condition1(lib_name, allocation_information, local_mux_time, fu_s1);
+          const auto cond2 = compute_condition2(cond1, fu_prec, resource_area, small_normalized_resource_area);
++         /// large enough for sharing to pay for itself: the same measured size cond2 uses the other way round
++         const auto large_resource = resource_area >= small_normalized_resource_area;
+ 
+          const auto cv_it_end = fu_cv.second.end();
+          for(auto cv_it = fu_cv.second.begin(); cv_it != cv_it_end;)
+@@ -1424,8 +1426,8 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+                   continue;
+                }
+ 
+-               _w = weight_computation(cond1, cond2, *cv1_it, *cv2_it, local_mux_time, dfg, fu, slack_time,
+-                                       starting_time,
++               _w = weight_computation(cond1, cond2, large_resource, *cv1_it, *cv2_it, local_mux_time, dfg, fu,
++                                       slack_time, starting_time,
+ #ifdef HC_APPROACH
+                                        hc,
+ #endif
+@@ -1863,6 +1865,8 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+                 (disabling_slack_based_binding ? -std::numeric_limits<double>::infinity() : mux_time);
+             const auto cond1 = compute_condition1(lib_name, allocation_information, local_mux_time, partition.first);
+             const auto cond2 = compute_condition2(cond1, fu_prec, resource_area, small_normalized_resource_area);
++            /// large enough for sharing to pay for itself: the same measured size cond2 uses the other way round
++            const auto large_resource = resource_area >= small_normalized_resource_area;
+ 
+             /// add the edges
+             const cdfc_graph CG_subgraph(
+@@ -1881,7 +1885,8 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+ #endif
+                   continue; /// only one edge is needed to build the undirected compatibility graph
+                }
+-               _w = weight_computation(cond1, cond2, src, tgt, local_mux_time, dfg, fu, slack_time, starting_time,
++               _w = weight_computation(cond1, cond2, large_resource, src, tgt, local_mux_time, dfg, fu, slack_time,
++                                       starting_time,
+ #ifdef HC_APPROACH
+                                        hc,
+ #endif
+@@ -2014,7 +2019,8 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+                      {
+                         continue; /// only one edge is needed to build the undirected compatibility graph
+                      }
+-                     _w = weight_computation(cond1, cond2, src, tgt, local_mux_time, dfg, fu, slack_time, starting_time,
++                     _w = weight_computation(cond1, cond2, large_resource, src, tgt, local_mux_time, dfg, fu,
++                                             slack_time, starting_time,
+ #ifdef HC_APPROACH
+                                              hc,
+ #endif
+@@ -2469,8 +2475,9 @@ bool cdfc_module_binding::can_be_clustered(OpGraph::vertex_descriptor v, const O
+    return true;
+ }
+ 
+-int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::vertex_descriptor v1,
+-                                            OpGraph::vertex_descriptor v2, const double mux_time,
++int cdfc_module_binding::weight_computation(bool cond1, bool cond2, bool large_resource,
++                                            OpGraph::vertex_descriptor v1, OpGraph::vertex_descriptor v2,
++                                            const double mux_time,
+                                             const OpGraph&
+ #ifndef NDEBUG
+                                                 fsdg
+@@ -2497,6 +2504,9 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+    size_t in1 = con_rel.find(v1)->second.size();
+    size_t in2 = con_rel.find(v2)->second.size();
+    unsigned int total_muxes = 0;
++   /// The multiplexer delay this very pair would really pay, measured below by estimate_muxes. Negative means
++   /// the pair was never measured, because the two operations do not even have the same number of input ports.
++   double measured_mux_time = -1.0;
+    if(in1 == in2)
+    {
+       // std::cerr << "same number of operand" << std::endl;
+@@ -2510,11 +2520,14 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+       cluster[1] = v2;
+       unsigned int n_shared;
+       double mux_area_estimation, mux_time_estimation;
+-      estimate_muxes<false, false>(con_rel, prec, mux_time_estimation, mux_area_estimation, cluster, total_muxes,
+-                                   n_shared, converter, HLSMgr, HLS, debug_level);
++      /// Ask for the delay estimation as well: the mux tree each input port of this pair would really need is
++      /// known right here, and the slack test below is about exactly that tree.
++      estimate_muxes<true, false>(con_rel, prec, mux_time_estimation, mux_area_estimation, cluster, total_muxes,
++                                  n_shared, converter, HLSMgr, HLS, debug_level);
++      measured_mux_time = mux_time_estimation;
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "---total_muxes=" + STR(total_muxes) + " n_shared=" + STR(n_shared) +
+-                         " n_inputs=" + STR(n_inputs));
++                         " n_inputs=" + STR(n_inputs) + " measured_mux_time=" + STR(measured_mux_time));
+       // std::cerr << "total_muxes " << total_muxes << " n_shared " << n_shared << " n_inputs " << n_inputs << " " <<
+       // GET_OP(fsdg, v1) + "-" + GET_OP(fsdg, v2) << std::endl;
+ 
+@@ -2548,12 +2561,28 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                   "---cond1=" + (cond1 ? std::string("T") : std::string("F")) +
+                       " cond2=" + (cond2 ? std::string("T") : std::string("F")));
++   /// The slack test below asks whether these two operands can absorb the multiplexer that sharing inserts in
++   /// front of the unit. Stock bambu charges every pair of a given unit the same blanket figure: one level of a
++   /// 2-to-1 mux at this precision, whatever the pair would really cost. estimate_muxes has just walked this very
++   /// pair's input ports and knows the tree each one needs, so the real charge is already in hand: a pair that
++   /// already draws every operand from the same sources needs no mux at all and pays nothing, while a pair whose
++   /// port would see three or more distinct sources pays two levels, not one. Charge what was measured on the
++   /// pair, so the test matches the hardware it is about to decide on.
++   /// The measured charge is taken only where the unit is large enough for sharing to pay for itself, by the same
++   /// measured size compute_condition2 already uses to send a unit below small_normalized_resource_area back to
++   /// replication. Under that size the blanket charge stays, so cheap logic keeps replicating.
++   double effective_mux_time = mux_time;
++   if(large_resource && measured_mux_time >= 0.0)
++   {
++      effective_mux_time = measured_mux_time;
++   }
++
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                   "---Weight before=" + STR(_w) + " v1_slack=" + STR(v1_slack) + " v2_slack=" + STR(v2_slack) +
+                       " threshold=" + STR(threshold1) + " resource_type=" + " mux_time=" + STR(mux_time) +
+-                      " prec=" + STR(prec));
++                      " effective_mux_time=" + STR(effective_mux_time) + " prec=" + STR(prec));
+ 
+-   if(cond1 && _w <= threshold1 && ((v1_slack < mux_time) || (v2_slack < mux_time)))
++   if(cond1 && _w <= threshold1 && ((v1_slack < effective_mux_time) || (v2_slack < effective_mux_time)))
+    {
+       _w = 0;
+ #ifdef HC_APPROACH
+diff --git a/src/HLS/binding/module/cdfc_module_binding.hpp b/src/HLS/binding/module/cdfc_module_binding.hpp
+index 4f15537ac..39dae8e16 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.hpp
++++ b/src/HLS/binding/module/cdfc_module_binding.hpp
+@@ -198,8 +198,9 @@ class cdfc_module_binding : public fu_binding_creator
+    bool can_be_clustered(gc_vertex_descriptor v, const OpGraph& fsdg, const fu_bindingConstRef fu,
+                          const CustomUnorderedMap<gc_vertex_descriptor, double>& slack_time, const double mux_time);
+ 
+-   int weight_computation(bool cond1, bool cond2, gc_vertex_descriptor v1, gc_vertex_descriptor v2,
+-                          const double mux_time, const OpGraph& fdfg, const fu_bindingConstRef fu,
++   int weight_computation(bool cond1, bool cond2, bool large_resource, gc_vertex_descriptor v1,
++                          gc_vertex_descriptor v2, const double mux_time, const OpGraph& fdfg,
++                          const fu_bindingConstRef fu,
+                           const CustomUnorderedMap<gc_vertex_descriptor, double>& slack_time,
+                           CustomUnorderedMap<gc_vertex_descriptor, double>& starting_time,
+ #ifdef HC_APPROACH

@@ -1,0 +1,101 @@
+# mvt, generation 6
+# commit 7cdd15ed691a648a7f233cbb739317fd9ee2d236
+
+experiment: polybench-lane-e__nangate45__mvt
+
+itr-count: 06
+
+summary: list scheduling admits a chained operation only while the chain stays under 0.75 of the control step, not up to the whole period
+
+hypothesis: the chaining tests in CheckSchedulabilityConditions admit an operation chained after a predecessor of the same control step whenever the chain still fits the full period, so the scheduler fills each step to the brim and leaves the next nearly empty. The incumbent models its longest step at 9.04 of the 10 ns it schedules against, minimum slack 0.96 ns, and that step, stage 1 of the soft-float adder, is the real critical path at 3.79 ns. The cost takes latency as the cycle count times the achieved period, the nominal period less the slack, so capping a chain at 0.75 of the step should balance the steps and cut the achieved period at an unchanged cycle count. The tests bounding a step on its own keep the whole period, so an operation alone in its step still fits and no step is added: the adder keeps 2 cycles and the loop keeps II=2.
+
+suite fingerprint: bbf7feed0ac431bb5b2ec3ecb833a4dee872c72c0874bba82e715a16205d14a3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: ee65608d0ba7fdf3dd56bdabad56f55ecc57dc95
+
+parent commit: ee65608d0ba7fdf3dd56bdabad56f55ecc57dc95
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"WEIGHTED_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.588903883002; best 0.577350829269
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism worked and still costs more than it returns. The attribution trial keeps every cycle, 2999 cycles over 12 control steps and 19 states at II=2 with iteration latency 6, and the modelled slack of the longest step rises 0.96 to 2.91 ns, so that step went 9.04 to 7.09 ns of its 10 ns budget, just under the 7.5 ns the cap allows; the achieved period falls 3.79 to 3.533 ns and the latency term 0.1956 to 0.1823. But cutting chains earlier pushes more values across step boundaries: registers 21 to 25, flip-flops 641 to 769, MUX2_X1 773 to 1125, area 16289 to 17420. The area term rises 0.3802 to 0.4066 and the score is 0.588904 against the bar 0.577351, so the 0.4 area weight beats the frequency it buys by two to one. The flag search found more than the compiler lost: inline_max_cost=200 won at tuned 0.535148, holding 2999 cycles at a 3.128 ns period for 16013 area, below the incumbent on both terms, where that same flag on the incumbent scheduler cost 0.594 with 19867 area. No other proposal beat the attribution trial and the reference trial is 0.705978. The cap is worth keeping only if a successor pays for the extra step-crossing registers, by relaxing it toward 0.85 or by applying it to the step holding the longest chain rather than to every step.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..43b6d3291 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -364,6 +364,14 @@ static bool has_element_in_common(const std::set<std::string>& set1, const std::
+    return false;
+ }
+ 
++/// Fraction of the control step a chain of operations may occupy. An operation that is chained
++/// after a predecessor ending inside the current control step is admitted only while the chain
++/// stays below this fraction of the period; an operation starting at the beginning of the step is
++/// always admitted, whatever it costs. Set to 1.0 the admission test fills every step up to the
++/// period and leaves the next one nearly empty, so the one longest chain alone fixes the frequency
++/// the netlist achieves, while the steps after it are idle for most of their period.
++#define CHAINING_BUDGET_FRACTION 0.75
++
+ void parametric_list_based::CheckSchedulabilityConditions(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor& current_vertex,
+     unsigned int current_cycle, double& current_starting_time, double& current_ending_time,
+@@ -388,12 +396,18 @@ void parametric_list_based::CheckSchedulabilityConditions(
+                                      current_ending_time, current_stage_period, cannotBeChained1, res_binding, schedule,
+                                      phi_extra_time, setup_hold_time);
+    const auto complex_op = (current_ending_time - current_starting_time) > setup_hold_time;
++   /// The end of the budget a chained operation is admitted against. Only the tests guarded by
++   /// current_starting_time > ccst, the ones deciding whether this operation may be chained after a
++   /// predecessor of the same control step, use it; the tests bounding the step itself keep the
++   /// whole period, so an operation that is alone in its step still fits whatever it costs.
++   const auto chaining_cycle_ending_time =
++       current_cycle_starting_time + (CHAINING_BUDGET_FRACTION * clock_cycle);
+    const auto is_pipelined = HLS->allocation_information->get_initiation_time(fu_type, current_vertex) != 0;
+    const auto n_cycles = HLS->allocation_information->get_cycles(fu_type, current_vertex, flow_graph);
+    pipeliningCond = is_pipelined && (current_starting_time > ccst) &&
+                     ((current_stage_period + current_starting_time + setup_hold_time + phi_extra_time +
+                               (complex_op ? scheduling_mux_margins : 0) >
+-                          (current_cycle_ending_time) ||
++                          (chaining_cycle_ending_time) ||
+                       unbounded_chaining));
+    if(pipeliningCond)
+    {
+@@ -405,7 +419,7 @@ void parametric_list_based::CheckSchedulabilityConditions(
+        (current_starting_time >= current_cycle_ending_time) ||
+        ((!is_pipelined && !(curr_vertex_type & TYPE_RET) && n_cycles == 0 && (current_starting_time > ccst)) &&
+         (current_ending_time + setup_hold_time + phi_extra_time + (complex_op ? scheduling_mux_margins : 0) >
+-         current_cycle_ending_time) &&
++         chaining_cycle_ending_time) &&
+         (current_ending_time - current_starting_time) > (10 * EPSILON));
+    if(cannotBeChained0)
+    {
+@@ -441,7 +455,7 @@ void parametric_list_based::CheckSchedulabilityConditions(
+                 ((!is_pipelined && n_cycles > 0 && current_starting_time > ccst) &&
+                  current_ending_time - (n_cycles - 1) * clock_cycle + setup_hold_time + phi_extra_time +
+                          (complex_op ? scheduling_mux_margins : 0) >
+-                     current_cycle_ending_time);
++                     chaining_cycle_ending_time);
+    if(MultiCond0)
+    {
+       return;
+@@ -509,7 +523,7 @@ void parametric_list_based::CheckSchedulabilityConditions(
+       {
+          cannotBeChained3 = current_ending_time - (n_cycles - 1) * clock_cycle + setup_hold_time + phi_extra_time +
+                                 HLS->allocation_information->EstimateControllerDelay() >
+-                            current_cycle_ending_time;
++                            chaining_cycle_ending_time;
+       }
+    }
+    if(cannotBeChained3)

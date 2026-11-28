@@ -1,0 +1,279 @@
+# trmm, generation 32
+# commit 35132db59422ca208e14f7cbf19e441a5f238f20
+
+experiment: polybench-lane-b__nangate45__trmm
+
+itr-count: 32
+
+summary: scheduling: sequence two concurrent operations of one shareable unit wherever the as-soon-as-possible SDC solution leaves the control steps to pay for it
+
+hypothesis: solve_SDCNeg returns the shortest-path solution of the difference-constraint system and the system carries no objective term, so every operation sits in the earliest control step its constraints allow. Operations with slack therefore pile into the first steps and raise each unit type's peak concurrency, which is the lower bound on the instances cdfc_module_binding has to allocate for it. After the refinement loop converges, this pass walks each basic block of the loop, groups its operations by functional unit, keeps the units whose area is at least the multiplexer sharing would add (synthesized, unconstrained, non-memory, non-proxy, wider than a byte, compute_normalized_area >= 1), and asks a copy of the solver to sequence two of them that share a control step. It keeps the sequencing only when the copy is feasible, the loop still ends in the same control step and no basic block spans more control steps than before, so the move costs no cycle; it should move area down by letting the binder cover both operations with one instance, at the price of a multiplexer and a longer value lifetime.
+
+suite fingerprint: 879363efb887b0e02e28542a02a57098f14c0693758d4edb148f999f347a2dd2
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 4250f6596aa5ac39d14780fff59cce17ec2dacf8
+
+parent commit: c7b561e92f5cf97f67e927bc563ad28ab1e1c6ae
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.7,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":150,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.679160686913; best 0.652813167058
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial scores 0.679161 against the bar of 0.652813, so the generation rejects, and its score is the parent gen-29's 0.679161 to every digit printed: on trmm the pass accepted no move, and the candidate compiler builds the parent's netlist. The run says why. The incumbent schedules against a clock 1.62 times the nominal one, which chains the kernel into 14 control steps held in 12 states, so a basic block here spans one or two steps; sequencing two operations inside such a block adds a state to it and the span guard refuses the move, which is the guard doing its job rather than a bug. The free slack the mechanism spends only exists in blocks that already span more steps than their widest operation needs, and this design, at this clock scale, has none. The flag search still found a win on top: proposal 1, clock_scale 1.7, scores 0.675041 in flags/t003 with 13 control steps and 18020 cycles against the attribution trial's 14 and 18506, repeating the same move's result in gen-20 and gen-31 and confirming that the gain comes from the flags and not from the patch. 1.75 overshoots at 0.756355 and 1.65 undershoots at 0.685904. Three proposals returned the attribution trial's score exactly - registered_inputs=no, constmultdiv_score=area and constmul_kcm_enable=false - so none of those three touches this design. The reference trial, the incumbent's high-level values on stock low-level ones, costs 1.101870. The lesson for this component is that a slack-spending pass needs slack to spend: at a clock scale this aggressive the schedule is already as narrow as the states allow, and an area mechanism in scheduling has to create its own room, by lengthening a block that pays for itself, rather than wait for room the chaining has already taken.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..81a112de0 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -56,7 +56,11 @@
+ #include "string_manipulation.hpp"
+ 
+ #include <boost/range/adaptor/reversed.hpp>
++#include <algorithm>
++#include <limits>
+ #include <list>
++#include <map>
++#include <vector>
+ 
+ CONSTREF_FORWARD_DECL(Schedule);
+ 
+@@ -127,6 +131,214 @@ bool SDCScheduling2::HasToBeExecuted() const
+    return bb_version == 0 && SchedulingStep::HasToBeExecuted();
+ }
+ 
++namespace
++{
++   /// Upper bound on the solver calls the free-slack pass may spend on one loop.
++   const unsigned int max_free_slack_solves = 64;
++
++   /// The control step the SDC solution gives a variable. A variable the solver left out of the system starts at
++   /// step 0, which is how the caller reads it back too.
++   int sdc_step(const std::map<unsigned int, int>& vals, const unsigned int varindex)
++   {
++      const auto found = vals.find(varindex);
++      return found != vals.end() ? found->second : 0;
++   }
++
++   /// A unit is worth sequencing when the module binder could cover two of its operations with one instance and
++   /// that instance costs at least as much as the multiplexer the sharing adds. The tests are the binder's own: a
++   /// synthesized datapath unit, with no dedicated binding and no constraint on its number, not a memory nor a
++   /// proxy, wider than a byte, and with an area of at least one multiplexer once normalized.
++   bool is_serializable_unit(const unsigned int fu_type, const AllocationInformationConstRef allocation_information)
++   {
++      if(allocation_information->is_artificial_fu(fu_type) || !allocation_information->has_to_be_synthetized(fu_type))
++      {
++         return false;
++      }
++      if(allocation_information->is_vertex_bounded(fu_type) ||
++         allocation_information->get_number_fu(fu_type) != INFINITE_UINT)
++      {
++         /// a unit with a constrained number is already sequenced by the resource constraints above
++         return false;
++      }
++      if(allocation_information->is_memory_unit(fu_type) || allocation_information->is_proxy_unit(fu_type) ||
++         allocation_information->get_number_channels(fu_type) >= 1)
++      {
++         /// memory ports are sized by the number of channels, not by how many accesses share a control step
++         return false;
++      }
++      if(allocation_information->get_prec(fu_type) <= 8)
++      {
++         return false;
++      }
++      return allocation_information->estimate_mux_area(fu_type) > 0.0 &&
++             allocation_information->compute_normalized_area(fu_type) >= 1.0;
++   }
++
++   /// The control step after the last one these operations occupy.
++   int operations_end(const std::vector<OpGraph::vertex_descriptor>& operations,
++                      const CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int>& operation_to_varindex,
++                      const std::map<unsigned int, int>& vals,
++                      const AllocationInformationConstRef allocation_information)
++   {
++      int end = 0;
++      for(const auto operation : operations)
++      {
++         const auto step = sdc_step(vals, operation_to_varindex.at(operation));
++         end = std::max(end, step + static_cast<int>(allocation_information->GetCycleLatency(operation)));
++      }
++      return end;
++   }
++
++   /// How many control steps these operations span. For the operations of one basic block this is the states one
++   /// execution of that block costs, so keeping it is what makes a move free in cycles.
++   int operations_span(const std::vector<OpGraph::vertex_descriptor>& operations,
++                       const CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int>& operation_to_varindex,
++                       const std::map<unsigned int, int>& vals,
++                       const AllocationInformationConstRef allocation_information)
++   {
++      if(operations.empty())
++      {
++         return 0;
++      }
++      auto first = std::numeric_limits<int>::max();
++      for(const auto operation : operations)
++      {
++         first = std::min(first, sdc_step(vals, operation_to_varindex.at(operation)));
++      }
++      return operations_end(operations, operation_to_varindex, vals, allocation_information) - first;
++   }
++
++   /// Free-slack unit serialization.
++   /// The solver returns the as-soon-as-possible solution of the constraint system, so every operation with slack
++   /// sits in the earliest control step its constraints allow. Operations therefore pile up in the first steps, and
++   /// each unit type's peak concurrency - the number of instances the module binder has to allocate for it - is
++   /// higher than the schedule needs. This pass sequences two operations of one shareable unit that a basic block
++   /// holds in the same control step, and keeps the sequencing only when the loop still ends in the same control
++   /// step and no basic block spans more control steps than before. Such a move costs no cycle and leaves the binder
++   /// free to cover both operations with one instance.
++   void serialize_free_slack(sdc_solver& solver, std::map<unsigned int, int>& vals,
++                             const std::set<BBGraph::vertex_descriptor, bb_vertex_order_by_map>& loop_bbs,
++                             const BBGraph& basic_block_graph,
++                             const CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int>& operation_to_varindex,
++                             const std::map<unsigned, unsigned>& rel_position_map,
++                             const AllocationInformationConstRef allocation_information)
++   {
++      /// the operations of every basic block of the loop, and of the loop as a whole
++      std::vector<std::vector<OpGraph::vertex_descriptor>> block_operations;
++      std::vector<OpGraph::vertex_descriptor> loop_operations;
++      for(const auto basic_block : loop_bbs)
++      {
++         block_operations.emplace_back();
++         for(const auto operation : basic_block_graph.CGetNodeInfo(basic_block).statements_list)
++         {
++            if(operation_to_varindex.find(operation) == operation_to_varindex.end())
++            {
++               continue;
++            }
++            block_operations.back().push_back(operation);
++            loop_operations.push_back(operation);
++         }
++      }
++      /// the schedule the moves below have to fit in
++      const auto loop_end = operations_end(loop_operations, operation_to_varindex, vals, allocation_information);
++      std::vector<int> block_span;
++      block_span.reserve(block_operations.size());
++      for(const auto& operations : block_operations)
++      {
++         block_span.push_back(operations_span(operations, operation_to_varindex, vals, allocation_information));
++      }
++
++      auto solves = 0u;
++      for(const auto& operations : block_operations)
++      {
++         /// group the block's operations by unit, keeping the units sharing pays for
++         std::map<unsigned int, std::vector<OpGraph::vertex_descriptor>> unit_operations;
++         for(const auto operation : operations)
++         {
++            const auto fu_type = allocation_information->GetFuType(operation);
++            if(is_serializable_unit(fu_type, allocation_information))
++            {
++               unit_operations[fu_type].push_back(operation);
++            }
++         }
++         for(auto& unit : unit_operations)
++         {
++            auto& candidates = unit.second;
++            if(candidates.size() < 2)
++            {
++               continue;
++            }
++            /// in control step order, and inside one step in the order the sorting constraints above used
++            std::stable_sort(candidates.begin(), candidates.end(),
++                             [&](OpGraph::vertex_descriptor first, OpGraph::vertex_descriptor second) {
++                                const auto first_index = operation_to_varindex.at(first);
++                                const auto second_index = operation_to_varindex.at(second);
++                                const auto first_step = sdc_step(vals, first_index);
++                                const auto second_step = sdc_step(vals, second_index);
++                                if(first_step != second_step)
++                                {
++                                   return first_step < second_step;
++                                }
++                                const auto first_position = rel_position_map.find(first_index);
++                                const auto second_position = rel_position_map.find(second_index);
++                                if(first_position == rel_position_map.end() ||
++                                   second_position == rel_position_map.end())
++                                {
++                                   return first_index < second_index;
++                                }
++                                return first_position->second < second_position->second;
++                             });
++            for(auto next = 1u; next < candidates.size() && solves < max_free_slack_solves; ++next)
++            {
++               const auto before = candidates[next - 1u];
++               const auto after = candidates[next];
++               const auto before_index = operation_to_varindex.at(before);
++               const auto after_index = operation_to_varindex.at(after);
++               if(sdc_step(vals, before_index) != sdc_step(vals, after_index))
++               {
++                  /// the two already run in different control steps, so one instance can cover both
++                  continue;
++               }
++               const auto latency = std::max(1u, allocation_information->GetCycleLatency(before));
++               /// ask for the sequencing on a copy of the system and keep it only when it costs no control step
++               ++solves;
++               auto sequenced = solver;
++               sequenced.add_constraint(before_index, after_index, -static_cast<int>(latency));
++               std::map<unsigned int, int> sequenced_vals;
++               if(!sequenced.solve_SDCNeg(sequenced_vals))
++               {
++                  /// the sequencing contradicts the constraints already in the system
++                  continue;
++               }
++               if(operations_end(loop_operations, operation_to_varindex, sequenced_vals, allocation_information) >
++                  loop_end)
++               {
++                  /// the sequencing would add a control step to the loop
++                  continue;
++               }
++               auto block_grew = false;
++               for(auto block = 0u; block < block_operations.size(); ++block)
++               {
++                  if(operations_span(block_operations[block], operation_to_varindex, sequenced_vals,
++                                     allocation_information) > block_span[block])
++                  {
++                     block_grew = true;
++                     break;
++                  }
++               }
++               if(block_grew)
++               {
++                  /// the sequencing would add a state to the basic block, so one iteration of it would cost a cycle
++                  continue;
++               }
++               solver.add_constraint(before_index, after_index, -static_cast<int>(latency));
++               vals = sequenced_vals;
++            }
++         }
++      }
++   }
++} // namespace
++
+ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& vals_vertex, const hlsRef HLS,
+                                   const HLS_managerRef HLSMgr, unsigned function_id, const OpVertexSet& loop_operations,
+                                   const std::set<BBGraph::vertex_descriptor, bb_vertex_order_by_map>& loop_bbs,
+@@ -640,6 +852,12 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+       }
+ 
+    } while(restart_sdc_solver);
++
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Sequencing shared units where the schedule has slack");
++   serialize_free_slack(solver, vals, loop_bbs, basic_block_graph, operation_to_varindex, rel_position_map,
++                        allocation_information);
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Sequenced shared units");
++
+    for(const auto operation : loop_operations)
+    {
+       auto op_varindex = operation_to_varindex.at(operation);

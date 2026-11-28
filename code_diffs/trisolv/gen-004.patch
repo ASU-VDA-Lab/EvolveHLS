@@ -1,0 +1,220 @@
+# trisolv, generation 4
+# commit be46b515ce0fee536d069170c1b392922d1155cc
+
+experiment: polybench-lane-c__nangate45__trisolv
+
+itr-count: 04
+
+summary: register binding refuses a share that would put a multiplexer in front of the latest-ending write of the function
+
+hypothesis: latency here is cycles times the arrival time the netlist really achieves, and in the incumbent the longest arrival ends in a register input multiplexer: two MUX2 levels sit between the float chain and reg_21 in its timing report. Register binding is the pass that creates those multiplexers, and today it is purely area driven, joining two storage values whenever their compatibility weight exceeds 1. This makes it timing aware the way module binding already is, but on a global criterion instead of a per step budget: a storage value whose write, extended by one multiplexer delay, would end later than the latest write of the whole function is on the critical chain, and a share is refused for it unless the share is free because both values are written by the same unit instance. It should cut the arrival time, so latency, for the price of a few extra registers.
+
+suite fingerprint: ce0513ef687833d8b17e3d6c015517e3d14dda96980bd9e1f0f031d4c8a657bc
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":600,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"WEIGHTED_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.718719480131; best 0.718719480131
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the patch under the incumbent flags, scored 0.718719, which is the incumbent score to every digit, and it carries the incumbent run rtl fingerprint 4c00ffb25cd5248d: the filter changed no binding decision. The digest says why. The function holds 59 storage values and the stock binder already spends 54 registers on them, so only five merges exist in the whole design, and all five survived the filter; whatever edges it refused, none of them was a merge the solver would have made. Registers stay 54, muxes 12, the arrival stays 2.905 ns and the chain still ends at reg_21. The compiler change earns nothing and the generation is a reject. The flag search did pay: proposal t005, clock_scale 2.0, scored 0.674185 with 3206 cycles at 2.570 ns over 15 control steps, against 0.959732 for the reference trial on stock low level values; the two other open knobs never measured on this pair, shared_input_registers and registered_inputs=no, came back with the attribution netlist unchanged. The lever in this component is module binding, not register binding: the pre run measured UNIQUE 4.3 percent ahead of every clique solver here, so the sharing worth pruning is in the functional unit compatibility graph.
+
+targeted files: src/HLS/binding/register/algorithms/weighted_clique_register.cpp, src/HLS/binding/storage_value_insertion/storage_value_information.cpp, src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+index 573ff2f64..02542d07e 100644
+--- a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
++++ b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+@@ -39,7 +39,9 @@
+ #include "reg_binding.hpp"
+ #include "storage_value_information.hpp"
+ 
++#include <algorithm>
+ #include <filesystem>
++#include <vector>
+ 
+ template <typename vertex_type>
+ struct register_filter_clique : public filter_clique<vertex_type>
+@@ -182,6 +184,27 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+             }
+          }
+ 
++         /// Sharing a register between two storage values puts a multiplexer in front of it, and that
++         /// multiplexer lands at the very end of the combinational chain writing the register. The chain
++         /// that ends latest in its control step is the one setting the clock period of the whole design,
++         /// so a multiplexer added there is paid by every state. Mark as critical every storage value
++         /// whose write, extended by one multiplexer, would end later than the latest write of the
++         /// function, and refuse the sharings that would add a multiplexer in front of it.
++         std::vector<double> write_ending_time(number_of_storage_values);
++         std::vector<double> mux_delay(number_of_storage_values);
++         double latest_write_ending_time = 0.0;
++         for(auto vi = 0U; vi < number_of_storage_values; ++vi)
++         {
++            write_ending_time[vi] = HLS->storage_value_information->get_write_ending_time(vi);
++            mux_delay[vi] = HLS->storage_value_information->get_mux_delay(vi);
++            latest_write_ending_time = std::max(latest_write_ending_time, write_ending_time[vi]);
++         }
++         std::vector<bool> on_critical_chain(number_of_storage_values);
++         for(auto vi = 0U; vi < number_of_storage_values; ++vi)
++         {
++            on_critical_chain[vi] = write_ending_time[vi] + mux_delay[vi] > latest_write_ending_time;
++         }
++
+          for(auto v2 = 1U; v2 < number_of_storage_values; ++v2)
+          {
+             // std::cerr << "v2 " << v2 << " tot " << number_of_storage_values << "\n";
+@@ -193,7 +216,19 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+                   /// we consider only valuable sharing between registers
+                   if(edge_weight > 1)
+                   {
+-                     register_clique->add_edge(v1, v2, edge_weight);
++                     /// values written by the same unit instance share their register for free: the data
++                     /// source is the same wire and no multiplexer is added
++                     const auto mux_free = HLS->storage_value_information->have_same_write_source(v1, v2);
++                     if(mux_free || (!on_critical_chain[v1] && !on_critical_chain[v2]))
++                     {
++                        register_clique->add_edge(v1, v2, edge_weight);
++                     }
++                     else
++                     {
++                        INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, output_level,
++                                       "---Refused register sharing of " + STR(v1) + " and " + STR(v2) +
++                                           ": it would lengthen the critical chain");
++                     }
+                   }
+                }
+          }
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+index 9b5e76b16..a30e559e6 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+@@ -28,14 +28,17 @@
+ #include "storage_value_information.hpp"
+ 
+ #include "Parameter.hpp"
++#include "allocation_information.hpp"
+ #include "dbgPrintHelper.hpp"
+ #include "fu_binding.hpp"
+ #include "function_behavior.hpp"
+ #include "hls.hpp"
++#include "hls_constraints.hpp"
+ #include "hls_manager.hpp"
+ #include "ir_helper.hpp"
+ #include "ir_manager.hpp"
+ #include "math_function.hpp"
++#include "schedule.hpp"
+ #include "utility.hpp"
+ 
+ #include "config_HAVE_ASSERTS.hpp"
+@@ -337,6 +340,66 @@ int StorageValueInformation::get_max_weight() const
+    return 8;
+ }
+ 
++double StorageValueInformation::get_write_ending_time(unsigned int storage_value_index) const
++{
++   const auto var_it = vw2info.find(get_variable(storage_value_index).first);
++   if(var_it == vw2info.end() || var_it->second.is_parameter)
++   {
++      return 0.0;
++   }
++   const auto op_vertex = var_it->second.op_vertex;
++   if(op_vertex == OpGraph::null_vertex())
++   {
++      return 0.0;
++   }
++   const auto& op_info = data.CGetNodeInfo(op_vertex);
++   if(op_info.node_type & (TYPE_ENTRY | TYPE_EXIT))
++   {
++      return 0.0;
++   }
++   const auto HLS = HLS_mgr->get_HLS(function_id);
++   if(!HLS || !HLS->Rsch)
++   {
++      return 0.0;
++   }
++   const auto statement_index = op_info.GetNodeId();
++   if(!HLS->Rsch->is_scheduled(statement_index))
++   {
++      return 0.0;
++   }
++   /// the schedule reports absolute times: bring the ending time back into its own control step
++   const auto scheduling_clock_budget =
++       HLS->HLS_C->get_clock_period() * HLS->HLS_C->get_clock_period_resource_fraction();
++   return HLS->Rsch->GetEndingTime(statement_index) -
++          (double(HLS->Rsch->get_cstep_end(statement_index).second) * scheduling_clock_budget);
++}
++
++double StorageValueInformation::get_mux_delay(unsigned int storage_value_index) const
++{
++   const auto var_it = vw2info.find(get_variable(storage_value_index).first);
++   const auto HLS = HLS_mgr->get_HLS(function_id);
++   if(var_it == vw2info.end() || !HLS || !HLS->allocation_information)
++   {
++      return 0.0;
++   }
++   return HLS->allocation_information->estimate_muxNto1_delay(var_it->second.size, 2);
++}
++
++bool StorageValueInformation::have_same_write_source(unsigned int storage_value_index1,
++                                                     unsigned int storage_value_index2) const
++{
++   const auto var1_it = vw2info.find(get_variable(storage_value_index1).first);
++   const auto var2_it = vw2info.find(get_variable(storage_value_index2).first);
++   if(var1_it == vw2info.end() || var2_it == vw2info.end())
++   {
++      return false;
++   }
++   const auto& varInfo1 = var1_it->second;
++   const auto& varInfo2 = var2_it->second;
++   return varInfo1.fu_unit == varInfo2.fu_unit && varInfo1.fu_unit_index != INFINITE_UINT &&
++          varInfo1.fu_unit_index == varInfo2.fu_unit_index;
++}
++
+ void StorageValueInformation::set_storage_value_index(FSMInfo::state_descriptor, unsigned int variable,
+                                                       unsigned int stage, unsigned int sv)
+ {
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.hpp b/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+index a50251db7..24f8c33ad 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.hpp
+@@ -138,6 +138,28 @@ class StorageValueInformation
+     */
+    int get_max_weight() const;
+ 
++   /**
++    * return how late in its control step the write of a storage value happens, i.e. the ending time of
++    * the operation defining it measured from the beginning of its own control step.
++    * Zero is returned when no scheduled operation writes the storage value (e.g. parameters).
++    * @param storage_value_index is the storage value
++    */
++   double get_write_ending_time(unsigned int storage_value_index) const;
++
++   /**
++    * return the delay of a two-way multiplexer put in front of the register holding a storage value
++    * @param storage_value_index is the storage value
++    */
++   double get_mux_delay(unsigned int storage_value_index) const;
++
++   /**
++    * return true when two storage values are written by the same instance of the same functional unit:
++    * sharing a register between them does not add any multiplexer, since the data source is the same.
++    * @param storage_value_index1 is the first storage value
++    * @param storage_value_index2 is the second storage value
++    */
++   bool have_same_write_source(unsigned int storage_value_index1, unsigned int storage_value_index2) const;
++
+    /**
+     * assign a storage value to a couple state-variable
+     * @param curr_state is the current state

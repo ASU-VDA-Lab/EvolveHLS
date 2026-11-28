@@ -1,0 +1,102 @@
+# 3mm, generation 14
+# commit 33bd6285d0ca8d34fb3961a1b128fa9c3c6970e2
+
+experiment: polybench-lane-a__nangate45__3mm
+
+itr-count: 14
+
+summary: withhold the implicit single-instance cap from a callee with few call sites, so the module binder decides its instance count against the schedule
+
+hypothesis: gen-08 widened the published resource count of this step from 1 to 2 and the RTL did not move by one bit, and the reason is visible downstream. With function proxies disabled, cdfc_module_binding applies max_resources only when proxies are enabled (cdfc_module_binding.cpp:1918), so for a work-library function nothing reads the magnitude of the count at all. The one thing the count decides is whether get_number_fu is INFINITE_UINT, a boolean read at cdfc_module_binding.cpp:1359 and :1821 that forces disabling_slack_based_binding, and with it no_filter_clique and a local mux time of minus infinity. Under that flag every call site is merged into one instance whatever the schedule says: the count is not a bound the binder works under, it is an instruction to stop deciding. Publishing it is right when replication could be ruinous, which is when the call sites are many; with few call sites the worst case is a handful of copies and the slack test of the binder should be the better judge, keeping the compatibility edges whose sharing costs less than their multiplexer and dropping the rest. Withhold the implicit cap from a function with between one and four known call sites, keep it otherwise, and leave the explicit per-name constraint form untouched. This adds a third separation to the parent idea that this one number does several unrelated jobs: gen-01 split off the register stage, gen-08 split off the connection-time divisor, this splits off the instruction to stop binding. It should move cycles if a shared instance is ever a schedule bottleneck, and area upward by at most the extra copies.
+
+suite fingerprint: 97baef6aa35c5ace43ad547b8a12e709783f9f374dbbad8ccb2386d94659c873
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 60c7520e2f82deeff98ab698a4fe5c2f85f2a351
+
+parent commit: cb4a9fe28e6dfc62926f4cc199c8b391d0d58388
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.489297789665; best 0.3780796489
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.489298 against 0.378080 for the incumbent, 29.4 percent worse, and the tuned score is the same number because the attribution trial won the search; no proposal beat it. The mechanism fired exactly as designed and the design did not want it. The log reads Leaving function __float_mule8m23b_127nih uncapped: 3 call sites and the same for __float_adde8m23b_127nih, so both callees reached module binding with get_number_fu at INFINITE_UINT, and this is the first measurement in this component that is not inert: rtl.diff is non-empty where gen-08 and gen-13 were byte-identical. Slack-based binding then refused to share, and the cost is all area: 22187.326 um2 against 14422.521, up 53.8 percent, with modules 252 against 248, the four extra being two more multipliers and two more adders, one instance per call site. Not one cycle came back: 17900 cycles, 30 control steps, 40 states, and all three loops at ii 1 with iteration latency 3, which is min_ii, so the shared instance was never a schedule bottleneck and there was no serialisation to buy out. Register binding is untouched, 53 storage values, 17 register_SE, 327 flip-flops and 301 DFF_X1, all the numbers of the incumbent, which confirms only module binding moved. The mux estimate of the binder halved, estimated_mux_area 18430 against 35017 and muxes 45 against 51, so it believed it was buying timing; the netlist disagreed, effective period rising from 3.635 to 3.714 ns with MUX2_X1 up from 365 to 382. The measurement that explains why the slack test misjudged is the scheduler minimum slack, 0.053305 ns, the same near-zero number gen-01 identified as degenerating the register-stage test: weight_computation compares a finite mux time against that slack, so every compatibility edge between the float operations is dropped and three instances are forced. The three call sites also sit in three disjoint loops, BB23, BB25 and BB26, so they never contend for the shared unit in the first place. The lesson for this component is that the cap is not a lazy instruction to stop deciding but protection against a slack test known to degenerate on this design, and that on 3mm sharing these callees is free: it costs muxes the netlist barely charges for and buys back three quarters of their area. The flag search added nothing. clock_scale 1.6 (flags/t003) at 0.743222 and 1.3 (flags/t004) at 0.774910 are both far worse, so tightening the budget to give the slack test something real to reject only loses cycles. inline_max_cost=200 (flags/t005) is identical to the attribution trial at 0.489298 while 400 (flags/t006) and 1000 (flags/t007) are both 0.500545, which locates the inline cost of these callees between 200 and 400 and prices inlining them at 2.3 percent worse, a knob the trace had probed only at 10, 20, 40 and 150. Full inlining with clock_scale 1.6 (flags/t008) is 0.960523. The reference trial scores 0.905706.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index edbda1a29..871992407 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -146,6 +146,24 @@ static unsigned int sharing_instance_bound(size_t n_call_sites)
+    return 1U + static_cast<unsigned int>(n_call_sites / 2);
+ }
+ 
++/**
++ * The last job the resource count does is the only one left that is read as written. Downstream of
++ * --disable-function-proxy nothing reads the number's magnitude: cdfc_module_binding caps the clique
++ * count with max_resources only when proxies are enabled, so the one thing the count decides for a
++ * work-library function is whether get_number_fu is INFINITE_UINT. That single bit forces
++ * disabling_slack_based_binding, and with it no_filter_clique and a mux time of minus infinity, so
++ * every call site of the function is merged into one instance whatever the schedule says. The count
++ * is therefore not a bound the binder works under; it is an instruction to stop deciding.
++ *
++ * Publishing it is right when replication could be ruinous, which is to say when the call sites are
++ * many. With few call sites the worst case is a handful of copies and the binder's own slack test is
++ * the better judge of how many are wanted: it keeps the edges whose sharing costs less than its
++ * multiplexer and drops the rest, so the instance count follows the schedule instead of preceding it.
++ * Withhold the cap for a function whose call sites are known and at most this many, and keep it
++ * otherwise. Zero call sites means the call structure is not known here, so the cap stays.
++ */
++static constexpr size_t MAX_UNCAPPED_CALL_SITES = 4;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -231,6 +249,21 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       return sharing_instance_bound(sites_it == fu_call_sites.end() ? size_t(0) : sites_it->second);
+    };
+ 
++   /// Whether the implicit single-instance cap of the wildcard form is worth publishing at all. An
++   /// explicit --constraints=name=N is the user's number and is always published. The implicit one is
++   /// withheld from a function with few, known call sites, which leaves get_number_fu at INFINITE_UINT
++   /// for it and so leaves cdfc_module_binding's slack-based binding on: the instance count is then
++   /// the clique covering's decision, taken against the schedule, and is bounded by the call sites.
++   const auto instance_cap_is_worth_publishing = [&](const std::string& fu_name, unsigned int num_resources) {
++      if(num_resources != 1)
++      {
++         return true;
++      }
++      const auto sites_it = fu_call_sites.find(fu_name);
++      const auto n_call_sites = sites_it == fu_call_sites.end() ? size_t(0) : sites_it->second;
++      return n_call_sites == 0 || n_call_sites > MAX_UNCAPPED_CALL_SITES;
++   };
++
+    /// Every constraint this step decides, published or not: the instance cap is propagated to the
+    /// callers from here, so holding a record back from HLSMgr->global_resource_constraints asks only
+    /// for the register stage to be dropped, never for an instance more.
+@@ -284,6 +317,14 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                {
+                   THROW_ERROR("unexpected --constraints format");
+                }
++               if(!instance_cap_is_worth_publishing(fu_name, num_resources))
++               {
++                  INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                                 "Leaving function " + fu_name + " uncapped: " +
++                                     STR(fu_call_sites.at(fu_name)) +
++                                     " call sites, instance count left to module binding");
++                  continue;
++               }
+                const auto published_resources = instance_count_to_publish(fu_name, num_resources);
+                fun_constraints[std::make_pair(fu_name, WORK_LIBRARY)] = std::make_pair(published_resources, 1);
+                if(num_resources != 1 || shared_inputs_need_registers(fu_name))

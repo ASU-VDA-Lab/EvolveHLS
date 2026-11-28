@@ -1,0 +1,86 @@
+# correlation, generation 40
+# commit b7949a655cb2efcd8b2a4611450d00a7ffee3ee9
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 40
+
+summary: exempt a callee too small for sharing to be worth its price from the blanket function constraint, so its instance count is left to module allocation instead of being pinned at one for the whole design
+
+hypothesis: a blanket constraint -- a wildcard, or a name prefix -- is not a statement about any one callee: it is what is left when nothing on the command line says where each called function should live, and it prices a 296-operation divider and a 4-operation wrapper alike, one instance each. Pinning pays only while the module is dearer than what the pin imposes on every caller: the operand multiplexer tree the call sites reach it through, the queueing of those sites on one instance, and the constrained characterization the caller allocator then has to use for the call (allocation.cpp:1966 passes tech_constraint_value != INFINITE_UINT into GetNodeTypePrec). Below a small body the trade should invert, because a private instance of a handful of operations costs a handful of cells, less than the multiplexer it removes. gen-08 assumed this end of the rule -- a small callee stays unbounded, because duplicating it is nearly free and drops its input muxes -- and never tested it; under the blanket constraint it is false, and the gen-08 cap fired on nothing because everything was already pinned. So exempt a callee under 64 operations from a blanket constraint only, an explicitly named function keeping the count it was given, and leave it to module allocation, which should give it a private instance only where the schedule has a use for one. It should hold cycles, which are dependence-bound here, and trade a little area for a shorter path.
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+parent commit: 66632f2c16a51a02e4edd0d783930cc2804f8c4f
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.661561102617; best 0.59560305933
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the patched compiler under the incumbent flags, scores 0.661561 against the bar of 0.595603, so this rejects, and the tuned score is the same 0.661561 because no proposal beat the attribution trial. The rule fired exactly where it was aimed and its price is the finding. The t001 log carries "Exempting function __internal_sqrtf from the blanket constraint: 4 operations are too few for sharing to be worth its price" and the same for __float_lee8m23b_127nih at 31 operations, while __ieee754_sqrtf, the SRT4 divider, sub, mul and add keep their "Constraining function ... with 1 resources" line, so the five expensive callees stay pinned. Cycles do not move at all, 29648 over 36 control steps in 53 states against the parent 54, and the netlist is a quarter of a nanosecond faster: the realized path falls from 4.56 to 4.29 ns, the effective period to 4.3312, and the ten worst paths now run register to register inside an internal_sqrtf datapath with 5.67 ns of slack. Area pays for it twice over: 40428.008 against 32521.162, 24.3 percent, with 1900 MUX2_X1 against 1770 and 865 DFF_X1 against 767. Against the origin 92762 cycles at 2.5897 ns and 47445.094 of area, the shorter period returns 1.7 points of score and the area takes 6.7, which is the whole 0.0494 against the parent 0.612183. The netlist says what the area bought: p_internal_sqrtf is instantiated twice where the pin allowed one and p_float_lee8m23b_127nih once, so unpinning a small callee did not buy an instance the schedule has a use for -- performance_conflicts is still 0 -- it bought a second copy of a helper that carries a memory array, which that helper 4-operation body cannot show. Operation count is the wrong size proxy for this decision: it sees a forwarding wrapper where the netlist holds a table. With gen-08, whose cap on large callees was inert because the blanket constraint already pins everything, and gen-33, where unpinning all seven callees cost 0.640028, this closes the instance-count lever of this component on this design from both ends, the blanket pin being the better choice at every size threshold, small callees included. The flag search adds four readings and no win. constmultdiv_score=area, the one value of that knob never trialled in this pair, is exactly inert at 0.661561 both alone and on clock_scale 1.9, so all four of its values are measured and three are inert. fsm_encoding=binary is exactly inert too, which says auto already picks binary for this 53-state controller and only one-hot ever moves it, at a cost. clock_scale 1.95 reproduces the attribution netlist to two parts in a billion of score and 1.9 costs 0.677554, so the clock knob is saturated at 2.0 on this compiler as it is on the parent. The reference trial scores 0.964777. The next node here should leave instance counts and per-function budgets alone: both are now measured in both directions, and what is left of this design cost sits in the register input multiplexers, a binding-stage structure.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..1730217cc 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,11 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// Operation count below which a callee's module is too small for sharing it to be worth what sharing
++/// costs its callers, so that a blanket constraint does not pin it. A forwarding wrapper or a
++/// comparison lands well below this, while a soft-float operator body lands well above it.
++static const size_t SMALL_CALLEE_OPERATIONS = 64;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -174,6 +179,33 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                                      (splitted.at(0).size() > 1 && splitted.at(0).at(0) == '*' &&
+                                       fu_name.find(splitted.at(0).substr(1)) == 0)))
+             {
++               /// Exemption for a callee too small for sharing to be worth its price.
++               ///
++               /// A blanket constraint -- "*" or a prefix -- is not a statement about any one callee: it
++               /// is what is left when nothing on the command line says where each called function should
++               /// live, and it prices a whole datapath and a forwarding wrapper alike, one instance each
++               /// for the whole design. Pinning pays only while the module is dearer than what the pin
++               /// imposes on every caller: the operand multiplexer tree the call sites reach it through,
++               /// the queueing of those sites on one instance, and the constrained characterization the
++               /// caller's allocator then has to use for the call, which prices the unit without the
++               /// operands it actually sees. Below a small body that trade inverts. A private instance of
++               /// a handful of operations costs a handful of cells, less than the multiplexer it removes,
++               /// so such a callee is better left to module allocation, which gives it a private instance
++               /// only where the schedule has a use for one. Exempt it here.
++               ///
++               /// Only a blanket constraint is refined this way. A function named in full on the command
++               /// line was pinned deliberately, whatever its size, and keeps the count it was given.
++               const auto blanket = !splitted.at(0).empty() && splitted.at(0).at(0) == '*';
++               const auto callee_behavior = HLSMgr->CGetFunctionBehavior(funid);
++               if(blanket && callee_behavior->CGetBehavioralHelper()->has_implementation() &&
++                  callee_behavior->get_levels().size() < SMALL_CALLEE_OPERATIONS)
++               {
++                  INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                                 "Exempting function " + fu_name + " from the blanket constraint: " +
++                                     STR(callee_behavior->get_levels().size()) +
++                                     " operations are too few for sharing to be worth its price");
++                  continue;
++               }
+                functions_constrained.insert(funid);
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)

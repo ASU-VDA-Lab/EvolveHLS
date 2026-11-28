@@ -1,0 +1,161 @@
+# syr2k, generation 22
+# commit c4ee1c7a0725ac690f54db117b9788e166e420b8
+
+experiment: polybench-lane-e__nangate45__syr2k
+
+itr-count: 22
+
+summary: scheduling splits a chained combinational path over two control steps when the split costs no control step, instead of admitting every chained path whose charged delay fits the step budget
+
+hypothesis: on this pair the cycle count cannot move. The trace holds 21 control steps and 64822 cycles over clock_scale 1.6 to 1.75, and the parent proved the same thing from the other side: it relieved the per operation timing charge, kept 21 steps and 64822 cycles, and paid for the relief with the achieved period, 3.1713 ns to 3.4976 ns, which was 91 percent of its loss. With cycles pinned, latency is cycles times the achieved period, so the period is the only part of the 0.6 weighted latency term still open, and the parent measurement says the period follows how much combinational work the scheduler packs into one control step. The stock timing constraint in sdc_schedule admits any chained path whose charged delay fits the step budget, 7.875 ns at clock_scale 1.75 and cprf 0.9, and it never asks whether the cycle count needed that path to be chained. This patch adds the opposite sign of the parent lever, in the place the gen-19 lesson named, the constraint the solver must honour rather than the sorter it may ignore: it records every chained path the timing constraint lets through inside one control step whose charged delay is above half the step budget, and once the schedule is solved it tries each of them, longest charged path first, as one further constraint of one control step between the two ends of the path, on a copy of the solved system. A split is kept only when the re-solved schedule does not grow the control step span of the loop and the system stays feasible, and each kept split is in the system the next candidate is tried on, so the mechanism can shorten the packed path but can never spend a cycle. The metric to move was the achieved period, worth 0.0823 of cost per ns on this design, with the area of the registers at the new step boundaries as the price.
+
+suite fingerprint: a53491eb0e96632d251d63f41ce99dd5978b53659b3a46724ea13aac2f21e66f
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9ccff91323fba137d66b77d6cdb0e5ed415bba1f
+
+parent commit: 9d74f039163020750c063139264438841b2b8147
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.7,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.587008037273; best 0.557475290167
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism is inert and the gap is the inherited parent patch, not this one. The attribution trial scored 0.587008037273 against a bar of 0.557475290167, a gap of 0.029533, and that number is the parent own attribution score to thirteen digits. It is the same netlist, not a coincidence of the cost model: area 14531.048, 64822 cycles, 3.497610217116 ns effective period, 21 control steps, 19 states, 34 storage values, 21 registers against a lower bound of 20, 28 muxes, 548 flip flops, DFF_X1 599, MUX2_X1 964, 8805 instances and 23959 estimated mux area, every one of them the parent number. The evaluator did write an rtl.diff for this trial, but it is the diff of the module_allocation change this branch was cut from and carries nothing of this patch. The four other scored trials say the same five times over: clock_scale 1.70 cost 0.574436295870, 1.65 cost 0.574436298156, 1.60 cost 0.576420775763 and enable_fsmx True cost 0.576627512337, each equal to the parent trial of the same configuration to twelve digits. The mechanism did have candidates to work on: the scheduler reports its own longest charged path in a step as 7.82 ns, 127.84 MHz with 0.9279 ns of slack against the 8.75 ns scheduled period, far above the 3.94 ns threshold at which this mechanism starts looking, so what refused every candidate is the guard, and the finding is that no long chained path in this schedule can be split without adding a control step. The lesson I read, and the reason the guard is the wrong shape rather than the schedule being tight, is in the head of sdc_schedule: it builds the reverse constraint graph to obtain the ALAP version of the problem, so the solution it returns has every operation as late as its constraints allow, and against an ALAP solution a test that delays one operation and asks whether the span grew can only ever answer yes, because the slack of an ALAP schedule is all on the earlier side. The next step in this component should not test a split after the solve: it should either put the split into the system before the solve, as a constraint the solve absorbs, or measure the real mobility as the difference between an ASAP and an ALAP solve of the same system and split only inside it. The flag search added three facts and all three are closures. clock_scale 1.9 and 2.0 have no result because they synthesized to a 6.86 ns critical path against the 5.0 ns nominal clock, with exit code 0 and a complete timing report, so the 21 step plateau the earlier trace read as reaching 2.0 is a scheduling plateau only and above 1.75 the achieved path leaves the nominal clock behind. cprf 0.85 is a hard fail of the same kind at a 5.96 ns path, which closes that knob from below as 0.95 closed it from above with 23 steps, leaving 0.9 bounded on both sides. None of the three can be charged to this patch, which only ever delays an operation and so can only reduce the combinational work inside a step. The reference trial with stock low level values did not complete, as in the parent, so there is no reference number this generation. Tuned 0.574436295870 by proposal 1, clock_scale 1.70, at 3.3623 ns and 14461.623 area on the same 64822 cycles: the flag search recovered 43 percent of the gap to the bar and landed on the configuration the parent had already found, which is the expected result of tuning an unchanged compiler.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..30e3ede27 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -56,7 +56,20 @@
+ #include "string_manipulation.hpp"
+ 
+ #include <boost/range/adaptor/reversed.hpp>
++#include <algorithm>
++#include <limits>
+ #include <list>
++#include <map>
++#include <tuple>
++#include <vector>
++
++/// A chained combinational path that the SDC solution packs into one control step is paid for by the clock period of
++/// the whole design, and the timing constraint admits any such path whose charged delay fits the step budget. A path
++/// charged more than this fraction of the step budget is treated as long enough to be worth splitting over two
++/// control steps. One half is the point above which a charged path can still hold the synthesized critical path on a
++/// design whose charged delays run about twice the delay the netlist achieves.
++#define LONG_CHAINED_PATH_NUM 1.0
++#define LONG_CHAINED_PATH_DEN 2.0
+ 
+ CONSTREF_FORWARD_DECL(Schedule);
+ 
+@@ -303,6 +316,12 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+    ssspSolver.init();
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Built the delay graph");
+ 
++   /// The chained paths this timing constraint lets through inside a single control step, longest charged delay
++   /// first: the charged delay, the operation the path starts at and the operation it ends at. They are the
++   /// candidates for the free split performed once the schedule is known.
++   std::vector<std::tuple<double, unsigned int, unsigned int>> long_chained_paths;
++   const auto long_chained_path_threshold = clock_period * LONG_CHAINED_PATH_NUM / LONG_CHAINED_PATH_DEN;
++
+    for(const auto operation : loop_operations)
+    {
+       std::vector<double> vals;
+@@ -323,6 +342,13 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                            "---timing constraint " + op_info.vertex_name + "-" + STR(val_index) + " " + STR(w) + " " +
+                                STR(localDelay));
++            /// w is zero exactly when the whole chained path is allowed to sit inside one control step, and it is
++            /// then the step budget alone that decided so. Record the long ones: a path this constraint admits is
++            /// paid for by the clock period of the design, whether the cycle count needed it or not.
++            if(w == 0 && localDelay > long_chained_path_threshold)
++            {
++               long_chained_paths.emplace_back(localDelay, op_varindex, val_index);
++            }
+          }
+          ++val_index;
+       }
+@@ -640,6 +666,73 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+       }
+ 
+    } while(restart_sdc_solver);
++
++   /// Split the long chained paths that cost no control step.
++   ///
++   /// The timing constraint above lets a chained path sit inside one control step whenever its charged delay fits
++   /// the step budget, and nothing asks whether the cycle count needed it to. The design pays for the longest such
++   /// path with its clock period, and the latency of a schedule is its cycle count times that period, so a path
++   /// split over two control steps is free whenever the schedule has the slack to absorb the split: the cycle count
++   /// does not move and the packed combinational work goes down.
++   ///
++   /// Each candidate path is tried as one further constraint, one control step between the two ends of the path, on
++   /// a copy of the solved system. The copy is re-solved and the split is kept only when the control step span of
++   /// the loop does not grow and the system stays feasible; otherwise the copy is thrown away. Longest charged path
++   /// first, and each kept split is in the system the next candidate is tried on, so the splits that pay for
++   /// themselves accumulate and the ones that would spend a cycle leave no trace. This mechanism can therefore
++   /// shorten the packed path but can never lengthen the schedule.
++   const auto step_span = [&](const std::map<unsigned int, int>& solution) -> int {
++      int span = 0;
++      for(const auto operation : loop_operations)
++      {
++         const auto op_varindex = operation_to_varindex.at(operation);
++         const auto solution_step = solution.find(op_varindex);
++         const auto step = solution_step != solution.end() ? solution_step->second : 0;
++         if(step < 0)
++         {
++            /// a schedule starting before its own first control step is not comparable; refuse the split
++            return std::numeric_limits<int>::max();
++         }
++         span = std::max(span, step + static_cast<int>(allocation_information->GetCycleLatency(operation)));
++      }
++      return span;
++   };
++   const auto base_span = step_span(vals);
++   std::sort(long_chained_paths.begin(), long_chained_paths.end(),
++             [](const std::tuple<double, unsigned int, unsigned int>& first,
++                const std::tuple<double, unsigned int, unsigned int>& second) { return first > second; });
++   for(const auto& chained_path : long_chained_paths)
++   {
++      const auto source = std::get<1>(chained_path);
++      const auto target = std::get<2>(chained_path);
++      const auto source_step = vals.find(source);
++      const auto target_step = vals.find(target);
++      if(source_step == vals.end() || target_step == vals.end() || source_step->second != target_step->second)
++      {
++         /// the path is already split over two control steps by some other constraint
++         continue;
++      }
++      auto split_solver = solver;
++      split_solver.add_constraint(source, target, -1);
++      std::map<unsigned int, int> split_vals;
++      if(!split_solver.solve_SDCNeg(split_vals))
++      {
++         continue;
++      }
++      if(step_span(split_vals) > base_span)
++      {
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---Refused to split the chained path " + STR(source) + "-" + STR(target) + " of " +
++                            STR(std::get<0>(chained_path)) + " because it would cost a control step");
++         continue;
++      }
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Split the chained path " + STR(source) + "-" + STR(target) + " of " +
++                         STR(std::get<0>(chained_path)) + " at no control step cost");
++      solver = split_solver;
++      vals = split_vals;
++   }
++
+    for(const auto operation : loop_operations)
+    {
+       auto op_varindex = operation_to_varindex.at(operation);

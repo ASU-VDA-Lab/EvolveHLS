@@ -1,0 +1,137 @@
+# fdtd-2d, generation 4
+# commit 7e59a793902fedc3cfcc4bac0a631c2c81bb6cbf
+
+experiment: polybench-lane-c__nangate45__fdtd-2d
+
+itr-count: 04
+
+summary: chordal register colouring spends its freedom on affinity, taking the free register whose occupants share a producing unit instead of the lowest-numbered one
+
+hypothesis: CHORDAL_COLORING colours the conflict graph in a perfect elimination order and at every value takes the lowest-numbered free register. It never looks at where a value comes from. Two values that land in the same register but are produced by different functional units force a multiplexer in front of that register, and every reader of the register sees a wider input multiplexer. StorageValueInformation::get_compatibility_weight already measures that affinity -- same producing unit, same unit instance, common inputs, phi-related -- but only the WEIGHTED_ allocators read it, so under the incumbent flags it is dead code. The patch runs the stock colouring first to learn the register count it reaches, then walks the same order again and, among the free registers below that budget, keeps the one whose occupants have the highest compatibility weight; an empty register scores 0 and the lowest register wins a tie, so values with no affinity pack exactly as before. It should cut allocated multiplexers and MUX2 cells at an unchanged register count, which moves area, and shorten the path from a register output to a functional unit input, which moves the achieved period. It cannot move the cycle count: register binding runs after scheduling. gen-02 was accepted for correcting the multiplexer area credit, and paid for it with MUX2_X1 cells 1275 to 2087, so multiplexer hardware is where this design now keeps its area.
+
+suite fingerprint: d2429c20903fd1d29dd2ccc0b9c122ab01b4773088c26510b6e3ae0ed5531402
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 815da6f3ce7cacafea85afa9bdaca25fb08533fc
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.3,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":1000,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.712449867999; best 0.668783660255
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the compiler change alone lost, and the netlist says why. Attribution 0.712449867999 against the bar of 0.668783660255, the incumbent compiler under the same flags, 6.5 percent worse. Cycles are identical at 59582 and control steps at 47, as they must be when only register binding changes, so the whole latency loss is the period: 3.3371 to 3.6492 ns. Area rose from 21097.52 to 21562.23. The mechanism did what it promised on multiplexers: allocated multiplexers fall 98 to 76 and MUX2_X1 cells 2087 to 1233, which is most of the multiplexer hardware gen-02 added. It did not hold the register count. Netlist registers go 24 to 40 while flip flops only go 661 to 697, so the same bits now sit in 40 separately enabled registers: the fallback above the budget fired, and the enable decode that selects among them became the critical path, which runs from the controller present_state register into the input register of the float subtractor at 3.61 ns of the 3.65 ns period. The multiplexer levels saved were given back in wider enable decode. The tuned score 0.615430468730495 came from flags/t005, inline_max_cost=1000 with clock_scale=1.3, and is the lowest cost any trial in this pair has reached, below the incumbent 0.668783660255 and below the 0.652 the same two knobs scored on the stock-RTL compiler of gen-03, so at that operating point the patch is worth 5.6 percent: with 226 storage values instead of 97 and a tighter clock the affinity choice has room to pack without opening registers. No proposal beat the attribution trial under the incumbent flags. shared_input_registers, which this patch makes live for CHORDAL_COLORING for the first time because that allocator ignored get_compatibility_weight entirely, moves 0.7125 to 0.6797 at the incumbent flags and 0.6511 to 0.6475 at clock_scale=1.3, but costs 0.6154 to 0.6376 at inline_max_cost=1000. The reference trial scored 0.860059449454. The lesson for this component is that the affinity signal is real but the budget guard is wrong: keep the register count pinned to the stock colouring, by letting a value take an affine register only when a free register below the budget remains reachable for every value still uncoloured, instead of falling back after the fact.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..6f890c58b 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -41,6 +41,7 @@
+ 
+ #include <boost/graph/sequential_vertex_coloring.hpp>
+ 
++#include <algorithm>
+ #include <vector>
+ 
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+@@ -172,6 +173,89 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                                          boost::graph_traits<conflict_graph>::null_vertex()),
+        color);
+ 
++   /// Affinity-aware recolouring inside the register budget the pass above proved reachable.
++   /// Smallest-free-register is blind to where a value comes from: two values that land in the
++   /// same register but are produced by different functional units need a multiplexer in front
++   /// of that register, and every reader of the register sees a wider input multiplexer. Walk
++   /// the same perfect elimination order again and, among the free registers below the budget,
++   /// keep the one whose occupants have the highest compatibility weight (same producing unit,
++   /// same unit instance, common inputs, phi-related). An empty register scores 0 and the
++   /// lowest register wins a tie, so values that carry no affinity pack exactly as above and
++   /// the register count does not grow.
++   if(cg_num_vertices > 1 && num_colors > 1)
++   {
++      const auto budget = static_cast<unsigned int>(num_colors);
++      const auto UNCOLORED = static_cast<cg_vertices_size_type>(cg_num_vertices);
++      std::vector<std::vector<unsigned int>> members(budget);
++      std::vector<bool> forbidden(cg_num_vertices + 1, false);
++      for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
++      {
++         color_vec[vindex] = UNCOLORED;
++      }
++      std::vector<unsigned int> touched;
++      unsigned int used_colors = 0;
++      for(unsigned int i = 0; i < cg_num_vertices; ++i)
++      {
++         const auto vx = vertex_order[i];
++         const auto vx_index = static_cast<unsigned int>(get(boost::vertex_index, cg, vx));
++         touched.clear();
++         for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++         {
++            const auto aindex = static_cast<unsigned int>(get(boost::vertex_index, cg, adj));
++            const auto acolor = color_vec[aindex];
++            if(acolor != UNCOLORED && !forbidden[acolor])
++            {
++               forbidden[acolor] = true;
++               touched.push_back(static_cast<unsigned int>(acolor));
++            }
++         }
++         auto chosen = static_cast<unsigned int>(cg_num_vertices);
++         int best_weight = -1;
++         for(unsigned int c = 0; c < budget; ++c)
++         {
++            if(forbidden[c])
++            {
++               continue;
++            }
++            int weight = 0;
++            for(const auto member : members[c])
++            {
++               const auto member_weight =
++                   HLS->storage_value_information->get_compatibility_weight(member, vx_index);
++               if(member_weight > weight)
++               {
++                  weight = member_weight;
++               }
++            }
++            if(weight > best_weight)
++            {
++               best_weight = weight;
++               chosen = c;
++            }
++         }
++         if(chosen == static_cast<unsigned int>(cg_num_vertices))
++         {
++            /// every register inside the budget conflicts with this value: take the smallest
++            /// free one above the budget, exactly what smallest-free-register would have done
++            auto c = budget;
++            while(c < cg_num_vertices && forbidden[c])
++            {
++               ++c;
++            }
++            chosen = c;
++            members.resize(chosen + 1);
++         }
++         color_vec[vx_index] = chosen;
++         members[chosen].push_back(vx_index);
++         used_colors = std::max(used_colors, chosen + 1);
++         for(const auto c : touched)
++         {
++            forbidden[c] = false;
++         }
++      }
++      num_colors = used_colors;
++   }
++
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));
+    const auto states = HLS->fsm_info->vertices();

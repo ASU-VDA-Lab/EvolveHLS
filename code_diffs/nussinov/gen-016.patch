@@ -1,0 +1,146 @@
+# nussinov, generation 16
+# commit b1cdf8ddd4d3855e2c855498815605a6558b222c
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 16
+
+summary: price the delay of a load address multiplexer on the chained path instead of refusing the chain outright
+
+hypothesis: the path from the origin through gen-03 and gen-09 has eliminated every source of control steps on this pair but one. gen-03 showed the resource constraints dead, because allocation gives nussinov one vertex-bounded unit per operation and sdc_scheduling2.cpp skips every such unit, so the sorted serialization yields no constraint. gen-06 showed a 15 percent discount on the accumulated chained delay crosses no ceil boundary, and gen-09 showed replacing the max-over-all-targets branch measurement with the exact per-target one crosses none either, so both quantitative terms of the SDC formulation are slack. What is left is the integer -1 the dependence loop adds whenever AllocationInformation::CanBeChained says no, and the incumbent realizes a 1.35 ns path inside a 3.75 ns scheduled budget, 2.4 ns of combinational room it is not allowed to use. CanBeChained refuses for three reasons. Two are about when a value exists, a store source and an unbounded source, and no reserved delay can make them safe. The third is not: a load from a one-cycle direct-access memory carrying more static references than channels refuses any source with non-zero delay, because the address and enable arrive through a multiplexer the controller drives. That is a quantity written as a prohibition, and it charges a whole control step whether the path needs 0.3 ns or 3 ns. nussinov computes every table index through a chain of 53 ui_shl, 51 ui_shr and 51 ui_and nodes feeding those loads, so isolating that one rule, admitting the edge for chaining and adding EstimateControllerDelay to the SSSP edge delay should let the timing constraint decide, cutting control steps at an unchanged clock period. Cycles should fall; area should fall slightly as registers merge; the path should stay inside the budget the SDC still enforces.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: dff6ad5734d6c2cc62741a2cc8852694e36f5670
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.75,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chaining":false,"no_chain_memories":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.788508690645; best 0.788508690645
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The patch produced byte-identical RTL. The attribution trial flags/t001 scores 0.788508690645 against best 0.788508690645 and its rtl.sha a01aa3262affd387 is the same string gen-09 reported for the incumbent, with the same 138765 cycles, 35 control steps, 34 states, 24 registers, 36 muxes, area 14044.534, critical path 1.35 ns and slack 2.36563 ns. The reason is in the same log: nussinov takes seq and table as pointers, so hls.log reports unknown addresses and Internally allocated memory 0, nothing is privatised and every access goes through the one BMEMORY_CTRLN. is_one_cycle_direct_access_memory_unit is true only for MEMORY_TYPE_ASYNCHRONOUS or a DPROXY controller, so it is false for every memory operation here and the CanBeChained rule this patch converts from a prohibition into a priced delay is unreachable on this pair. ChainingRefusedOnlyByLoadAddressMux never returned true and the SSSP delay graph never gained an edge. That is the finding, and it narrows the live sources of a -1 in the dependence loop to exactly two: a store source, whose write lands at the clock edge, and the control-dependence -1 that CanBeMovedAcrossControlDependence adds on a pure CDG edge, since this kernel has no unbounded operation (the soft-float units report 1 and 3 fixed states). Any later scheduling generation on this pair must move one of those two or move nothing; the address-chaining rule, the reserved delay, its measurement and the resource constraints are now all measured dead. The flag search added nothing: the attribution trial won outright, so the tuned score is also 0.788508690645 and no proposal beat it. The eight proposals settled two knobs and reconfirmed a third. fsm_encoding=binary in flags/t008 reproduced the attribution score to sixteen digits, and binary with clock_scale 0.70 in flags/t010 reproduced clock_scale 0.70 alone at 0.872484, so auto already resolves to binary and the only live value of that knob is the losing one-hot at 0.843206; fsm_encoding is now fully mapped and dead. cprf 0.85 cost 1.013254 and cprf 0.70 cost 1.195923, confirming for the third time that tightening the scheduler-only budget only loses here. The clock_scale plateau is narrow: 0.65 cost 1.099581, 0.70 cost 0.872484 and 0.85 cost 0.903390 all lose to the incumbent 0.75, and enable_fsmx=false gave the familiar 0.788917. Reference 0.857562. Reject on the strict bar: the candidate ties the incumbent and is not below it. Do not spend further flag proposals on fsm_encoding, cprf, mux_margins, no_chaining, no_chain_memories, constmul_kcm_enable or constmultdiv_score.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index b2571ce32..30ab11e06 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -60,6 +60,55 @@
+ 
+ CONSTREF_FORWARD_DECL(Schedule);
+ 
++/// True when AllocationInformation::CanBeChained(first, second) can only have refused this pair because the target is
++/// a load from a memory whose address port is shared, and not for any other reason.
++///
++/// CanBeChained refuses a pair for three live reasons: the source is a store, whose write is visible only after the
++/// clock edge; the source is unbounded, so nobody knows when its result appears; or the target is a load from a
++/// one-cycle direct-access memory that carries more static references than it has channels, while the source has a
++/// non-zero delay. The first two are statements about when a value exists, and nothing a scheduler reserves can make
++/// them safe. The third is not: the load's address and enable arrive through a multiplexer the controller drives, so
++/// the real objection is that the address computation, that multiplexer and the memory's setup time must all fit in
++/// one clock period. That is a quantity, and the SDC timing constraints already exist to decide exactly such
++/// quantities.
++///
++/// Written as a boolean the rule charges a whole control step whether the path needs 0.3 ns or 3 ns, and it charges it
++/// on every execution of the block. This predicate isolates that one rule, so the caller can admit the edge for
++/// chaining and let the timing constraint price it, including the controller delay the multiplexer costs. The two
++/// reasons that are about the existence of a value keep their -1, and so do the two parameters that switch chaining of
++/// memory and bus accesses off on purpose: when either is set the refusal is a deliberate request, not a delay
++/// estimate, and it is left alone.
++static bool ChainingRefusedOnlyByLoadAddressMux(const AllocationInformationConstRef allocation_information,
++                                                const BehavioralHelperConstRef behavioral_helper,
++                                                const ParameterConstRef parameters, const unsigned int first_id,
++                                                const unsigned int second_id)
++{
++   if(first_id == ENTRY_ID || first_id == EXIT_ID || second_id == ENTRY_ID || second_id == EXIT_ID)
++   {
++      return false;
++   }
++   if(parameters->IsParameter("bus-no-chain") && parameters->GetParameter<int>("bus-no-chain") == 1)
++   {
++      return false;
++   }
++   if(parameters->IsParameter("load-store-no-chain") && parameters->GetParameter<int>("load-store-no-chain") == 1)
++   {
++      return false;
++   }
++   /// A store's write lands at the clock edge: keep the step.
++   if(behavioral_helper->IsStore(first_id))
++   {
++      return false;
++   }
++   /// An unbounded source has no known completion time: keep the step.
++   if(!allocation_information->is_operation_bounded(first_id))
++   {
++      return false;
++   }
++   /// Only the address-multiplexer rule is left, and it only applies to a load target.
++   return behavioral_helper->IsLoad(second_id);
++}
++
+ SDCScheduling2::SDCScheduling2(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                unsigned int _function_id, const DesignFlowManager& _design_flow_manager,
+                                const HLSFlowStepSpecializationConstRef _hls_flow_step_specialization)
+@@ -183,6 +232,16 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+          else
+          {
+             auto chainingP = allocation_information->CanBeChained(operation, tgt);
++            if(!chainingP && ChainingRefusedOnlyByLoadAddressMux(allocation_information, behavioral_helper, parameters,
++                                                                 op_info.GetNodeId(), tgt_info.GetNodeId()))
++            {
++               /// The only objection is the delay of the load's shared address multiplexer. Admit the edge and let
++               /// the timing constraint below decide, where that delay is charged to the path.
++               INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                              "---Chaining admitted into the load " + tgt_info.vertex_name + " from " +
++                                  op_info.vertex_name + ": the address multiplexer delay is priced, not forbidden");
++               chainingP = true;
++            }
+             /// check first chaining
+             if(!chainingP)
+             {
+@@ -271,6 +330,15 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+          auto tgt = filtered_dfg_graph.target(oe);
+          const auto& tgt_info = filtered_dfg_graph.CGetNodeInfo(tgt);
+          auto chainingP = allocation_information->CanBeChained(operation, tgt);
++         /// Set when this edge is chained only because the address-multiplexer refusal was lifted above. The
++         /// multiplexer the controller drives sits on this path, so its delay is charged to the path below.
++         const auto priced_load_address_mux =
++             !chainingP && ChainingRefusedOnlyByLoadAddressMux(allocation_information, behavioral_helper,
++                                                               parameters, op_info.GetNodeId(), tgt_info.GetNodeId());
++         if(priced_load_address_mux)
++         {
++            chainingP = true;
++         }
+          auto edge_type = filtered_dfg_graph.GetSelector(oe);
+          if((!(edge_type & FB_DFG_SELECTOR)) && chainingP)
+          {
+@@ -279,6 +347,8 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                const auto tgt_bb = tgt_info.bb_index;
+                auto connection_contrib =
+                    operation_bb == tgt_bb ? allocation_information->GetConnectionTime(operation, tgt, false) : 0.0;
++               auto target_mux_correction =
++                   priced_load_address_mux ? allocation_information->EstimateControllerDelay() : 0.0;
+                auto fsm_correction =
+                    (allocation_information->is_one_cycle_direct_access_memory_unit(opFuType) &&
+                     (!allocation_information->is_readonly_memory_unit(opFuType) ||
+@@ -290,7 +360,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                         allocation_information->get_number_channels(opFuType)) ?
+                        allocation_information->EstimateControllerDelay() :
+                        0.0;
+-               return fsm_correction + connection_contrib +
++               return fsm_correction + target_mux_correction + connection_contrib +
+                       (isPipelined ? (cycles - 1) * clock_period + timeLatency.second : timeLatency.first);
+             }();
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,

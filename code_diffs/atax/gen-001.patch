@@ -1,0 +1,90 @@
+# atax, generation 1
+# commit 6fa45e624e5d1a3c0f3335b69ac1e611c348e145
+
+experiment: polybench-lane-a__nangate45__atax
+
+itr-count: 01
+
+summary: leave single-caller leaf functions out of the blanket one-instance constraint in fun_dominator_allocation
+
+hypothesis: the default experimental setup passes a wildcard --constraints pattern, so fun_dominator_allocation pins every reachable function to exactly one shared instance. That pin exists to stop a helper shared by several callers from being replicated once per caller. A leaf function reached through exactly one direct call edge has no such replication to stop, so for it the pin only serializes every use of that operation inside its single caller. Leaving those unconstrained should let module allocation admit more than one unit and let slack-based module binding pick the instance count the schedule can use, cutting cycles and therefore latency at some area cost.
+
+suite fingerprint: b89861fda1fe7a265da7f36131822464979570b30b991000e8ea35ae272642eb
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.988318925885177,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.735382847693; best 0.647516583008
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch fired on exactly the two intended functions. hls.log shows "Leaving function __float_mule8m23b_127nih unconstrained" and the same for __float_adde8m23b_127nih, and the two "Upgraded function constraints" lines are gone. It bought no schedule. The attribution trial scores 0.735383 against the incumbent 0.647517, so the compiler change is 13.6 percent worse. Cycles are bit-identical to the incumbent at 11483 over the same 20 control steps and the same BB11 loop at II 2, while area rises from 11855.887 to 14204.666, which is 19.8 percent more, with instances 7796 to 9519 and one extra module, and the critical path grows from 3.4738 ns to 3.7615 ns. The mechanism is confirmed and the direction is refuted. atax has one float multiply and one float add call point per inner loop, in different basic blocks of serial loops, so no two float operations are ever ready in the same control step. Removing the pin only let module allocation admit a second soft-float unit and let slack-based binding stop sharing, which is pure area and mux delay. The flag search added 4 percent on top of the patched compiler, tuned 0.707153 at trial flags/t007, where enable_fsmx true won by cutting area to 13774.277 and the path to 3.5886 ns at identical cycles, but that is still well short of the 0.647517 bar. Of the other proposals, function_proxy true scored 0.737900, confirming that reaching the same unconstrained state through the flag is equally unprofitable here; inline_max_cost 300 was worst at 0.822435; clock_scale 1.7 scored 0.813005, so the incumbent clock scale of 1.988 is not the timing limit the patch needed. The reference trial at 0.975909 confirms the incumbent gain lives in clock_scale, not in these low-level knobs. Any future instance-count work in this component must first find a design where two calls to the same helper can be ready in one step; for a kernel whose helpers are called once per serial loop body the single shared instance is already the right choice.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..502a884a7 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -149,6 +149,35 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ 
+    // manage function constraints first
+    CustomOrderedSet<unsigned int> functions_constrained;
++   /// A wildcard constraint pattern (the default experimental setup passes "*") pins every reachable
++   /// function to a single shared instance. That pin is there to stop a helper shared by several
++   /// callers from being replicated once per caller. A leaf function reached through exactly one
++   /// direct call edge has no such replication to stop: for it the pin only serializes every use of
++   /// that operation inside its single caller, which is the case of the soft arithmetic helpers a
++   /// kernel calls from its innermost loops. Leave those unconstrained and let module allocation and
++   /// slack-based module binding pick the instance count the schedule can actually use.
++   const auto& CG = CGM.GetCallGraph();
++   const auto exclusively_called_leaf = [&](unsigned int fun_id) -> bool {
++      if(!CGM.IsVertex(fun_id))
++      {
++         return false;
++      }
++      const auto fun_vertex = CGM.GetVertex(fun_id);
++      if(CG.out_degree(fun_vertex) != 0 || CG.in_degree(fun_vertex) != 1)
++      {
++         return false;
++      }
++      for(const auto& ie : CG.in_edges(fun_vertex))
++      {
++         const auto& edge_info = CG.CGetEdgeInfo(ie);
++         if(edge_info.direct_call_points.empty() || edge_info.indirect_call_points.size() ||
++            edge_info.function_addresses.size())
++         {
++            return false;
++         }
++      }
++      return true;
++   };
+    if(parameters->isOption(OPT_function_constraints))
+    {
+       auto tmp_string = parameters->getOption<std::string>(OPT_function_constraints);
+@@ -174,6 +203,14 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                                      (splitted.at(0).size() > 1 && splitted.at(0).at(0) == '*' &&
+                                       fu_name.find(splitted.at(0).substr(1)) == 0)))
+             {
++               const auto wildcard_pattern = !splitted.at(0).empty() && splitted.at(0).at(0) == '*';
++               if(wildcard_pattern && splitted.size() == 1 && exclusively_called_leaf(funid))
++               {
++                  INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                                 "Leaving function " + fu_name +
++                                     " unconstrained: leaf called from a single caller");
++                  continue;
++               }
+                functions_constrained.insert(funid);
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)

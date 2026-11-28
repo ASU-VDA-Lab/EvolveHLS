@@ -1,0 +1,172 @@
+# ludcmp, generation 9
+# commit f46e88799a250bd1a13429e6cde1808012f75a12
+
+experiment: polybench-lane-a__nangate45__ludcmp
+
+itr-count: 09
+
+summary: keep an operation that still has scheduling mobility out of the tail of a control step, so the deepest chains lose a level while the critical chain keeps stock chaining
+
+hypothesis: latency here is cycles times the effective period, and the period is set by the single deepest combinational chain while every one of the 59051 cycles pays for it. The parent bought a shorter path in binding by cutting multiplexer depth, and the two earlier scheduling nodes both said this design is period-bound rather than step-bound: gen-03 packed more work per step and paid 32 percent of latency for a 35 percent longer period, and gen-06 found that refusing to chain memory bought a 16 percent shorter period for 9 percent of the cycles, which is the no_chain_memories the incumbent now holds. Stock list scheduling chains any ready operation whose estimated end still fits the step budget, 8.1 ns at clock_scale 1.62 against a measured 2.94 ns effective period, with no notion of which chain is already deep. The new mechanism reads the mobility of every operation off the same ASAP and ALAP bounds the list priority is already built on, so it costs no extra pass, and refuses to chain an operation into the tail of a control step, past half the step budget, when that mobility is at least one control step. An operation with mobility can start a later control step without lengthening the region, so the deferral was meant to be free in control steps while it takes one level off the chain that sets the period and lets the value cross the step boundary in a register. A zero-mobility operation, which is on the critical chain of the region, keeps stock chaining, and a shallow chain is untouched. This is a selective cap that cprf and clock_scale cannot express, since they shrink the budget for every operation alike; it should cut the effective period at close to unchanged control steps.
+
+suite fingerprint: 32ed6bc127d8bc0235a81306b0ec940456e2865e26797def4a5b2cb09941a31d
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 7e09824bfe5273edc3848d2f033ae1e701a6ba12
+
+parent commit: 9966df8c4dba58b44ba031f147c68f158bcc8d12
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.909513785314; best 0.568632531131
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patched compiler under the incumbent flags, costs 0.909514 against the incumbent bar of 0.568633, so this is a large and clear loss. Both halves of the hypothesis were wrong, and the run says exactly why. The deferral was not free in control steps: control steps rise from 55 to 79, the four inner loops BB15, BB16, BB18 and BB19 go from II 2 at iteration latency 6 to II 4 at iteration latency 12, with their min_ii bound itself at 3, and cycles rise from 59051 to 100302, up 70 percent. The ALAP bound that the mobility is read from is resource-unconstrained, so the slack it reports is not slack once the functional units and the modulo reservation are counted, and the operations pushed out of one step simply collided in the next. The path the deferral was meant to shorten got longer, not shorter: the effective period rises from 2.935901 to 3.437224 ns, up 17 percent. The reason is visible in the critical path, which starts at the controller state register present_state 51 and ends inside p_float_mule8m23b: with 143 states against 87, one-hot, every extra control step widens the state decode that is already on the critical path. In this design a control step is paid for in the controller, not saved in the datapath, so buying chain depth with control steps is self-defeating by construction. Area follows the same way, 25366.0 against 22954.2, up 10.5 percent, with 16174 instances against 15078 and the mux count at 98 against 82, while registers fall only from 20 to 19. The flag search could not rescue it: the tuned score is 0.800658, from proposal 3, no_chain_memories off with fsm_encoding binary at clock_scale 2.0, which is the exact flag point gen-04 measured at 0.540 on its own compiler; here the same point reaches only 51 control steps, 67 states, 90613 cycles at II 4 and iteration latency 7, 23084.5 um2 and a 3.299885 ns period, so the mechanism, not the flags, is what is wrong. The rest of the family confirms it: proposal 1, no_chain_memories off alone, 0.833846; proposal 4, adding fsm_encoding binary, 0.829959; proposal 7, the same with cprf 0.85, 0.829959; proposal 2 at clock_scale 2.0, 0.879731; proposal 5 with cprf 0.9, 0.843381; proposal 6 at clock_scale 1.85, 0.864329; and proposal 8, cprf 0.8 in the incumbent regime, 0.999948, which tightens the same cap and all but erases the whole progress of the pair. The reference trial at stock low-level values costs 0.895526. All 10 trials passed, none failed and none were dropped, and the attribution design still closes its nominal clock with 4.67 ns of slack, so this is a scored reject and not a timing failure. The lesson for the next step in scheduling is that control steps are not cheap on ludcmp because the controller state decode is on the critical path: a scheduling change must shorten the chain inside the control steps the schedule already has, or remove states, and must never trade control steps for chain depth.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp src/HLS/scheduling/parametric_list_based.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..5e33a28d4 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -364,6 +364,48 @@ static bool has_element_in_common(const std::set<std::string>& set1, const std::
+    return false;
+ }
+ 
++/// Mobility, in control steps, an operation must still have before it may be kept out of the tail of a control step.
++/// One control step is the least that makes the deferral free: the operation then starts the next control step and the
++/// region is no longer than the ALAP bound already allows.
++#define MIN_MOBILITY_TO_DEFER_CHAINING 1
++
++/// Fraction of the control step budget past which the step is considered to hold a deep chain. An operation whose
++/// earliest start inside the step lies past this point sits behind a chain that already carries most of the budget, so
++/// it is one of the chains that set the period of the design; before this point the chain is short and costs nothing.
++#define DEEP_CHAIN_STEP_FRACTION 0.5
++
++void parametric_list_based::compute_operation_mobility(const ASLAP& aslap)
++{
++   op_mobility.clear();
++   const auto& asap = aslap.CGetASAP();
++   const auto& alap = aslap.CGetALAP();
++   const auto& data = aslap.CGetOpGraph();
++   for(const auto v : data.vertices())
++   {
++      if(!asap.is_scheduled(v) || !alap.is_scheduled(v))
++      {
++         continue;
++      }
++      /// Same arithmetic the mobility priorities use: the ASAP control step minus the ALAP one is the negated
++      /// mobility, and it is zero or negative whenever the bounds are consistent.
++      const auto negated_mobility = static_cast<int>(asap.get_cstep(v).second - alap.get_cstep(v).second);
++      op_mobility[v] = negated_mobility < 0 ? -negated_mobility : 0;
++   }
++}
++
++bool parametric_list_based::IsMobileChainTail(OpGraph::vertex_descriptor v, double current_starting_time,
++                                              double current_cycle_starting_time) const
++{
++   const auto mobility_it = op_mobility.find(v);
++   if(mobility_it == op_mobility.end() || mobility_it->second < MIN_MOBILITY_TO_DEFER_CHAINING)
++   {
++      /// Either the bounds were never built, or this operation is on the critical chain of the region: moving it
++      /// would cost a control step, so the stock chaining rule stands.
++      return false;
++   }
++   return (current_starting_time - current_cycle_starting_time) > (DEEP_CHAIN_STEP_FRACTION * clock_cycle);
++}
++
+ void parametric_list_based::CheckSchedulabilityConditions(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor& current_vertex,
+     unsigned int current_cycle, double& current_starting_time, double& current_ending_time,
+@@ -432,7 +474,9 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    {
+       return;
+    }
+-   cannotBeChained2 = (current_starting_time > ccst) && !parameters->getOption<bool>(OPT_chaining);
++   cannotBeChained2 = (current_starting_time > ccst) &&
++                      (!parameters->getOption<bool>(OPT_chaining) ||
++                       IsMobileChainTail(current_vertex, current_starting_time, current_cycle_starting_time));
+    if(cannotBeChained2)
+    {
+       return;
+@@ -1012,15 +1056,24 @@ bool parametric_list_based::exec(
+    /// Setting priority
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "   Setting priority...");
+    refcount<priority_data<int>> Priority;
++   /// The mobility of this region is read off the very same bounds the priority is built on, so no extra ASAP/ALAP
++   /// pass is paid for it. A metric that builds no bounds leaves it empty and the chaining rule stays the stock one.
++   op_mobility.clear();
+    switch(parametric_list_based_metric)
+    {
+       case ParametricListBased_Metric::STATIC_MOBILITY:
+-         Priority = refcount<priority_data<int>>(new priority_static_mobility(get_aslap()));
++      {
++         const auto aslap = get_aslap();
++         compute_operation_mobility(aslap);
++         Priority = refcount<priority_data<int>>(new priority_static_mobility(aslap));
+          break;
++      }
+       case ParametricListBased_Metric::DYNAMIC_MOBILITY:
+       {
+-         Priority = refcount<priority_data<int>>(
+-             new priority_dynamic_mobility(get_aslap(), ready_vertices, CTRL_STEP_MULTIPLIER));
++         const auto aslap = get_aslap();
++         compute_operation_mobility(aslap);
++         Priority =
++             refcount<priority_data<int>>(new priority_dynamic_mobility(aslap, ready_vertices, CTRL_STEP_MULTIPLIER));
+          break;
+       }
+       case ParametricListBased_Metric::STATIC_FIXED:
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..f9bcad05c 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -45,6 +45,7 @@
+ #include "refcount.hpp"
+ #include "rehashed_heap.hpp"
+ 
++class ASLAP;
+ class resource_ordering_functor;
+ class Schedule;
+ REF_FORWARD_DECL(fu_binding);
+@@ -144,6 +145,32 @@ class parametric_list_based : public SchedulingStep
+    /// The clock cycle
+    double clock_cycle;
+ 
++   /// Scheduling mobility, in control steps, of every operation of the region being scheduled: how many control steps
++   /// the operation may slip without lengthening the region, that is its ALAP control step minus its ASAP one. It is
++   /// filled from the same ASAP/ALAP bounds the list priority is built on, so it is empty when the selected priority
++   /// metric builds no bounds; an operation missing from it is treated as having no mobility.
++   vertex2obj<int> op_mobility;
++
++   /**
++    * Fill op_mobility from the ASAP and ALAP bounds of the region being scheduled.
++    * @param aslap holds the ASAP and ALAP schedules of the region
++    */
++   void compute_operation_mobility(const ASLAP& aslap);
++
++   /**
++    * Tell whether an operation must be kept out of the tail of the current control step. A control step may hold a
++    * chain of operations, and the deepest such chain in the design sets the period every control step of the schedule
++    * pays for. An operation that still has mobility can start a later control step without lengthening the region, so
++    * putting it behind a chain that is already deep buys no control step and only adds one more level to the chain
++    * that sets the period.
++    * @param v is the operation being placed
++    * @param current_starting_time is the earliest time in the step at which the operation may start
++    * @param current_cycle_starting_time is the time at which the current control step starts
++    * @return true when the operation has mobility and would start in the tail of the control step
++    */
++   bool IsMobileChainTail(OpGraph::vertex_descriptor v, double current_starting_time,
++                          double current_cycle_starting_time) const;
++
+    /// memoization table used for connection estimation
+    CustomUnorderedMapUnstable<std::pair<OpGraph::vertex_descriptor, unsigned int>, bool> is_complex;
+ 

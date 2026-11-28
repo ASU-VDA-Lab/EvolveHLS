@@ -1,0 +1,163 @@
+# nussinov, generation 77
+# commit 899869b20ecdd9efe2dbcaae2a5dacdbb5f2556d
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 77
+
+summary: refuse a module binding compatibility edge when the multiplexers the sharing builds cost at least as much silicon as the functional unit instance the sharing saves
+
+hypothesis: on this pair the schedule is fixed before binding, so module binding can only move area, which carries weight 0.4, and the incumbent run has 2.24 ns of timing slack, so nothing is timing bound. The pairwise edge test in weight_computation never asks whether a sharing pays for itself in silicon: it calls estimate_muxes with area estimation switched off, so it sees the multiplexer count and the shared sink count but never the multiplexer area. The only place that weighs multiplexer area against unit area is the clique level filter slack_based_filtering::select_candidate_to_remove, which runs after the compatibility graph is already built and only for the solvers that install it. TS_WEIGHTED_CLIQUE_COVERING reads edge existence and not edge weight, so every legal pair is offered to it, including the pairs whose merge builds a multiplexer tree larger than the instance it saves. Turning the area estimate on in the pairwise call and refusing the edge when the same area test those filters use says the sharing is a net loss should cut area at an unchanged cycle count. Refusing an edge is always legal: the veto runs only when mux_time is positive, that is only for units whose binding is slack based, and those units are allocated with an unbounded number of instances, so the two operations can always fall back on one instance each. The veto is armed only at the call that decides whether the edge exists; the two later calls only re-weight an edge already admitted and treat a zero weight as an error, so they leave it off.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 4151e1a35aaad417932b3d85d409aee0c7a4ff24
+
+parent commit: 5965deab0c38197edaa84763bcfd688921ad8524
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.3,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":250,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.743906832265; best 0.694030812524
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The veto fires and it moves the netlist. The attribution trial flags/t001, the candidate under the incumbent flags, leaves a 5431 line rtl.diff against the incumbent run, so this is not an inert node. It scores 0.743906832265 against best 0.694030812524, with 83080 cycles, 28 control steps, 27 states, area 15524.027, critical path 1.85 ns and slack 4.6175 ns, 38 registers against a lower bound of 35, 79 storage values, 727 modules, 58 MUX2_GATE instances and 910 MUX2_X1 cells. The node improves on its parent gen-06, which scored 0.788508703418, but does not reach the incumbent, so it rejects on the strict bar. The flag search added nothing: the attribution trial won outright, so the tuned score is also 0.743906832265 and no proposal beat it; the reference trial was 0.857562091840. The eight proposals carry the real finding. The inline_max_cost=60 region is the lowest cost region in this pair whole flag trace, 0.710 at inline 60 with clock_scale 1.45 in gen-76, 0.726 at inline 60 alone in gen-75 and 0.752 at inline 60 with clock_scale 1.25 in gen-75, and on this compiler it collapses: flags/t004 inline 60 cost 0.915891, flags/t005 inline 60 with clock_scale 1.35 cost 0.925566, flags/t003 inline 60 with clock_scale 1.45 cost 0.926578 and flags/t006 inline 60 with clock_scale 1.6 cost 0.960777. flags/t007 at inline 120 with clock_scale 1.45 cost 0.926578, equal to flags/t003 to twelve digits, so the whole inline range from 60 to 120 is one plateau at that clock scale. clock_scale 1.45 alone in flags/t008 cost 0.756865, so the loss is not the clock scale. The area veto and low inlining are antagonistic here: with less inlining there are fewer operations per unit type, the pairs the veto refuses are a larger share of the design, and the area those refusals cost is paid without the step reduction that made the region cheap. flags/t009 and flags/t010 settle shared_input_registers: t009 reproduced the attribution score to twelve digits and t010 reproduced flags/t003, so the preliminary register binding that option runs before the module binder changes nothing the binder sees on this design. The veto multiplexer area estimate is therefore computed from raw storage values and never from bound registers, and sharpening it that way is not available on this pair. For later binding generations on this pair: the area question at the pairwise edge is live rather than inert, 38 registers against a lower bound of 35 leaves little for the register binder, and a binding patch here must not be paired with a low inline_max_cost.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp, src/HLS/binding/module/cdfc_module_binding.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..677b50c13 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -1424,12 +1424,16 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+                   continue;
+                }
+ 
++               /// This is the call that decides whether the compatibility edge exists at all, and the only one that
++               /// may answer no, so it is the one that carries the area budget that arms the area veto. The two
++               /// calls further down only re-weight an edge this loop already admitted, and they treat a zero weight
++               /// as an error, so they leave the veto off.
+                _w = weight_computation(cond1, cond2, *cv1_it, *cv2_it, local_mux_time, dfg, fu, slack_time,
+                                        starting_time,
+ #ifdef HC_APPROACH
+                                        hc,
+ #endif
+-                                       con_rel, controller_delay, fu_prec);
++                                       con_rel, controller_delay, fu_prec, resource_area);
+                // std::cerr << "possible sharing between " << cv1_info.vertex_name << " and " << GET_NAME(sdg,
+                // *cv2_it) << ", but.... maybe next time " << _w << " " << mux_time  << " -- " + STR(s2c[*cv1_it]) +
+                // "->" + STR(s2c[*cv2_it])<<  std::endl;
+@@ -2487,7 +2491,7 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+                                             spec_hierarchical_clustering& hc,
+ #endif
+                                             connection_relation& con_rel, double controller_delay,
+-                                            unsigned long long prec)
++                                            unsigned long long prec, double sharing_area_budget)
+ {
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                   "-->Weight computation of " + fsdg.CGetNodeInfo(v1).vertex_name + "-->" +
+@@ -2497,6 +2501,8 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+    size_t in1 = con_rel.find(v1)->second.size();
+    size_t in2 = con_rel.find(v2)->second.size();
+    unsigned int total_muxes = 0;
++   /// Set when the area veto refuses this pair; applied once, after the slack-based conditions below.
++   bool area_veto = false;
+    if(in1 == in2)
+    {
+       // std::cerr << "same number of operand" << std::endl;
+@@ -2510,8 +2516,8 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+       cluster[1] = v2;
+       unsigned int n_shared;
+       double mux_area_estimation, mux_time_estimation;
+-      estimate_muxes<false, false>(con_rel, prec, mux_time_estimation, mux_area_estimation, cluster, total_muxes,
+-                                   n_shared, converter, HLSMgr, HLS, debug_level);
++      estimate_muxes<true, false>(con_rel, prec, mux_time_estimation, mux_area_estimation, cluster, total_muxes,
++                                  n_shared, converter, HLSMgr, HLS, debug_level);
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "---total_muxes=" + STR(total_muxes) + " n_shared=" + STR(n_shared) +
+                          " n_inputs=" + STR(n_inputs));
+@@ -2528,6 +2534,33 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+       }
+       _w += n_shared;
+       threshold2 = threshold1 + n_shared;
++
++      /// Area veto: ask, for this pair alone, whether the sharing pays for itself in silicon.
++      ///
++      /// The weight above counts multiplexers, never their area, because the call to estimate_muxes used to ask for
++      /// no estimation at all. The only place that weighed mux area against unit area was the clique-level filter
++      /// slack_based_filtering::select_candidate_to_remove, which runs after this compatibility graph is built and
++      /// only for the solvers that install it. TS_WEIGHTED_CLIQUE_COVERING reads edge existence and not edge weight,
++      /// so until now every legal pair was offered to it, including the pairs whose merge builds a mux tree larger
++      /// than the instance it saves. This applies the same area test those filters use, with the cluster being this
++      /// pair: sharing costs one instance plus the muxes, not sharing costs one instance per operation, and n_shared
++      /// credits the merge for the sinks the two operations already drive in common.
++      ///
++      /// Refusing an edge is always legal. The veto runs only when mux_time is positive, that is only for the units
++      /// whose binding is slack based, and those units are allocated with an unbounded number of instances, so the
++      /// two operations can always fall back on one instance each.
++      if(sharing_area_budget > 0.0 && mux_time > 0.0 && total_muxes > 0)
++      {
++         const double shared_area = mux_area_estimation + sharing_area_budget;
++         const double unshared_area =
++             (2.0 + (total_muxes <= n_shared ? static_cast<double>(n_shared) : 0.0)) * sharing_area_budget;
++         if(shared_area >= unshared_area)
++         {
++            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                           "---Area veto: shared_area=" + STR(shared_area) + " unshared_area=" + STR(unshared_area));
++            area_veto = true;
++         }
++      }
+    }
+    else
+    {
+@@ -2582,6 +2615,11 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+       _w = 0;
+    }
+ 
++   if(area_veto)
++   {
++      _w = 0;
++   }
++
+    if(_w > 31)
+    {
+       _w = 31;
+diff --git a/src/HLS/binding/module/cdfc_module_binding.hpp b/src/HLS/binding/module/cdfc_module_binding.hpp
+index 4f15537ac..6dfdd5aa1 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.hpp
++++ b/src/HLS/binding/module/cdfc_module_binding.hpp
+@@ -198,6 +198,16 @@ class cdfc_module_binding : public fu_binding_creator
+    bool can_be_clustered(gc_vertex_descriptor v, const OpGraph& fsdg, const fu_bindingConstRef fu,
+                          const CustomUnorderedMap<gc_vertex_descriptor, double>& slack_time, const double mux_time);
+ 
++   /**
++    * Compute the weight of the compatibility edge between two operations; a weight of zero means no edge, so this
++    * function decides which pairs the clique solver is allowed to merge.
++    *
++    * @param sharing_area_budget is the normalized area of one instance of the functional unit the two operations
++    *        would share. It switches on the area veto documented in the implementation: the edge is refused when the
++    *        multiplexers the sharing builds cost at least as much silicon as the instance the sharing saves. A
++    *        non-positive value leaves the veto off, which is what the callers that only re-weight an edge already in
++    *        the compatibility graph must pass, since they treat a zero weight as an error.
++    */
+    int weight_computation(bool cond1, bool cond2, gc_vertex_descriptor v1, gc_vertex_descriptor v2,
+                           const double mux_time, const OpGraph& fdfg, const fu_bindingConstRef fu,
+                           const CustomUnorderedMap<gc_vertex_descriptor, double>& slack_time,
+@@ -205,7 +215,8 @@ class cdfc_module_binding : public fu_binding_creator
+ #ifdef HC_APPROACH
+                           spec_hierarchical_clustering& hc,
+ #endif
+-                          connection_relation& con_rel, double controller_delay, unsigned long long prec);
++                          connection_relation& con_rel, double controller_delay, unsigned long long prec,
++                          double sharing_area_budget = 0.0);
+ 
+    void update_slack_starting_time(const OpGraph& fdfg, OpVertexSet& sorted_vertices,
+                                    CustomUnorderedMap<gc_vertex_descriptor, double>& slack_time,

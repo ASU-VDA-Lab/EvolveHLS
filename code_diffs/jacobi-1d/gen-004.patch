@@ -1,0 +1,121 @@
+# jacobi-1d, generation 4
+# commit cdecc46dd4cbdbae0e7e480bd95e6f2a2097669f
+
+experiment: polybench-lane-b__nangate45__jacobi-1d
+
+itr-count: 04
+
+summary: in chordal coloring let a value join the conflict free register holding the value it is most compatible with, instead of the first conflict free one
+
+hypothesis: chordal coloring builds a maximum cardinality search order and then colours first fit, so it decides how many registers are used but not which values share one. Each register input is a mux over the producers of the values it holds and its output feeds a mux at every consumer port, so first fit scatters the values of one functional unit instance across registers and widens both muxes. Bambu already scores a pair of storage values by structural affinity in get_compatibility_weight: 5 for the same producing unit instance, 4 for common inputs, 3 for a producer consumer pair, 2 otherwise. Choosing, among the colours that conflict with nothing, the one holding the most affine value, and opening a new colour under exactly the first fit condition, should leave the register count where greedy would put it and collapse mux inputs instead. That should move the critical path and the mux area; cycles should barely move, since the schedule is already fixed when register binding runs.
+
+suite fingerprint: d35d6f0a0d73c586fb19dafb22ae792460e9c82759986a7cdfbe412dec6fbea3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: aff64fc2fc65b044016665c06ef898910dfa9541
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.7,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":400,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.464299042558; best 0.474165924681
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: the patch earns the accept on its own. The attribution trial flags/t001, the candidate under the incumbent flags, costs 0.464299 against the incumbent bar 0.474166, and the tuned score is the same 0.464299 because no proposal beat it: all 6 were measured and the winner is flags/t001 itself, the closest being one-hot encoding at 0.465952 and inline_max_cost=1000 at a dead tie, meaning inert. The like for like reading of the patch is against gen-02 flags/t001, which is this same parent, the origin, under these same flags with an inert patch, at cost 0.495886: the achieved critical path falls from 3.45 ns to 2.79 ns, which is what the cost model charges for latency, cycles times achieved period, and that 19 percent pays for 3.2 percent more cycles, 2482 to 2562, and 2.0 percent more area, 25105 to 25617 um2, giving latency 7161 ns at 54 states and 22 control steps. The prediction was only half right: the shorter path arrived, but not by shrinking the binding. Registers rise 44 to 59 against a lower bound of 54, muxes 100 to 130 and flip flops 679 to 1184, so affinity colouring spends registers rather than saving them, and the gain is that each register and each functional unit port is now driven by a narrower, more local mux. The reference trial, the incumbent high level values with stock low level values, costs 1.016063, so the tuned configuration is still carrying this pair. Two openings for the next step here: the register count sits 5 above the lower bound, so a tie break that prefers to fill an existing colour has room, and shared_input_registers, proposed as flags/t003 at 0.477752, feeds this same weight function and deserves a second look alongside a mux side change.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..53693556a 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -39,8 +39,7 @@
+ #include "storage_value_information.hpp"
+ #include "utility.hpp"
+ 
+-#include <boost/graph/sequential_vertex_coloring.hpp>
+-
++#include <algorithm>
+ #include <vector>
+ 
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+@@ -165,12 +164,65 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+       }
+    }
+ 
+-   /// sequential vertex coloring based on left edge sorting
+-   auto num_colors = boost::sequential_vertex_coloring(
+-       cg,
+-       boost::make_iterator_property_map(vertex_order.begin(), boost::identity_property_map(),
+-                                         boost::graph_traits<conflict_graph>::null_vertex()),
+-       color);
++   /// Affinity driven sequential coloring over the maximum cardinality search order.
++   /// A plain first fit greedy takes the lowest conflict free color, so it decides how many
++   /// registers are used but not which values share one: values produced by the same
++   /// functional unit get scattered, and every register input and output then needs a wider
++   /// mux. Here a value joins the conflict free register that already holds the value it is
++   /// most compatible with, as scored by the storage value compatibility weight (same
++   /// producing unit instance, common inputs, producer/consumer pair). A new register is
++   /// opened under exactly the first fit condition: no existing color is conflict free.
++   const auto& svi = HLS->storage_value_information;
++   cg_vertices_size_type num_colors = 0;
++   std::vector<std::vector<unsigned int>> color_members;
++   std::vector<bool> is_colored(cg_num_vertices, false);
++   std::vector<bool> conflicting_color;
++   for(unsigned int order_index = 0; order_index < cg_num_vertices; ++order_index)
++   {
++      const auto vx = vertex_order[order_index];
++      const auto vx_index = static_cast<unsigned int>(get(boost::vertex_index, cg, vx));
++      /// the colors taken by a value this one conflicts with
++      conflicting_color.assign(num_colors, false);
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         const auto adj_index = get(boost::vertex_index, cg, adj);
++         if(is_colored[adj_index])
++         {
++            conflicting_color[color_vec[adj_index]] = true;
++         }
++      }
++      /// among the colors left, the one holding the most compatible value
++      bool color_found = false;
++      cg_vertices_size_type chosen_color = 0;
++      int best_affinity = 0;
++      for(cg_vertices_size_type c = 0; c < num_colors; ++c)
++      {
++         if(conflicting_color[c])
++         {
++            continue;
++         }
++         int affinity = 0;
++         for(const auto member : color_members[c])
++         {
++            affinity = std::max(affinity, svi->get_compatibility_weight(vx_index, member));
++         }
++         if(!color_found || affinity > best_affinity)
++         {
++            color_found = true;
++            chosen_color = c;
++            best_affinity = affinity;
++         }
++      }
++      if(!color_found)
++      {
++         chosen_color = num_colors;
++         ++num_colors;
++         color_members.resize(num_colors);
++      }
++      color[vx] = chosen_color;
++      color_members[chosen_color].push_back(vx_index);
++      is_colored[vx_index] = true;
++   }
+ 
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));

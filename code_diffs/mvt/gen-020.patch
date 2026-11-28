@@ -1,0 +1,90 @@
+# mvt, generation 20
+# commit 79c209f932829bb6af0dd47f105a0c994e2e69bc
+
+experiment: polybench-lane-e__nangate45__mvt
+
+itr-count: 20
+
+summary: a pair sharing one functional unit is charged that unit's own execution time, not the end of the chain hanging off the other operation
+
+hypothesis: the execution-frame test in cdfc_module_binding refuses two single-cycle operations one shared unit when the clock cycle is under the setup and hold time plus a's starting time inside its control step plus the span from b's starting time to b's ending time. That last span is meant to be the delay of the unit doing b's work, but b's ending time was maxed with the ending time of every chained successor of b in the same control step when the slacks were computed, and maxed again across the easy-bound vertices merged into one representative, so the pair is charged the end of the chain hanging off b, which the shared unit never re-executes when it serves a. The parent lengthened the chains and took these refusals from 254 to 812 pairs. At this operating point the area term is 0.372 of the score against 0.118 for latency, so a percent of area is worth about three times a percent of period, and the netlist holds 7.65 ns of slack on the 10 ns scheduled step and 2.65 ns inside the 5 ns nominal clock against a modelled slack of 0.787 ns: the direction the path rewards is to stop paying area for modelled path the netlist does not have. Charging each operation its own characterized execution time should restore those 812 compatibility edges, let the clique solver share more units, and cut functional-unit area at an unchanged cycle count, with the mux and slack screens in weight_computation still refusing the shares that do not pay.
+
+suite fingerprint: bbf7feed0ac431bb5b2ec3ecb833a4dee872c72c0874bba82e715a16205d14a3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 712df238e244cdc35e0760b0b5dbdb7bd350d9f4
+
+parent commit: 712df238e244cdc35e0760b0b5dbdb7bd350d9f4
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.48175265488; best 0.48175265488
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired to its maximum and moved nothing in the netlist. The performance conflicts fall 812 to 0, so every refusal the frame test made is gone, and yet the module binding is the same binding: 811 modules instantiated, 414984 of estimated resource area, 14744 of estimated mux area, 34 allocated multiplexers, 25 registers, 567 flip-flops, 52 storage values, 10 control steps, 11 states, 2925 cycles, 15567.117 of area, a 2.32 ns worst path with 7.65 ns of slack. The attribution trial scores 0.48175265488 against the bar 0.48175265488 -- equal, not strictly below, because the result is the incumbent's result cell for cell -- so reject. What the measurement says is that the frame test sits downstream of the area screen and never binds: the 812 pairs it refused are the pairs weight_computation zeroes anyway through cond2, which gives up on any unit of 8 bits or less or of normalized area below DEFAULT_SMALL_NORMALIZED_RESOURCE_AREA, and that is what this design is made of -- 114 data converters, 124 ui_shr, 116 ui_shl, 134 ui_and, 80 ui_or, 64 ui_select, every one of them too small to be worth a mux. The one unit big enough to pay for one, ui_mul_node_FU, is a single instance with nothing to share. So the refusals were free to give back and bought nothing, and a successor in this component should move the screen that actually decides the sharing -- cond2's area and precision floor, or the mux cost the weight is compared against -- or go to the register side, where 25 registers still carry 567 flip-flops, rather than relax another timing refusal. No proposal beat the attribution trial, so the winner is the attribution trial and the incumbent configuration is unchanged; the tuned score is therefore also 0.48175265488. shared_input_registers=true costs 0.48944938348, and 0.48944938348 again with constmultdiv_score=area, so the preliminary register binding this patch was meant to feed loses 1.6 percent whatever the constant-multiply scoring. enable_fsmx=true, the one knob this pair had never moved, costs 0.489080881137 and is not worth a second look. constmultdiv_score=area and constmul_kcm_enable=false are both exactly inert, alone and together, which closes the constant-multiply axis on this design. The reference trial is 0.847327571352.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..c2d269dff 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -1388,27 +1388,42 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+                   allocation_information->get_cycles(fu_s1, *cv2_it, sdg) <= 1)
+                {
+                   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Checking for execution frames");
+-                  if(clock_cycle <
+-                     (setup_hold_time + starting_time[*cv1_it] + ending_time[*cv2_it] - starting_time[*cv2_it]))
++                  /// The frame a shared unit must close in: one of the two operations starts at the
++                  /// offset of the other one inside its control step, and the unit must still finish
++                  /// its own work and meet setup and hold before the step ends. What the unit does
++                  /// there is the operation it is given, so each operation is charged its own
++                  /// characterized execution time on this unit. The ending time is not that: it was
++                  /// maxed with the ending time of every chained successor in the same control step
++                  /// when the slacks were computed, and maxed again across the easy-bound vertices
++                  /// merged into one representative, so it is the end of the chain hanging off the
++                  /// operation, which the shared unit never re-executes when it serves the other one.
++                  /// Charging the chain refuses a share for path that is not on the unit, and it
++                  /// refuses more of them the longer the chains are: the ancestor that admitted a
++                  /// cheap operation past the end of its step took these refusals from 254 to 812
++                  /// pairs. Both operations are single cycle here, so the execution time is the
++                  /// combinational delay of the unit and nothing else. The mux delay the share pays
++                  /// for is not charged here either: weight_computation still zeroes the weight of a
++                  /// pair whose slack cannot cover the mux, and of a unit too narrow or too small to
++                  /// be worth one, so the shares that do not pay are still refused.
++                  const auto cv1_own_execution_time = allocation_information->get_execution_time(fu_s1, *cv1_it, sdg);
++                  const auto cv2_own_execution_time = allocation_information->get_execution_time(fu_s1, *cv2_it, sdg);
++                  if(clock_cycle < (setup_hold_time + starting_time[*cv1_it] + cv2_own_execution_time))
+                   {
+                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                     "---Performance based problem in sharing " + cv1_info.vertex_name + "(" +
+                                         cv1_info.GetOperation() + ")" + cv2_info.vertex_name + "(" +
+                                         cv2_info.GetOperation() + ")=" + STR(clock_cycle) + "<" +
+-                                        STR(setup_hold_time + starting_time[*cv1_it] + ending_time[*cv2_it] -
+-                                            starting_time[*cv2_it]));
++                                        STR(setup_hold_time + starting_time[*cv1_it] + cv2_own_execution_time));
+                      ++n_performance_conflicts;
+                      continue;
+                   }
+-                  if(clock_cycle <
+-                     (setup_hold_time + starting_time[*cv2_it] + ending_time[*cv1_it] - starting_time[*cv1_it]))
++                  if(clock_cycle < (setup_hold_time + starting_time[*cv2_it] + cv1_own_execution_time))
+                   {
+                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                     "---Performance based problem in sharing " + cv1_info.vertex_name + "(" +
+                                         cv1_info.GetOperation() + ")" + cv2_info.vertex_name + "(" +
+                                         cv2_info.GetOperation() + ")=" + STR(clock_cycle) + "<" +
+-                                        STR(setup_hold_time + starting_time[*cv2_it] + ending_time[*cv1_it] -
+-                                            starting_time[*cv1_it]));
++                                        STR(setup_hold_time + starting_time[*cv2_it] + cv1_own_execution_time));
+                      ++n_performance_conflicts;
+                      continue;
+                   }

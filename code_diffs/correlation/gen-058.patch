@@ -1,0 +1,173 @@
+# correlation, generation 58
+# commit c560350462a2bfb37a18a1d85038d6d2db7bd546
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 58
+
+summary: probe
+
+hypothesis: probe
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 29470f68aecaf5acf126b10aa5383fada0f9b43d
+
+parent commit: b8c50d0ea71827a15b6c103d635114397599374e
+
+operator: e2 3184bb4ebcd795541a82662d89573c5278618db3
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.595322976021; best 0.569659947974
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: probe
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp src/HLS/binding/module/cdfc_module_binding.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..bb6fc150a 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -1362,6 +1362,11 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+          const auto fu_prec = allocation_information->get_prec(fu_s1);
+          const auto cond1 = compute_condition1(lib_name, allocation_information, local_mux_time, fu_s1);
+          const auto cond2 = compute_condition2(cond1, fu_prec, resource_area, small_normalized_resource_area);
++         /// this unit's own silicon counted in two-to-one multiplexers of its own precision, which is
++         /// what one copy of it costs: compute_normalized_area divided its area by one such
++         /// multiplexer per operand port, so multiplying the ports back undoes exactly that
++         const auto resource_area_in_muxes =
++             resource_area * static_cast<double>(allocation_information->operand_mux_ports(fu_s1));
+ 
+          const auto cv_it_end = fu_cv.second.end();
+          for(auto cv_it = fu_cv.second.begin(); cv_it != cv_it_end;)
+@@ -1429,7 +1434,7 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+ #ifdef HC_APPROACH
+                                        hc,
+ #endif
+-                                       con_rel, controller_delay, fu_prec);
++                                       con_rel, controller_delay, fu_prec, resource_area_in_muxes);
+                // std::cerr << "possible sharing between " << cv1_info.vertex_name << " and " << GET_NAME(sdg,
+                // *cv2_it) << ", but.... maybe next time " << _w << " " << mux_time  << " -- " + STR(s2c[*cv1_it]) +
+                // "->" + STR(s2c[*cv2_it])<<  std::endl;
+@@ -1863,6 +1868,9 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+                 (disabling_slack_based_binding ? -std::numeric_limits<double>::infinity() : mux_time);
+             const auto cond1 = compute_condition1(lib_name, allocation_information, local_mux_time, partition.first);
+             const auto cond2 = compute_condition2(cond1, fu_prec, resource_area, small_normalized_resource_area);
++            /// one copy of this unit, counted in two-to-one multiplexers of its own precision
++            const auto resource_area_in_muxes =
++                resource_area * static_cast<double>(allocation_information->operand_mux_ports(partition.first));
+ 
+             /// add the edges
+             const cdfc_graph CG_subgraph(
+@@ -1885,7 +1893,7 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+ #ifdef HC_APPROACH
+                                        hc,
+ #endif
+-                                       con_rel, controller_delay, fu_prec);
++                                       con_rel, controller_delay, fu_prec, resource_area_in_muxes);
+                if(_w > 0)
+                {
+                   module_clique->add_edge(src, tgt, _w);
+@@ -2018,7 +2026,7 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+ #ifdef HC_APPROACH
+                                              hc,
+ #endif
+-                                             con_rel, controller_delay, fu_prec);
++                                             con_rel, controller_delay, fu_prec, resource_area_in_muxes);
+                      if(_w > 0)
+                      {
+                         module_clique->add_edge(src, tgt, _w);
+@@ -2487,7 +2495,7 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+                                             spec_hierarchical_clustering& hc,
+ #endif
+                                             connection_relation& con_rel, double controller_delay,
+-                                            unsigned long long prec)
++                                            unsigned long long prec, double resource_area_in_muxes)
+ {
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                   "-->Weight computation of " + fsdg.CGetNodeInfo(v1).vertex_name + "-->" +
+@@ -2497,8 +2505,13 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+    size_t in1 = con_rel.find(v1)->second.size();
+    size_t in2 = con_rel.find(v2)->second.size();
+    unsigned int total_muxes = 0;
++   /// whether the multiplexer network of this pair was actually measured below; when the two
++   /// operations do not even read the same number of operands nothing is counted and total_muxes
++   /// stays at its initial zero, which is an absence of a measurement and not a free share
++   bool muxes_measured = false;
+    if(in1 == in2)
+    {
++      muxes_measured = true;
+       // std::cerr << "same number of operand" << std::endl;
+       size_t n_inputs = in1;
+       threshold1 = 2 * n_inputs;
+@@ -2579,7 +2592,46 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+    }
+    else if((cond2 && _w <= threshold2))
+    {
+-      _w = 0;
++      /// Price the refusal to share a small unit against the multiplexer network it really saves.
++      ///
++      /// This branch is the one decision in this component that trades a multiplexer against a copy
++      /// of a functional unit, and it makes the trade without looking at either. cond2 holds for a
++      /// whole unit *type* -- its precision is under nine bits, or its normalized area is under the
++      /// small_normalized_resource_area threshold -- and it then drops the compatibility edge of
++      /// every pair of operations on that type, so module binding gives the type one instance per
++      /// operation however many copies that builds and however few multiplexers the share would
++      /// have needed. Two operations that read the same value on every operand port build no
++      /// multiplexer at all, and this branch refuses them just the same.
++      ///
++      /// The reference node's principle is that a charge belongs where the steering network really
++      /// is and nowhere else; the parent's is that the decision which builds that network is the one
++      /// that must pay for it. Both say to compare the two sides here, and both sides are already
++      /// measured. estimate_muxes has just returned total_muxes, the two-to-one multiplexers that
++      /// pinning these two operations on one instance adds, counted port by port as the extra
++      /// distinct sources each port would have to steer. compute_normalized_area, the measure cond2
++      /// reads, divides the unit's area by one two-to-one multiplexer per operand port, so
++      /// multiplying it back by operand_mux_ports gives resource_area_in_muxes: this unit's own
++      /// silicon counted in two-to-one multiplexers of its own precision, which is exactly what one
++      /// copy of it costs and exactly what sharing saves.
++      ///
++      /// So refuse the share only when the multiplexers this pair builds are worth at least the copy
++      /// they remove. Nothing else is loosened: the slack test above runs first and still takes the
++      /// edge away from a pair whose slack cannot absorb a multiplexer, and a kept edge is still only
++      /// an offer -- slack_based_filtering prices the whole clique's real network against the copies
++      /// it saves and drops a vertex when the multiplexers win, which is the properly priced verdict
++      /// that dropping the edge here pre-empts before it can ever look at the pair.
++      const bool muxes_cost_a_whole_copy =
++          !muxes_measured || static_cast<double>(total_muxes) >= resource_area_in_muxes;
++      if(muxes_cost_a_whole_copy)
++      {
++         _w = 0;
++      }
++      else
++      {
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---Small unit kept shareable: the pair builds " + STR(total_muxes) +
++                            " multiplexers against a copy worth " + STR(resource_area_in_muxes) + " of them");
++      }
+    }
+ 
+    if(_w > 31)
+diff --git a/src/HLS/binding/module/cdfc_module_binding.hpp b/src/HLS/binding/module/cdfc_module_binding.hpp
+index 4f15537ac..d9c0119d8 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.hpp
++++ b/src/HLS/binding/module/cdfc_module_binding.hpp
+@@ -205,7 +205,8 @@ class cdfc_module_binding : public fu_binding_creator
+ #ifdef HC_APPROACH
+                           spec_hierarchical_clustering& hc,
+ #endif
+-                          connection_relation& con_rel, double controller_delay, unsigned long long prec);
++                          connection_relation& con_rel, double controller_delay, unsigned long long prec,
++                          double resource_area_in_muxes);
+ 
+    void update_slack_starting_time(const OpGraph& fdfg, OpVertexSet& sorted_vertices,
+                                    CustomUnorderedMap<gc_vertex_descriptor, double>& slack_time,

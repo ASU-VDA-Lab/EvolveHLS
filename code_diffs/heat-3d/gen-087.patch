@@ -1,0 +1,81 @@
+# heat-3d, generation 87
+# commit 931e781c9688f6b0ba3b47f13444b1b6e1062e72
+
+experiment: polybench-lane-c__nangate45__heat-3d
+
+itr-count: 87
+
+summary: a candidate functional unit share is charged, in the control step of each of its two operations, the input multiplexer the share inserts, instead of the whole duration of the other operation
+
+hypothesis: On this design the chordal allocator already reports an optimal result of 36 registers, equal to its own register_lower_bound, so no colouring decision in the register allocators can move the netlist; that is why gen-58, gen-61, gen-63, gen-73 and gen-78 all tie at the incumbent 0.493063. The one binding decision still open is which compatibility edges exist in cdfc_module_binding, and the log of the incumbent run throws 188 candidate shares away in the execution-frame test. That test refuses a share of fu_s1 between two operations when clock_cycle is below setup_hold_time plus starting_time of v1 plus the duration of v2: the start of one operation plus the whole duration of the other. Both operations are candidates for the same resource, so one physical unit of one combinational depth serves both, and what the share really adds to either control step is the input multiplexer in front of that unit, not a second operation worth of delay. Charge each frame its own ending_time plus mux_time instead, and let cond1 and cond2 in weight_computation keep weighing the multiplexer against the unit saved, which is where the area side of the trade belongs. Should cut module count and area by letting the clique covering merge the units these 188 refusals protected, and should be affordable in latency because the incumbent closes its nominal 5 ns clock with 2.72 ns of slack unused, which is room to pay for a multiplexer.
+
+suite fingerprint: a620ab047ce83d55db7247ee97fffb166b92d1d40e969bca044d44b0fe286139
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: e2ab1bc787f2ed27da59caf927c0728fcf03d376
+
+parent commit: 2cc9862f369fa8904b1c08c2e0c4a24aeec0d291
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.15,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"delay","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.530611360344; best 0.493063253346
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the candidate under the incumbent flags, costs 0.530611 against the incumbent 0.493063, so the compiler change alone is 7.6 percent worse and the generation is rejected. The tuned score 0.524572 recovers only 1.1 percent of that: the winning proposal was constmultdiv_score=delay (t010), which cut modules 303 to 230 and control steps 48 to 46 but raised area 27855.3 to 28671.3 square micrometres, and it still loses to the incumbent by 6.4 percent. The mechanism did exactly what it was built to do, and the result says the refusals it removed were load-bearing. Performance conflicts went 188 to 0, every execution-frame refusal gone, yet the clique covering merged only 3 of them: modules 306 to 303, ui_add_node_FU 32 to 30 and ui_shl_node_FU 174 to 173, with UUdata_converter_FU rising 191 to 193. The weight model still killed the rest, so the edges actually admitted were the few whose multiplexers sit on the longest paths. Those 3 merged units cost 11 multiplexers, 132 to 143, and estimated multiplexer area 71877 to 86621, a factor 1.205, inside an estimated total area of 222766 to 234153. The whole loss is latency through the clock, not through cycles: cycles are identical at 42642, and control steps 48, states 90, registers 36 against a lower bound of 36 and flip-flops 1001 are all unchanged, while the critical path grew 0.27 ns, slack 2.722 to 2.450 and effective period 2.9779 to 3.2999, a factor 1.108. Under the scored weights of latency 0.6 and area 0.4 that is a 6.5 percent latency loss on top of a 4.5 percent area loss, 26667.3 to 27855.3 square micrometres. The critical path still ends in the float adder input registers, so the extra multiplexer landed in front of the one unit whose frame had no room to spare. The clock_scale signal the trace carried from gen-84, gen-85 and gen-86, a shallow minimum near 1.3, inverts on this compiler: 1.25 costs 0.551777, 1.3 costs 0.534539 and 1.4 costs 0.560131, all worse than leaving it at 1.15, because a wider step no longer absorbs the added multiplexers. enable_fsmx=true (t006) scored 0.529011 and shared_input_registers=false (t008) 0.524868, both within 1 percent of the attribution trial. The reference trial, stock low-level values under the incumbent high-level ones, scored 0.672109. The reading for the next node in this component is that the execution-frame test is not spare pessimism on this design: it stands about where the real critical path stands, so a share admitted past it buys one module per four multiplexers and pays for them in the clock.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..d416f2a68 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -1388,27 +1388,33 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+                   allocation_information->get_cycles(fu_s1, *cv2_it, sdg) <= 1)
+                {
+                   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Checking for execution frames");
+-                  if(clock_cycle <
+-                     (setup_hold_time + starting_time[*cv1_it] + ending_time[*cv2_it] - starting_time[*cv2_it]))
++                  /// A share of fu_s1 between two operations puts one physical unit, of one
++                  /// combinational depth, in both of their control steps: the step of each
++                  /// operation keeps that operation's own path and gains only the input
++                  /// multiplexer the share inserts in front of the unit. Charge the frame of
++                  /// each operation its own ending time plus that multiplexer, instead of its
++                  /// starting time plus the whole duration of the other operation, which no
++                  /// step of the shared unit ever carries. The mux the share pays for is then
++                  /// weighed against the unit it saves by cond1 and cond2 in
++                  /// weight_computation, which is where the area of the trade belongs.
++                  const auto shared_frame_margin = mux_time > 0 ? mux_time : 0.0;
++                  if(clock_cycle < (setup_hold_time + ending_time[*cv1_it] + shared_frame_margin))
+                   {
+                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                     "---Performance based problem in sharing " + cv1_info.vertex_name + "(" +
+                                         cv1_info.GetOperation() + ")" + cv2_info.vertex_name + "(" +
+                                         cv2_info.GetOperation() + ")=" + STR(clock_cycle) + "<" +
+-                                        STR(setup_hold_time + starting_time[*cv1_it] + ending_time[*cv2_it] -
+-                                            starting_time[*cv2_it]));
++                                        STR(setup_hold_time + ending_time[*cv1_it] + shared_frame_margin));
+                      ++n_performance_conflicts;
+                      continue;
+                   }
+-                  if(clock_cycle <
+-                     (setup_hold_time + starting_time[*cv2_it] + ending_time[*cv1_it] - starting_time[*cv1_it]))
++                  if(clock_cycle < (setup_hold_time + ending_time[*cv2_it] + shared_frame_margin))
+                   {
+                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                     "---Performance based problem in sharing " + cv1_info.vertex_name + "(" +
+                                         cv1_info.GetOperation() + ")" + cv2_info.vertex_name + "(" +
+                                         cv2_info.GetOperation() + ")=" + STR(clock_cycle) + "<" +
+-                                        STR(setup_hold_time + starting_time[*cv2_it] + ending_time[*cv1_it] -
+-                                            starting_time[*cv1_it]));
++                                        STR(setup_hold_time + ending_time[*cv2_it] + shared_frame_margin));
+                      ++n_performance_conflicts;
+                      continue;
+                   }

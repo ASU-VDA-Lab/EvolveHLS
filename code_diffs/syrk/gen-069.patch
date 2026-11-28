@@ -1,0 +1,110 @@
+# syrk, generation 69
+# commit e4b056c8735bdec5072d6276be7631080b551db8
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 69
+
+summary: probe only
+
+hypothesis: probe only
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 173c1594def084164bdd878477242d49779432d4
+
+parent commit: 363ad21566bbe289e2788469af0f2f69be7d3ad2
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.551839999176; best 0.551839999176
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: probe only
+
+targeted files: src/HLS/module_allocation/add_library.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/add_library.cpp b/src/HLS/module_allocation/add_library.cpp
+index e461e4914..97bb7cbf0 100644
+--- a/src/HLS/module_allocation/add_library.cpp
++++ b/src/HLS/module_allocation/add_library.cpp
+@@ -216,6 +216,28 @@ DesignFlowStep_Status add_library::InternalExec()
+          THROW_ASSERT(fsm_info, "FSM not created");
+          const auto minCycles = fsm_info->minCycles;
+          const auto maxCycles = fsm_info->maxCycles;
++         /// A function whose body is one combinational cone is published to its callers as combinational logic, with
++         /// no cycle of its own, so that a caller may chain it inside a state instead of spending a state on it.
++         ///
++         /// The cone is the same one AllocationInformation::IsFlatDatapathFunction names and the same one whose
++         /// operations are credited only their flat-datapath share: a function with no memory operation and no call
++         /// of its own, which bambu collapses into a module with no register inside it. Its output is then a pure
++         /// function of its inputs, and the state boundary a caller puts after the call is not a boundary the logic
++         /// needs -- it is an artefact of publishing the module with minCycles = 1, which makes every call a
++         /// cycle-consuming operation whatever its cone costs. The caller already pays for that cone:
++         /// estimate_call_delay hands it the internal path, so the list scheduler can decide for itself whether the
++         /// chain still closes the state. Cutting the clock budget of the call, which is the other half of this
++         /// idea, cannot reach this: a charge is weighed against the state, a cycle is not.
++         ///
++         /// The FSM of the function has to prove the cone, not the delay model. One control cycle at both ends,
++         /// no dummy state waiting on anything, not pipelined, and no register bound anywhere in the body: a
++         /// module built like that has nothing to sample and nothing to wait for. Registered primary inputs are the
++         /// one remaining boundary that is real -- the inputs are then captured a cycle before the body runs -- so a
++         /// function carrying them keeps its cycle.
++         const auto publishes_combinational_cone =
++             !is_function_pipelined && minCycles == 1 && maxCycles == 1 && !fsm_info->hasDummyState &&
++             !op->primary_inputs_registered && HLS->Rreg && HLS->Rreg->get_used_regs() == 0 &&
++             HLS->allocation_information && HLS->allocation_information->IsFlatDatapathFunction();
+          const auto exec_time = [&]() {
+             if(minCycles > 1)
+             {
+@@ -223,7 +245,13 @@ DesignFlowStep_Status add_library::InternalExec()
+             }
+             return call_delay;
+          }();
+-         op->time_m->set_execution_time(exec_time, minCycles);
++         op->time_m->set_execution_time(exec_time, publishes_combinational_cone ? 0U : minCycles);
++         if(publishes_combinational_cone)
++         {
++            INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                           "---Published " + module_name + " as a combinational cone of " + STR(exec_time) +
++                               " ns with no cycle of its own, so a caller may chain it inside one of its states");
++         }
+          if(maxCycles > 1)
+          {
+             if(is_function_pipelined)
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index bbbef6273..a4880477d 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -223,10 +223,6 @@ class AllocationInformation
+ 
+    std::string get_latency_string(const std::string& lat) const;
+ 
+-   /// return true when the body of this function is a single combinational cone: no memory operation and no call, so
+-   /// every operation of the function belongs to one block of logic that synthesis flattens and re-optimizes
+-   bool IsFlatDatapathFunction() const;
+-
+    /// return the execution time of the operation corrected by time_multiplier factor
+    double time_m_execution_time(operation* op) const;
+ 
+@@ -328,6 +324,11 @@ class AllocationInformation
+     */
+    void Initialize();
+ 
++   /// return true when the body of this function is a single combinational cone: no memory operation and no call, so
++   /// every operation of the function belongs to one block of logic that synthesis flattens and re-optimizes.
++   /// Public because add_library asks the same question of a function it is about to publish to its callers.
++   bool IsFlatDatapathFunction() const;
++
+    enum op_target
+    {
+       initiation_time,

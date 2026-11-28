@@ -1,0 +1,235 @@
+# doitgen, generation 27
+# commit a737eee172fd855c0b8dc6ee8e37417906da0bbc
+
+experiment: polybench-lane-f__nangate45__doitgen
+
+itr-count: 27
+
+summary: a call is issued ahead of the work that is paid once, at a fixed scheduling priority equal to the loop nesting depth of its own call site
+
+hypothesis: the parent branch is at its cycle floor and the lineage has twice concluded that the leaf budget lever is spent, so this adds the other half of what a call costs: not how many control steps the callee body takes, which the budget decides, but which control step of the caller the call itself lands in. The incumbent configuration renders --parametric-list-based=1, which is ParametricListBased_Metric::STATIC_FIXED, and in that mode parametric_list_based.cpp line 1029 takes the priority of every operation from HLS->HLS_C->get_scheduling_priority(). Nothing in bambu ever writes that map unless the user passes a constraints XML, so every operation is read back at 0 and PrioritySorter falls through to comparing statement names: the order in which ready operations claim a control step, and with it the time left in that step, is the alphabetical order of their names. The list scheduler fills a step by taking the ready operation of highest priority first, giving it what is left of the step and pushing to the next step whatever no longer fits, so that order is a real decision and it is being made by accident. Function allocation is the one stage that knows which operation is expensive for a reason the operation itself does not show: a call under a nest of four loops has its control steps charged on every iteration of that nest, while the address arithmetic beside it is paid once per step it occupies. So spend the quantity the parent already computes, the loop nesting depth of each call site, a second time: give each call statement a fixed priority linear in its own depth, leave every other operation at 0, and leave a call outside every loop at 0 too, which is exactly the stock order. The budget mechanism is untouched and bit-identical, its hotness now read as the maximum of the same per-call-site depths. It should cut cycles if the hot call taking its step first lets the caller chain work behind the call result that the incumbent half-step credit makes room for, and it should leave a design with no loop-nested call exactly as it was.
+
+suite fingerprint: 1885dba8ecddb1abf15ae28ad9bbfc5cf9e1bc0879ae88b3d015d2f8d66532ea
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: e7eb2067df48127e9232efdf0a2786fa6dc3e529
+
+parent commit: 9e765fbff3b027f320dce80c1be5df12f2976957
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.95,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"UNIQUE","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.65296042385; best 0.619784434043
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: attribution 0.65296042385 against a bar of 0.619784434043, 5.4 percent above it, so this is a reject; tuned 0.623054468077 from proposal 3, clock_scale=1.95, trial flags/t005, and the reference trial 0.966790458056. Most of that gap is the branch and not the mechanism: the bar is gen-18, which schedules BB12 at iteration latency 2 and runs 9092 cycles in 15 control steps, 18 states, 14 registers, 24 storage values and 386 flip-flops, while this node is cut from gen-13 and carries this lineage 9722 cycles, 16 control steps, 22 states, 15 registers, 26 storage values and 418 flip-flops, 6.9 percent more cycles that no reordering of the contents of a step can give back. What the mechanism did, and did not do, is readable. It did not move the schedule: every structural number above is the one this lineage has reported since gen-11, both loops still at II=1 with iteration latency 3, so no operation crossed a control step boundary because of its new priority. It is exactly inert where the step is narrow: the reference trial is 0.966790458056, the same to thirteen digits as the parent own reference trial, so at the stock clock_scale 1.0 the candidate and the parent are one netlist, which is what an issue order should do when at most one operation is ever ready for a resource in a step. It is not inert where the step is wide, and there it reshaped the binding instead of the schedule: at clock_scale 1.8 the run has 16 multiplexers, area 12985.588 and a 3.7407 ns effective period with the ten worst paths now ending in reg_11 as well as reg_13, and rtl.diff is non-empty. The reshaping pays once the step is wider still: the winner at 1.95 holds the same 9722 cycles with 15 multiplexers, area 12612.124 and a 3.5054 ns period, which is 0.8 percent less area and 4.7 percent less period than the incumbent own run at 12710.543 and 3.6778 ns, and loses to it by 0.53 percent on cycles alone. The ladder is not monotone, as it has not been on this pair: 1.85 and 1.9 both give 0.63503 to six digits, 1.95 gives 0.623054 and 2.0 falls back to 0.652230. Three knobs this pair had never moved were measured. constmul_enable=false costs 0.633158 against the attribution 0.652960, a 3.0 percent gain and the first flag found to reach the caller own datapath rather than the callees, so it belongs in the next generations proposals. function_proxy=true is not inert and costs 4.4 percent at 0.681769, which is bambu reading disable_function_proxy in cdfc_module_binding, allocation_information and buildFSM on a design whose single caller needs no proxy wrapper at all. inline_max_cost=30 reproduces the attribution to thirteen digits, so nothing sits between 30 and 60. For a successor: a fixed priority can only order what competes for a step, and on this design nothing competes, so do not spend another node on the issue order; the debt of this branch is the control step gen-18 removed, and at the tuned clock the gap is down to 0.53 percent carried entirely by 630 cycles.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index 7a262d1b6..ea1e66007 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -140,27 +140,42 @@ static double leaf_budget_factor(unsigned int hotness)
+    return 1.0 + LEAF_BUDGET_HOT_GAIN * h / (h + 1.0);
+ }
+ 
+-/// The deepest loop nest any of these call statements sits in, inside the caller. This is
+-/// how often the callee is entered per entry of the caller, as a structural count rather
+-/// than a profile: every loop level around a call site multiplies the number of times the
+-/// callee's control steps are paid for. 0 means every call site is outside every loop.
+-static unsigned int hottest_call_depth(const HLS_managerRef& HLSMgr, unsigned int caller_id,
+-                                       const CustomOrderedSet<unsigned int>& call_points)
++/// How much fixed scheduling priority one loop level around a call site is worth. The list
++/// scheduler orders the operations that are ready in a control step by this priority, so
++/// the number says how far ahead of ordinary work a call is issued; a call outside every
++/// loop keeps priority 0, which is the priority every other operation has.
++static constexpr int CALL_ISSUE_PRIORITY_PER_LEVEL = 1;
++
++/// The fixed scheduling priority a call statement at loop nesting depth `depth` is issued
++/// with. Linear in the depth, so a call under a deeper nest is issued before a call under a
++/// shallower one, and zero at depth 0, which is exactly the stock order.
++static int call_issue_priority(unsigned int depth)
++{
++   return CALL_ISSUE_PRIORITY_PER_LEVEL * static_cast<int>(depth);
++}
++
++/// For each of these call statements, the depth of the loop nest it sits in inside the
++/// caller. This is how often the callee is entered per entry of the caller, as a structural
++/// count rather than a profile: every loop level around a call site multiplies the number of
++/// times the callee's control steps are paid for. A call site outside every loop maps to 0,
++/// and a call statement whose basic block cannot be found is left out.
++static CustomMap<unsigned int, unsigned int> call_point_depths(const HLS_managerRef& HLSMgr, unsigned int caller_id,
++                                                               const CustomOrderedSet<unsigned int>& call_points)
+ {
++   CustomMap<unsigned int, unsigned int> depths;
+    if(call_points.empty())
+    {
+-      return 0;
++      return depths;
+    }
+    const auto FB = HLSMgr->CGetFunctionBehavior(caller_id);
+    const auto loops = FB->getLoops();
+    if(!loops)
+    {
+-      return 0;
++      return depths;
+    }
+    const auto bbg = FB->GetBBGraph(FunctionBehavior::BB);
+    const auto& bb_index_map = bbg.CGetGraphInfo().bb_index_map;
+    const auto IRM = HLSMgr->get_ir_manager();
+-   unsigned int hottest = 0;
+    for(const auto call_id : call_points)
+    {
+       const auto stmt = GetPointer<const node_stmt>(IRM->GetIRNode(call_id));
+@@ -177,6 +192,7 @@ static unsigned int hottest_call_depth(const HLS_managerRef& HLSMgr, unsigned in
+       const auto loop_id = bbg.CGetNodeInfo(bb->second).loop_id;
+       if(loop_id == 0)
+       {
++         depths[call_id] = 0;
+          continue;
+       }
+       unsigned int depth = 1;
+@@ -188,11 +204,49 @@ static unsigned int hottest_call_depth(const HLS_managerRef& HLSMgr, unsigned in
+             break;
+          }
+       }
++      depths[call_id] = depth;
++   }
++   return depths;
++}
++
++/// The deepest loop nest any of these call sites sits in. 0 means every call site is
++/// outside every loop, which is also what an unavailable measure reports.
++static unsigned int hottest_depth(const CustomMap<unsigned int, unsigned int>& call_depths)
++{
++   unsigned int hottest = 0;
++   for(const auto& [call_id, depth] : call_depths)
++   {
+       hottest = std::max(hottest, depth);
+    }
+    return hottest;
+ }
+ 
++/// The name the operation graph gives each statement of this function, by statement id. The
++/// list scheduler looks its fixed priorities up by that name, so it is the only handle this
++/// stage has on one operation of a function whose scheduling has not started. Read out of
++/// the graph rather than built from the statement, so a name this stage writes is a name the
++/// scheduler will look for.
++static CustomMap<unsigned int, std::string> op_vertex_names(const HLS_managerRef& HLSMgr, unsigned int f_id)
++{
++   CustomMap<unsigned int, std::string> names;
++   const auto FB = HLSMgr->CGetFunctionBehavior(f_id);
++   if(!FB)
++   {
++      return names;
++   }
++   const auto opg = FB->GetOpGraph(FunctionBehavior::FDFG);
++   for(const auto v : opg.vertices())
++   {
++      const auto& info = opg.CGetNodeInfo(v);
++      const auto node_id = info.GetNodeId();
++      if(node_id)
++      {
++         names[node_id] = info.vertex_name;
++      }
++   }
++   return names;
++}
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -380,6 +434,8 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                          "Missing HLS initialization for " +
+                              HLSMgr->CGetFunctionBehavior(current_id)->CGetBehavioralHelper()->GetFunctionName());
+             const auto HLS_C = HLSMgr->get_HLS(current_id)->HLS_C;
++            /// the statement names of this caller, for the scheduling priorities below
++            const auto caller_op_names = op_vertex_names(HLSMgr, current_id);
+             for(const auto& eo : subgraph.out_edges(current_vertex))
+             {
+                const auto called_vertex = subgraph.target(eo);
+@@ -467,6 +523,12 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                                       ->GetFunctionName() +
+                                   " => " + called_fu_name);
+ 
++               /// how often each call site of this callee is entered, which both mechanisms
++               /// below spend: the budget one on how long the callee's step may be, the
++               /// priority one on when the call is issued inside the caller's step
++               const auto call_depths =
++                   call_point_depths(HLSMgr, current_id, subgraph.CGetEdgeInfo(eo).direct_call_points);
++
+                /// Spread the clock budget over the call graph by how hot a call site is,
+                /// instead of handing every function the same budget. A called function is
+                /// scheduled against its own clock constraint, and the control step count
+@@ -499,8 +561,7 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                   const auto called_HLS = HLSMgr->get_HLS(called_fu_id);
+                   if(called_HLS && called_HLS->HLS_C)
+                   {
+-                     const auto hotness =
+-                         hottest_call_depth(HLSMgr, current_id, subgraph.CGetEdgeInfo(eo).direct_call_points);
++                     const auto hotness = hottest_depth(call_depths);
+                      const auto factor = leaf_budget_factor(hotness);
+                      const auto budget = HLS_C->get_clock_period() * factor;
+                      if(factor > 1.0 && budget > called_HLS->HLS_C->get_clock_period())
+@@ -512,6 +573,52 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                      }
+                   }
+                }
++
++               /// Issue a call ahead of the work that is paid once, by the same hotness the
++               /// budget above spends. The budget decides how many control steps the callee's
++               /// body takes; it cannot decide which control step of the caller the call
++               /// itself lands in, and that is the other half of what a call costs. The list
++               /// scheduler fills a control step by taking the ready operation of highest
++               /// priority first, giving it the time that is left in the step, and pushing to
++               /// the next step whatever no longer fits; so the order its ready operations are
++               /// considered in is the order in which they claim the step. Under
++               /// --parametric-list-based=1 that order is the fixed priority this stage can
++               /// write, HLS_C's scheduling priorities, and nothing in bambu ever writes it:
++               /// every operation is read back at 0 and the comparison falls through to the
++               /// alphabetical order of the statement names. So the one operation in a loop
++               /// body whose cost is multiplied by the whole nest around it competes for its
++               /// step against the caller's own cheap work on the strength of its name.
++               ///
++               /// The call graph is what says which operation that is, and the quantity is
++               /// the one the budget already uses: a call under a nest of four loops has its
++               /// control steps paid on every iteration of that nest, while an address
++               /// computation beside it is paid once per step it occupies, whoever occupies
++               /// it. Give each call statement a fixed priority linear in its own call site's
++               /// nesting depth, so a call inside a loop is issued before the work that is
++               /// not, a deeper call before a shallower one, and a call outside every loop
++               /// keeps priority 0 -- the priority of every other operation, which is exactly
++               /// the stock order. Nothing but calls is touched, so a function whose calls all
++               /// sit outside loops, and a design with no calls at all, is scheduled exactly
++               /// as it was. This is also what lets the chaining credit the incumbent gives a
++               /// returning call be spent: the room behind a call result is only reachable by
++               /// the operations that are still unplaced when the call takes its step.
++               for(const auto& [call_id, depth] : call_depths)
++               {
++                  const auto priority = call_issue_priority(depth);
++                  if(priority == 0)
++                  {
++                     continue;
++                  }
++                  const auto named = caller_op_names.find(call_id);
++                  if(named == caller_op_names.end())
++                  {
++                     continue;
++                  }
++                  HLS_C->set_scheduling_priority(named->second, priority);
++                  INDENT_OUT_MEX(OUTPUT_LEVEL_VERBOSE, output_level,
++                                 "---Call " + named->second + " of " + called_fu_name + " is issued at priority " +
++                                     STR(priority) + " by call site loop depth " + STR(depth));
++               }
+             }
+          }
+       }

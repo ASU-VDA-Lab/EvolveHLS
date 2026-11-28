@@ -1,0 +1,126 @@
+# heat-3d, generation 84
+# commit 392f5761df6445946b6f8b01f8e8e68aa05c047d
+
+experiment: polybench-lane-c__nangate45__heat-3d
+
+itr-count: 84
+
+summary: the chordal register colour price weights every read port by its data width as well as by the transfers it carries
+
+hypothesis: a merge at a functional unit input port spares that port one multiplexer input, and one input is one MUX2 cell per bit the port carries, so the input spared at a thirty-two bit data port is thirty-two cells where the input spared at a one bit predicate port is one. The price this allocator ranks free colours by weighted each read port only by its transfers, which is what the controller owes for the port, and left what the datapath owes out, so it traded a wide merge for a narrow one at par. Weighting each port by its width times its transfers makes the price track the cells a merge really removes. The width is a property of the port and not of the value, so it reorders the free colours rather than scaling them alike. It should move area down by MUX2 cells, 2732 of them in the parent, and the achieved period down with a shallower multiplexer tree in front of the shared soft-float adder and subtractor, where the critical path of the parent runs from a controller state bit into the first internal register of the unit.
+
+suite fingerprint: a620ab047ce83d55db7247ee97fffb166b92d1d40e969bca044d44b0fe286139
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: e2ab1bc787f2ed27da59caf927c0728fcf03d376
+
+parent commit: 099e9b8dc15c5e0293263f18cef443e22daaa878
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.3,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.543364843644; best 0.493063253346
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the candidate under the incumbent flags, costs 0.543365 against the 0.493063 of the incumbent gen-52, so the patch does not reach the bar. It also does not move the netlist at all: 0.543365 is the score of the parent gen-69 itself, and the attribution netlist repeats the numbers of the parent exactly -- area 27423.537, 2732 MUX2_X1 cells, 132 multiplexer gates, 36 registers at the lower bound, 42642 cycles, 3.50 ns period -- so the width weight reordered no free colour on this design. The finding is that this colouring is insensitive to how a shared read port is priced: gen-58 weighted a port by its transfers and gen-61 by the sources it already carries, both inert, and the width, the one factor of the three that varies by a factor of thirty-two, is inert too. The merges this design offers are forced, so the next step here is to change which colours are free or which values carry storage, not how a free colour is priced. The flag search adds 0.015 on top: the best trial was t003, clock_scale 1.3 alone, at tuned 0.528293 with 42442 cycles, area 26203, 124 multiplexers and a 3.47 ns period, still above the incumbent, and the two shared_input_registers=False trials and registered_inputs=auto beat neither. The reference trial, the high-level values of the incumbent with stock low-level ones, costs 0.711692, so the low-level configuration of the incumbent is worth 0.18 of cost here and clock_scale stays the only knob that moves the period of this design.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 080b5ebf7..b4537ebf8 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -39,6 +39,7 @@
+ #include "op_graph.hpp"
+ #include "reg_binding.hpp"
+ #include "storage_value_information.hpp"
++#include "structural_objects.hpp"
+ #include "utility.hpp"
+ 
+ #include <boost/graph/sequential_vertex_coloring.hpp>
+@@ -195,9 +196,20 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    /// fact builds the tree: the read variables that no storage value stands for are exactly those
+    /// sources, the constants a stencil reads its coefficients from and the chained results, and
+    /// their distinct count per port is what the tree already has before any register reaches it.
++   /// The weight each read port carries. A merge at a port spares that port one multiplexer input,
++   /// and one multiplexer input is not one cell but one cell per bit the port carries: the
++   /// multiplexer at a port is as wide as the port's operand, so the input spared at a thirty-two
++   /// bit data port is thirty-two MUX2 cells and thirty-two wires where the input spared at a one
++   /// bit predicate port is one. The transfer count weights a port by what the controller owes for
++   /// it; the width weights it by what the datapath owes, and the datapath is where this design
++   /// pays: the incumbent's netlist carries 2662 MUX2 cells behind 132 multiplexer gates, so the
++   /// cells follow the widths and not the count of ports. Weight each read port by its width times
++   /// its transfers. The width of a port is the widest storage value read at it -- the port is at
++   /// least that wide, and every port that can be merged at has such a value by construction.
+    using read_port = std::tuple<unsigned int, unsigned int, unsigned int>;
+    std::vector<std::map<read_port, unsigned int>> sv_read_ports(cg_num_vertices);
+    std::map<read_port, unsigned int> port_other_sources;
++   std::map<read_port, unsigned long long> port_width;
+    if(HLS->Rfu)
+    {
+       std::map<unsigned int, std::map<read_port, unsigned int>> var_read_ports;
+@@ -208,6 +220,13 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+          sv_vars.insert(HLS->storage_value_information->get_variable(sv).first);
+       }
+       const auto FB = HLSMgr->CGetFunctionBehavior(funId);
++      const auto BH = FB->CGetBehavioralHelper();
++      std::map<unsigned int, unsigned long long> sv_var_width;
++      for(const auto var : sv_vars)
++      {
++         structural_type_descriptor var_type(var, BH);
++         sv_var_width[var] = STD_GET_SIZE(&var_type);
++      }
+       const auto cfg = FB->GetOpGraph(FunctionBehavior::CFG);
+       for(const auto op : cfg.vertices())
+       {
+@@ -231,6 +250,7 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                if(sv_vars.count(var))
+                {
+                   ++var_read_ports[var][port];
++                  port_width[port] = std::max(port_width[port], sv_var_width[var]);
+                }
+                else
+                {
+@@ -271,16 +291,18 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    /// so one merge at a port standing at one source outranks two merges at ports already carrying a
+    /// tree, where the count key, seeing two inputs against one, took the two cheap ones. The
+    /// sources counted are the colors already placed at the port plus the sources register binding
+-   /// does not own, and the price of a color is the sum over the read ports it must be added at.
+-   /// Take the free color of least price.
++   /// does not own, and the price of a color is the sum over the read ports it must be added at,
++   /// each port weighted by its width times its transfers. Take the free color of least price.
+    ///
+    /// Everything else is as before. Ties keep the smallest color index, so where no read port is
+    /// shared the coloring is the stock one, and a new color opens only when every open color
+    /// conflicts, which is the stock greedy rule: the already colored neighbors of a vertex in this
+    /// order form a clique, so the color count stays at the clique number and the register count
+-   /// cannot grow by this choice. Where every read port already carries a tree and every transfer
+-   /// count is 1 every price is 1 and this is the count key value for value, the number of read
+-   /// ports of a value being a property of the value and not of the color it is offered.
++   /// cannot grow by this choice. Where every read port already carries a tree, carries one
++   /// transfer and is one bit wide every price is 1 and this is the count key value for value, the
++   /// number of read ports of a value being a property of the value and not of the color it is
++   /// offered. The width is a property of the port, not of the value, which is why it ranks the
++   /// colors at all: a factor the value carries would scale every color's price alike.
+    const auto NO_COLOR = std::numeric_limits<cg_vertices_size_type>::max();
+    std::fill(color_vec.begin(), color_vec.end(), NO_COLOR);
+    std::vector<std::set<read_port>> color_read_ports;
+@@ -323,7 +345,9 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+             {
+                continue;
+             }
+-            added_price += static_cast<long>(transfers) * (sources == 1 ? 2 : 1);
++            const auto width_it = port_width.find(port);
++            const auto width = (width_it == port_width.end() || width_it->second == 0) ? 1ULL : width_it->second;
++            added_price += static_cast<long>(width) * static_cast<long>(transfers) * (sources == 1 ? 2 : 1);
+          }
+          if(added_price < best_added_price)
+          {

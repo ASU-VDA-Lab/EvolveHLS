@@ -1,0 +1,73 @@
+# atax, generation 28
+# commit f58233a203bbf361939a9dde996d72909d1c63ba
+
+experiment: polybench-lane-a__nangate45__atax
+
+itr-count: 28
+
+summary: credit the last control step of a call a fraction of the scheduling budget for its output path, instead of the whole budget
+
+hypothesis: add_library gives every callee in WORK_LIBRARY the execution time clk times minCycles minus one, plus estimate_call_delay(), and estimate_call_delay returns the whole resource budget cprf times clock_period, so a bounded callee is charged exactly clk times minCycles and the last control step of a call is full by construction. The cycle count is set separately as minCycles and GetCycleLatency reads get_cycles(), so that number is not how long the call takes: it is only the path from the last state register of the callee out through its output port and into whatever the caller would chain onto the result, and charging a whole budget for it forbids chaining anything after a call however short the real output path is. On this pair the float operations are soft-float sub-modules, __float_mule8m23b_127nih at 1 state and __float_adde8m23b_127nih at 2 states, called about 3192 times for the two multiply-accumulate loops of atax, and the kernel runs 9887 cycles in 19 states, about 3.1 cycles per accumulate. The last cycle of the callee is already a register to register path inside one budget and its output port is one leg of that path, not a second full one, so credit it CALL_OUTPUT_DELAY_FRACTION = 0.5 of the budget and leave the floors, the unbounded correction and the budget ceiling as they were. That should cut control steps and so cycles, which is 0.6 of the score, and spend the saving in the achieved period, which has 1.91 ns of room between the 3.0853 ns path of the incumbent and the 5.0 ns nominal clock.
+
+suite fingerprint: b89861fda1fe7a265da7f36131822464979570b30b991000e8ea35ae272642eb
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 5e49cc1e1ae080c8e4985885be508f4b0ebc574a
+
+parent commit: a6e2cae4980453e91d8aaf054488506b25530027
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.85,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.75,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: FAIL
+
+verification: FAIL atax, nangate45: the attribution trial misses the nominal clock. flags/t001 synthesises to a 6.2597 ns critical path against the 5.0 ns nominal period, so it left no result.json and there is nothing to score. Simulation passed and the design closes the scheduled 9.25 ns constraint with 2.9903 ns of slack; it is the nominal clock it fails.
+
+decision: reject
+
+reason: the mechanism did exactly what the hypothesis said and overshot the clock, so it rejects on the hard constraint rather than on a number. Cycles fall from 9887 to 8253, a cut of 1634 cycles or 16.5 per cent, the largest latency move any node on this pair has produced, which confirms that the full budget charged to the output path of a call was the binding constraint on chaining, not the dependence structure: 3192 accumulates at about 3.1 cycles each lose about half a cycle each once the caller may chain behind the callee output. The price is the whole 1.91 ns of period room and more. The critical path goes from 3.0853 ns at the incumbent to 6.2597 ns, plus 3.174 ns, against a chaining window of half of 0.75 of 9.25, that is 3.47 ns, so the window was filled almost exactly: the caller put 3.17 ns of logic behind the call output where the model had reserved 3.47 ns for it. Every trial that kept the incumbent budget reproduces this to the cycle and within a quarter of a nanosecond: 8253 cycles at 6.0850 ns in flags/t004 with enable_fsmx false, 6.2889 in t003 with one-hot, 6.2149 in t005 with one-hot and enable_fsmx false, 6.4491 in t006 at clock_scale 1.95, 6.4677 in t007 at clock_scale 1.7, 6.1630 in t008 with timing_model EC and 6.3175 in t009 with one-hot and clock_scale 1.95, at area 12307 to 12572. So no flag in this stage recovers the clock, and none of the seven proposals beat the attribution trial because none of them produced a scorable result either; one-hot, proposed against the controller decode gen-26 found at the head of the path, moves the period by 0.03 ns and is not where the 3.17 ns came from. The reference trial is the one result that scored, 0.808320: at cprf 1.0 and clock_scale 1.0 the budget is 5.0 ns, the window is 2.5 ns, and the path closes at 2.6396 ns with 19539 cycles and area 14175.405, which proves the patch is sound and only its fraction is wrong. The finding for the next step in this component is a number, not a direction: the window must be at most the 1.91 ns of room the incumbent has, which holds one minus f, times 0.75, times 9.25, under 1.91 ns, and so puts f at or above 0.73, making f = 0.75 the value to tune to. Whether a 1.74 ns window still pulls a caller operation into the last step of a call is the open question, but at f = 0.5 the whole 1634 cycles came from that one window, so even a partial saving is worth about 0.04 of score against a miss of 0.0344 at the bar of 0.563453.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..28db03b5e 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2747,17 +2747,30 @@ double AllocationInformation::estimate_call_delay() const
+ {
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Estimating call delay");
+    double clock_budget = HLS_C->get_clock_period_resource_fraction() * HLS_C->get_clock_period();
++   /// The share of the resource budget credited to the output path of a call.
++   ///
++   /// add_library gives a bounded callee of minCycles cycles the execution time
++   /// clk * (minCycles - 1) + call_delay, and the cycle count minCycles separately, so this number is
++   /// not how long the call takes: GetCycleLatency reads get_cycles() and is untouched by it. It is only
++   /// what the last control step of the call is charged, that is, the path from the callee's last state
++   /// register out through its output port and into whatever the caller chains onto the result.
++   /// Charging the whole budget for that path, as this estimate did, makes the call fill its last step
++   /// by construction and forbids chaining anything after it, however short the real output path is.
++   /// The callee's own last cycle is already a register to register path inside one budget; its output
++   /// port is one leg of that path, not a second full one. So credit it a fraction of the budget and
++   /// leave every floor, the unbounded correction and the budget ceiling below exactly as they were.
++   static const double CALL_OUTPUT_DELAY_FRACTION = 0.5;
+    double scheduling_mux_margins = parameters->getOption<double>(OPT_scheduling_mux_margins) * mux_time_unit(32);
+    auto dfp_P =
+        parameters->isOption(OPT_disable_function_proxy) && parameters->getOption<bool>(OPT_disable_function_proxy);
+    double call_delay;
+    if(!dfp_P)
+    {
+-      call_delay = clock_budget;
++      call_delay = CALL_OUTPUT_DELAY_FRACTION * clock_budget;
+    }
+    else
+    {
+-      call_delay = clock_budget;
++      call_delay = CALL_OUTPUT_DELAY_FRACTION * clock_budget;
+       INDENT_DBG_MEX(
+           DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+           "---Minimum slack " +

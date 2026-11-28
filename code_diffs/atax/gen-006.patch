@@ -1,0 +1,61 @@
+# atax, generation 6
+# commit a97a3793797324a27a1413a8e253f27abbb27fe3
+
+experiment: polybench-lane-a__nangate45__atax
+
+itr-count: 06
+
+summary: charge the external multi-cycle chaining gate the margin its sibling multi-cycle gate charges, instead of the whole FSM controller delay
+
+hypothesis: cannotBeChained3 in CheckSchedulabilityConditions is the MultiCond0 chaining inequality restated for one class of operation, an external, non-pipelined, multi-cycle call whose primary inputs are not registered, and the two gates differ in exactly one term. MultiCond0 charges the conditional scheduling_mux_margins term, which is zero unless complex_op holds and zero anyway under the incumbent configuration, where mux_margins is 0.0; cannotBeChained3 charged the whole FSM controller delay, EstimateControllerDelay, which grows with the state count. A chained external module takes its start port from the state register, so that delay runs beside the chained data path and not through it, while setup_hold_time plus phi_extra_time, the GetConnectionTime contribution, already pays for the input hand-off; the controller delay was a second in-series charge for the same hand-off. The one operation this gate selects in atax is __float_adde8m23b_127nih, the 2-cycle float adder that sets Minimum II=2 for both BB11 and BB8 and closes each loop body. Charging it the sibling margin should let it chain behind the float multiplier and take one control step off each loop iteration, so it should move cycles, which stand at 9887 with BB8 unpipelined at iteration latency 4 over 1596 iterations. The model has room for the extra chaining: its worst chain is 6.676 ns inside a 7.456 ns scheduling cycle, while the synthesized path is 3.24 ns against a 5.0 ns nominal clock.
+
+suite fingerprint: b89861fda1fe7a265da7f36131822464979570b30b991000e8ea35ae272642eb
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 5e49cc1e1ae080c8e4985885be508f4b0ebc574a
+
+parent commit: 23d1d1cd3a8267f95a418ba746576a61811f4e49
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.988318925885177,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"atp","cprf":0.75,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.591633266665; best 0.581947126379
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial scores 0.591633266665 against the incumbent bar of 0.581947126379, so it rejects, and it is bit for bit the attribution score of the parent. Every digest column matches the parent as well: cycles 9887, area 12247.704, path 3.24 ns, 19 states, 19 control steps, 26 muxes, 9 registers, scheduler slack 3.2659056211224424. The patch is inert, and the cause is structural rather than specific to this design. cannotBeChained3 is only ever tested after MultiCond0 has returned, and for exactly the class of operation it guards, external, not pipelined, n_cycles above 1, and chained so that current_starting_time is past ccst, the third clause of MultiCond0 carries the same inequality with the smaller margin. The controller delay was therefore never the binding term: whenever a chain missed the cycle end by less than the controller delay, MultiCond0 had already refused it. Equalising the two margins makes cannotBeChained3 unreachable instead of merely redundant, which is why no bit moved. The float adder still fails to chain behind the float multiplier and the gate that refuses it is MultiCond0; BB8 still prints Loop pipelining not possible and BB11 still runs at II=2 with iteration latency 4. The flag search reproduced the parent here too: the winner is flags/t003, constmultdiv_score=atp, tuned 0.587471, which adds 0.0042 on top of the attribution trial and is again bit identical to the tuned result of the parent; the reference trial is 0.942941. Three negatives are worth carrying forward. cprf is a sharp optimum at 0.75: 0.6 costs 0.687105 at flags/t004 and 0.85 costs 0.664565 at flags/t005, and crossed with atp they cost 0.708474 at flags/t008 and 0.681943 at flags/t009, so atp pays only at cprf 0.75. mux_margins 0.1 at flags/t006 and 0.3 at flags/t007 both score 0.826288, the same number to every digit, because parametric_list_based.cpp line 781 turns any non-zero mux_margins into a boolean, addCtrlDelay, that adds EstimateControllerDelay to the timing of every operation in the recMII computation; mux_margins is an on-off knob on this pair and off is what wins, which also closes the second step this patch opened, since the margin it made tunable cannot be raised without paying 0.23 elsewhere. fsm_encoding=one-hot costs 0.620592 at flags/t010, the first measurement of that value on this pair, and since binary was inert in gen-02 and gen-03, auto already renders binary and one-hot is a strict loss. A later step in scheduling has to move the MultiCond0 inequality itself, or the stage period of the adder, which lives in module_allocation, and not this gate.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..d63627c4a 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -507,8 +507,19 @@ void parametric_list_based::CheckSchedulabilityConditions(
+       cannotBeChained3 = false;
+       if(is_chained)
+       {
++         /// Chaining margin retune. This is MultiCond0's inequality restated for an external,
++         /// non-pipelined, multi-cycle call whose primary inputs are not registered, and the two
++         /// gates differ in one term only: MultiCond0 charges `complex_op ? scheduling_mux_margins
++         /// : 0`, this one charged the whole FSM controller delay, which grows with the state
++         /// count. A chained external module takes its start port from the state register, so that
++         /// delay runs beside the chained data path and not through it, while setup_hold_time plus
++         /// phi_extra_time (GetConnectionTime) already pays for the input hand-off; the controller
++         /// delay was a second in-series charge for the same hand-off. Charge the margin
++         /// MultiCond0 charges, so one parameter -- scheduling_mux_margins -- sets the chaining
++         /// margin of every multi-cycle operation instead of two, and the margin for this class is
++         /// tunable rather than fixed at the controller delay.
+          cannotBeChained3 = current_ending_time - (n_cycles - 1) * clock_cycle + setup_hold_time + phi_extra_time +
+-                                HLS->allocation_information->EstimateControllerDelay() >
++                                (complex_op ? scheduling_mux_margins : 0) >
+                             current_cycle_ending_time;
+       }
+    }

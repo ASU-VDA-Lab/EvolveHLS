@@ -1,0 +1,97 @@
+# fdtd-2d, generation 43
+# commit 60772efc6bedb85c824e6ec48ceeca4c04bbaec9
+
+experiment: polybench-lane-c__nangate45__fdtd-2d
+
+itr-count: 43
+
+summary: an instance budget in function allocation -- a callee held by one calling function is pinned to a single shared instance only when it has a single call site
+
+hypothesis: allocating a callee as a shared function does two separate things that the stock rule never separates. It wraps the callee in a proxy so that several calling functions reach one copy of it, and it pins the callee to exactly one instance -- allocation.cpp pushes tech_constraints 1 for every wrapped proxy unit. Across two or more calling functions the wrapper is what makes the reuse possible at all. Inside a single calling function it buys nothing, because that caller holds the instance either way, and the pin only forbids the module binder from opening a second copy when the schedule wants two of the calls at once. This pair already measured the cost of that: at inline_max_cost=400 __float_sube8m23b_127nih stays out of line with seven call sites in kernel_fdtd_2d, is given one WRAPPED_PROXY_PREF___float_sube8m23b_127nih_0 instance, and that instance sets the minimum II in BB12, BB15 and BB18, with cycles at 74066 against 49058 when the same arithmetic is inlined. So fun_dominator_allocation now counts, for every callee, the distinct functions that call it and the call sites they hold between them -- direct and indirect call points alike, so the budget does not depend on how the front end recorded a call -- and leaves a callee with one calling function and more than one call site unpinned, for the binder to size. A callee whose address is taken keeps the wrapper whatever its call count, because the indirect call has to reach a known instance. This should move cycles, by letting a second instance start a second call in the same control step, and should cost area only when the binder judges the copy worth opening.
+
+suite fingerprint: d2429c20903fd1d29dd2ccc0b9c122ab01b4773088c26510b6e3ae0ed5531402
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 32426bfefd48f313817c6e7a7a426c54ceb48130
+
+parent commit: aed58e538a0e12f4cac2869c3f9989a63362b8b4
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.55,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":1000,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: FAIL
+
+verification: FAIL fdtd-2d, nangate45: the attribution trial (flags/t001) left no result.json -- the simulation passed but the design missed its nominal clock, critical path 6.425164165907737 ns against the 5.0 ns nominal, area 26057.893
+
+decision: reject
+
+reason: a FAIL reject, and the failure belongs to the parent, not to this patch. Under the incumbent configuration inline_max_cost=1000 inlines all eleven soft-float call sites, kernel_fdtd_2d is the only vertex of the call graph, and fun_dominator_allocation returns on its num_vertices()<2 guard: t001 hls.log carries no Callee line at all, so this patch cannot have moved the attribution trial. What the attribution trial measures is the parent compiler, gen-05, at the incumbent clock_scale of 1.55 rather than the 1.35 it was scored under: the parent stopped charging the width-dependent part of the characterized multiplexer delay, bambu chains too much at the looser schedule clock, 37 control steps instead of the incumbent 38, and the achieved path comes out at 6.425 ns against a 5.0 ns nominal. gen-05 predicted exactly this -- its own flags/t007, inline_max_cost=1000 at the incumbent clock_scale, failed the same way. So there is no score for this node and nothing to run again. The flag search is where the evidence is, and it is good. The mechanism fires as designed and the log records it: at inline_max_cost=400, "Callee __float_sube8m23b_127nih: 7 call sites in 1 calling functions" then "Leaving __float_sube8m23b_127nih unpinned". Against gen-40 flags/t003, the same flags with the stock rule, the kernel control steps fall from 54 to 47, cycles from 74066 to 59582, a 19.6 percent cut, and area from 21183.441 to 20354.055, so the second instance the binder opened paid for itself twice over -- the single shared instance was serializing seven call sites and buying nothing, which is what the budget predicted. The cycle and area change is the mechanism; the period, 2.910 ns against 4.062 ns, is the parent multiplexer patch the candidate also carries, so the two compilers differ there and that column is not a clean read. No proposal beat the bar: the best was flags/t008, inline_max_cost=100 with clock_scale=1.9, at 0.655524195236, then flags/t005, inline_max_cost=400 with clock_scale=1.9, at 0.656237926671, both at 43118 cycles and about 19.6k area and both well above the incumbent 0.606224. The reference trial scored 0.756490447336. The lesson for the tree is twofold. The instance budget is worth carrying forward on its own evidence, but it can only be credited on a design that keeps a callee out of line, so it needs a generation whose incumbent configuration has inline_max_cost below 700; and the parent gen-05 branch does not survive the incumbent clock_scale at full inlining, so expanding it again at these flags will FAIL again whatever the patch.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..3ccfd4e07 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -278,6 +278,12 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       CustomMap<std::string, CustomOrderedSet<CallGraph::vertex_descriptor>> fun_dom_map;
+       CustomMap<std::string, CustomOrderedSet<unsigned int>> where_used;
+       CustomMap<std::string, bool> indirectlyCalled;
++      /// Instance budget of a callee: the distinct functions that call it, and how many
++      /// call sites they hold between them. Both are counted on every call graph edge
++      /// that reaches the callee, direct and indirect call points alike, so the budget
++      /// does not depend on how the front end recorded a given call.
++      CustomMap<std::string, CustomOrderedSet<unsigned int>> calling_functions;
++      CustomMap<std::string, unsigned int> call_sites;
+ 
+       std::list<CallGraph::vertex_descriptor> topology_sorted_vertex;
+       subgraph.TopologicalSort(topology_sorted_vertex);
+@@ -360,6 +366,10 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                   fun_dom_map[called_fu_name].insert(vert_dominator);
+                   const auto& info = subgraph.CGetEdgeInfo(eo);
+ 
++                  calling_functions[called_fu_name].insert(current_id);
++                  call_sites[called_fu_name] += static_cast<unsigned int>(info.direct_call_points.size() +
++                                                                         info.indirect_call_points.size());
++
+                   if(info.direct_call_points.size())
+                   {
+                      where_used[called_fu_name].insert(current_id);
+@@ -515,6 +525,33 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                                HLSMgr->CGetFunctionBehavior(funID)->CGetBehavioralHelper()->GetFunctionName());
+             THROW_ASSERT(where_used.at(fu_name).size() > 0 || indirectlyCalled.at(fu_name),
+                          fu_name + " not used anywhere");
++            /// Instance budget. Allocating a shared function does two separate things: it
++            /// wraps the callee in a proxy so that several calling functions reach one
++            /// copy of it, and it pins the callee to exactly one instance. Across two or
++            /// more calling functions the wrapper is what makes the reuse possible at
++            /// all. Inside a single calling function it buys nothing -- that caller holds
++            /// the instance either way -- and the pin only forbids the module binder from
++            /// opening a second copy when the schedule wants two of the calls at once. So
++            /// a callee held by one calling function is pinned only when it has a single
++            /// call site, which is the one instance the binder would open anyway. A
++            /// callee whose address is taken keeps the wrapper whatever its call count,
++            /// because the indirect call has to reach a known instance.
++            const auto n_calling_functions = calling_functions.count(fu_name) ?
++                                                 static_cast<unsigned int>(calling_functions.at(fu_name).size()) :
++                                                 0u;
++            const auto n_call_sites = call_sites.count(fu_name) ? call_sites.at(fu_name) : 0u;
++            INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                           "---Callee " + fu_name + ": " + STR(n_call_sites) + " call sites in " +
++                               STR(n_calling_functions) + " calling functions" +
++                               (indirectlyCalled.at(fu_name) ? std::string(", address taken") : std::string("")));
++            if(n_calling_functions <= 1 && n_call_sites > 1 && !indirectlyCalled.at(fu_name))
++            {
++               INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                              "---Leaving " + fu_name +
++                                  " unpinned: one calling function, so a single shared instance would only "
++                                  "serialize its call sites");
++               continue;
++            }
+             if(where_used.at(fu_name).size() == 1 && funID == *where_used.at(fu_name).begin())
+             {
+                INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,

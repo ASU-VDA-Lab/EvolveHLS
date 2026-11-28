@@ -1,0 +1,154 @@
+# mvt, generation 2
+# commit 8950c1f94169364414965ee1d94d8f1dfa69051f
+
+experiment: polybench-lane-e__nangate45__mvt
+
+itr-count: 02
+
+summary: a carry-chain unit is charged the width its operands really use, not its rounded-up precision
+
+hypothesis: module allocation picks a unit at resize_1_8_pow2 of the operand width, so a 24 bit mantissa add is charged the delay of a 32 bit add and a 9 bit exponent add that of a 16 bit one. For the units whose delay is one carry travelling across the operands -- add, sub, the ternary adders, the magnitude comparators -- nangate45 own data says that rounding is most of the charge: with the interface delay out (0.1431 ns, the ASSIGN gate, a wire), ui_add_node_FU costs 0.418 ns on 8 bits, 0.720 on 16, 1.572 on 32 and 2.324 on 64, linear in the length of the chain to within ten per cent. So GetTimeLatency now scales the corrected execution time by used width over unit precision, capped at one so no delay ever grows, and leaves the tree-shaped units -- shifters, muxes, equality tests, whose delay grows with the logarithm of the width -- alone. The soft-float datapath this design spends its time in is mantissa and exponent arithmetic, all of it narrower than the unit it sits on, so the scheduler should see a shorter chain, need fewer control steps and so fewer storage values and registers. It should move area first, through registers, and cycles second, and it has room to pay for it in path: the incumbent closes a 10 ns budget with a 3.79 ns critical path.
+
+suite fingerprint: bbf7feed0ac431bb5b2ec3ecb833a4dee872c72c0874bba82e715a16205d14a3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: ee65608d0ba7fdf3dd56bdabad56f55ecc57dc95
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"WEIGHTED_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.858037218198; best 0.577350829269
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the area half of the prediction held and the cycle half broke, and the cycles decided it. The discount is real: the soft-float adder now packs its four control steps against the whole budget, minimum slack 0.743 ns before and 5e-10 now, flip-flops fell from 715 to 609, storage values from 38 to 58 in kernel_mvt, and area from 16289 to 14455, eleven per cent, with the critical path falling too, 3.79 ns to 3.59 ns. But the tighter packing cost the callee a state rather than saving one: __float_adde8m23b_127nih came out of FSM creation with three states instead of two, so the modulo scheduler minimum II for BB6 rose from 2 to 3 and its search settled at II 6 with iteration latency 9, against II 2 and iteration latency 6 on the incumbent. Cycles went from 2999 to 8438 and latency from 11365 ns to 30254 ns, so the attribution score is 0.8580 against the incumbent bar of 0.5774: the extra state inside the pipelined loop costs about three times what the registers give back under weights 0.6 and 0.4. The flag search found more than the patch did. The winner was proposal 6, timing_model SIMPLE, at 0.5204, which beats the incumbent bar: it holds II 2 (cycles 2925) and keeps most of the area the patch saved, 13505, for a 4.08 ns path, so a coarser delay model cooperates with the width discount where the EC model does not. That is a lead for a later generation, not a result here, because the decision rests on the attribution trial and nothing is adopted from a rejected one. Of the rest, clock_scale 1.5, 1.7 and 1.85 all lost, as did inline_max_cost 200 and 500, registered_inputs yes, and clock_scale 1.7 with inline_max_cost 200; the reference trial, stock low-level values, scored 0.9729. Slack is 6.41 ns against the 10 ns scheduled clock and simulation passed.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..e1e702196 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -1968,6 +1968,24 @@ std::pair<double, double> AllocationInformation::GetTimeLatency(const unsigned i
+                               n_ins);
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "---Initial corrected execution time " + STR(initial_execution_time));
++      /// A carry-chain unit is charged the delay of the precision it was allocated
++      /// at, and resize_1_8_pow2 rounded that up to a power of two: a 24 bit
++      /// mantissa add is charged a 32 bit add. The library's own numbers say what
++      /// the rounding costs. Once the interface delay get_correction_time has just
++      /// removed is out (0.1431 ns on nangate45, the delay of the ASSIGN gate, a
++      /// wire), ui_add_node_FU costs 0.418 ns on 8 bits, 0.720 on 16, 1.572 on 32
++      /// and 2.324 on 64: linear in the length of the chain to within ten per cent.
++      /// So charge the chain the operation really has. The ratio is never above
++      /// one, so this only ever gives back delay the characterization does not
++      /// justify, and it leaves the tree-shaped units alone.
++      const auto width_ratio = CarryChainWidthRatio(time_operation_index, fu_type);
++      if(width_ratio < 1.0)
++      {
++         initial_execution_time *= width_ratio;
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---Carry chain narrower than its unit: execution time scaled by " + STR(width_ratio) +
++                            " to " + STR(initial_execution_time));
++      }
+       double op_execution_time = initial_execution_time;
+       if(op_execution_time <= 0.0)
+       {
+@@ -3555,6 +3573,64 @@ double AllocationInformation::GetToDspRegisterDelay(const unsigned int statement
+    return ret;
+ }
+ 
++double AllocationInformation::CarryChainWidthRatio(const unsigned int operation_index,
++                                                   const unsigned int fu_type) const
++{
++   if(operation_index == ENTRY_ID || operation_index == EXIT_ID)
++   {
++      return 1.0;
++   }
++   const auto node = IRM->GetIRNode(operation_index);
++   if(node->get_kind() != assign_stmt_K)
++   {
++      return 1.0;
++   }
++   const auto ga = GetPointerS<const assign_stmt>(node);
++   const auto right_hand_side = ga->op1;
++   const auto rhs_kind = right_hand_side->get_kind();
++   /// The units whose delay is one carry travelling across the operands.
++   /// Everything else keeps its characterized delay: a shifter, a mux or an
++   /// equality test is a tree, and its delay grows with the logarithm of the
++   /// width, not with the width.
++   const bool is_carry_chain = rhs_kind == add_node_K || rhs_kind == sub_node_K ||
++                               rhs_kind == ternary_add_node_K || rhs_kind == ternary_as_node_K ||
++                               rhs_kind == ternary_sa_node_K || rhs_kind == ternary_ss_node_K ||
++                               rhs_kind == lt_node_K || rhs_kind == le_node_K || rhs_kind == gt_node_K ||
++                               rhs_kind == ge_node_K;
++   if(!is_carry_chain)
++   {
++      return 1.0;
++   }
++   /// The carry runs over the result and over every operand that is not a
++   /// constant, so the widest of them sets the length of the chain.
++   auto width = ir_helper::Size(ga->op0);
++   const auto widen = [&](const auto& operand) {
++      if(operand && !ir_helper::IsConstant(operand))
++      {
++         width = std::max(width, ir_helper::Size(operand));
++      }
++   };
++   const auto binary_rhs = GetPointer<const binary_node>(right_hand_side);
++   if(binary_rhs)
++   {
++      widen(binary_rhs->op0);
++      widen(binary_rhs->op1);
++   }
++   const auto ternary_rhs = GetPointer<const ternary_node>(right_hand_side);
++   if(ternary_rhs)
++   {
++      widen(ternary_rhs->op0);
++      widen(ternary_rhs->op1);
++      widen(ternary_rhs->op2);
++   }
++   const auto unit_width = get_prec(fu_type);
++   if(width == 0 || unit_width == 0 || width >= unit_width)
++   {
++      return 1.0;
++   }
++   return static_cast<double>(width) / static_cast<double>(unit_width);
++}
++
+ CustomSet<unsigned int> AllocationInformation::GetZeroDistanceOperations(const unsigned int statement_index) const
+ {
+    const auto bb_version = hls_manager->CGetFunctionBehavior(function_index)->GetBBVersion();
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..c2f0271f7 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -303,6 +303,20 @@ class AllocationInformation
+     */
+    CustomSet<unsigned int> GetZeroDistanceOperations(const unsigned int statement_index) const;
+ 
++   /**
++    * Return how much of its unit's carry chain a carry-chain operation really uses.
++    * A unit is allocated at a power-of-two precision (resize_1_8_pow2), so a 24 bit
++    * add is charged the delay of a 32 bit add. For the units whose delay is set by a
++    * carry running across the operands -- add, sub, the ternary adders and the
++    * magnitude comparators -- that delay is linear in the width of the chain, so the
++    * charge can be scaled back to the width the operation needs.
++    * @param operation_index is the index of the operation
++    * @param fu_type is the unit the operation is bound to
++    * @return the ratio of the used width to the unit's precision, 1.0 when the
++    * operation is not a carry-chain one or already uses the whole width
++    */
++   double CarryChainWidthRatio(const unsigned int operation_index, const unsigned int fu_type) const;
++
+  public:
+    /**
+     * Constructor

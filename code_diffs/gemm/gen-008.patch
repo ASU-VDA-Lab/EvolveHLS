@@ -1,0 +1,89 @@
+# gemm, generation 8
+# commit 33bc3fa94075e7213822b6ab15700154536e53da
+
+experiment: polybench-lane-b__nangate45__gemm
+
+itr-count: 08
+
+summary: function_allocation: pin a callee to the most call points any one caller has instead of to a single instance
+
+hypothesis: The wildcard --constraints default is the only thing this component writes that reaches this netlist: the origin log reads "Constraining function __float_mule8m23b_127nih with 1 resources" and then "Upgraded function constraints for kernel_gemm with 1 resources of __float_mule8m23b_127nih, before was INF". One instance is the right guard on area, but a finite count is also a bound on the schedule: compute_minmaxII counts only finite-count units into resMII, and the list scheduler caps how many of that unit operations one control step may hold, so a callee pinned to one instance can never have two of its call points in flight even where its caller has the parallelism for it. The pin is not what keeps the instance count down -- module binding colours non-concurrent call points onto one instance whatever the cap is, which is why the two muxed call points of the origin share one multiplier -- so what the pin of one really bounds is the schedule. The largest number of direct call points in any one caller is how far that concurrency can go: no schedule can need more instances than one caller has call points, and no caller can run another caller call points at the same time. Pin to that bound, read off the call graph in-edges, so the guard still holds and the scheduler is free up to the design own concurrency. gen-07 measured 5.17 ns of slack on a 3.02 ns path, so the period is not the binding constraint and the remaining cost is cycles; this is the only cycle lever this component holds.
+
+suite fingerprint: 2a76a06cad7df436a6fa3213486fc9b0052c4a42c8a2411cafbcad58547e4a7a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 8626cabd57122e3048984a30c18b3e14a24819e2
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.65,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":150,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.671058570374; best 0.645812671651
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The patch is live, every premise about the cap held, and the design still lost, which is the finding. The attribution trial reaches the netlist with an rtl.diff beside flags/t001. hls.log now reads "Constraining function __float_mule8m23b_127nih with 3 resources": kernel_gemm calls the soft-float multiply at three statements, not the two the origin input muxes suggested, so the pin rose from 1 to 3. The instance count did not move: kernel_gemm.v still holds exactly one p_float_mule8m23b_127nih_189_i0, so module binding does collapse the non-concurrent call points onto one multiplier whatever the cap is, as predicted, and the area cost of lifting the cap is not a second multiplier. The schedule did move, and in the right direction: control steps 19 to 18, states 17 to 16, cycles 64562 to 63962, 0.93 percent. The period went the other way and further, 3.0785 to 3.2741 ns effective, 6.4 percent, with the worst path 3.02 to 3.24 ns and slack 4.98 ns, so latency rose 5.4 percent; area went 13328.97 to 13656.17, 2.5 percent, from one more register (33 to 34, register_SE and flip-flops 563 to 595) and two more UUdata_converter_FU, against 756 to 623 MUX2_X1 the other way. Attribution 0.671059 against the bar of 0.645813, 3.9 percent worse. The trade is one the flag trace has already priced three times from the other side: every 18-control-step configuration on this design scores in the same band, clock_scale 1.75 at 0.667, 1.8 at 0.667, 1.9 at 0.730, because an 18-step schedule packs the work of 19 steps into one fewer and the fullest step sets the period. Reaching 18 steps through the resource cap instead of the clock lands in that band at 0.671, so 64562 cycles over 19 steps really is this design optimum and a cycle cut bought by packing steps is not worth having. The second finding is decisive and negative: minII and maxII are unchanged, BB2 still 2 and 3, BB9 still 3 and 4, and loop pipelining still fails for both at one instance and at three. The one-instance pin was never what blocked modulo scheduling of the inner loops, so the 25 percent of cycles an II=3 schedule of BB9 would buy is held by something else, memory or chaining, not by this component. No proposal beat the attribution trial. function_proxy, this component own knob and never measured before, is the worst move in the set: true scores 0.739049, 10.1 percent worse, and 0.746621 with constmultdiv_score delay, so proxy wrappers are settled as a loss here. registered_inputs=no scores 0.671059, the attribution number to sixteen digits, so auto already resolves to no input registration and that knob is settled too. constmul_enable=false costs 3.4 percent at 0.693900, so the 3-term expansion of the coeff=100 index multiply is better than a real multiplier. fsm_encoding=one-hot 0.680094 and constmultdiv_score=delay 0.674511 both lose, and delay has flipped sign: it was rel 0.997 at gen-04 and gen-05 over a 19-step schedule and is 1.005 here over 18, as is one-hot with delay at 0.692399. reference 0.930127. The next step in this component is not the cap: with the instance count pinned at its floor by the binder and the cap proven not to bound the schedule usefully, the lever to read is why BB9 modulo scheduling fails at II=3, and that is not held here.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..1a4fbb3ac 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -57,6 +57,8 @@
+ #include "utility.hpp"
+ #include <boost/range/adaptor/reversed.hpp>
+ 
++#include <algorithm>
++
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+                                                    const HLSFlowStep_Type _hls_flow_step_type)
+@@ -153,6 +155,31 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+    {
+       auto tmp_string = parameters->getOption<std::string>(OPT_function_constraints);
+       const auto funcs_values = string_to_container<std::vector<std::string>>(tmp_string, ",");
++      /// The number of instances of a callee the code could ever use at once.
++      /// A wildcard entry carries no count of its own and the default below pins
++      /// the callee to a single instance. One instance is the right guard on
++      /// area, but a finite count is also a bound on the schedule: only a unit
++      /// with a finite count enters resMII, and the list scheduler caps how many
++      /// of that unit's operations one control step may hold, so a callee pinned
++      /// to one instance can never have two of its call points in flight even
++      /// where its caller has the parallelism for it. The pin is not what keeps
++      /// the instance count down -- module binding colours non-concurrent call
++      /// points onto one instance whatever the cap is -- so what the pin of one
++      /// really bounds is the schedule. The largest number of direct call points
++      /// in any single caller is how far that concurrency can go: no schedule can
++      /// ever need more instances than one caller has call points, and no caller
++      /// can run another caller's call points at the same time. Pin to that
++      /// bound, so the guard still holds against the call graph and the scheduler
++      /// is free up to the design's own concurrency.
++      const auto& call_graph = CGM.GetCallGraph();
++      const auto call_point_bound = [&](unsigned int callee_id) -> unsigned {
++         unsigned bound = 1;
++         for(const auto& ie : call_graph.in_edges(CGM.GetVertex(callee_id)))
++         {
++            bound = std::max(bound, static_cast<unsigned>(call_graph.CGetEdgeInfo(ie).direct_call_points.size()));
++         }
++         return bound;
++      };
+       for(auto fun_resources : funcs_values)
+       {
+          if(!fun_resources.empty() && fun_resources.at(0) == '=')
+@@ -178,7 +205,7 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = 1;
++                  num_resources = call_point_bound(funid);
+                }
+                else if(splitted.size() == 2)
+                {

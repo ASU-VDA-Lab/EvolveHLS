@@ -1,0 +1,96 @@
+# gemm, generation 98
+# commit 7b3833b6a757386f0a5725537ad43100d85c0569
+
+experiment: polybench-lane-b__nangate45__gemm
+
+itr-count: 98
+
+summary: module_allocation: charge the hop into a serialized carry chain half of that chain latency instead of the whole of it
+
+hypothesis: the parent gen-95 proved the serialized-cascade charge is physically right and mispriced: at clock_scale 2.0 it bought a 9.2 percent shorter period, 2.6083 to 2.3695 ns, the first latency in this tree to beat the incumbent, and at 1.92 the same charge broke the pipeline, II 3 to 5 and 57 percent more cycles, so it rejected at 0.725480216711. At the full waiting-chain latency a two-chain hop costs the consumer own latency over the flat charge on top of the producer own, which puts every hop of every cascade over the step budget at once. Half of it should make the split selective: only a hop whose waiting chain is wide enough crosses the budget, so the deep end of the four-chain cascade splits and the narrow hops stay merged. That should hold II at 3 and the control steps near 25 while still moving the achieved period below 2.6083 ns, which carries the 0.6 latency weight through every cycle.
+
+suite fingerprint: 2a76a06cad7df436a6fa3213486fc9b0052c4a42c8a2411cafbcad58547e4a7a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: e8ef5422c60aa2e4ad424572ae86275982598f39
+
+parent commit: 53adffd478e3872f37eb6cc15fc4a7aff7687dca
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":150,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.576870548123; best 0.562606943994
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution score 0.576870548123 is 2.5 percent worse than the bar 0.562606943994, so this rejects, and the lesson is that the fraction is the wrong knob. Half the charge recovers almost all of the parent 0.725480216711 loss, but it recovers it by doing nothing: the schedule is the incumbent schedule to the last count, cycles 53562, control steps 25, states 26, II 3 with iteration latency 6, FA_X1 517 and HA_X1 554, estimated multiplexer area 16587, every one equal to gen-45. At half the charge the hop never crosses the step budget, so no cascade splits anywhere. What it does instead is move the binding: instances 8620 to 9073, nets 10081 to 10549, multiplexers 27 to 29, registers 32 to 30 at a lower bound of 30, MUX2_X1 765 to 779 and NAND2_X1 650 to 749, and area 13843.438 to 14462.951, 4.5 percent, against a period that improves only 2.6083 to 2.5993 ns, 0.34 percent, latency 139707 to 139226 ns. Against the origin 370166.868 ns and 16472.582 at weights 0.6 and 0.4 the latency gain is worth 0.0007 of score and the area costs 0.0150, net 0.0143, which is exactly the gap from 0.562607 to 0.576871. So this charge has no window as a fraction: at the whole latency it splits every hop and breaks II, at half it splits nothing and still costs 4.5 percent of area for 0.34 percent of period. The tipping point is a cliff and not a slope, and the next node in this component should stop searching between the two and make the charge selective instead, firing once per cascade at the hop where the chain latency accumulated so far actually exceeds the step budget, so that a split lands only where it pays. The flag search added 0.0016 on top: the winner is proposal 1, flags/t003, clock_scale 2.0 at 0.575298467420, which keeps the same 53562 cycles and brings the area almost back, 13984.684 against 13843.438, but pays for it in period, 2.7150 ns, latency 145421 ns. Nothing else beat it. Three knobs are newly refuted. registered_inputs=no is a measured no-effect on this compiler and is refuted twice over: t007 reproduces t003 and t009 reproduces t008 to all sixteen digits, 0.575298467420 and 0.587138585464, which kills the knob that produced this pair lowest trace row, 0.555 on gen-97. enable_fsmx=False costs 2.1 percent on top of clock_scale 2.0 here, 0.587138585464 against 0.575298467420, after helping on gen-89 and gen-97. timing_model=SIMPLE is measured for the first time in this pair and is 8.0 percent worse than the attribution trial at 0.622746220680, so the EC model this whole line of work prices in is the right one to keep working in. The clock curve is ordinary again on this compiler, monotone from 1.75 at 0.737329092055 through 1.85 at 0.604568038744, 1.92 at 0.576870548123 and 1.96 at 0.577629443242 to 2.0 at 0.575298467420, with none of the bimodal lobe the full charge produced. reference 0.848844876169.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 05f38104e..1bd0b19b9 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -131,6 +131,13 @@ namespace
+              op_kind == eq_node_K || op_kind == ne_node_K || op_kind == gt_node_K || op_kind == ge_node_K ||
+              op_kind == lt_node_K || op_kind == le_node_K || op_kind == gep_node_K;
+    }
++
++   /// How much of a waiting carry chain's own latency the hop into it is charged, when that hop
++   /// crosses nothing but zero-delay logic and so serializes the two chains. See the charge itself
++   /// in GetConnectionTime: 1 is the two chains sharing no carry front whatsoever, which splits a
++   /// cascade at every hop and costs more in cycles than the shorter step returns; half of it
++   /// charges the hop enough to be seen by the step budget only where the waiting chain is wide.
++   constexpr double serialized_cascade_charge_ratio = 0.5;
+ } // namespace
+ 
+ AllocationInformation::AllocationInformation(const HLS_managerRef _hls_manager, const unsigned int _function_index,
+@@ -3180,14 +3187,24 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+                /// step: on this pair four of them price at about 6.9 ns of an 8.55 ns step and the
+                /// measured critical path runs through all four.
+                ///
+-               /// So the hop that starts such a cascade is charged what the cascade actually costs
+-               /// over the flat charge: the latency of the chain waiting on the far side. The
+-               /// amount is the consumer's own timing, not a number chosen here, and it is the same
+-               /// amount an adjacent consumer would be charged -- what is new is that it is now
+-               /// reached through the zero-delay levels in between, which is where this datapath
+-               /// keeps its cascades. Adjacent arithmetic is the exception in a soft-float
+-               /// datapath; carry to bit logic to carry is the rule, and a rule that stops at the
+-               /// first logic level never sees it.
++               /// So the hop that starts such a cascade is charged for the cascade over the flat
++               /// charge, in proportion to the latency of the chain waiting on the far side. The
++               /// amount comes from the consumer's own timing, and it is proportional to what an
++               /// adjacent consumer would be charged -- what is new is that it is now reached
++               /// through the zero-delay levels in between, which is where this datapath keeps its
++               /// cascades. Adjacent arithmetic is the exception in a soft-float datapath; carry to
++               /// bit logic to carry is the rule, and a rule that stops at the first logic level
++               /// never sees it.
++               ///
++               /// The proportion is serialized_cascade_charge_ratio below, and it is not 1. The
++               /// whole waiting latency is the two chains sharing no carry front at all, and
++               /// charging that much splits a cascade at every one of its hops: the schedule then
++               /// pays more in cycles than the shorter step gives back, and the achieved period
++               /// comes out worse rather than better. Half of it prices the hop above the flat
++               /// charge without putting every hop over the step budget, so the split lands on the
++               /// hops whose waiting chain is widest -- the deep end of a cascade, where the
++               /// serialization is real -- and leaves the narrow hops merged where they already
++               /// fit.
+                ///
+                /// The closure used to find the far side is GetZeroDistanceOperations, the same one
+                /// the test above already uses to decide that this hop is worth charging at all: it
+@@ -3225,7 +3242,7 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+                         deepest = downstream_delay;
+                      }
+                   }
+-                  return deepest;
++                  return serialized_cascade_charge_ratio * deepest;
+                }();
+                if(serialized_cascade > 0.0)
+                {

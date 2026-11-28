@@ -1,0 +1,118 @@
+# lu, generation 40
+# commit 23bbba383a3832c67f15fd438910a342225d4b57
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 40
+
+summary: a wildcard function constraint leaves its largest shared callee unconstrained, so module binding may give each of its call points its own instance and the operand multiplexer in front of the shared one leaves the netlist
+
+hypothesis: on this path the cycle count is frozen at 89816 by the call-delay model gen-02 left behind, so the only cost terms this component can still move are the critical path and the area, and latency is cycles times path. The parent's instance budget of two cancels the multiplexer the delay model charges behind a call, estimate_muxNto1_delay(prec, max_number_of_operations(fu) / get_number_fu(fu)), but module binding still covers both call points with one instance, so the netlist keeps the physical 2-to-1 multiplexer the measured critical path runs through, from kernel_lu reg_1 into the subtract reg_8. Only an unconstrained callee removes that multiplexer, because INFINITE_UINT is what lets the binder build one instance per call point, and it is paid for in area, one extra copy of the callee. gen-11 measured what it costs to unpin every callee: 28.5 percent more area for a saving of two multiplexers. Spend it once instead, on the callee where the multiplexer is most likely to set the period: the largest callee reached from more than one call point, measured in operations, which is all this pass can see before anything is scheduled. On lu that is __float_sube8m23b_127nih, the module the measured path ends in; __float_mule8m23b_127nih keeps its budget of two and the single-call-point SRT4 divider keeps its one. The metric to move is latency through the path, 3.04 ns in the parent; the risk is that one float subtract costs more area than the multiplexer tree it deletes.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: f670c3af0436b87b879707df1cc8ed76ad207735
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.659048430921938,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":120,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.684901369787; best 0.547438634581
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.684901369787 against an incumbent of 0.547438634581, and it also loses 11.1 percent to its own parent, whose cost under these same flags is 0.616216264534. The mechanism is live and did what it was written to do: hls.log now reads Leaving function __float_sube8m23b_127nih unconstrained: largest callee shared between call points, kernel_lu is upgraded for the multiplier and the divider only, and the two call points get their own units, fu_kernel_lu_425174_425195 and fu_kernel_lu_425174_425245, both of which appear as endpoints of the ten worst paths. The multiplexer went with it, MUX2_X1 829 against the 1004 the shared instance needs. It bought nothing. Area rises from 16290.639 to 17140.508, 5.2 percent, because the second subtract is far more than the multiplexer it deletes: instances 10797 against 10212, modules 125 against 124, DFF_X1 700 against 631, HA_X1 637 against 618, estimated area 77372 against 75372. The path rises too, 2.87 to 3.34 ns, so the prediction was wrong in sign: with the callee unconstrained its copies sit inside kernel_lu datapath and their operands reach them through the caller own register path, which is longer than the shared module registered boundary plus a multiplexer level. Cycles are unchanged at 89816, control steps 25, states 25, registers 13, storage values 33, so latency is 89816 times 3.3814 ns against the parent 2.9135 ns. Slack is 4.914 ns against the 5.0 ns nominal clock and co-simulation passes. The flag search found no proposal that beats the attribution on its own terms, it found the way back: the winner is flags/t003, function_proxy=True, at 0.616216264534, and its digest is the parent netlist to the digit, 124 modules, 10212 instances, estimated area 75372, estimated multiplexer area 14744, so enabling the function proxy puts an unconstrained callee back on one shared instance and undoes the patch. flags/t006 adds registered_inputs=auto to it and ties it exactly, and flags/t009, registered_inputs=auto alone, reproduces the attribution to the digit, so that knob is inert here either way. flags/t004 proxy with inline 160 is 0.617282938113, flags/t007 inline 160 alone 0.635511720361, flags/t008 inline 160 with clock 1.62 0.642301555507, flags/t005 proxy with clock 1.62 0.643569776822, flags/t010 clock 1.55 0.675406866033; the reference trial is 0.866463524410. The lesson for this component is that the per-callee instance budget is now measured at all three of its settings on lu, one at the origin, two in the parent, unconstrained here and in gen-11, and the physical call multiplexer is the cheapest of the three: a second copy of a soft float module costs more area and more path than the multiplexer tree in front of a shared one, so no later generation should spend area here to delete it. What is left in this component for a single-caller kernel is nothing the delay model does not already see, and the cycles that decide this branch are in the call delay, not in function allocation.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index ae5ea0a59..a6fff93ee 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -119,6 +119,10 @@ namespace
+    /// two-call-site callee, and the bound keeps the area module binding could spend on it to a single extra
+    /// instance. A callee with more call sites than this keeps a shared instance, which is what sharing is for.
+    constexpr size_t WILDCARD_MAX_INSTANCES = 2U;
++
++   /// A callee reached from fewer call points than this is called from one place: there is no operand multiplexer
++   /// in front of it, so unpinning it would buy nothing and could only cost area.
++   constexpr size_t WILDCARD_SHARED_CALL_POINTS = 2U;
+ } // namespace
+ 
+ bool fun_dominator_allocation::HasToBeExecuted() const
+@@ -180,6 +184,46 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       }
+    }
+ 
++   /// Pick the single callee a wildcard constraint leaves unpinned. A pinned callee is shared, and sharing a callee
++   /// between call points builds an operand multiplexer in front of its instance: that multiplexer is real logic on
++   /// the caller's path, and raising the instance budget only cancels the multiplexer the delay model charges, not
++   /// the one module binding builds. Unpinning a callee is the only way to take the physical multiplexer out, and it
++   /// is paid for in area, one extra copy of the callee. Spend it once, on the callee where the multiplexer is most
++   /// likely to set the period: the largest callee that is reached from more than one call point. The largest callee
++   /// is the deepest one, so the step that holds its operands has the least room left for a multiplexer, and its
++   /// operand multiplexer is also the widest in front of a module the caller has to wait for. Every other callee
++   /// keeps its budget, so the area is one module and not one per shared callee. Size is measured in operations,
++   /// which is what this pass can see before anything is scheduled.
++   unsigned int unpinned_fun_id = 0;
++   {
++      const auto TM = HLSMgr->get_ir_manager();
++      size_t unpinned_ops = 0;
++      for(const auto fun_id : reached_from_all)
++      {
++         if(call_sites_of.at(fun_id) < WILDCARD_SHARED_CALL_POINTS)
++         {
++            continue;
++         }
++         const auto fu_name = functions::GetFUName(fun_id, HLSMgr);
++         auto* decl_node = GetPointer<function_val_node>(TM->GetIRNode(fun_id));
++         if(fu_name.find(STR_CST_interface_parameter_keyword) != std::string::npos || TM->is_top_function(decl_node))
++         {
++            continue;
++         }
++         const auto function_behavior = HLSMgr->CGetFunctionBehavior(fun_id);
++         if(!function_behavior->CGetBehavioralHelper()->has_implementation())
++         {
++            continue;
++         }
++         const auto n_ops = function_behavior->get_levels().size();
++         if(n_ops > unpinned_ops)
++         {
++            unpinned_ops = n_ops;
++            unpinned_fun_id = fun_id;
++         }
++      }
++   }
++
+    // manage function constraints first
+    CustomOrderedSet<unsigned int> functions_constrained;
+    if(parameters->isOption(OPT_function_constraints))
+@@ -207,6 +251,19 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                                      (splitted.at(0).size() > 1 && splitted.at(0).at(0) == '*' &&
+                                       fu_name.find(splitted.at(0).substr(1)) == 0)))
+             {
++               const auto wildcard =
++                   splitted.at(0) == "*" || (splitted.at(0).size() > 1 && splitted.at(0).at(0) == '*');
++               if(wildcard && splitted.size() == 1 && funid == unpinned_fun_id)
++               {
++                  /// The one callee the wildcard leaves unpinned. Unconstrained is INFINITE_UINT, so module binding
++                  /// is free to give each of its call points its own instance and the multiplexer in front of the
++                  /// shared one disappears from the netlist, not only from the delay model. The blanket is kept for
++                  /// every other callee, so this costs one extra module and not one per shared callee.
++                  INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                                 "Leaving function " + fu_name +
++                                     " unconstrained: largest callee shared between call points");
++                  continue;
++               }
+                functions_constrained.insert(funid);
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)

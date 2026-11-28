@@ -1,0 +1,63 @@
+# gesummv, generation 10
+# commit 65b0ec494fbadebea92a599d853d636e1f1d26ad
+
+experiment: polybench-lane-a__nangate45__gesummv
+
+itr-count: 10
+
+summary: raise the low-affinity register-sharing cap from two partners to four so the occupancy formula that sizes each budget stops saturating
+
+hypothesis: the parent sizes each storage value low-affinity budget as total_states over live_states minus one, capped at MAX_LOW_AFFINITY_EDGES equals 2. On a thirteen-state schedule that cap clips the formula flat: total_states over live_states minus one is at least 2 for every value live into four states or fewer, so every such value got exactly two partners, which is the flat budget gen-04 already used. The gradient the parent built only acted on the tail: one partner at five or six live states and none at seven or more. The parent reported registers unchanged at 33 against a lower bound of 22, so the cap, not the occupancy rule, is what stops further merging. Raise the cap to 4 and the gradient becomes real: four partners at one or two live states, three at three, two at four, while the busy tail keeps its one and its zero, which is the half that was holding the critical path down. Should cut registers, flip-flops and area at unchanged cycles, with the period protected by the untouched busy end of the gradient.
+
+suite fingerprint: 88e682cbd7cd09ac0fd50d614c79a0d98678d2ec66c92c07df3c05a65d23c682
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 39c6dd3fa0aa733a642a012a8e296b2bb5ed1f24
+
+parent commit: 39c6dd3fa0aa733a642a012a8e296b2bb5ed1f24
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"G","inline_max_cost":300,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"WEIGHTED_TS","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: FAIL
+
+verification: FAIL gesummv, nangate45: the attribution trial missed the nominal clock. Its measured critical path is 7.05080 ns against the 5 ns nominal clock_period_ns, so eval.py wrote no result.json and there is no score. HLS and simulation both completed.
+
+decision: reject
+
+reason: the mechanism did exactly what it was built to do and paid for it with the whole clock. Registers fall 33 to 29 against the unchanged lower bound of 22, flip-flops 621 to 563, area 17777.047 to 16963.617 or 4.58 percent, with storage values unchanged at 60 and cycles unchanged at 15396, so the two extra partners per idle value bought four more merged registers and the cap really was the limit the parent was hitting. Datapath muxes went 36 to 40. There is no attribution score and no tuned score. The attribution trial, the candidate under the incumbent flags, reached a 7.05080 ns critical path, and eval.py rejects any result whose effective_period_ns exceeds the nominal 5 ns clock_period_ns, so no result.json was written, the generation is a FAIL reject, and the tuned config field carries the incumbent configuration unchanged. HLS and simulation themselves were fine: exit_code 0, 15396 cycles, bambu_results.xml written, and synthesis closed its own scaled 10 ns constraint with 2.949 ns of slack. The failure is localised and the timing report names it exactly. The worst path starts at Controller present_state bit 0, spends 0.40 ns in state decode, then enters p_float_mule8m23b_127nih and runs through the float multiplier combinationally into Datapath reg_4. That is a 45.7 percent period blow-up from the parent 4.84026 ns. A four-input mux in front of reg_4 is selected by more state bits than a two-input one, so its select logic reaches further back into the state decode and the multiplier output no longer has room to close inside its own state. This is the same failure mode gen-04 found at cap 2, an order of magnitude larger, and it says the occupancy rule protects a busy register and does nothing at all for a wide one: reg_4 is at least 21 bits and takes a float multiplier result, yet its occupancy reads as idle. Four facts for the tree from the flag trials, and one of them is the most useful number this pair has produced. Every trial at clock_scale 2.0 failed the same way and left no result: the attribution trial, fsm_encoding binary, constmultdiv_score atp, fsm_encoding one-hot, and binary with atp. Five failures with one cause, so those four knob values are unmeasured rather than bad. Every trial that scheduled against a tighter clock closed. clock_scale 1.75 scores 0.639494, which is 1.15 percent below the incumbent 0.646932, at 15 control steps, 81 storage values, 35 muxes, 741 flip-flops, 4.61771 ns and 4.13229 ns of slack. clock_scale 1.5 scores 0.724770, so the gradient has an interior optimum near 1.75 and 2.0 is not the right end of that domain for this compiler even though the pre-run adopted it. The reference trial is 0.981551. The reading for the next node is that this patch is viable but only on a schedule that is not maximally chained: at clock_scale 2.0 the scheduler packs a float multiply and a register write into one state and leaves no room for a wider input mux, while at 1.75 the same cap-4 budget closes with room to spare and beats the incumbent. Two ways forward in this component, in order of promise. Size the budget by the bit width of the value as well as its occupancy, which is what the gen-07 closing note asked for and which would have refused reg_4 its fourth partner while leaving the narrow merges alone. Or refuse a low-affinity partner to any value whose producer is a multi-cycle or chained unit, which targets the float multiplier directly. A cap of 3 is the cheap probe if neither is wanted, though the failure margin is large enough that 3 may still miss. Note for whoever proposes flags next: clock_scale 1.75 deserves a proposal on any binding patch that adds mux depth, and it is a low-level knob, so it can only be adopted by an accepted generation, never by a flip.
+
+targeted files: src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+index c22ea3a14..60baeeaa6 100644
+--- a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
++++ b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+@@ -229,7 +229,21 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+          /// nothing at all to a value that already fills more than half the schedule. The
+          /// pair test below needs budget on both endpoints, so one busy endpoint is enough
+          /// to refuse an edge.
+-         constexpr unsigned MAX_LOW_AFFINITY_EDGES = 2;
++         ///
++         /// The cap is what decides whether that sizing is a gradient or a flat rule. With
++         /// a schedule of S control steps, capacity-1 is at least C for every value live
++         /// into S/(C+1) states or fewer, so a low cap clips the formula to a constant over
++         /// most of the value set and only the busy tail is left sized. At a cap of 2 on a
++         /// thirteen-state schedule every value live into four states or fewer got exactly
++         /// two partners -- the flat budget again -- and the register count did not fall
++         /// below the flat rule's, while the lower bound says a third of the registers are
++         /// still avoidable. Set the cap above the point where the formula saturates, so a
++         /// value live into one state of thirteen may take four partners and one live into
++         /// three may take three, and let occupancy rather than the cap do the limiting.
++         /// The busy end of the gradient is untouched: a value live into half the schedule
++         /// still gets one partner and one live into more gets none, which is the half that
++         /// was holding the critical path down.
++         constexpr unsigned MAX_LOW_AFFINITY_EDGES = 4;
+          std::vector<unsigned> high_affinity_degree(number_of_storage_values, 0);
+          std::vector<std::pair<unsigned, unsigned>> low_affinity_pairs;
+ 

@@ -1,0 +1,101 @@
+# syr2k, generation 18
+# commit 1f23ef8d8846735faafb983a73d158b98272185a
+
+experiment: polybench-lane-e__nangate45__syr2k
+
+itr-count: 18
+
+summary: module_allocation puts the modelled callee control step charge on one calibration weight of 0.6, so that a one state callee is discounted too
+
+hypothesis: gen-02 and gen-12 both ended by naming the same untouched quantity. estimate_call_delay() credits a callee control step with the clock budget minus the minimum slack of the callee own schedule, and on syr2k that charge sits far above what the netlist does: one state of the soft-float multiplier is credited 6.28 ns of a 9.72 ns budget while the worst path of the whole synthesized kernel measures 3.17 ns. gen-02 amortization divides that charge by minCycles, so a one state callee escapes it entirely, and a charge above half the budget means two chained calls can never share a control step however much clock budget is given, which is what keeps the two chained multiplies of the syr2k inner body in separate steps. This is a calibration constant, not a mechanism: scale the modelled step by one weight and keep gen-02 floor at the callee own controller delay and its cap at the unscaled step. The weight is 0.6, chosen so that two chained calls fit one step, 2 times 0.6 times 0.646 of the budget is 0.78, and three do not, 1.16; the real path should then grow by at most one float core against the 1.83 ns of headroom the incumbent 3.17 ns path leaves to the 5.0 ns nominal clock. Cycles and control steps should fall as they did in gen-02; no functional unit is added or removed, so area should move only through the states and storage values a shorter schedule drops. The risk is the real critical path, and it is the whole risk
+
+suite fingerprint: a53491eb0e96632d251d63f41ce99dd5978b53659b3a46724ea13aac2f21e66f
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9ccff91323fba137d66b77d6cdb0e5ed415bba1f
+
+parent commit: 2034173fb5d432912be10f12c503d2a9106e2087
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.75,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: FAIL
+
+verification: FAIL syr2k, nangate45: the attribution trial, the candidate under the incumbent flags, misses the nominal clock with a 5.9965420160029765 ns critical path against the 5.0 ns clock, and so does every one of the eight proposal trials; only the reference trial at the stock clock closed
+
+decision: reject
+
+reason: the mechanism fired exactly as the hypothesis predicted and that is precisely why it failed. The attribution trial produced no score at all: its critical path came out at 5.9965 ns against the 5.0 ns nominal clock, where the incumbent measures 3.1713 ns, so the generation is a FAIL reject with nothing to score. The clock_scale sweep says the failure is not a matter of degree. 1.4 gives 5.3775 ns, 1.5 gives 5.9749, 1.6 and 1.65 are bit identical at 6.2315, 1.75 and 1.8 are bit identical at 5.9965, 2.0 gives 6.3920; nine of the ten trials failed timing and not one of them came within 0.38 ns of the clock. Charging the one state soft-float multiplier 0.6 of its modelled step did let two float cores chain inside one control step, which is what it was meant to do, and two cores in series are 5.4 to 6.4 ns of real path where one is 3.17, so the 1.83 ns of headroom was never enough. The area did not pay for it either: 14616.4 at the incumbent scale, 14752.9 at 1.6, 15048.2 at 1.5, 15285.7 at 1.4, 14524.9 at 2.0, all above the incumbent 14401.8, so the shorter schedule bought no hardware back. This also closes the direction rather than just this weight. Any weight small enough to admit two multiplies in one step is at most 0.774, since the multiplier is charged 0.646 of the budget, and admitting two necessarily doubles the real path, so no value of the calibration reaches the goal gen-02 and gen-12 pointed at. The 6.28 ns the EC model charges for one multiplier state is wrong in level but right in kind: two of them really do exceed 5.0 ns. One number survives and it is worth keeping. The reference trial, the incumbent high level values with stock low level values, that is clock_scale 1.0 and cprf 1.0, closed the clock comfortably at a 2.4530 ns path and scored 0.793826, the best reference this pair has recorded against 0.814746 on the incumbent compiler and 0.806531 at gen-12, which says the discount is real and can only be spent where the model clock budget is not already inflated: at a stock clock the budget is 5.0 ns of model time and a chained pair stays inside the real clock, at 1.75 it is 7.875 ns and the two optimisms compound. The recoverable sub-direction is a weight between 0.775 and 1.0, which leaves two multiplies in separate steps but still chains one multiply behind the two state adder last cycle, the single degree of freedom gen-02 bought and gen-09 and gen-12 each gave back. no_async_memories, the one open knob of this stage no generation of this pair had ever moved, is inert on syr2k: t009 at the incumbent scale and t010 at 1.6 are bit identical in area and period to t001 and t003
+
+targeted files: src/HLS/module_allocation/add_library.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/add_library.cpp b/src/HLS/module_allocation/add_library.cpp
+index b46ab5689..aac62a4c6 100644
+--- a/src/HLS/module_allocation/add_library.cpp
++++ b/src/HLS/module_allocation/add_library.cpp
+@@ -216,6 +216,33 @@ DesignFlowStep_Status add_library::InternalExec()
+          THROW_ASSERT(fsm_info, "FSM not created");
+          const auto minCycles = fsm_info->minCycles;
+          const auto maxCycles = fsm_info->maxCycles;
++         /// The step charge a callee is credited with is a calibrated estimate, not a measurement.
++         /// estimate_call_delay() reports the clock budget minus the minimum slack of the callee's own
++         /// schedule, and on a soft-float callee that charge sits far above what the netlist does: one
++         /// state of the soft-float multiplier is credited 6.28 ns of a 9.72 ns budget while the worst
++         /// path of the whole synthesized kernel measures 3.2 ns. A charge above half the budget means
++         /// two chained calls can never share a control step, however much clock budget is given, so
++         /// put the modelled step on one calibration weight. The floor at the callee's own controller
++         /// delay, which its last step pays in any case, and the cap at the unscaled modelled step keep
++         /// the charge physical.
++         constexpr double CALL_STEP_CALIBRATION = 0.6;
++         const auto calibrated_step = [&](const double modelled_step) {
++            auto step_delay = modelled_step * CALL_STEP_CALIBRATION;
++            const auto step_floor =
++                HLS->allocation_information ? HLS->allocation_information->EstimateControllerDelay() : 0.0;
++            if(step_delay < step_floor)
++            {
++               step_delay = step_floor;
++            }
++            if(step_delay > modelled_step)
++            {
++               step_delay = modelled_step;
++            }
++            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                           "---Calibrated call step delay " + STR(step_delay) + " from the modelled " +
++                               STR(modelled_step));
++            return step_delay;
++         };
+          const auto exec_time = [&]() {
+             if(minCycles > 1)
+             {
+@@ -228,23 +255,15 @@ DesignFlowStep_Status add_library::InternalExec()
+                /// The worst step is already paid by one of the clk * (minCycles - 1) full cycles
+                /// in front of the tail; amortize it over the callee's steps instead, and never go
+                /// below the callee's own controller delay, which its last step must pay anyway.
+-               auto tail_delay = call_delay / static_cast<double>(minCycles);
+-               const auto tail_floor =
+-                   HLS->allocation_information ? HLS->allocation_information->EstimateControllerDelay() : 0.0;
+-               if(tail_delay < tail_floor)
+-               {
+-                  tail_delay = tail_floor;
+-               }
+-               if(tail_delay > call_delay)
+-               {
+-                  tail_delay = call_delay;
+-               }
++               const auto tail_delay = calibrated_step(call_delay / static_cast<double>(minCycles));
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                               "---Amortized call tail delay " + STR(tail_delay) + " over " + STR(minCycles) +
+                                   " steps (worst step was " + STR(call_delay) + ")");
+                return clk * (minCycles - 1) + tail_delay;
+             }
+-            return call_delay;
++            /// A callee of one control step takes no full cycle in front of its tail, so the
++            /// amortization above leaves it on the whole modelled step; it is calibrated all the same.
++            return calibrated_step(call_delay);
+          }();
+          op->time_m->set_execution_time(exec_time, minCycles);
+          if(maxCycles > 1)

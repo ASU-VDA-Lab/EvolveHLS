@@ -1,0 +1,124 @@
+# atax, generation 19
+# commit e44b3f18b085c17c78ec27d18e586ef09d78c211
+
+experiment: polybench-lane-a__nangate45__atax
+
+itr-count: 19
+
+summary: charge the chaining test the multiplexer tree a shared constrained unit builds at its own input ports
+
+hypothesis: GetConnectionTime prices the multiplexer at the producer's output - the producer's fu_type, its instance count and the operations that share it, allocation_information.cpp:3072 - and prices a tree at the consumer's input in two cases only: a load or a store, where the memory references over the channels give the tree at the memory port, and a call whose primary inputs are registered, where call_sites_number gives the tree at the registered port. A shared unit reached combinationally pays nothing at its own input, which is the common case here: fun_dominator_allocation pins both soft-float helpers to one instance and gen-11 measured that auto resolves to unregistered inputs on this design, so the hand-off is free in the chaining test. The reference node priced exactly that boundary in distinct call points, one multiplexer input per distinct user and never one per pair, capped at a quarter period; the parent's heuristic measures the same distinct-driver unit at a register data input. So carry that unit into the scheduler: on an edge chained into this control step, charge the consumer the tree its own instance's distinct users build at its ports, estimate_muxNto1_delay(get_prec(fu_type), max_number_of_operations(fu_type)/get_number_fu(fu_type)), the same quantities the producer side already uses, skipped where the model already prices a tree at that port and capped at clock_cycle/4. It is charged only on a chained edge because a value crossing a register boundary is driven from the register file. The metric this should move is the achieved period, through chains the datapath cannot hold being broken at schedule time, at unchanged cycles; it rejects if a helper gains a state.
+
+suite fingerprint: b89861fda1fe7a265da7f36131822464979570b30b991000e8ea35ae272642eb
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 5e49cc1e1ae080c8e4985885be508f4b0ebc574a
+
+parent commit: 647250c4a07d5ec1c85d9b840dcc2723ecec46e1
+
+operator: e2 6f0a8de7015273e07945c68ae418757ca05c2213
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.85,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.75,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: FAIL
+
+verification: FAIL atax, nangate45: bambu aborted in scheduling with "error -> Out of range index index (4294967295) (i < last_node_id)"; no result.json on any trial
+
+decision: reject
+
+reason: the patch does not run. All eight trials failed and none wrote a result.json, so there is no index.json, no score and nothing to compare; flags/best.json records measured 8, failed 8, winner null, proposals_error null, so the proposals were accepted and the failure is the compiler. The abort is the same on every trial and it is mine, not the design's: bambu reaches "Scheduling Information of function __float_mule8m23b_127nih", the first function scheduled, and dies with "error -> Out of range index index (4294967295) (i < last_node_id)". 4294967295 is ENTRY_ID, defined as numeric_limits<unsigned int>::max() in behavior/op_graph.hpp:58. compute_starting_ending_time_asap is called for every vertex of the operation graph, the ENTRY and EXIT vertices included, and my guard lambda calls CanImplementSetNotEmpty(op_info.GetNodeId()) and is_operation_PI_registered(op_info.GetNodeId(), fu_type) with no sentinel check, so is_operation_PI_registered asks IRM->GetIRNode(ENTRY_ID) for a statement that does not exist and the tree manager throws. The code I read as the model for the charge guards against exactly this and I did not copy the guard: GetConnectionTime tests first_operation == ENTRY_ID || first_operation == EXIT_ID before it touches IRM at all, at allocation_information.cpp:2920 and again at 2987 and 3025, and every one of its own charges sits behind that test. So nothing is learned about the mechanism itself - whether charging the consumer side of a shared unit's hand-off breaks the chains the achieved period is paying for - because the mechanism never priced a single edge; the one thing this node settles is that the charge must be computed inside the in-edge loop or behind an explicit ENTRY_ID and EXIT_ID test on op_info.GetNodeId(), and a later step in this component should re-raise the same hypothesis with that guard in place. The flag search is uninformative for the same reason: the attribution trial, the reference trial and all six proposals - clock_scale 1.95 and 2.0, registered_inputs=yes, enable_fsmx=false, mux_margins=0.1, and clock_scale 1.95 crossed with registered_inputs=yes - died at the same point, so the three open questions they carried are still open, in particular whether a charged compiler wants a wider clock_scale than 1.85 and whether mux_margins, never measured on this pair, over-prices the datapath on top of a targeted charge.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..77319e299 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -63,6 +63,7 @@
+ #include "utility.hpp"
+ #include "xml_document.hpp"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #if !HAVE_UNORDERED
+@@ -2325,6 +2326,60 @@ void parametric_list_based::compute_starting_ending_time_asap(
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level,
+                  "                  Initial value of cannot_be_chained=" +
+                      (cannot_be_chained ? std::string("T") : std::string("F")));
++
++   /// The multiplexer tree a shared functional unit builds at its *own* input ports.
++   ///
++   /// A value handed to this operation does not arrive at the unit that executes it: it arrives at a
++   /// multiplexer in front of that unit, because the unit is one instance serving several operations.
++   /// The unit the boundary is paid in is the *distinct user* - every operation bound to the instance
++   /// contributes one multiplexer input, one select term and one load at the port, and never one cost
++   /// per pair of operations - so the tree is ceil(log2(users)) levels deep and sits in series ahead of
++   /// the operation's own execution, inside the cycle the chaining test is measuring.
++   ///
++   /// That boundary is charged on one side only today. GetConnectionTime prices the multiplexer at the
++   /// *producer's output*, from the producer's own fu_type, its instance count and the operations that
++   /// share it; at the consumer it prices a tree in two cases and no others - a load or a store, where
++   /// the memory references over the channels give the tree at the memory port, and a call whose primary
++   /// inputs are registered, where the call sites give the tree at the registered port. A shared unit
++   /// reached combinationally - the common case for a callee pinned to a single instance with
++   /// unregistered inputs, and for any constrained operator - is scheduled as if its input ports were
++   /// wired straight to the producer, so the chaining test keeps a chain the datapath cannot hold and
++   /// the achieved period pays for it after the fact.
++   ///
++   /// So charge the consumer side of the hand-off, in the same unit and from the same quantities the
++   /// producer side already uses: the operations that can be implemented by this fu_type over its
++   /// instance count, at this fu_type's precision. It is charged only on an edge that is actually
++   /// chained into this control step, because a value crossing a register boundary is driven from the
++   /// register file and leaves the port's multiplexer the next cycle's problem; it is skipped where the
++   /// model already prices a tree at this port, so no boundary is paid twice. The charge is capped at a
++   /// quarter of the clock, so an operator shared by very many operations keeps a workable budget
++   /// instead of being squeezed out of every cycle by the depth of its own tree.
++   const double shared_input_mux_delay = [&]() -> double {
++      if(is_load_store || !HLS->allocation_information->CanImplementSetNotEmpty(op_info.GetNodeId()))
++      {
++         return 0.0;
++      }
++      if(HLS->allocation_information->is_operation_PI_registered(op_info.GetNodeId(), fu_type))
++      {
++         return 0.0;
++      }
++      const auto n_resources = HLS->allocation_information->get_number_fu(fu_type);
++      if(n_resources == INFINITE_UINT || n_resources == 0)
++      {
++         return 0.0;
++      }
++      const auto users = HLS->allocation_information->max_number_of_operations(fu_type) / n_resources;
++      const auto charge = HLS->allocation_information->estimate_muxNto1_delay(
++          HLS->allocation_information->get_prec(fu_type), users);
++      return std::min(charge, clock_cycle / 4);
++   }();
++   if(shared_input_mux_delay != 0.0)
++   {
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Shared unit input multiplexer charged to " + op_info.vertex_name + ": " +
++                         STR(shared_input_mux_delay));
++   }
++
+    for(const auto ei : flow_graph.in_edges(v))
+    {
+       auto from_vertex = flow_graph.source(ei);
+@@ -2370,9 +2425,11 @@ void parametric_list_based::compute_starting_ending_time_asap(
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Controller correction=" + STR(fsm_correction));
+       auto from_statement = from_info.GetNodeId();
+       auto v_statement = op_info.GetNodeId();
+-      double connection_time = (isDfgEdge && schedule.get_cstep_end(from_vertex).second == cs) ?
+-                                   HLS->allocation_information->GetConnectionTime(from_statement, v_statement, false) :
+-                                   0.0;
++      double connection_time =
++          (isDfgEdge && schedule.get_cstep_end(from_vertex).second == cs) ?
++              HLS->allocation_information->GetConnectionTime(from_statement, v_statement, false) +
++                  shared_input_mux_delay :
++              0.0;
+       /// ending time is equal to the connection time plus the controller time and
+       /// the operation ending time
+       double local_ending_time = connection_time + fsm_correction + ending_time.find(from_vertex)->second;

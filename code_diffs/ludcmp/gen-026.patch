@@ -1,0 +1,107 @@
+# ludcmp, generation 26
+# commit 6f189b8166d7141230339938168c7005b0e687b6
+
+experiment: polybench-lane-a__nangate45__ludcmp
+
+itr-count: 26
+
+summary: binding: the member a clique sheds when module binding refuses it on area is the one whose removal saves the most multiplexer inputs, not the one with the least slack
+
+hypothesis: slack_based_filtering select_candidate_to_remove always evicts the minimum slack operation, whatever rejected the clique. One of its three rules is an area rule: the shared unit plus its input multiplexers must cost less than one unit per operation. For that rule slack is the wrong criterion, because the minimum slack member may add no multiplexer input at all, so the clique shrinks without getting cheaper, the rule fires again on the smaller clique, and the covering ends with one unit per operation. The parent makes this worse: opening chaining across calls raises every starting time, so the slacks are small and nearly equal and the pick is close to arbitrary. The new mechanism measures, with the same estimate_muxes the rule itself used, what the clique would cost without each member, and evicts the member that leaves the fewest multiplexer inputs, with the minimum slack member evaluated first and kept on a tie. The two timing rules around it still evict on slack, so the critical path is not traded away, and the scan is bounded to cliques of at most 64 members. Every area driven eviction should then really cut the multiplexer cost, so a clique that can be made economic survives larger: fewer functional units and less area at an unchanged cycle count.
+
+suite fingerprint: 32ed6bc127d8bc0235a81306b0ec940456e2865e26797def4a5b2cb09941a31d
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 7e09824bfe5273edc3848d2f033ae1e701a6ba12
+
+parent commit: 6d752e82a80774e9877b1499d702dd36c8377b3f
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.35,"constdiv_lowering_mode":"llvm_magic","constmul_enable":false,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":true,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.527661771239; best 0.527661771239
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The mechanism is inert on this design. The attribution trial, the patched compiler under the incumbent flags, costs 0.527661771239 and the incumbent under its own flags costs 0.527661771239, the same number to every digit, so the candidate is not strictly below the bar and this rejects. It is not a near miss but an identical result: cycles 59754 over 55 control steps and 87 states, 162 modules, 100 multiplexers, 20 registers against a lower bound of 20, 125 storage values, 13448 instances, area 20800.668 um2, critical path 2.70 ns with 4.01 ns of slack, and the four inner loops at II 2 and iteration latency 6, all unchanged. Module binding reports 0 performance conflicts and an estimated multiplexer area of 42389 out of 149607, so the area rule does fire, but it fires on pairs: the units it governs here are the tiny combinational integer node units, whose own area is below the two multiplexers sharing them installs, so no candidate clique ever reaches three members and the new per member scan, which is skipped at size two where it would be a tie anyway, never runs. The flag search added nothing on top: the winner was the attribution trial itself, so the tuned score is also 0.527661771239 and none of the eight proposals beat it, neither shared_input_registers=true, nor registered_inputs yes or auto, nor clock_scale 1.45, 1.5 or 1.7, nor constmul_enable=true. The reference trial at stock low-level values scored 0.751609. All 10 trials passed, none failed and none were dropped. The lesson for this direction is that the clique size, not the victim choice, is the binding constraint on ludcmp: a mechanism that wants fewer units here has to make the area rule admit a pair in the first place, by charging the unit saved against the multiplexers installed over the whole clique rather than per pair.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..73ded5a17 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -521,6 +521,11 @@ void estimate_muxes(const connection_relation& con_rel, unsigned long long mux_p
+    n_shared = n_tot_shared;
+ }
+ 
++/// Largest candidate clique for which the area driven eviction below weighs every member by the multiplexer
++/// inputs its removal would save. The scan costs one estimate_muxes per member, so above this size the filter
++/// keeps the plain minimum slack pick and the binding step stays linear in the clique it is examining.
++#define MUX_DRIVEN_EVICTION_MAX_CLIQUE 64u
++
+ struct slack_based_filtering : public filter_clique<gc_vertex_descriptor>
+ {
+    slack_based_filtering(const CustomUnorderedMap<OpGraph::vertex_descriptor, double>& _slack_time,
+@@ -618,7 +623,55 @@ struct slack_based_filtering : public filter_clique<gc_vertex_descriptor>
+          ((mux_area_estimation + area_resource) >=
+           (static_cast<double>(candidate_clique.size() + (total_muxes <= n_shared ? n_shared : 0)) * area_resource)))
+       {
++         /// This rule refuses the clique on area: the shared unit plus its input multiplexers cost at least as
++         /// much as one unit per operation. That is an area verdict, so the member to drop is the one that
++         /// carries the multiplexer cost, not the one with the least slack. The minimum slack member may add no
++         /// multiplexer input at all; dropping it shrinks the clique without making it any cheaper, the rule
++         /// fires again on the smaller clique, and the covering ends with one unit per operation. Chaining
++         /// leaves the slack of every operation small and nearly equal, so that pick is close to arbitrary
++         /// here. Measure instead, with the same estimate_muxes this rule used, what the clique would cost
++         /// without each member, and drop the member that leaves the fewest multiplexer inputs, so that every
++         /// area driven eviction really cuts the multiplexer cost and a clique that can be made economic
++         /// survives at a larger size. The minimum slack member is evaluated first and is kept on a tie, so a
++         /// clique whose members all carry the same multiplexer cost behaves exactly as before, and the two
++         /// timing rules around this one still evict on slack.
+          v = min_slack_vertex;
++         if(candidate_clique.size() > 2 && candidate_clique.size() <= MUX_DRIVEN_EVICTION_MAX_CLIQUE)
++         {
++            /// the multiplexer inputs the clique still needs once one member is taken out of it
++            const auto remaining_muxes = [&](const C_vertex& dropped) -> unsigned int {
++               CustomOrderedSet<C_vertex> reduced_clique;
++               for(const auto& kept : candidate_clique)
++               {
++                  if(kept != dropped)
++                  {
++                     reduced_clique.insert(kept);
++                  }
++               }
++               unsigned int reduced_total_muxes = 0;
++               unsigned int reduced_n_shared = 0;
++               double reduced_mux_area_estimation, reduced_mux_time_estimation;
++               estimate_muxes<false, true, C_vertex>(con_rel, mux_prec, reduced_mux_time_estimation,
++                                                     reduced_mux_area_estimation, reduced_clique,
++                                                     reduced_total_muxes, reduced_n_shared, converter, HLSMgr, HLS,
++                                                     HLS->debug_level);
++               return reduced_total_muxes;
++            };
++            auto best_remaining_muxes = remaining_muxes(min_slack_vertex);
++            for(const auto& candidate : candidate_clique)
++            {
++               if(candidate == min_slack_vertex)
++               {
++                  continue;
++               }
++               const auto candidate_remaining_muxes = remaining_muxes(candidate);
++               if(candidate_remaining_muxes < best_remaining_muxes)
++               {
++                  best_remaining_muxes = candidate_remaining_muxes;
++                  v = candidate;
++               }
++            }
++         }
+          // std::cerr << "Removed1 " << GET_NAME(data, converter.find(v)->second) << " Slack " << min_slack
+          //          << "total_muxes " << total_muxes << "n_shared=" << n_shared << " area_resource=" << area_resource
+          //          << std::endl;

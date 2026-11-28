@@ -1,0 +1,171 @@
+# 3mm, generation 17
+# commit 716d368b3071ce6044f419373d90b10a31ce2cf4
+
+experiment: polybench-lane-a__nangate45__3mm
+
+itr-count: 17
+
+summary: cap each library operation at one more instance than its busiest basic block holds, so the binder leaves slack-based binding for them as it already does for the called functions
+
+hypothesis: the one measurement on this path that was not inert is gen-14: when the two soft-float callees lost their finite resource count, cdfc_module_binding fell back to slack-based binding, dropped every compatibility edge and built one instance per call site, for 53.8 percent more area and zero cycles. cdfc_module_binding.cpp:1354 is why: a finite get_number_fu sets disabling_slack_based_binding, local_mux_time becomes minus infinity, compute_condition1 is false and no compatibility edge is ever withheld. With INFINITE_UINT the same code weighs a multiplexer time against getMinimumSlack, 0.053 ns on this design, and withholds every edge. The cap is therefore not a bound, it is the switch that turns off a test that has degenerated, and on 3mm that switch is worth three quarters of the capped unit area. Every library operation in kernel_3mm is still on the degenerate side of it: its unit carries no technology constraint, keeps INFINITE_UINT and takes one instance per occurrence, which is where the 248 modules come from. allocation.cpp:1919 gives this step the channel: a WORK_LIBRARY constraint keyed by an operation name becomes that unit tech_constraints. Cap each operation at one more instance than the most occurrences it has in any single basic block, and publish only when the design holds more occurrences than the cap. No basic block can then be serialised on the operation it names, so the resource constraint at sdc_scheduling2.cpp:422 cannot bind inside a block, while the binder is freed to merge occurrences across the three disjoint loops gen-14 showed never contend. Area should fall and cycles should not move. Multiplication, division and modulus are skipped because their units may be multi-cycle, where a cap of two would raise the initiation interval.
+
+suite fingerprint: 97baef6aa35c5ace43ad547b8a12e709783f9f374dbbad8ccb2386d94659c873
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 60c7520e2f82deeff98ab698a4fe5c2f85f2a351
+
+parent commit: cb4a9fe28e6dfc62926f4cc199c8b391d0d58388
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: FAIL
+
+verification: FAIL 3mm, nangate45: simulation mismatch. The attribution trial exits 1 with the MDPI driver reporting memory parameter 5 wrong against the gold reference on nearly all 288 elements, so no result.json was written and there is nothing to score.
+
+decision: reject
+
+reason: There is no score on any line: all six trials failed, no index.json was written and benchmarks/eval.py score exits 2 on the missing manifest, so the generation is a FAIL reject and tuned config is the incumbent configuration. The mechanism fired and its resource half was confirmed before correctness broke. The log reads thirteen Capping operation lines in kernel_3mm, among them shl_node at 10 for 47 occurrences, shr_node at 9 for 34, phi_stmt at 4 for 38 and add_node at 4 for 18, and module binding then instantiated 131 modules against the incumbent 248 while the schedule did not move at all: 40 states, iteration latency 3 and initiation interval 1 on BB25 and BB26 as before, 53 storage values, 17 register_SE and 327 flip-flops, all the incumbent numbers. That is the evidence the hypothesis asked for, that the finite count is the switch and that flipping it for library operations halves the replication at no cost in cycles. What it also shows is that the cap was given to operations that are not interchangeable units. The same log caps LOAD at 3 and STORE at 2, whose instance count belongs to the memory binding and to channels MEM_ACC_NN:2, and the resource summary comes back with a single BMEMORY_CTRLN; it caps MULTI_READ_COND at 2, gep_node at 4, nop_node at 7 and phi_stmt at 4, which are control and address constructs the clique covering must not merge. The guard I relied on, that a memory unit always carries its own technology constraint and so never reaches the operation-name fallback at allocation.cpp:1919, is wrong. The cap also missed what it aimed at: the summary still shows ui_shl_node_FU at 62, ui_and_node_FU at 69 and ui_or_node_FU at 40, so the unsigned variants kept INFINITE_UINT while only shl_node_FU and shr_node_FU, at 3 each, took the constraint. The next step in this component is the same switch with an allow list instead of a deny list: the pure arithmetic and logic operations only, named with the unsigned variants the technology library actually uses, and LOAD, STORE and every control, address and phi construct excluded.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index edbda1a29..42dff62ad 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -54,9 +54,14 @@
+ #include "technology_flow_step_factory.hpp"
+ #include "technology_manager.hpp"
+ #include "technology_node.hpp"
++#include "typed_node_info.hpp"
+ #include "utility.hpp"
+ #include <boost/range/adaptor/reversed.hpp>
+ 
++#include <algorithm>
++#include <string>
++#include <vector>
++
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+                                                    const HLSFlowStep_Type _hls_flow_step_type)
+@@ -146,6 +151,51 @@ static unsigned int sharing_instance_bound(size_t n_call_sites)
+    return 1U + static_cast<unsigned int>(n_call_sites / 2);
+ }
+ 
++/**
++ * Capping a called function does one thing the measurements can see, and it is not bounding the
++ * instance count. cdfc_module_binding sets disabling_slack_based_binding when get_number_fu of the
++ * unit is not INFINITE_UINT; local_mux_time is then minus infinity, compute_condition1 is false, and
++ * no compatibility edge between two operations of that unit is ever withheld, so the clique covering
++ * merges them all. With an INFINITE count the same code weighs a multiplexer time against
++ * AllocationInformation::getMinimumSlack, the whole design's minimum slack, which is near zero in any
++ * design that uses its clock: every edge is withheld and every occurrence of the operation gets its
++ * own instance. The cap is therefore the switch that turns off a test which has degenerated.
++ *
++ * The functions this step constrains are on the right side of that switch. Every library operation in
++ * their callers is not: its functional unit carries no technology constraint, so it keeps
++ * INFINITE_UINT and is replicated once per occurrence. allocation.cpp reaches for
++ * HLS_constraints::get_number_fu(operation_name, WORK_LIBRARY) for exactly those units, which is the
++ * channel the user's --constraints=operation=N uses, and this step is where a count can be put into
++ * it.
++ *
++ * The cap has to be loose enough that it never serialises a basic block, because sdc_scheduling2
++ * turns a finite count into a resource constraint over the operations of one basic block. One more
++ * instance than the most occurrences the operation has in any single block satisfies that: no block
++ * can exceed it, so the schedule inside a block cannot tighten, and the headroom of one absorbs a
++ * functional unit that implements a second operation as well. Publishing is worth it only when the
++ * design has more occurrences than the cap, which is when occurrences are spread over blocks that the
++ * binder would otherwise give separate units to.
++ */
++static unsigned int operation_instance_cap(size_t max_occurrences_in_one_bb)
++{
++   return 1U + static_cast<unsigned int>(max_occurrences_in_one_bb);
++}
++
++/**
++ * An operation whose unit may take more than one cycle must not be capped here. The cap is a count of
++ * instances, and a unit that is busy for more than one cycle needs one instance per cycle of its
++ * latency to keep an initiation interval of one; a cap of two would then raise the interval instead
++ * of lowering the area. Multiplication, division and modulus are the operations whose library units
++ * are multi-cycle on an ASIC device, and the soft-float ones among them reach this step as called
++ * functions, which the function channel above already constrains.
++ */
++static bool operation_cap_is_unsafe(const std::string& op_name)
++{
++   static const std::vector<std::string> multi_cycle_fragments = {"mult", "div", "mod"};
++   return std::any_of(multi_cycle_fragments.begin(), multi_cycle_fragments.end(),
++                      [&](const std::string& fragment) { return op_name.find(fragment) != std::string::npos; });
++}
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -299,6 +349,63 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+          }
+       }
+    }
++   /// Operation instance caps. The constraints above are keyed by a function name and flip the
++   /// binder's slack test off for that function's unit; these are keyed by an operation name, the
++   /// channel allocation.cpp falls back to for a unit with no technology constraint, and flip the same
++   /// test off for the library operations the callers are built from. The count is written straight
++   /// into each function's own HLS_constraints, as the function caps are below, because
++   /// HLS_manager::create_HLS has already copied the global map by the time this step runs.
++   for(const auto f_id : reached_from_all)
++   {
++      const auto function_behavior = HLSMgr->CGetFunctionBehavior(f_id);
++      const auto BH = function_behavior->CGetBehavioralHelper();
++      const auto fun_hls = HLSMgr->get_HLS(f_id);
++      if(!BH->has_implementation() || !fun_hls)
++      {
++         continue;
++      }
++      const auto op_graph = function_behavior->GetOpGraph(FunctionBehavior::CFG);
++      CustomMap<std::string, size_t> total_occurrences;
++      CustomMap<std::string, CustomMap<unsigned int, size_t>> occurrences_per_bb;
++      for(const auto v : op_graph.vertices())
++      {
++         const auto& node_info = op_graph.CGetNodeInfo(v);
++         const auto op_name = node_info.GetOperation();
++         if(op_name == ENTRY || op_name == EXIT || op_name == NOP)
++         {
++            continue;
++         }
++         ++total_occurrences[op_name];
++         ++occurrences_per_bb[op_name][node_info.bb_index];
++      }
++      for(const auto& [op_name, total] : total_occurrences)
++      {
++         /// the function channel owns the names it has already decided
++         if(operation_cap_is_unsafe(op_name) || fun_constraints.count(std::make_pair(op_name, WORK_LIBRARY)) ||
++            fun_constraints.count(std::make_pair(op_name, INTERFACE_LIBRARY)) ||
++            fun_hls->HLS_C->get_number_fu(op_name, WORK_LIBRARY) != INFINITE_UINT)
++         {
++            continue;
++         }
++         size_t max_occurrences_in_one_bb = 0;
++         for(const auto& [bb_index, count] : occurrences_per_bb.at(op_name))
++         {
++            max_occurrences_in_one_bb = std::max(max_occurrences_in_one_bb, count);
++         }
++         const auto cap = operation_instance_cap(max_occurrences_in_one_bb);
++         if(total <= cap)
++         {
++            /// the binder cannot replicate past the cap anyway, so the switch is not worth flipping
++            continue;
++         }
++         fun_hls->HLS_C->set_number_fu(op_name, WORK_LIBRARY, cap);
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                        "---Capping operation " + op_name + " in " + BH->GetFunctionName() + " at " + STR(cap) +
++                            " instances: " + STR(total) + " occurrences, at most " +
++                            STR(max_occurrences_in_one_bb) + " in one basic block");
++      }
++   }
++
+    if(!parameters->isOption(OPT_top_functions_names))
+    {
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,

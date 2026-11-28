@@ -1,0 +1,105 @@
+# 2mm, generation 1
+# commit 414a289fa1a6cc3ce1821a1e52bb01ff580a04f3
+
+experiment: polybench-lane-a__nangate45__2mm
+
+itr-count: 01
+
+summary: budget a wildcard-constrained shared function by the most calls to it in one basic block, capped at two, instead of a flat one instance
+
+hypothesis: the BAMBU-BALANCED-MP setup passes a bare wildcard in --constraints, and fun_dominator_allocation turns that wildcard into exactly one instance of every non-top function, ignoring how many of its call sites can be live together. Calls in different basic blocks never overlap, so the largest per-basic-block count of direct call points is a safe upper bound on the concurrency of a called function. Budgeting by that bound should cut cycles on a loop whose initiation interval is held up by several calls queuing on one instance of a multi-cycle soft-float module, and should cost no area where the scheduler does not take the second instance, because the budget is a ceiling and the binder instantiates only what the schedule uses.
+
+suite fingerprint: 9c7291e79716ac1bec89bba38caedeefd11943ae901710fbceae71626e75737e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.606010845219; best 0.606010845219
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The patch fired exactly as designed and changed nothing measurable. The candidate hls.log reads Constraining function __float_mule8m23b_127nih with 2 resources against with 1 resources for __float_adde8m23b_127nih, so the budget read the two multiply call sites in BB14 and the single adder call site, and the binary was not stale. The attribution score is 0.606010845219 against an incumbent of 0.606010845219: area 16992.346, 31250 cycles, 33 states, one ui_mul_node_FU, and every other digest field identical to the incumbent run. The loop record says why: under the incumbent configuration BB14 already schedules at ii 2 with min_ii 2, so the initiation interval was at its floor and the second multiplier instance had nothing to recover. The premise came from the origin configuration, where BB14 sits at ii 7 over a multiplier-bound floor of 6; the clock_scale of 1.9257 adopted by the pre-run relaxes the scheduling clock to 9.63 ns, chains the soft-float modules down to a 2-cycle initiation interval and removes that bottleneck before this heuristic can act. The ceiling cost nothing, as predicted: no extra instance was bound and area did not move. The flag search measured all 8 proposals with no failures, and the tuned score is 0.606010831089, from t010 at clock_scale 2.0, which is 2.3e-8 below the attribution trial on an identical netlist (same 31250 cycles, same 16992.346 area, effective period 3.7293384991 against 3.7293386736) and is synthesis noise rather than a win; no proposal beat the attribution trial. The function_proxy=true trials, which drop the wildcard constraint altogether, did not win either, so the instance budget is not the binding decision on this design in either direction. The reference trial scored 1.010008230163, confirming the incumbent low-level values are worth keeping. The finding this component should carry forward: with the tuned clock in force, both inner loops run at their minimum initiation interval, so no function-instance budget can move this pair.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..17a005b2a 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -117,6 +117,50 @@ bool fun_dominator_allocation::HasToBeExecuted() const
+    return !already_executed;
+ }
+ 
++/// Ceiling on the instances the concurrency budget may ask for. A wildcard constraint keeps a
++/// function at one instance today; this bounds how far the budget may depart from that.
++static constexpr unsigned int MAX_CONCURRENT_INSTANCES = 2u;
++
++/**
++ * @brief Largest number of direct calls to a function placed in a single basic block of a caller.
++ *
++ * Two calls in different basic blocks are never live at the same time, so they can always reuse one
++ * instance. Two calls in the same basic block can overlap: the scheduler must either serialize them
++ * on the single instance, which raises the initiation interval of the loop that contains them by the
++ * whole occupancy of the called module, or use a second instance. This number is therefore an upper
++ * bound on the instances of the called function that can ever be busy together.
++ *
++ * @param called_fun_id is the index of the called function
++ * @param HLSMgr is the HLS manager
++ * @param CGM is the call graph manager
++ * @return the largest per-basic-block count of direct call points, zero when there is none
++ */
++static unsigned int MaxCallsPerBasicBlock(unsigned int called_fun_id, const HLS_managerRef HLSMgr,
++                                          const CallGraphManager& CGM)
++{
++   const auto& CG = CGM.GetCallGraph();
++   const auto TM = HLSMgr->get_ir_manager();
++   const auto called_vertex = CGM.GetVertex(called_fun_id);
++   unsigned int max_calls = 0;
++   for(const auto& ie : CG.in_edges(called_vertex))
++   {
++      CustomMap<unsigned int, unsigned int> calls_per_bb;
++      for(const auto call_point : CG.CGetEdgeInfo(ie).direct_call_points)
++      {
++         const auto stmt = GetPointer<const node_stmt>(TM->GetIRNode(call_point));
++         if(stmt)
++         {
++            ++calls_per_bb[stmt->bb_index];
++         }
++      }
++      for(const auto& bb_calls : calls_per_bb)
++      {
++         max_calls = std::max(max_calls, bb_calls.second);
++      }
++   }
++   return max_calls;
++}
++
+ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ {
+    already_executed = true;
+@@ -178,7 +222,13 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = 1;
++                  /// A bare wildcard asks for a shared function without saying how many instances.
++                  /// Budget it by the calls that can actually be live together instead of a flat one:
++                  /// a function called at most once per basic block keeps its single instance, while
++                  /// one called several times in the same basic block may have a second, which the
++                  /// scheduler spends only when it shortens the schedule.
++                  num_resources = std::min(std::max(MaxCallsPerBasicBlock(funid, HLSMgr, CGM), 1u),
++                                           MAX_CONCURRENT_INSTANCES);
+                }
+                else if(splitted.size() == 2)
+                {

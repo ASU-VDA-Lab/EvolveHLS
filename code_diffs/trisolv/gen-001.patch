@@ -1,0 +1,81 @@
+# trisolv, generation 1
+# commit fc7d5c35f1d2f646aae2ee94bfa0b6642621193e
+
+experiment: polybench-lane-c__nangate45__trisolv
+
+itr-count: 01
+
+summary: function allocation asks for registered inputs on every non-top callee, instead of leaving a single-call-site callee combinationally chained to its caller
+
+hypothesis: the incumbent critical path (2.58 ns of its 2.617 ns achieved period) starts at kernel_trisolv reg_13 and ends at reg_5 inside the __float_sub submodule, so the achieved period holds caller logic and callee logic in series across the call port. buildFSM asks for a callee input register only when it predicts a deep input multiplexer in front of it, and that prediction needs two or more call sites, so the three soft-float callees of trisolv, each reached from one call site, are never registered however deep the logic ahead of them is. fun_dominator_allocation is where a callee is decided to be an instance of its own, driven straight out of the caller datapath, so it now pre-seeds the callee registered_inputs flag for every non-top reached function with a body, barring the simple_functions, and leaves --registered-inputs=no the last word. This should cut effective_period_ns, and with it latency (weight 0.6) on all 4538 cycles, for one extra entry state per invocation and a few input registers of area.
+
+suite fingerprint: ce0513ef687833d8b17e3d6c015517e3d14dda96980bd9e1f0f031d4c8a657bc
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.3758870049320957,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":600,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"WEIGHTED_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 1.04182330141; best 0.830766664246
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired and lost on both terms. The input register reached the netlist: the attribution critical path now starts at fu_kernel_trisolv_422896_422943.in_port_a_REG, so the caller-to-callee chain was cut exactly where it was aimed. But the piece left over is longer than the whole was, effective_period_ns rising from 2.6175 to 2.8844 ns, and the extra entry state cost 4538 to 5834 cycles, 28.6 per cent, because the hot __float_mul and __float_sub are invoked once per inner-loop iteration. Latency went 11878 to 16828 ns and area 15379 to 16266, so the attribution score is 1.04182330141 against the incumbent 0.830766664246: registering a callee input is not free enough to pay for a state per call on a kernel whose callees are the inner loop. The flag search reached tuned 0.768028553673, below the incumbent, but it got there by removing the call boundary rather than registering it: the winner was proposal 5, inline_max_cost 600, which inlines the soft-float helpers into kernel_trisolv (cycles 3872, period 2.711 ns, area 14974) and thereby makes this patch inert. That is the competing explanation this generation was built to test, and it won. The reference trial scored 1.12762681557. Three proposals scored exactly the attribution number, which pins down what is dead here: constmultdiv_score=delay and function_proxy=true both left the RTL unchanged, the latter showing that the default wildcard function constraint and its one-instance caps do not matter on a kernel whose callees each have a single call point, so sharing and instance budgeting in this component are inert for trisolv. Raising clock_scale to 1.6 or 1.85 did not buy the lost cycles back (1.08237217457 and 1.05070926131).
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..403913cea 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -252,6 +252,41 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level, "");
+    }
+ 
++   /// A called function allocated as its own instance is driven straight out of its caller's
++   /// datapath. Caller and callee are scheduled against the same clock period, but the physical
++   /// path runs through the caller's logic and then on through the callee's, so what the period
++   /// has to hold is the sum of the two. buildFSM asks for a callee's input registers only when
++   /// it predicts a deep input multiplexer in front of them, and that prediction needs two or
++   /// more call sites; a callee reached from a single call site is therefore left chained to its
++   /// caller however deep the logic ahead of it is. Break that chain here, where it is decided
++   /// that the callee is an instance of its own: every non-top function with a body, barring the
++   /// trivial ones, asks for registered inputs, paying one state per invocation for it.
++   /// --registered-inputs=no still has the last word, and buildFSM drops the request again for
++   /// memory-mapped, interfaced and pipelined functions.
++   if(parameters->getOption<std::string>(OPT_registered_inputs) != "no")
++   {
++      for(const auto funID : reached_from_all)
++      {
++         if(root_functions.count(funID))
++         {
++            continue;
++         }
++         const auto BH = HLSMgr->CGetFunctionBehavior(funID)->CGetBehavioralHelper();
++         if(!BH->has_implementation() || simple_functions.count(functions::GetFUName(funID, HLSMgr)))
++         {
++            continue;
++         }
++         const auto fun_HLS = HLSMgr->get_HLS(funID);
++         if(!fun_HLS)
++         {
++            continue;
++         }
++         INDENT_OUT_MEX(OUTPUT_LEVEL_VERBOSE, output_level,
++                        "---Asking for registered inputs in called function " + BH->GetFunctionName());
++         fun_HLS->registered_inputs = true;
++      }
++   }
++
+    for(const auto& top_fid : root_functions)
+    {
+       INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,

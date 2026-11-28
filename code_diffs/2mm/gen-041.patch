@@ -1,0 +1,79 @@
+# 2mm, generation 41
+# commit 2f9abb7605994bd79bc9c8e1559e69e6e50acea3
+
+experiment: polybench-lane-a__nangate45__2mm
+
+itr-count: 41
+
+summary: halve the connection time and controller correction charged on each chained edge inside a control step, which the list scheduler accumulates along the whole chain
+
+hypothesis: compute_starting_ending_time_asap charges GetConnectionTime and the controller correction on every chained edge inside a control step, and because current_starting_time is carried from one chained predecessor to the next, the charge accumulates along the whole chain. Each charge is a fraction of a nanosecond on its own, but a ten deep chain pays it ten times, so the predicted end of a deep chain runs several nanoseconds past what the netlist measures and the last operations of the chain are pushed into the next step. The evidence that the accumulated charge, and not the length of the clock, is what costs: with the whole estimate switched off by timing_model SIMPLE the schedule fell from 25 control steps to 22 and from 31250 cycles to 23762 with less area, while the two moves that only stretch the budget, cprf 0.9 and clock_scale 2.0, both took it up to 27 steps. So weight the per-edge charge at half instead of lengthening the clock. The model keeps its shape -- a deeper chain still costs more than a shallow one, and an edge into an arbitrated memory still costs more than a plain one -- while half of the accumulated pessimism goes. It should cut cycles by fitting more operations into each control step, paying a little realized path into the 6.07 ns of slack the incumbent leaves.
+
+suite fingerprint: 9c7291e79716ac1bec89bba38caedeefd11943ae901710fbceae71626e75737e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 0c66e5c937db890686fdaa8391db7075efa03330
+
+parent commit: 4415f40d9801b5368db3ed8477a7faf05e1ff1f4
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.85,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.8,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.584755551531; best 0.567611848427
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial scores 0.584755551531 against a bar of 0.567611848427, so the compiler change loses 0.017144 and misses the bar. The tuned score is the same 0.584755551531, from t001, the attribution trial itself, because the proposals file was refused -- proposals error: flip must name one high-level knob -- so all eight proposals were dropped: 2 trials measured, 0 failed, 0 dropped, 0 proposed, and the incumbent configuration is unchanged. The reference trial is 0.884025426375. The patch is not inert and the split is clean. Control steps 25, states 33, cycles 31250, registers 20, flip-flops 547 and allocated multiplexers 44 are every one of them identical to the incumbent, so the half weight bought no control step at all. What moved is inside the step: instances 10955 against 11241, nets 12762 against 13047, MUX2_X1 708 against 713, area 17079.859 against 17327.24, down 1.43 percent, and effective_period_ns 3.447574 against 3.181265, up 8.37 percent, with slack_ns 5.802426 against 6.068735 on the same 9.25 ns nominal. Against the 0.6 latency and 0.4 area weights that is 0.021567 paid for the period and 0.004426 taken back on area, five to one against. The reason no step was bought is in the loop report: BB14 runs at ii 2 with min_ii 2 and BB15 at ii 2 with min_ii 2, so both inner loops already sit at their minimum initiation interval, and the 31250 cycles are pinned by that interval and the trip counts, not by how much the list scheduler packs into a control step. Relaxing the per-edge charge can therefore only move work inside a step, and it does exactly that: the chains pack deeper, 286 fewer instances are needed, and the ten worst paths still start at Controller_i.present_state and end at the data inputs of reg_18 and reg_5, the same select-limited register inputs gen-36 identified. The finding for the next scheduling node is twofold. First, the cycle count on 2mm is at the initiation interval floor, so no chaining move can reduce it, and any move that packs a step more tightly is charged the whole period rise at weight 0.6 to win only area at weight 0.4, measured here at about five to one against; what is left in scheduling has to shorten the realized path within the same 25 steps, and that path is select-limited from the state register, not data-limited. Second, on the flags: timing_model SIMPLE, measured once at gen-02 flags/t008 for cost 0.535 with 22 control steps, 23762 cycles and 16140.88 of area, is still the only measured point that beats this incumbent, and it cannot be reached through flip because the evaluator refuses timing_model there, so a generation whose stage lists timing_model among its open knobs should propose it directly.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..0fc732332 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -522,6 +522,11 @@ const double parametric_list_based::EPSILON = 0.000000001;
+ 
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
++/// Weight applied to the connection time and the controller correction charged on one chained edge
++/// inside a control step. These are charged per edge and accumulate along the chain, so the full
++/// charge over-prices a deep chain; see compute_starting_ending_time_asap.
++#define CHAINING_CHARGE_WEIGHT 0.5
++
+ enum ResourceAttribute
+ {
+    NONE = 0,
+@@ -2374,8 +2379,24 @@ void parametric_list_based::compute_starting_ending_time_asap(
+                                    HLS->allocation_information->GetConnectionTime(from_statement, v_statement, false) :
+                                    0.0;
+       /// ending time is equal to the connection time plus the controller time and
+-      /// the operation ending time
+-      double local_ending_time = connection_time + fsm_correction + ending_time.find(from_vertex)->second;
++      /// the operation ending time.
++      ///
++      /// Both of those are charged per edge, and because current_starting_time is carried from one
++      /// chained predecessor to the next they accumulate along the whole chain packed into one control
++      /// step. Each charge is a fraction of a nanosecond on its own, but a ten deep chain pays it ten
++      /// times, so the predicted end of a deep chain runs several nanoseconds past what the netlist
++      /// actually measures and the last operations of the chain are pushed into the next step. The
++      /// measurements say the accumulated charge, and not the length of the clock, is what costs: with
++      /// the whole estimate switched off the schedule fell from 25 control steps to 22 and from 31250
++      /// cycles to 23762 with less area, while the two moves that only stretch the budget, a larger
++      /// resource fraction and a longer scheduling clock, both took it up to 27 steps.
++      ///
++      /// So weight the per-edge charge instead of lengthening the clock. At half strength the model
++      /// keeps its shape -- a deeper chain still costs more than a shallow one, and an edge into an
++      /// arbitrated memory still costs more than a plain one -- while half of the accumulated
++      /// pessimism goes, which should let one or two more operations fit in each step.
++      double local_ending_time = CHAINING_CHARGE_WEIGHT * (connection_time + fsm_correction) +
++                                 ending_time.find(from_vertex)->second;
+       current_starting_time = std::max(current_starting_time, local_ending_time);
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "---current_starting_time of " + op_info.vertex_name + " updated to " +

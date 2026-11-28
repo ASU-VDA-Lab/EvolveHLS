@@ -1,0 +1,109 @@
+# cholesky, generation 1
+# commit 9f157fd6050d30de7e87ad3faf4283e25e9ec96f
+
+experiment: polybench-lane-c__nangate45__cholesky
+
+itr-count: 01
+
+summary: the wildcard function constraint budgets call points, capped at 2, instead of a flat single instance
+
+hypothesis: the wildcard function constraint the default BAMBU-BALANCED-MP setup implies (a -C pattern with no count) gives every reachable function a budget of exactly one instance. Two readers consume that number. cdfc_module_binding caps the clique covering with it only when function proxies are enabled (cdfc_module_binding.cpp:1918), so with proxies disabled the covering shares an expensive soft-float module on its own account whatever the budget says. AllocationInformation::GetConnectionTime always charges a result produced by the function the delay of a max_number_of_operations over budget output mux (allocation_information.cpp:3064-3078), so __float_mule8m23b_127nih and __float_sube8m23b_127nih, two call points each, pay a 2-to-1 mux on every chained result for sharing the binder would do anyway. Budgeting the direct call points of the busiest caller, capped at 2, should keep one instance and drop that term, letting the list scheduler chain into the 2.44 ns of real slack the origin leaves unused: fewer cycles at constant area.
+
+suite fingerprint: 260acf2d92ac68bf3667aff87dc9c14d6d01b9cfc753a51ffbd2dc0a6ed9e964
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.8873159804137487,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.827809135151; best 0.811061996606
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the budget reached the scheduler as intended. __float_mule8m23b_127nih and __float_sube8m23b_127nih were budgeted 2, the minII of BB2 due to the multiplier fell 3->2, the multiplier module itself went from 3 states to 2, and kernel_cholesky scheduled in 36 control steps and 38 states instead of 37 and 39. Module binding still built one instance of each, as predicted: area moved 25675.918 -> 26042.465 (+1.4%), not the +10% a second soft-float module costs. But the executed cycle count did not move at all, 84782 both ways: the rate of the inner loop is set by the loop-carried dependence through the accumulation into A at row i column j, not by the shared-output mux delay the budget was charging. What did move was the real critical path, 2.304 -> 2.363 ns (+2.5%), because the scheduler packed states on the strength of a delay it had stopped charging. Latency went 195339 -> 200310 and area up 1.4%, both the wrong way: attribution 0.827809 against the incumbent 0.811062 is a 2.1% regression, so this rejects. The flag search found the real headroom on top of it: proposal 1, inline_max_cost=200, tuned to 0.744657 with cycles 68612 and area 28407.736, buying 19% of the cycles for 11% more area; inline_max_cost=600 inlined nothing further and scored the same 0.744657. The reference trial, stock low-level values at clock_scale 1.0, scored 0.917377. registered_inputs=yes (0.862435), fsm_encoding=one-hot (0.900252), clock_scale 1.3 (1.001449) and clock_scale 0.7 (0.937536) all lost to the attribution trial, and constmultdiv_score=area left the RTL unchanged (0.827809). The lesson for this component on cholesky: the function instance budget is not a latency lever here, because no basic block holds two calls of the same function; loosening it only makes the timing model optimistic.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..678700438 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -57,6 +57,8 @@
+ #include "utility.hpp"
+ #include <boost/range/adaptor/reversed.hpp>
+ 
++#include <algorithm>
++
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+                                                    const HLSFlowStep_Type _hls_flow_step_type)
+@@ -112,6 +114,46 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// Cap on the instance budget the wildcard function constraint hands out.
++static constexpr unsigned MAX_WILDCARD_RESOURCES = 2;
++
++/**
++ * @brief Instance budget the wildcard function constraint gives one function.
++ *
++ * The wildcard (-C='*', implied by every BAMBU-*-MP setup) used to hand every
++ * reachable function a flat single instance. Downstream that mandate is read
++ * twice, and only one of the two readers needs it. cdfc_module_binding caps the
++ * clique covering with the budget only when function proxies are enabled, so
++ * with proxies disabled the covering shares an expensive unit on its own
++ * account whatever the budget says. AllocationInformation::GetConnectionTime,
++ * on the other hand, always charges a result produced by the function the delay
++ * of a max_number_of_operations/budget output mux: a function called from two
++ * places pays a 2-to-1 mux on every chained result, for sharing the binder was
++ * going to do anyway.
++ *
++ * So budget the direct call points of the busiest caller instead -- how many
++ * instances the binder could ever need in one caller -- capped at
++ * MAX_WILDCARD_RESOURCES. The budget stays a ceiling, sharing stays the
++ * binder's decision, and the scheduler stops paying for the mandate. A function
++ * reached only indirectly keeps the single instance.
++ */
++static unsigned wildcard_resource_budget(const CallGraphManager& CGM, unsigned int funid)
++{
++   if(!CGM.IsVertex(funid))
++   {
++      return 1;
++   }
++   const auto& call_graph = CGM.GetCallGraph();
++   const auto fun_vertex = CGM.GetVertex(funid);
++   unsigned budget = 1;
++   for(const auto& ie : call_graph.in_edges(fun_vertex))
++   {
++      const auto call_points = static_cast<unsigned>(call_graph.CGetEdgeInfo(ie).direct_call_points.size());
++      budget = std::max(budget, std::min(call_points, MAX_WILDCARD_RESOURCES));
++   }
++   return budget;
++}
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -178,7 +220,12 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = 1;
++                  /// a wildcard with no count asks for sharing, not for exactly one instance:
++                  /// budget the call points and leave the number of instances to the binder.
++                  const auto& fun_pattern = splitted.at(0);
++                  num_resources = (!fun_pattern.empty() && fun_pattern.at(0) == '*') ?
++                                      wildcard_resource_budget(CGM, funid) :
++                                      1;
+                }
+                else if(splitted.size() == 2)
+                {

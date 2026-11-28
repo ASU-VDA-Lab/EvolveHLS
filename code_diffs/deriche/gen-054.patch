@@ -1,0 +1,95 @@
+# deriche, generation 54
+# commit 68280fc3af28ee2b07f60e312e2a81abcfadab53
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 54
+
+summary: the computed list priority is resolved at one control step instead of a thousandth of one, so the height no longer re-orders operations that sit inside one step
+
+hypothesis: the parent computes the fixed priority of list1 as the height of an operation, a length in execution time, scaled to a thousandth of a control step. At that resolution almost every operation in a region holds a distinct priority, so the height overrides the stock ready-list order everywhere, including between operations that share a control step. gen-03 measured what that bought on this design: latency flat, 60887 cycles against 60889 for the stock order at the same flags, and area up 1.9 percent, 71050.727 against about 69706, with muxes 192 to 210 and 12 performance conflicts. The reorder shortened no recurrence loop; it only started off-critical work early and in parallel, where it needed its own functional units and its own interconnect. The resolution is the one parameter that sets how much of the stock order the height overrides, because priority_compare_functor breaks a tie on the vertex descriptor, which is the order the ready list carries with no computed priority at all. Tune it from 1000 to 1 priority step per control step: the height still issues a long dependence chain ahead of a short one, the part of the mechanism that can shorten a schedule, and it stops re-ordering operations inside one step, the part the measurement charged area for. It should move area down at flat latency. The incumbent carries this same gen-03 code, so the finding transfers to it whichever way it falls.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f9298638d44c932576125046d040840707d11391
+
+parent commit: f31bc74da9ae5cb8a8f617848cf5fad0400204b7
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.45,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.558882099856; best 0.539392698421
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The node is inert and the hypothesis is answered, not refuted. The attribution trial is 0.558882099856 against a bar of 0.539392698421, 3.6 percent worse, and it is worse because it reproduces the parent exactly: flags/t001 is the parent own attribution number 0.558882099856 to twelve digits and flags/t009 at clock_scale 1.45 is the parent own 0.560613440978. The digest confirms the netlist is the parent netlist, 60880 cycles, 92 states, 78 control steps, 195 muxes, 272 modules, zero performance conflicts, area 57491.910 and a 3.86 ns path out of Controller_i.present_state into Datapath_i.reg_1. Coarsening the resolution a thousandfold changed no scheduling decision, so on deriche the resolution is never the tie-breaker: every ready-list contest the height decides is decided by a gap of at least one whole control step, and the sub-step digits the parent carries order nothing. That also says what gen-03 bought and lost is the step-granular ordering alone, not the intra-step ordering it argued for, so the claim that the height orders operations inside one step where list0 and list2 cannot is false on this design. No node should retune this constant: anything coarser than one step per step only merges more, and the next move on this heuristic has to change what the height charges, op_time, or drop the height where it never fires. The tuned score is 0.542141588160, from proposal 8, inline_max_cost 200 with clock_scale 1.45, flags/t010, 3.0 percent below the attribution trial and 0.51 percent above the bar, so no proposal beat the bar either; it holds cycles at 60880 and buys area 57491.910 to 57180.160 and the path 3.86 to 3.67 ns. Two knobs were measured on this pair for the first time. mux_margins is dead weight here, 0.1 scores 0.721895163270 and 0.25 scores 0.715805499191, both about 28 percent worse than the attribution trial, so no node should spend another trial on it. cprf is conditional: at clock_scale 1.52 it only loses, 0.9 at 0.562906737922, 0.8 at 0.665078698590 and 0.7 at 0.690530592796, but cprf 0.9 with clock_scale 1.45 is 0.550224314425, better than clock_scale 1.45 alone at 0.560613440978, so a smaller chaining budget pays only when the scheduling period is shorter and the pair is worth carrying forward. The reference trial is 0.798573863414.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index 33a409889..b77104cb1 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -520,6 +520,26 @@ void parametric_list_based::CheckSchedulabilityConditions(
+ 
+ const double parametric_list_based::EPSILON = 0.000000001;
+ 
++/// Resolution of the computed fixed priority, in priority steps per control step.
++///
++/// The computed priority is the height of an operation, a length in execution time, rounded down to an
++/// integer number of these steps. The resolution decides how much of the stock ready-list order the height
++/// overrides: two operations whose heights differ by less than one step hold the same priority, and
++/// priority_compare_functor then breaks the tie on the vertex descriptor, which is the order the ready list
++/// carries with no computed priority at all.
++///
++/// At a thousandth of a control step the height separated every pair of operations in a region and
++/// overrode the stock order everywhere. That ordering bought no schedule, latency was flat against the
++/// stock order at the same flags, and it cost about 1.9 percent of area, with the multiplexer count and the
++/// performance conflicts both up: operations heading tall subtrees took the leftover chaining budget of
++/// each control step, started off-critical work early and in parallel, and paid for that work in its own
++/// functional units and its own interconnect.
++///
++/// One step per control step keeps the part of the mechanism that can shorten a schedule, issuing a long
++/// dependence chain ahead of a short one, and drops the part the measurement charged area for, re-ordering
++/// operations that sit inside one control step.
++static const double LIST_PRIORITY_STEPS_PER_CSTEP = 1.0;
++
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
+ enum ResourceAttribute
+@@ -1031,9 +1051,11 @@ bool parametric_list_based::exec(
+          /// names. Without one the fixed priority is zero everywhere and the ready list degenerates to the
+          /// lexicographic order of the vertex names. Fall back instead to the height of the operation: the
+          /// longest path, in execution time, from the operation to a sink of the region. An operation that
+-         /// starts a long dependence chain then leaves the ready list first, and because the height is
+-         /// measured in time rather than in control steps it also orders operations that share a control
+-         /// step. A priority read from the constraints file always wins over the computed one.
++         /// starts a long dependence chain then leaves the ready list first. The height is measured in
++         /// time, but it is charged to the ready list at the resolution of
++         /// LIST_PRIORITY_STEPS_PER_CSTEP, so it separates operations a whole control step apart and
++         /// leaves operations inside one step in the order they already had. A priority read from the
++         /// constraints file always wins over the computed one.
+          CustomUnorderedMap<OpGraph::vertex_descriptor, double> op_height;
+          {
+             /// Time charged to one operation: its execution time, or the control steps it occupies when it
+@@ -1106,8 +1128,10 @@ bool parametric_list_based::exec(
+             }
+             else
+             {
+-               /// A thousandth of a control step is the resolution of the computed priority.
+-               priority_value[op] = static_cast<int>(op_height[op] * 1000.0 / clock_cycle);
++               /// LIST_PRIORITY_STEPS_PER_CSTEP is the resolution of the computed priority. Heights closer
++               /// together than one step tie, and the tie keeps the stock ready-list order.
++               priority_value[op] =
++                   static_cast<int>(op_height[op] * LIST_PRIORITY_STEPS_PER_CSTEP / clock_cycle);
+             }
+          }
+          Priority = refcount<priority_data<int>>(new priority_fixed(priority_value));

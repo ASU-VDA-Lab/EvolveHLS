@@ -1,0 +1,80 @@
+# doitgen, generation 64
+# commit 8e4a13cb707ebd1d850ba6ef7fb0801df7f8370a
+
+experiment: polybench-lane-f__nangate45__doitgen
+
+itr-count: 64
+
+summary: the list scheduler charges a single-cycle operation modelled up to half a control step longer than the step exactly one step, instead of letting its ending time run past the end of its own step
+
+hypothesis: compute_exec_stage_time already carries that correction -- an operation whose own characterized delay fits a control step but which no longer fits once the connection, multiplexer and phi corrections are added on top is charged exactly one step and no more -- and its reach is the bare test that the uncorrected delay plus the setup-hold time is below one clock_cycle, so it covers only operations the corrections pushed over the step and never one whose own modelled delay is already above it. This is an m2 on the parent heuristic from the scheduling side: the path from the origin never touched this component, so the stock parameter is what gets tuned, and the parameter is that reach, raised from 1.0 to 1.5 control steps. The reason to raise it is what the parent measurement left behind: the parent hands a private leaf callee 13.875 ns, 1.5 of the caller 9.25 ns step, the leaf then reports 2.8068 ns of slack, and estimate_call_delay charges the call its budget less its slack, 11.068 ns, against a 9.25 ns step -- 1.2 steps. An operation the allocator published as single-cycle is given one control step by every other part of the scheduler, its cycle count being what fixes its span of steps, so the extra 1.82 ns only pushes its ending time past the end of its own step, and every chaining test in CheckSchedulabilityConditions compares an ending time against the end of the current step. The parent top schedule reports exactly that: minimum slack 0, 16 control steps against the incumbent 15, and BB12 iteration latency 3 against the incumbent 2, which is the whole of its 630 extra cycles. It should move latency through cycles, by returning BB12 to two control steps; the room for it is that this pair netlists close a 3.75 ns critical path while being scheduled against a 9.25 ns step, and no two clamped operations can share a step since a clamped one fills its step by construction, so the risk it carries is bounded to one operation of logic per step.
+
+suite fingerprint: 1885dba8ecddb1abf15ae28ad9bbfc5cf9e1bc0879ae88b3d015d2f8d66532ea
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 37243dec84146c8e9f9af5e7541f1d496430dfed
+
+parent commit: 50091678da26181ef252585a954cb658db3c4e6b
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"UNIQUE","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.65220220544; best 0.616291166991
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: attribution 0.65220220544 against a bar of 0.616291166991, 5.8 percent short, so this is a reject; tuned 0.652202198183 from proposal 2, clock_scale 2.0, trial flags/t008, which beats the attribution netlist by 7e-9 on slack rounding alone, so no proposal beat the compiler. The patch is inert: the attribution score is the parent 0.6522022054397938 to every one of its 16 digits, and so is every number of the netlist -- 9722 cycles, 16 control steps, 22 states, 26 storage values, 15 registers, 15 multiplexers, 418 flip-flops, 8312 instances, 9522 nets, area 12771.457, effective period 3.793854, scheduler slack 0, BB8 and BB12 both minII 1, maxII 3, II 1, iteration latency 3, and the same 3.75 ns reg_13 bit 20 to bit 30 path with 5.46 ns of netlist slack. It is inert over the whole clock range probed, not only at the incumbent: clock_scale 1.5 returns 0.6646612534365228, 1.65 returns 0.6522022151159184 and 2.0 returns 0.6522021981827005, each equal to the parent row for the same value to every digit. So no operation on this design has an uncorrected modelled delay inside the window the reach was widened to admit, and raising the reach to 1.5 steps changed no scheduling decision. Three findings. First, the operation that pins the top schedule slack at 0 is still pinning it, so it sits above 1.5 steps rather than inside the new window; the sharp candidate is that the uncorrected delay of a WORK_LIBRARY call is not the 11.068 ns call delay but the full 13.875 ns budget the parent hands the leaf, which is exactly 1.5 of the 9.25 ns step and therefore misses a reach of 1.5 by the setup-hold time alone. A successor tuning this constant should try 1.75 or 2.0 before calling the lever dead, and can settle it by reading get_execution_time against GetTimeLatency for a call operation. Second, this generation measured cprf for the first time on this pair: 0.9 and 0.8 both return the attribution netlist exactly. cprf does reach the scheduler -- at 0.8 the top reported minimum slack moves from 0 to 1.85, the realClock minus clock_cycle term -- but it changes no control step, no iteration latency and no cycle, so narrowing the scheduling step without moving the clock the backend builds against is not a lever on this design; inline_max_cost 40, below the incumbent 60, also returns the attribution netlist. Third, and for the tree: the charge for a call is a cycle count, not a delay, and clamping a delay cannot change a control step count that a cycle count fixes -- what would return BB12 to two steps is charging a single-cycle private-leaf call a fraction of a step rather than all of it, which is the clamp target, a different constant from its reach.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..a07971f5c 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -522,6 +522,30 @@ const double parametric_list_based::EPSILON = 0.000000001;
+ 
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
++/// How far past a control step a bounded single-cycle operation's modelled execution time may run and
++/// still be charged exactly one control step instead of its modelled time, as a multiple of the step.
++///
++/// compute_exec_stage_time already carries that correction: an operation whose own characterized delay
++/// fits a control step, but which no longer fits once the connection, multiplexer and phi corrections
++/// are added on top of it, is charged exactly one step and no more. The reach of that correction is the
++/// bare `< clock_cycle` test on the uncorrected delay, so it covers only operations the corrections
++/// pushed over the step, and never one whose own delay is already above it. An operation the allocator
++/// published as a *single-cycle* one is given one control step by every other part of the scheduler --
++/// its cycle count is what fixes its span of control steps -- so when its modelled delay sits a little
++/// above the step, the only thing that extra time does is push its ending time past the end of its own
++/// step. Every chaining test in CheckSchedulabilityConditions compares an ending time against the end
++/// of the current step, so one operation modelled 20 percent over the step costs its successors a whole
++/// control step, and the loop that holds it a cycle per iteration.
++///
++/// Charge such an operation its one step. The widening is bounded: an operation modelled at more than
++/// this multiple of a step is left exactly as it was, so the correction stays a correction and does not
++/// become a licence to ignore the delay model. The room for it is that this pair's netlists close a
++/// 3.75 ns critical path while being scheduled against a 9.25 ns step, so the modelled delays the
++/// scheduler packs a step with run well above the delay that is built; and no two clamped operations can
++/// share a step, because a clamped one fills its step by construction, so what a step holds is still one
++/// operation's logic.
++static constexpr double OP_CHARGE_REACH = 1.5;
++
+ enum ResourceAttribute
+ {
+    NONE = 0,
+@@ -2446,7 +2470,7 @@ void parametric_list_based::compute_exec_stage_time(const unsigned int fu_type,
+        HLS->allocation_information->get_execution_time(fu_type, v, flow_graph_with_feedbacks) -
+        HLS->allocation_information->get_correction_time(
+            fu_type, op_info.GetOperation(), static_cast<unsigned>(getVariablesScalarUse(flow_graph, v).size()));
+-   if(initial_execution_time + setup_hold_time < clock_cycle &&
++   if(initial_execution_time + setup_hold_time < OP_CHARGE_REACH * clock_cycle &&
+       op_execution_time + setup_hold_time + phi_extra_time + scheduling_mux_margins >= clock_cycle)
+    {
+       op_execution_time = clock_cycle - setup_hold_time - phi_extra_time - scheduling_mux_margins - EPSILON;

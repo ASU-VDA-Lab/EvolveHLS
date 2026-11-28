@@ -1,0 +1,106 @@
+# heat-3d, generation 5
+# commit 9fd2b0e8d4e9a7edfb168582995e82c523d1b6d3
+
+experiment: polybench-lane-c__nangate45__heat-3d
+
+itr-count: 05
+
+summary: a function module added to the work library is credited with the area its own binding allocated, not a fixed 2000
+
+hypothesis: add_library gives every module it adds to the work library a hard-coded area of 2000, with the comment that it is a fake number to avoid sharing of functions. That number is read back by every caller through AllocationInformation::get_area, and two orderings use it: the list scheduler resource ordering in parametric_list_based.cpp, which sorts memory units first, then by increasing worst execution time, then by increasing area, then by unit name; and the module binding resource ordering plus the clique area filter of slack_based_filtering, which drops a vertex from a clique when mux_area plus area is at least clique_size times area. The area of heat-3d is dominated by three soft-float modules, __float_add, __float_sub and __float_mul, and the constant makes them indistinguishable. Their credited execution time is also one value for all three, clk times minCycles minus one plus call_delay, where call_delay is the whole clock budget, so the orderings were expected to fall through to the module name and to offer control steps and compatibility cliques to the adder, the subtractor and the multiplier in alphabetical order. Summing instead the LUT-equivalent area of the functional unit instances that the binding of each module allocated should separate them by size, as the netlist separates them, and give the clique filter a true magnitude for the three units that hold most of the design area. Expected to move area through binding and possibly cycles through the resource order. The register array is left out of the sum on purpose, because the filter only splits a shared unit when its credited area falls below one two-input multiplexer of its width, which no bound datapath approaches, so the functional unit sum alone cannot make binding duplicate a floating-point module.
+
+suite fingerprint: a620ab047ce83d55db7247ee97fffb166b92d1d40e969bca044d44b0fe286139
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: efca1ca46ecb6cf52d030eeb37756f9eab52c0d2
+
+parent commit: efca1ca46ecb6cf52d030eeb37756f9eab52c0d2
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.1201482875357027,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.63026890214; best 0.63026890214
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert. The attribution trial costs 0.630269 against the incumbent 0.630269, equal to sixteen digits, and every reported quantity matches the tuned run of the incumbent: area 23352.141, cycles 70642, 56 control steps, 78 states, 30 registers, 135 muxes, 2570 MUX2_X1, 897 DFF_X1, effective period 3.0298 ns, slack 2.5709 ns, 196 performance conflicts. Equal is not below, so the generation rejects. The credited area of a work-library module reaches no decision on this design: the orderings separate the three soft-float modules before the area term is consulted, so replacing the constant never changes a sort, and the clique filter of binding stays far from the one-multiplexer threshold at which a credited area could split a module, which is the bound the hypothesis put on the risk. The flag search added nothing: the tuned score equals the attribution score, best_trial is flags/t001, and all eight proposals scored above it, the fsm_encoding one-hot probe aimed at the controller delay included. The reference trial, the incumbent high-level values with stock low-level values, costs 0.833246, which measures what the tuned low-level knobs are worth here and says nothing about this patch. What the run does leave is a measured target for the next node in this component: both innermost loops report ii 12 against min_ii 8 and iteration latency 20, so the achieved initiation interval carries a 50 percent gap over its own resource bound, with 196 performance conflicts recorded in binding. Closing that gap is worth about a third of the cycle count at an unchanged period, which under the 0.6 latency weight is far more than any area move left in this design, whose three soft-float modules already sit at one instance each and whose critical paths all run from the controller state register into the adder or the subtractor at 2.88 to 2.99 ns against a 5.0 ns nominal clock.
+
+targeted files: src/HLS/module_allocation/add_library.cpp, src/HLS/module_allocation/add_library.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/add_library.cpp b/src/HLS/module_allocation/add_library.cpp
+index e461e4914..6ef7e7474 100644
+--- a/src/HLS/module_allocation/add_library.cpp
++++ b/src/HLS/module_allocation/add_library.cpp
+@@ -259,7 +259,47 @@ DesignFlowStep_Status add_library::InternalExec()
+       INDENT_DBG_MEX(DEBUG_LEVEL_MINIMUM, debug_level, "Added " + module_name + " to WORK_LIBRARY");
+    }
+    fu->area_m = std::make_shared<area_info>();
+-   fu->area_m->resources[area_info::AREA] = 2000; /// fake number to avoid sharing of functions
++   fu->area_m->resources[area_info::AREA] = estimate_module_area();
+ 
+    return DesignFlowStep_Status::SUCCESS;
+ }
++
++double add_library::estimate_module_area() const
++{
++   /// The area credited to a module added to the work library is read back by every caller through
++   /// AllocationInformation::get_area, and two orderings use it: the list scheduler's resource
++   /// ordering (memory units first, then increasing worst execution time, then increasing area,
++   /// then the unit name) and module binding's resource ordering and clique area filter. A single
++   /// constant for every module leaves those orderings with nothing to order by, because the
++   /// credited execution time of a call is the whole clock budget for every callee alike, so the
++   /// order in which control steps and compatibility cliques are offered to the callees falls back
++   /// on how their names are spelt. Sum instead the area this module's own binding allocated: the
++   /// functional unit instances it bound, each in the same LUT-equivalent units the caller
++   /// compares against. A module that holds a wide multiplier then outranks one that holds an
++   /// adder, as it does in the netlist.
++   ///
++   /// The register array is left out of the sum on purpose. The clique filter only splits a shared
++   /// unit when its credited area drops below one two-input multiplexer of its width, which no
++   /// bound datapath reaches, so the functional unit sum alone cannot make binding duplicate a
++   /// module. When there is no binding to read -- an interfaced module, or a flow that adds the
++   /// module before binding runs -- the old constant stands.
++   double module_area = 0.0;
++   if(HLS->allocation_information && HLS->Rfu)
++   {
++      const auto n_fu_types = HLS->allocation_information->get_number_fu_types();
++      for(unsigned int fu_type = 0; fu_type < n_fu_types; ++fu_type)
++      {
++         const auto n_instances = HLS->Rfu->get_number(fu_type);
++         if(n_instances)
++         {
++            module_area += static_cast<double>(n_instances) * HLS->allocation_information->get_area(fu_type);
++         }
++      }
++   }
++   if(!(module_area > 0.0))
++   {
++      module_area = 2000; /// fake number to avoid sharing of functions
++   }
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Estimated module area " + STR(module_area));
++   return module_area;
++}
+diff --git a/src/HLS/module_allocation/add_library.hpp b/src/HLS/module_allocation/add_library.hpp
+index f096d7172..4c49ab782 100644
+--- a/src/HLS/module_allocation/add_library.hpp
++++ b/src/HLS/module_allocation/add_library.hpp
+@@ -63,6 +63,13 @@ class add_library : public HLSFunctionStep
+  private:
+    HLSRelationships ComputeHLSRelationships(const DesignFlowStep::RelationshipType relationship_type) const override;
+ 
++   /**
++    * Estimate the area to credit to this module in the work library, as the LUT-equivalent area of
++    * the functional unit instances its own binding allocated.
++    * @return the estimated area, or the stock constant when there is no binding to read.
++    */
++   double estimate_module_area() const;
++
+  public:
+    add_library(const ParameterConstRef _parameters, const HLS_managerRef HLSMgr, unsigned int funId,
+                const DesignFlowManager& design_flow_manager,

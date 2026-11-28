@@ -1,0 +1,149 @@
+# fdtd-2d, generation 59
+# commit 978f563c025b0f3c5eed551af6f38a4d58303b70
+
+experiment: polybench-lane-c__nangate45__fdtd-2d
+
+itr-count: 59
+
+summary: function allocation decides the single-caller case too, holding a callee as one shared instance when its body outweighs the operand selection the sharing forces
+
+hypothesis: this step maps a called function to one shared module only when two or more functions call it. When every direct call comes from one function it refuses to decide and leaves the callee to that caller s module binding, which replicates the whole body once per call it wants to run at once; the only thing standing against that replication is the hardcoded simple_functions name list, which names five trivial leaves and nothing else. The new mechanism decides that case by measuring the two sides against each other: the callee becomes one shared instance when its body holds more operations than the two-to-one selections sharing forces, one per port per call point beyond the first, and when there are at least two call points so that at least one copy is actually saved. A trivial leaf fails the test and stays replicated, which is what the name list reaches for. The metric this should move is area: on this design the area ratio to the origin is 0.878 against a latency ratio of 0.411, so area is 59 percent of the cost and the largest replicated bodies are the soft-float routines. The risk it carries is cycles, because one shared instance serialises the calls behind a handshake.
+
+suite fingerprint: d2429c20903fd1d29dd2ccc0b9c122ab01b4773088c26510b6e3ae0ed5531402
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 32426bfefd48f313817c6e7a7a426c54ceb48130
+
+parent commit: 554e532674a006926bd6581b8d746779d2e1fd14
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.55,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":1000,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.604239469689; best 0.595159460865
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism is inert under the flags the patch is judged by, and where it does fire it loses on cycles. Attribution 0.604239469689 against the bar of 0.595159460865, and that attribution number is gen-34 s to every digit: area 27663.201, effective period 3.1002055411454768, cycles 40826, 2117 modules, 19580 instances, 1535 MUX2_X1, slack 4.65. The RTL is bit-identical to the parent s because the incumbent configuration carries inline_max_cost 1000, which inlines the whole soft-float library into kernel_fdtd_2d; the call subgraph then has one vertex and the step returns at its own num_vertices below two guard before reaching any allocation decision. This was known before the run, so the generation is a reject by construction and the proposals were spent measuring the mechanism where a callee survives. It does fire there, and the log names it: at inline_max_cost 400, flags/t007, the kernel schedules WRAPPED_PROXY_PREF___float_sube8m23b_127nih_0, one wrapped instance of the 206-operation soft-float add and subtract body instead of the copies binding builds, and the kernel s estimated area falls from 322834 to 55729 because the body is counted once. The silicon did not follow. Cost 0.676564160081 with area 21326.816, cycles 74066, period 2.716866392094, 690 modules, 14191 instances, 89 muxes, 581 flip-flops, slack 5.03 and positive. Against the point-B runs other nodes recorded at the same flags, 19806 to 21823 area on 59582 cycles, the area is inside the recorded spread while the cycles are 24 percent higher, and the log says where they went: the proxy wrapper took the callee from 2 states to 3 and raised the minimum initiation interval of all three inner loops from 2 to 3, so the kernel went to 55 states. The lesson is that the copies this mechanism removes were never real: logic synthesis was already merging the replicated bodies, so holding them once at the HLS level bought no silicon and paid a handshake cycle per call. Sharing a multi-cycle body is not where this design s area is. The flag search found the best configuration this pair has ever seen outside the incumbent: flags/t003, enable_fsmx true alone, tuned 0.595692555423, which misses the bar by 0.00053. It is a pure period win, 2.962429968517 against the attribution s 3.100206, at identical cycles 40826 and identical estimated area, paying 27893.559 real area against 27663.201 and 1672 MUX2_X1 against 1535. Three dead ends are now closed by measurement: constmul_kcm_enable false, flags/t004, reproduced the attribution score exactly and flags/t006 reproduced t003 exactly, so that knob does not touch this RTL at all; constmul_enable false costs 0.634760735248, so expanding the constant multiplies is right; and the clock_scale cliff above 1.55 starts before 1.58, flags/t010 at 0.707051317063, not at the 1.62 gen-34 bracketed. The reference trial scored 0.922037942717.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp, src/HLS/function_allocation/fun_dominator_allocation.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..26ccaab04 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -117,6 +117,47 @@ bool fun_dominator_allocation::HasToBeExecuted() const
+    return !already_executed;
+ }
+ 
++bool fun_dominator_allocation::worth_one_shared_instance(
++    const std::string& fu_name, const CustomMap<std::string, unsigned int>& num_instances) const
++{
++   const auto instances_it = num_instances.find(fu_name);
++   if(instances_it == num_instances.end())
++   {
++      /// nothing counted the call points of this function: keep the conservative decision
++      return false;
++   }
++   const auto call_points = instances_it->second;
++   if(call_points < 2)
++   {
++      /// one call point builds one copy whatever this step decides, so sharing saves no hardware
++      /// and the proxy wrapper and its handshake would be the whole cost
++      return false;
++   }
++   const auto fnode = HLSMgr->get_ir_manager()->GetFunction(fu_name);
++   if(!fnode)
++   {
++      return false;
++   }
++   const auto function_behavior = HLSMgr->CGetFunctionBehavior(fnode->index);
++   const auto BH = function_behavior->CGetBehavioralHelper();
++   if(!BH->has_implementation())
++   {
++      /// without a body there is no hardware here to hold once
++      return false;
++   }
++   /// the operations high-level synthesis will schedule for this body: the hardware the caller's
++   /// module binding would otherwise build once per concurrent call
++   const auto body_operations = function_behavior->get_levels().size();
++   /// what one shared instance has to carry instead: every call point beyond the first adds one
++   /// two-to-one selection in front of each operand port and of the port holding the result
++   const auto ports = BH->get_parameters().size() + 1;
++   const auto forced_selections = static_cast<size_t>(call_points - 1) * ports;
++   INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                  "---" + fu_name + " holds " + STR(body_operations) + " operations against " +
++                      STR(forced_selections) + " forced selections over " + STR(call_points) + " call points");
++   return body_operations > forced_selections;
++}
++
+ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ {
+    already_executed = true;
+@@ -517,9 +558,20 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                          fu_name + " not used anywhere");
+             if(where_used.at(fu_name).size() == 1 && funID == *where_used.at(fu_name).begin())
+             {
++               /// The one case this step used to refuse to decide. Every call comes from the
++               /// function the module would live in, so there is no proxy to add anywhere and the
++               /// stock rule left the callee to the caller's module binding, which replicates the
++               /// whole body once per call it wants to run at once. That is free only while the
++               /// body is small: a large body is cheaper held once, behind the operand selection
++               /// the sharing forces. Decide it by measuring the two against each other.
++               if(!worth_one_shared_instance(fu_name, num_instances))
++               {
++                  INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                                 "---Skipped because called only by one other function");
++                  continue;
++               }
+                INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
+-                              "---Skipped because called only by one other function");
+-               continue;
++                              "---Called only by one other function, and large enough to be held once");
+             }
+             const auto fnode = HLSMgr->get_ir_manager()->GetFunction(fu_name);
+             if(fnode && HLSMgr->hasToBeInterfaced(fnode->index))
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.hpp b/src/HLS/function_allocation/fun_dominator_allocation.hpp
+index 64759e7c0..293e69378 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.hpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.hpp
+@@ -31,6 +31,10 @@
+ 
+ #include "function_allocation.hpp"
+ 
++#include "custom_map.hpp"
++
++#include <string>
++
+ class fun_dominator_allocation : public function_allocation
+ {
+  protected:
+@@ -40,6 +44,23 @@ class fun_dominator_allocation : public function_allocation
+    /// list of trivial function that does not require to be proxied
+    static const std::set<std::string> simple_functions;
+ 
++   /**
++    * Decide the one case this step otherwise refuses to decide: a called function whose every
++    * direct call comes from a single function. The step maps a function to a shared instance only
++    * when two or more functions call it, and leaves this one to the caller's module binding, which
++    * builds a copy of it for every call it wants to run at once. Holding it once instead saves
++    * those copies and costs the operand selection the single instance has to carry, so the
++    * decision is a comparison of the two: the body is worth holding once when it holds more
++    * operations than the two-to-one selections sharing forces, one per port per call point beyond
++    * the first. A trivial leaf fails the test and stays replicated, which is what the
++    * simple_functions list reaches for by name.
++    * @param fu_name is the functional unit name of the called function
++    * @param num_instances is the number of call points reaching each function of this thread
++    * @return true when the callee is worth holding as one shared instance
++    */
++   bool worth_one_shared_instance(const std::string& fu_name,
++                                  const CustomMap<std::string, unsigned int>& num_instances) const;
++
+  public:
+    fun_dominator_allocation(
+        const ParameterConstRef _parameters, const HLS_managerRef HLSMgr, const DesignFlowManager& design_flow_manager,

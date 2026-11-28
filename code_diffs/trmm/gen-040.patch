@@ -1,0 +1,111 @@
+# trmm, generation 40
+# commit 7ce0152a7fd17f80b2883b51dbcb03f8cb345472
+
+experiment: polybench-lane-b__nangate45__trmm
+
+itr-count: 40
+
+summary: function_allocation: cap a called function at the instances one basic block of a caller can keep busy, not at a flat one
+
+hypothesis: the bare function constraint this experimental setup writes, a lone wildcard, grants one resource to every reached function, and with the function proxy disabled that cap is the only thing that keeps a called body from being built once per call point, since this step then allocates nothing. What the cap costs is sharing: with one instance every call point of a caller reaches the same body through its operand multiplexers and the scheduler must put the calls in different control steps. That cost is only real where the calls could have run together. Call points in different basic blocks already run in different control steps, because a control step belongs to one basic block, so one instance serves them at no latency cost and the cap is free. Call points inside one basic block are exactly the ones a scheduler can place in the same control step: there the flat cap serialises them every time that block runs, to save one copy of the body. So count, per reachable caller and per basic block, the direct call points the block holds, and grant the largest such count instead of a flat one; a function called at most once per block, which is every case where the calls sit in different loops, still gets exactly one instance. This should cut cycles at unchanged area on a kernel that calls one function several times from one block, and leave every other design untouched. On trmm it should change nothing: kernel_trmm calls the soft-float multiplier from two blocks, one each.
+
+suite fingerprint: 879363efb887b0e02e28542a02a57098f14c0693758d4edb148f999f347a2dd2
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 4250f6596aa5ac39d14780fff59cce17ec2dacf8
+
+parent commit: 39186a8256269f2394c6986fc7047ba721f47250
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.616718414088906,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":150,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.652813167058; best 0.652813167058
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, flags t001, the candidate under the incumbent flags, cost 0.652813167058 against the incumbent 0.652813167058, identical to every digit, so the generation rejects; no proposal beat it, so the tuned score is that same number and the tuned configuration is the incumbent one. The patch is inert here and the reason is structural, not marginal: its RTL hash b01bd95e463e217e is the incumbent RTL itself, the same hash gen-18 flags on-incumbent carries, and the log line Constraining function __float_mule8m23b_127nih with 1 resources is unchanged, so the new count returns the flat one on this design. The mechanism is on the live path, not the dead proxy path gen-08 hit: the count it writes is the global constraint that reaches the caller as Upgraded function constraints for kernel_trmm with 1 resources. It simply agrees with the flat cap, because the two calls to __float_mule8m23b_127nih sit in different blocks, one in the k loop that accumulates the product of A and B and one in the j loop tail that scales by alpha, and those two can never share a control step. The digests confirm the tie with area 11634.84, 18506 cycles, 14 control steps, 12 states, 33 registers over 40 storage values, 15 muxes, 280 modules, 7064 instances, 8245 nets, a 3.0349565760010417 ns realized period and 5.049 ns slack. What the generation does buy is this stage remaining open knobs, and it closes most of them. registered_inputs, the one knob of the stage the pair had never moved, is now measured over its whole domain: no, flags t003, reproduced the attribution trial RTL hash exactly, so auto already resolves to no and the buildFSM registered-inputs test, which this component constraint entry is what enables, does not fire for the shared multiplier; yes, flags t005, forces the bank and costs 0.733876350964, 12.4 percent worse, taking cycles 18506 to 23124 over 16 control steps and 15 states, 570 flip-flops against 539, sequential area 2985.318 against 1972.39 and estimated mux area 14744 against 9215. constmultdiv_score=delay, flags t007, and inline_max_cost=100, flags t008, also reproduced that hash, so the constant multiply-divide score is unreached over weighted, area and delay, and 100 inlines exactly the set 150 inlines, which bounds the inline knob from below for the first time: the live window is 150 and under, since 175 and 300 both inline the multiplier and lose. constmul_enable=False, flags t006, scored 0.688064865162, 5.4 percent worse, at the same 18506 cycles and 14 control steps but area 12810.826 and 22 muxes against 15, so constant multiplication lowering is reached and is worth about 10 percent of area. clock_scale=1.45, flags t009, scored 0.853483642235, 30.7 percent worse, and flags t004, which adds registered_inputs=no on top of it, reproduced that number to every digit, a second confirmation that the knob is inert; 1.45 is the first value measured below the incumbent 1.6167 and it settles that the optimum does not lie below it either. The reference trial scored 1.005183863065, so the incumbent low-level values are worth about 35 percent over stock. A later function_allocation generation on this pair should treat the component as closed for the reason gen-08 gave and this generation confirms from the other side: the only called function left after inlining is the float multiplier, it has one call point per basic block, and the flat cap and this concurrency-aware cap give it the same single instance.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..565db1c54 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -117,6 +117,60 @@ bool fun_dominator_allocation::HasToBeExecuted() const
+    return !already_executed;
+ }
+ 
++/**
++ * @brief The largest number of direct call points to one function that a single basic block of a single
++ * caller holds, and never less than one.
++ *
++ * A bare function constraint ("*", or a name with no resource count) grants one resource, which is the
++ * number of instances of that function's body every caller may hold. The cap is what keeps a body from
++ * being built once per call point, and it is the only thing that keeps it from being built once per call
++ * point when the function proxy is disabled, since then this step allocates nothing. What the cap costs is
++ * sharing: with one instance, every call point of the caller reaches the same body through its operand
++ * multiplexers and the scheduler must put the calls in different control steps.
++ *
++ * That cost is only real where the calls could have run together. Call points in different basic blocks
++ * already run in different control steps, because a control step belongs to one basic block, so one
++ * instance serves them at no latency at all and the cap is free. Call points inside one basic block are
++ * exactly the ones a scheduler can place in the same control step: there the cap serialises them, and it
++ * does so every time that block runs, to save one copy of the body. So count, per caller and per basic
++ * block, the direct call points the block holds, and grant the largest such count rather than a flat one.
++ * A function called once per block -- the common case, and every case where the calls sit in different
++ * loops -- still gets exactly one instance.
++ *
++ * Only callers that are reachable from a root function are counted: a call point that is not synthesised
++ * cannot ask for an instance. A call point whose statement is not in the IR cannot be placed in a basic
++ * block, so it is left out of the count rather than assumed concurrent.
++ */
++static unsigned ConcurrentCallPoints(const HLS_managerRef& HLSMgr, const CallGraphManager& CGM,
++                                     const unsigned int funid, const CustomOrderedSet<unsigned int>& reachable)
++{
++   const auto& CG = CGM.GetCallGraph();
++   const auto TM = HLSMgr->get_ir_manager();
++   unsigned concurrent = 1;
++   for(const auto& ie : CG.in_edges(CGM.GetVertex(funid)))
++   {
++      if(!reachable.count(CGM.get_function(CG.source(ie))))
++      {
++         continue;
++      }
++      CustomMap<unsigned int, unsigned> per_block;
++      for(const auto call_id : CG.CGetEdgeInfo(ie).direct_call_points)
++      {
++         const auto call_stmt = GetPointer<const node_stmt>(TM->GetIRNode(call_id));
++         if(!call_stmt)
++         {
++            continue;
++         }
++         const auto in_block = ++per_block[call_stmt->bb_index];
++         if(in_block > concurrent)
++         {
++            concurrent = in_block;
++         }
++      }
++   }
++   return concurrent;
++}
++
+ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ {
+    already_executed = true;
+@@ -178,7 +232,9 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = 1;
++                  /// a bare constraint caps the function at the instances its callers can keep busy at
++                  /// once, which is one wherever no basic block calls it more than once
++                  num_resources = ConcurrentCallPoints(HLSMgr, CGM, funid, reached_from_all);
+                }
+                else if(splitted.size() == 2)
+                {

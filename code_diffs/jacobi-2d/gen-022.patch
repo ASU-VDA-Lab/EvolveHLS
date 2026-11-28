@@ -1,0 +1,245 @@
+# jacobi-2d, generation 22
+# commit 44bf5a48d22fa5de2c8141a89144bded82686567
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 22
+
+summary: release an operation of a pipelined loop body no earlier than one initiation interval before any consumer can take its result
+
+hypothesis: a modulo schedule starts one iteration every LP_II control steps, so a value produced at step s and first read at step c is held across ceil of c minus s over LP_II intervals and its register is duplicated once per interval it spans, each copy selected by a multiplexer the controller drives. The list scheduler starts every ready operation in the earliest control step it fits in, so an operation whose consumer is pinned several steps away by the consumer own predecessors buys no cycle by starting early -- the consumer cannot move up to meet it -- and pays one more register copy and one more input on the multiplexer in front of the consumer port for every interval of the wait. This releases such an operation at the latest control step that still has its result ready one whole interval before any consumer could take it, reading the distance from the ASAP schedule of the block, which is a lower bound on where the consumer will really land: the release step is therefore always earlier than the consumer own step, so the mechanism can shorten a lifetime but never lengthen the schedule, and the interval kept in hand absorbs the gap between the ASAP bound and the step the resources finally give the consumer. Operations closing a loop-carried dependence, control operations and unbounded operations keep their stock release step, and the interval search retries the same interval with the mechanism off whenever a release made it infeasible, so it can never cost an II. The parent runs both loops at II=3 with 20182 cycles, 27 registers and 2476 MUX2 cells, so area, 0.4 of the cost, is the term this should move, and cycles should not move at all.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 0fc32913b823678c93112f42b66a65d2a2fdbfd4
+
+parent commit: e4b5925b3652d9c9588ccb314f3b7e8ab30fe90b
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.25,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.564703789176; best 0.471418935208
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired and had nothing to win. The attribution trial, the candidate under the incumbent flags, costs 0.564704 against a bar of 0.471419 and is 2.2 percent worse than the parent 0.552548, so the compiler change loses on its own terms. It is not inert: the RTL changed and instances fall 19187 to 19137 with nets 21372 to 21322. Everything the hypothesis aimed at is identical to the parent, field for field: cycles 20182, II 3 on both BB2 and BB9 with minII 2 and maxII 13, iteration latency 14, 40 control steps, 130 states, 27 registers against a lower bound of 27, 168 storage values, 95 multiplexers, 44232 of estimated multiplexer area and 802 flip-flops. That lower bound is the finding: the registers the parent uses are already the fewest its schedule admits and no value was waiting longer than the schedule needed, so there was no lifetime for the release to shorten and all it could do was move operations between modulo slots. What that cost is in the synthesis, not the schedule: area 28710.2 to 28822.4, 112 um2, and the effective period 3.42459 to 3.65171, 0.227 ns, at slack 2.19 down to 1.97. Latency is cycles times the achieved period, so the longer path is the whole 0.012 of cost: the ten worst paths all start at Controller present_state and end inside the float adders, so the slots the release moved made the state decode in front of those register enables deeper, which is the same wall gen-19 hit from the other side. The flag search confirms it on the tuned side. The winner is flags/t003, clock_scale=1.25 alone, 0.519745, and the parent own trial at that exact configuration is 0.516063: both reach 19222 cycles, II 3, iteration latency 12, 34 control steps and 88 states, and this candidate is even 93 um2 smaller at 26776.4 with one multiplexer fewer, but its period is 0.111 ns longer, 3.45255 against 3.34139, and it ends behind. Of the other proposals, binary with 1.25 reproduced t003 to every digit, so the encoding is a no-op once the clock is stretched; mux_margins=0.25 with 1.25 cost 0.520915 and with binary 0.521053; 1.4 alone 0.525374 and with binary 0.534959; enable_fsmx with 1.25 0.533805. The one new fact for this pair is proposal 8, fsm_encoding=binary at the incumbent clock scale, 0.555337 against the attribution 0.564704: binary pays 1.7 percent on this RTL at 130 states, where gen-09 measured it agreeing with auto exactly. The reference trial is 0.745407, so none of this is a flag-baseline artefact. The lesson for the next node in this component: the parent already holds II=3 with registers and storage values at their floor, and the hls log shows minII 2 with II=2 still refused, so the only scheduling prize left on this design is the interval 2 itself, and it is not refused by the order in which operations are released.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp, src/HLS/scheduling/parametric_list_based.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..1f38f823a 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -63,6 +63,7 @@
+ #include "utility.hpp"
+ #include "xml_document.hpp"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #if !HAVE_UNORDERED
+@@ -328,6 +329,7 @@ parametric_list_based::parametric_list_based(const ParameterConstRef _parameters
+                                  _parameters->getOption<unsigned int>(OPT_scheduling_priority))))),
+       parametric_list_based_metric(GetPointer<const ParametricListBasedSpecialization>(hls_flow_step_specialization)
+                                        ->parametric_list_based_metric),
++      modulo_release(true),
+       flow_graph(_HLSMgr->CGetFunctionBehavior(_funId)->GetOpGraph(FunctionBehavior::FLSAODG)),
+       flow_graph_with_feedbacks(_HLSMgr->CGetFunctionBehavior(_funId)->GetOpGraph(FunctionBehavior::FFLSAODG)),
+       ending_time(&_HLSMgr->CGetFunctionBehavior(_funId)->GetOpGraphsCollection()),
+@@ -1058,6 +1060,109 @@ bool parametric_list_based::exec(
+    CustomUnorderedSet<OpGraph::vertex_descriptor> RW_stmts;
+    compute_RW_stmts(RW_stmts, flow_graph, HLSMgr, funId);
+ 
++   /// --- Modulo release of an operation --------------------------------------
++   /// A modulo schedule starts one iteration of the loop body every LP_II
++   /// control steps, so a value produced at step s and first read at step c is
++   /// held across ceil((c - s) / LP_II) intervals, and the register holding it
++   /// is duplicated once per interval it spans, each copy selected by a
++   /// multiplexer the controller drives. The list scheduler starts every ready
++   /// operation in the earliest control step it fits in. An operation whose
++   /// consumer is pinned several steps away by the consumer's own predecessors
++   /// buys no cycle by starting early -- the consumer cannot move up to meet it
++   /// -- and pays one more register copy, and one more input on the multiplexer
++   /// in front of the consumer's port, for every interval of the wait.
++   ///
++   /// So release such an operation later: at the latest control step that still
++   /// has its result ready one whole interval before any consumer could take
++   /// it. The distance to the consumer is read from the ASAP schedule of this
++   /// block, which is a lower bound on the step the consumer will really get,
++   /// so the release step is always earlier than the consumer's own step and
++   /// the schedule this operation belongs to can never grow: the mechanism can
++   /// shorten a lifetime, never a critical path. The interval kept in hand
++   /// absorbs the difference between that ASAP bound and the step the resources
++   /// finally give the consumer.
++   ///
++   /// Operations that close a loop-carried dependence, control operations and
++   /// unbounded operations keep their stock release step: holding one of them
++   /// back moves a recurrence or a stage boundary and can make the interval
++   /// itself infeasible.
++   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> modulo_release_delay;
++   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> modulo_release_postponed;
++   if(LPBB_predicate && LP_II && modulo_release)
++   {
++      CustomUnorderedSet<OpGraph::vertex_descriptor> recurrence_vertices;
++      for(const auto& [last_vertex, first_vertex] : toBeScheduled)
++      {
++         if(last_vertex != OpGraph::null_vertex())
++         {
++            recurrence_vertices.insert(last_vertex);
++         }
++         if(first_vertex != OpGraph::null_vertex())
++         {
++            recurrence_vertices.insert(first_vertex);
++         }
++      }
++      const auto release_aslap = get_aslap();
++      const auto& release_asap = release_aslap.CGetASAP();
++      for(const auto v : Operations)
++      {
++         if(schedule.is_scheduled(v) || recurrence_vertices.count(v) || !release_asap.is_scheduled(v))
++         {
++            continue;
++         }
++         const auto& v_info = flow_graph.CGetNodeInfo(v);
++         if(v_info.node_type & (TYPE_PHI | TYPE_VPHI | TYPE_RET | TYPE_GOTO | TYPE_MULTIIF))
++         {
++            continue;
++         }
++         const auto v_fu_type = HLS->allocation_information->GetFuType(v);
++         if(!HLS->allocation_information->is_operation_bounded(flow_graph, v, v_fu_type))
++         {
++            continue;
++         }
++         const auto v_cs = release_asap.get_cstep(v).second;
++         /// the earliest step, in control steps of this block, at which any consumer of this
++         /// operation could begin
++         auto has_consumer = false;
++         unsigned int first_use = 0;
++         for(const auto& oe : flow_graph.out_edges(v))
++         {
++            if(!(flow_graph.GetSelector(oe) & DFG_SCA_SELECTOR))
++            {
++               continue;
++            }
++            const auto consumer = flow_graph.target(oe);
++            if(operations.find(consumer) == operations.end() || !release_asap.is_scheduled(consumer))
++            {
++               continue;
++            }
++            if(flow_graph.CGetNodeInfo(consumer).node_type & (TYPE_PHI | TYPE_VPHI))
++            {
++               continue;
++            }
++            const auto consumer_cs = release_asap.get_cstep(consumer).second;
++            const auto gap = consumer_cs > v_cs ? (consumer_cs - v_cs) / CTRL_STEP_MULTIPLIER : 0u;
++            if(!has_consumer || gap < first_use)
++            {
++               first_use = gap;
++               has_consumer = true;
++            }
++         }
++         /// a value no operation of this block reads -- a store, or a value live out of the
++         /// block -- has no consumer to be released against
++         if(!has_consumer)
++         {
++            continue;
++         }
++         const auto v_cycles = std::max(1u, HLS->allocation_information->get_cycles(v_fu_type, v, flow_graph));
++         const auto wait = first_use > v_cycles ? first_use - v_cycles : 0u;
++         if(wait > LP_II)
++         {
++            modulo_release_delay[v] = std::min(wait - LP_II, max_iteration_latency);
++         }
++      }
++   }
++
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "   Starting scheduling...");
+    resource_table<LPBB_predicate> used_resources;
+    bool LPBB_satisfied = !LPBB_predicate;
+@@ -1302,6 +1407,30 @@ bool parametric_list_based::exec(
+                   black_list.at(fu_type).insert(current_vertex);
+                   continue;
+                }
++               /// The result of this operation would wait in a register for more than one
++               /// initiation interval before any consumer could take it. Release it later: the
++               /// step it lands in instead costs no cycle, because the consumer is held where it
++               /// is by its own predecessors, and the shorter wait costs one register copy and
++               /// one multiplexer input less.
++               if(LPBB_predicate && modulo_release)
++               {
++                  const auto release = modulo_release_delay.find(current_vertex);
++                  if(release != modulo_release_delay.end() &&
++                     modulo_release_postponed[current_vertex] < release->second)
++                  {
++                     ++modulo_release_postponed[current_vertex];
++                     INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                    "---Modulo release of " + current_info.vertex_name +
++                                        ": postponed to the next cycle, nothing reads its result for another " +
++                                        STR(release->second) + " control steps");
++                     if(black_list.find(fu_type) == black_list.end())
++                     {
++                        black_list.emplace(fu_type, OpVertexSet(&FB->GetOpGraphsCollection()));
++                     }
++                     black_list.at(fu_type).insert(current_vertex);
++                     continue;
++                  }
++               }
+                /// check compatibility
+                bool postponed = false;
+                auto curr_vertex_type = current_info.node_type;
+@@ -2741,6 +2870,28 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+                      clean_sched();
+                   }
+                } while(!res_sched && !tabu_table.empty());
++               /// The modulo release only shortens value lifetimes, so it must never cost an
++               /// interval. If it is what made this one infeasible, give the interval up only
++               /// after the stock release steps have been tried on it as well.
++               if(!res_sched && modulo_release)
++               {
++                  clean_sched();
++                  modulo_release = false;
++                  do
++                  {
++                     res_sched = exec<true>(operations, ctrl_steps, II, toBeScheduled, maxII, tabu_table);
++                     if(!res_sched && !tabu_table.empty())
++                     {
++                        clean_sched();
++                     }
++                  } while(!res_sched && !tabu_table.empty());
++                  modulo_release = true;
++                  if(res_sched)
++                  {
++                     PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level,
++                                   "  .II=" + STR(II) + " reached only with the stock release steps");
++                  }
++               }
+                if(res_sched)
+                {
+                   doLP = true;
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..31ecf8f57 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -129,6 +129,14 @@ class parametric_list_based : public SchedulingStep
+    /// The used metric
+    const ParametricListBased_Metric parametric_list_based_metric;
+ 
++   /// When true the list scheduler releases an operation of a pipelined loop body at the latest
++   /// control step that still has its result ready one whole initiation interval before any
++   /// consumer can take it (see exec()). It shortens value lifetimes and never lengthens the
++   /// schedule, but it does move operations between modulo slots: the loop pipelining search in
++   /// InternalExec() switches it off and retries the same initiation interval whenever a release
++   /// made that interval infeasible, so the mechanism can never cost an II.
++   bool modulo_release;
++
+    /// The dependence graph
+    OpGraph flow_graph;
+ 

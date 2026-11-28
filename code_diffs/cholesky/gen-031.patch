@@ -1,0 +1,156 @@
+# cholesky, generation 31
+# commit d98c9203ce60aaa67ec7944055b5a96f593bfb6e
+
+experiment: polybench-lane-c__nangate45__cholesky
+
+itr-count: 31
+
+summary: the register overhead the MUX2_GATE macro's number holds is deducted once per multiplexer tree, not once per level
+
+hypothesis: the parent prices one multiplexer level at the registered MUX2_GATE macro's characterized number less two setup/hold times, on the ground that the macro is characterized between registers and a multiplexer inside a datapath pays neither the driving register's clock-to-output nor the capturing register's setup. estimate_muxNto1_delay then multiplies that price by the number of multiplexer tree levels, so the second deduction is taken on every level of the tree -- 0.14314 ns per level on nangate45 -- although the macro's number holds that register overhead once. A tree of L levels still sits between one driving register and one capturing register. Deducting it L times underprices exactly the deep trees, and a tree is deep because many sources were gathered onto one port: those extra levels are the ones that drag operand buses across the datapath and so keep the wide macro's own wire load, 0.2042 ns at one bit against 0.4640 ns at 32 bits for a cell whose own delay hardly grows with width. So charge the level at the consumer's input at the parent's price and every level beyond it at the stock single deduction, read from the same library through a new setup/hold-count argument, floored as before and inert on non-OpenROAD targets. A two-input multiplexer, one level, is priced exactly as the parent prices it, so the merges that bought the parent its 1.1 percent of area stay open, while a gather of five or more sources climbs back towards the stock price of a tree -- 32 bits, three levels: 0.533 ns under the parent, 0.819 here, 0.963 stock. The price is never above the stock one, so no connection becomes dearer than the incumbent charged it. It should recover the parent's area gain and give back its latency loss, because the parent's extra sharing put long multiplexer chains in front of shared units and grew the real critical path 2.513 to 2.594 ns at an unchanged cycle count.
+
+suite fingerprint: 260acf2d92ac68bf3667aff87dc9c14d6d01b9cfc753a51ffbd2dc0a6ed9e964
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: a1ebe08ede8e1c8d7ff654421be66d5ed3bae4e8
+
+parent commit: ae56c34c8cb23a3c458d12bb2b7162639ee41779
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.15,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":32,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.6525400089; best 0.640655460104
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the candidate under the incumbent flags, scores 0.652540 against the incumbent's 0.640655, 1.9 percent worse, so this rejects, and it is worse than the parent's 0.647070 too: deducting the macro's register overhead once per tree is a worse price here than deducting it on every level. The tuned score is 0.642996, proposal 5, enable_fsmx with clock_scale 1.15 (flags/t007), the best tuned number since gen-15 and still 0.36 percent above the bar, so nothing is adopted; the reference trial is 0.823605. The mechanism reached the netlist and left the binder alone. Cycles stay at exactly 51812 over 27 control steps and 28 states, model slack is the same 0.004705 ns to the digit, and performance conflicts 995 and storage values 103 are the parent's numbers exactly, so the clique covering chose the same merges -- its calls in this design are two-input muxes, one level, where this patch is the parent by construction. What moved is what the deeper levels price, the memory and phi multiplexers and the scheduler's connection estimates, and it moved the wrong way: MUX2_X1 cells fall 940 to 791 against the incumbent (the parent's 865) and allocated multiplexers 89 to 85, yet area is flat, 24497.537 against 24486.363, and the achieved period grows 2.5130 to 2.6086 ns, 3.8 percent, which at latency weight 0.6 is the whole loss (latency 130202 to 135135). Both corrections to the connection price are now measured and both reject, and they agree: in this design cheaper or dearer connections buy interconnect cells that synthesis hands straight back as period, because the critical path runs present_state to a datapath register and is set by how much logic a state packs, not by how wide a multiplexer is. The two accepted nodes on this path, gen-02 and gen-05, both cut what an operation itself is credited; the next step in this component should return to that and leave the connection price alone. The search also closed two knobs and opened one: constmultdiv_score=delay (t009) reproduces the attribution trial to every digit, timing_model=SIMPLE is 0.665433 here against the 0.637 it scored in gen-21, so that gain belonged to that compiler and not to this design, and distram_threshold=2048 (t010) is 0.647969, 0.7 percent below the attribution trial and the first sign that this untried knob is live. constdiv_lowering_mode=linarch remains the pre-run's unclaimed 1 percent and the flip a minimal-patch generation should spend.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index a78b2fd7f..999278af2 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -1114,7 +1114,34 @@ double AllocationInformation::estimate_muxNto1_delay(unsigned long long fu_prec,
+       return 0;
+    }
+    fu_prec = resize_1_8_pow2(fu_prec);
+-   return computeMuxTreeLevels(mux_ins) * mux_time_unit_raw(fu_prec);
++   const auto levels = computeMuxTreeLevels(mux_ins);
++   /// The level that sits at the consumer's input is priced by
++   /// mux_time_unit_raw, which deducts two setup/hold times from the registered
++   /// MUX2_GATE macro's characterized number: that number is measured between
++   /// registers, and a multiplexer inside a datapath pays neither the driving
++   /// register's clock-to-output nor the capturing register's setup.
++   const auto input_level = mux_time_unit_raw(fu_prec);
++   if(levels < 2)
++   {
++      return input_level;
++   }
++   /// A tree of several levels, however, still sits between one driving
++   /// register and one capturing register, so the macro's number holds that
++   /// register overhead once for the whole tree and not once per level.
++   /// Deducting it from every level, as multiplying the price above by the
++   /// level count does, underprices exactly the deep trees: a tree is deep
++   /// because many sources were gathered onto one port, and those extra levels
++   /// are the ones that drag operand buses across the datapath and keep the
++   /// wide macro's own wire load -- 0.2042 ns at one bit against 0.4640 ns at
++   /// 32 bits on nangate45, for a cell whose own delay hardly grows with width.
++   /// So charge every level beyond the first at the stock single deduction,
++   /// read from the same library, which leaves that wire load in the price. The
++   /// two-input multiplexer, one level, is untouched by this, so a merge that
++   /// costs one multiplexer stays as cheap as the price above makes it, while a
++   /// gather of five or more sources climbs back towards the stock price of a
++   /// tree and the binder and the scheduler see it for what it costs.
++   const auto gather_level = std::max(input_level, mux_time_unit_raw_less_setup_holds(fu_prec, 1.0));
++   return input_level + static_cast<double>(levels - 1) * gather_level;
+ }
+ 
+ double AllocationInformation::estimate_muxNto1_area(unsigned long long fu_prec, unsigned int mux_ins) const
+@@ -1812,6 +1839,17 @@ double AllocationInformation::mux_time_unit(unsigned long long fu_prec) const
+ }
+ 
+ double AllocationInformation::mux_time_unit_raw(unsigned long long fu_prec) const
++{
++   /// How many setup/hold times the registered MUX2_GATE macro's characterized
++   /// number holds, and that one mux level at a consumer's input therefore does
++   /// not pay. estimate_muxNto1_delay charges the deeper levels of a tree one
++   /// of them instead, because the macro holds this overhead once per tree.
++   const double mux_registered_setup_holds = 2.0;
++   return mux_time_unit_raw_less_setup_holds(fu_prec, mux_registered_setup_holds);
++}
++
++double AllocationInformation::mux_time_unit_raw_less_setup_holds(unsigned long long fu_prec,
++                                                                double setup_hold_times) const
+ {
+    const auto vendor = hls_manager->GetParameterFromParameterOrDeviceOrDefault<std::string>("vendor", HLS_D, "");
+    const auto family = hls_manager->GetParameterFromParameterOrDeviceOrDefault<std::string>("family", HLS_D, "");
+@@ -1828,8 +1866,8 @@ double AllocationInformation::mux_time_unit_raw(unsigned long long fu_prec) cons
+                                 STR(fu_prec) + "_" + STR(fu_prec));
+    auto* fu_br = GetPointerS<functional_unit>(f_unit_mux);
+    auto* op_mux = GetPointerS<operation>(fu_br->get_operation(MUX2_GATE_STD));
+-   /// How many setup/hold times the registered MUX2_GATE macro's characterized
+-   /// number holds, and that one mux level in a netlist therefore does not pay.
++   /// The caller says how many setup/hold times the registered MUX2_GATE
++   /// macro's characterized number holds that its level does not pay.
+    ///
+    /// The macro is characterized between registers, so its number is the
+    /// driving register's clock-to-output, plus the multiplexer, plus the
+@@ -1851,16 +1889,17 @@ double AllocationInformation::mux_time_unit_raw(unsigned long long fu_prec) cons
+    /// of that surplus -- 0.4640 becomes 0.1777 ns at 32 bits -- and leaves the
+    /// price read from the same library, so it still carries the device's own
+    /// timing and invents no constant. It is deliberately half and not all of
+-   /// the surplus: this price is multiplied per multiplexer tree level by
+-   /// estimate_muxNto1_delay, which GetConnectionTime charges on every edge
+-   /// into a shared functional unit, every memory edge, every phi multiplexer
+-   /// and the FSM's output multiplexer, and which cdfc_module_binding reads as
+-   /// the slack a merge costs, so pricing a level under what one really costs
+-   /// would let the scheduler chain past the clock. Where the macro's number is
+-   /// smaller than the two setup/hold times -- the narrow instances -- the
+-   /// stock floor below keeps the price positive.
+-   const double mux_registered_setup_holds = 2.0;
+-   double mux_delay = time_m_execution_time(op_mux) - mux_registered_setup_holds * get_setup_hold_time();
++   /// the surplus, because the price it feeds reaches the netlist from several
++   /// sides: GetConnectionTime charges it on every edge into a shared
++   /// functional unit, every memory edge, every phi multiplexer and the FSM's
++   /// output multiplexer, and cdfc_module_binding reads it as the slack a merge
++   /// costs, so pricing a level under what one really costs would let the
++   /// scheduler chain past the clock. The second deduction is also claimed once
++   /// per multiplexer tree and not once per level -- see
++   /// estimate_muxNto1_delay, which asks for one deduction for the levels that
++   /// only gather. Where the macro's number is smaller than the deduction --
++   /// the narrow instances -- the stock floor below keeps the price positive.
++   double mux_delay = time_m_execution_time(op_mux) - setup_hold_times * get_setup_hold_time();
+    if(mux_delay <= 0.0)
+    {
+       mux_delay = get_setup_hold_time() / 2;
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..87dda7353 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -689,6 +689,18 @@ class AllocationInformation
+    double mux_time_unit(unsigned long long fu_prec) const;
+    double mux_time_unit_raw(unsigned long long fu_prec) const;
+ 
++   /**
++    * The price of one multiplexer level, read from the library's registered
++    * MUX2_GATE macro with a given number of setup/hold times deducted from its
++    * characterized number. mux_time_unit_raw deducts two of them -- the macro is
++    * characterized between registers and one mux level in a datapath pays
++    * neither -- and estimate_muxNto1_delay deducts one from every level of a
++    * tree beyond the first, because the macro holds that overhead once.
++    * @param fu_prec is the bitsize of the data
++    * @param setup_hold_times is how many setup/hold times the level does not pay
++    */
++   double mux_time_unit_raw_less_setup_holds(unsigned long long fu_prec, double setup_hold_times) const;
++
+    /**
+     * @brief Return the number of cycles for given vertex and a given functional unit
+     * @param fu_name is the id of the functional unit.

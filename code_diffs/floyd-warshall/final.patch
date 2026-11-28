@@ -1,0 +1,327 @@
+diff --git a/src/HLS/binding/register/reg_binding.cpp b/src/HLS/binding/register/reg_binding.cpp
+index e243fdfe8..dbffb9f5d 100644
+--- a/src/HLS/binding/register/reg_binding.cpp
++++ b/src/HLS/binding/register/reg_binding.cpp
+@@ -165,57 +165,75 @@ void reg_binding::specialise_reg(structural_objectRef& reg, unsigned int r)
+ 
+ void reg_binding::compute_is_without_enable()
+ {
+-   std::map<std::pair<unsigned int, unsigned int>, unsigned int> n_in;
+-   std::map<std::pair<unsigned int, unsigned int>, unsigned int> n_out;
+-   for(const auto v : HLS->fsm_info->vertices())
++   /// A register without a write enable loads its input at every clock edge, so it can keep a
++   /// value only while that value is being written into it. The content of register r has to
++   /// survive a state exactly when a value bound to r is live-out of that state, so r needs no
++   /// enable when every such value is also produced there: the unconditional load then writes
++   /// precisely the value the next state reads, and in every other state the register holds a
++   /// value nobody reads. The states in which a value is produced are the states in which its
++   /// defining operation ends, taken from the FSM, so a multi-cycle or a pipelined producer,
++   /// which ends later than the state it starts in, is placed where it really is rather than
++   /// assumed away: counting how many states a value is live in and out of cannot tell the two
++   /// apart, and every state a value must survive past is one state too many.
++   const auto dfg = FB->GetOpGraph(FunctionBehavior::DFG);
++   /// the operation that writes each variable
++   std::map<unsigned int, FSMInfo::operation_descriptor> var2def;
++   for(const auto op : dfg.vertices())
+    {
+-      const auto dummy_offset = HLS->fsm_info->getState(v).isDummy ? 1U : 0U;
+-      const auto& live_in = HLS->Rliv->getLiveInFsmVariables(v);
+-      for(const auto& li : live_in)
++      const auto written = HLSMgr->get_produced_value(HLS->functionId, op);
++      if(written)
+       {
+-         if(n_in.find(li) == n_in.end())
++         var2def[written] = op;
++      }
++   }
++
++   for(auto i = 0U; i < get_used_regs(); i++)
++   {
++      if(!reg2storage_values.count(i))
++      {
++         continue;
++      }
++      /// the states in which each value bound to this register is written
++      std::map<std::pair<unsigned int, unsigned int>, CustomOrderedSet<FSMInfo::state_descriptor>> written_in;
++      auto without_enable = true;
++      for(const auto sv : reg2storage_values.at(i))
++      {
++         const auto var = HLS->storage_value_information->get_variable(sv);
++         /// a value carried over a pipeline stage is not the one its defining operation writes
++         const auto def_it = var.second == 0 ? var2def.find(var.first) : var2def.end();
++         if(def_it == var2def.end())
+          {
+-            n_in[li] = 1U + dummy_offset;
++            without_enable = false;
++            break;
+          }
+-         else
++         const auto end_it = HLS->fsm_info->operationEndingStates.find(def_it->second);
++         if(end_it == HLS->fsm_info->operationEndingStates.end())
+          {
+-            n_in[li] = n_in[li] + 1U + dummy_offset;
++            without_enable = false;
++            break;
+          }
++         written_in[var].insert(end_it->second.begin(), end_it->second.end());
+       }
+-      const auto& live_out = HLS->Rliv->getLiveOutFsmVariables(v);
+-      for(const auto& lo : live_out)
++      for(const auto v : HLS->fsm_info->vertices())
+       {
+-         if(!n_out.count(lo))
++         if(!without_enable)
+          {
+-            n_out[lo] = 1 + dummy_offset;
+-            if(live_in.count(lo))
+-            {
+-               n_out[lo] = 2 + dummy_offset;
+-            }
+-         }
+-         else
+-         {
+-            n_out[lo] = n_out[lo] + 1 + dummy_offset;
++            break;
+          }
+-      }
+-   }
+-
+-   for(auto i = 0U; i < get_used_regs(); i++)
+-   {
+-      const auto all_woe = [&]() {
+-         const auto& store_vars_set = get_vars(i);
+-         for(const auto& sv : store_vars_set)
++         for(const auto& lo : HLS->Rliv->getLiveOutFsmVariables(v))
+          {
+-            if(n_in.find(sv) == n_in.end() || n_in.find(sv)->second != 1 || n_out.find(sv) == n_out.end() ||
+-               n_out.find(sv)->second != 1)
++            const auto written_it = written_in.find(lo);
++            if(written_it != written_in.end() && !written_it->second.count(v))
+             {
+-               return false;
++               without_enable = false;
++               break;
+             }
+          }
+-         return true;
+-      }();
+-      if(all_woe)
++      }
++      if(without_enable)
+       {
++         PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, HLS->debug_level,
++                       "Register " + STR(i) + " is loaded in every state its content must survive: no write enable");
+          is_without_enable.insert(i);
+       }
+    }
+@@ -253,9 +271,9 @@ void reg_binding::add_to_SM(structural_objectRef clock_port, structural_objectRe
+ 
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug, "reg_binding::add_registers - Start");
+ 
+-   /// TO BE FIX
+-   /// this optimization when pipelined components are used since they may produce multiple values
+-   // compute_is_without_enable();
++   /// A pipelined producer may deliver several values, one per cycle, so the states a value is
++   /// written in are read off the FSM instead of being counted: see compute_is_without_enable.
++   compute_is_without_enable();
+    compute_context_switch_registers();
+ 
+    /// define boolean type for command signals
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..f8b951087 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -63,6 +63,8 @@
+ #include "utility.hpp"
+ #include "xml_document.hpp"
+ 
++#include <algorithm>
++#include <cmath>
+ #include <utility>
+ 
+ #if !HAVE_UNORDERED
+@@ -2306,6 +2308,32 @@ unsigned parametric_list_based::computeLatestStep(
+    return latest_cs;
+ }
+ 
++/// Multiple of the scheduling clock period used as the reference period of the chained path delay law.
++/// It is the curvature of that law: the charged delay reaches one clock period when the standalone sum
++/// reaches CHAIN_DISCOUNT_PERIOD_FACTOR * (exp(1 / CHAIN_DISCOUNT_PERIOD_FACTOR) - 1) clock periods, so
++/// 1.0 lets a control step hold 1.72 budgets of standalone delay, 2.0 lets it hold 1.30 of them, and the
++/// limit of large factors is the stock linear sum, one budget.
++static const double CHAIN_DISCOUNT_PERIOD_FACTOR = 2.0;
++
++double parametric_list_based::ChainedPathDelay(double standalone_sum) const
++{
++   if(standalone_sum <= 0.0 || clock_cycle <= 0.0)
++   {
++      return standalone_sum;
++   }
++   const auto reference_period = CHAIN_DISCOUNT_PERIOD_FACTOR * clock_cycle;
++   return reference_period * log1p(standalone_sum / reference_period);
++}
++
++double parametric_list_based::ChargedChainDelay(double prefix_charged, double last_stage) const
++{
++   /// The sub-additive law is the rating of the chain as a whole, but it is read off a quantity that is not a
++   /// standalone sum: the prefix has already been charged. Floor it by the two members of the chain so that the
++   /// law can only ever discount the chain down to its dominant member, never below it.
++   const auto dominant_member = std::max(prefix_charged, last_stage);
++   return std::max(dominant_member, ChainedPathDelay(prefix_charged + last_stage));
++}
++
+ void parametric_list_based::compute_starting_ending_time_asap(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor v,
+     const unsigned int fu_type, const unsigned int cs, double& current_starting_time, double& current_ending_time,
+@@ -2315,7 +2343,8 @@ void parametric_list_based::compute_starting_ending_time_asap(
+    const auto& op_info = flow_graph.CGetNodeInfo(v);
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                   "-->Computing starting and ending time " + op_info.vertex_name);
+-   current_starting_time = double(cs) * clock_cycle;
++   const auto step_starting_time = double(cs) * clock_cycle;
++   current_starting_time = step_starting_time;
+    bool is_load_store = op_info.node_type & (TYPE_LOAD | TYPE_STORE);
+    bool is_cond_op = op_info.node_type & TYPE_MULTIIF;
+    bool no_chaining_of_load_and_store = parameters->getOption<bool>(OPT_do_not_chain_memories) &&
+@@ -2376,6 +2405,26 @@ void parametric_list_based::compute_starting_ending_time_asap(
+       /// ending time is equal to the connection time plus the controller time and
+       /// the operation ending time
+       double local_ending_time = connection_time + fsm_correction + ending_time.find(from_vertex)->second;
++      /// When the predecessor ends in this same control step the two units are chained, and what stands
++      /// between the step boundary and this operation is one combinational network that synthesis optimizes
++      /// as a whole. The standalone delays summed up along it over-estimate it, so charge the sub-additive
++      /// chain delay instead of the sum.
++      if(schedule.get_cstep_end(from_vertex).second == cs && local_ending_time > step_starting_time)
++      {
++         const auto chain_sum = local_ending_time - step_starting_time;
++         /// The chain behind the predecessor carries its own charge already: the predecessor's starting time
++         /// is where the law put it, not a standalone sum. Split the chain at that point into the prefix the
++         /// law has already rated and the one stage this edge adds, and rate the chain by its dominant member.
++         const auto prefix_charged =
++             std::max(0.0, static_cast<double>(starting_time[from_vertex]) - step_starting_time);
++         const auto last_stage = std::max(0.0, chain_sum - prefix_charged);
++         const auto charged = ChargedChainDelay(prefix_charged, last_stage);
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---Chained after " + from_info.vertex_name + ": accumulated " + STR(chain_sum) +
++                            " as charged prefix " + STR(prefix_charged) + " plus stage " + STR(last_stage) +
++                            ", charged as " + STR(charged));
++         local_ending_time = step_starting_time + charged;
++      }
+       current_starting_time = std::max(current_starting_time, local_ending_time);
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "---current_starting_time of " + op_info.vertex_name + " updated to " +
+@@ -2430,10 +2479,20 @@ void parametric_list_based::compute_exec_stage_time(const unsigned int fu_type,
+ 
+    /// corrections for the memory controllers
+    unsigned int n_cycles = std::max(1u, HLS->allocation_information->get_cycles(fu_type, v, flow_graph));
++   /// The correction below is not a delay, it is the allotment the access is granted: n_cycles whole clock
++   /// periods, less what has to be left for the registers at the far end. That allotment is measured from the
++   /// boundary of the control step the access is offered, and an access chained behind a prefix does not start
++   /// there. Charging it the whole allotment from where it starts spends the prefix twice and pushes the ending
++   /// time past the end of the step by exactly the length of the chain, so MultiCond0 and cannotBeChained0
++   /// refuse the access whenever it is chained at all, at any clock period, however short the chain is. What is
++   /// left of the allotment from where the access really starts is the allotment less the chain in front of it,
++   /// which is the same correction the stage period branch below already applies at the end of this function.
++   const auto chain_offset = std::max(0.0, current_starting_time - double(cs) * clock_cycle);
+    if((HLS->allocation_information->is_indirect_access_memory_unit(fu_type)) &&
+       op_execution_time + setup_hold_time >= clock_cycle * n_cycles)
+    {
+-      op_execution_time = clock_cycle * n_cycles - setup_hold_time - phi_extra_time - scheduling_mux_margins - EPSILON;
++      op_execution_time = std::max(0.0, clock_cycle * n_cycles - chain_offset - setup_hold_time - phi_extra_time -
++                                            scheduling_mux_margins - EPSILON);
+    }
+    if((HLS->allocation_information->is_indirect_access_memory_unit(fu_type)) &&
+       stage_period + setup_hold_time >= clock_cycle)
+@@ -2957,6 +3016,14 @@ bool parametric_list_based::check_non_direct_operation_chaining(
+                                                 HLS->allocation_information->get_memory_var(v_fu_type) :
+                                                 HLS->allocation_information->get_proxy_memory_var(v_fu_type)) >
+            HLS->allocation_information->get_number_channels(v_fu_type);
++   /// The refusal below is about the memory data output of a load feeding another access through the controller
++   /// inside one control step. A store through the controller is the sink of its step: no value leaves it, the
++   /// write commits at the step's own clock edge, and the data it writes arrives through the output registers
++   /// the second cycle of the load buys. So what a chained store adds is one combinational network into the
++   /// write data port, a delay the chained path charge already rates, and not a second read of the memory
++   /// output inside the step. Let the refusal go for an indirect access store; a load keeps it in full, and
++   /// CanBeChained, OPT_do_not_chain_memories and the step budget still veto.
++   const auto v_is_indirect_store = v_is_indirect && (flow_graph.CGetNodeInfo(current_v).node_type & TYPE_STORE);
+ 
+    /// Set of already analyzed operations
+    CustomUnorderedSet<OpGraph::vertex_descriptor> already_analyzed_operations;
+@@ -2979,7 +3046,7 @@ bool parametric_list_based::check_non_direct_operation_chaining(
+       if(cs == schedule.get_cstep_end(current_op).second)
+       {
+          unsigned int from_fu_type = res_binding->get_assign(current_op);
+-         if((flow_graph.CGetNodeInfo(current_op).node_type & TYPE_LOAD) &&
++         if((flow_graph.CGetNodeInfo(current_op).node_type & TYPE_LOAD) && !v_is_indirect_store &&
+             (v_is_indirect or
+              (v_is_one_cycle_direct_access &&
+               HLS->allocation_information->is_one_cycle_direct_access_memory_unit(from_fu_type)) or
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..f83e5eb84 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -150,6 +150,64 @@ class parametric_list_based : public SchedulingStep
+    /// reachable proxy from a given function
+    std::map<std::string, std::set<std::string>> reachable_proxy_functions;
+ 
++   /**
++    * Return the delay the scheduler charges for a chain of operations that share one control step, given the
++    * sum of the standalone delays accumulated along that chain inside the step.
++    *
++    * Every functional unit is characterized on its own, and that characterization is the worst case path from
++    * any of its inputs to any of its outputs. Adding those numbers up along a chain assumes the chain realizes
++    * all of them end to end, which logic synthesis never does: it re-factors across the unit boundaries, folds
++    * the constants and the multiplexers it finds there, and the sensitized path of the merged network is
++    * shorter than the sum of the worst case paths of its parts. The chain delay is therefore sub-additive in
++    * the standalone sum, and the scheduler, which only ever adds, over-estimates it the more it chains.
++    *
++    * The law charged here is R * ln(1 + d / R), with d the standalone sum and R the reference period,
++    * CHAIN_DISCOUNT_PERIOD_FACTOR times the scheduling clock period T:
++    * - its slope at the origin is one, so a single unit in a step is charged exactly what it costs;
++    * - it is concave, so each further unit in the same step is discounted more than the one before it;
++    * - it is unbounded, and crosses T at d = R * (exp(T / R) - 1), so one control step can still hold only
++    *   a bounded amount of standalone delay and the schedule cannot collapse without limit.
++    *
++    * The reference period is the curvature of the law and the one parameter in it. A larger factor discounts
++    * a chain less and lets a step hold less standalone delay before it saturates: the bound is 1.72 budgets
++    * at a factor of 1.0, 1.30 budgets at 2.0, and one budget in the limit of large factors, where the law
++    * degenerates into the stock linear sum. The factor therefore trades the length of the combinational
++    * network inside a control step, and so the critical path logic synthesis realizes, against the number of
++    * control steps the schedule needs.
++    *
++    * @param standalone_sum is the delay accumulated inside the control step by the chain of predecessors
++    * @return the delay charged for that chain
++    */
++   double ChainedPathDelay(double standalone_sum) const;
++
++   /**
++    * Return the delay charged for a chain of operations that share one control step, given the charge the chain
++    * behind the last operation already carries and the one stage that operation's incoming edge adds.
++    *
++    * ChainedPathDelay() rates a chain as one network, and that rating is only meaningful when it is read off the
++    * standalone sum of the whole chain. The scheduler cannot hand it that sum: it visits one edge at a time and
++    * the quantity it has in hand is the predecessor's starting time, which is where this same law already put
++    * the chain behind the predecessor. Applying the law to that quantity applies it once per link, so the
++    * discount compounds along the chain and the charge stops being a rating of the chain at all. Two things go
++    * wrong with it:
++    * - a single unit chained after a long prefix can come out charged less than the prefix alone, so appending
++    *   logic to a path makes the model believe the path got shorter;
++    * - no member of the chain is charged what it costs on its own, although logic synthesis cannot re-factor a
++    *   functional unit against itself and the unit's own characterized delay is a floor on the realized path.
++    *
++    * So rate the chain by its dominant member and let the law decide only above that floor: the charge is the
++    * larger of the already charged prefix, the stage this edge adds, and the law read off the two together.
++    * Where a chain is made of many comparable stages the law still rules and the discount is unchanged; where
++    * one member dominates, that member is charged in full.
++    *
++    * @param prefix_charged is the charge already carried by the chain behind the predecessor, measured from the
++    * start of the control step
++    * @param last_stage is the standalone delay this edge adds: the predecessor's own execution time plus the
++    * connection and controller corrections charged on the edge
++    * @return the delay charged for the chain up to and including that stage
++    */
++   double ChargedChainDelay(double prefix_charged, double last_stage) const;
++
+    /**
+     * Given the control step in which an operation is scheduled, compute the exact starting and ending time of an
+     * operation

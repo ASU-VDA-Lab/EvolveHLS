@@ -1,0 +1,215 @@
+# deriche, generation 9
+# commit 417bc6c4d1e372baa625520169e65a3641dc70a0
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 09
+
+summary: the computed list priority charges each operation for its slack, so the height of an off-critical subtree no longer outranks the longest path of the region
+
+hypothesis: the parent orders the ready list by the height of an operation, the longest path in execution time from it to a sink. The measurement refuted it on its own terms: latency did not move, 60887 cycles against 60889 for the stock order at the same flags, while area rose 1.9 percent, 71050.727 against about 69706, with muxes up to 210. The height credits every tall subtree, on or off the longest path of the region, so a ready operation heading a tall but off-critical subtree takes the leftover chaining budget of the current control step ahead of an operation that is on the longest path. The critical operation is pushed into the next step and the off-critical work starts early and in parallel, which needs its own functional units and its own interconnect and buys no schedule. Add the slack penalty. The mirror of the height walk gives the depth of an operation, the longest path in execution time from a source of the region to it, so the longest path through an operation is depth plus height less its own time and its slack is the longest path of the region less that. The priority becomes the height less SLACK_PENALTY times the slack, at weight one. Operations on the longest path keep their height order among themselves and every other operation falls behind them in proportion to how far off the path it sits. Critical work should then win the leftover budget of each step and the off-critical subtrees should settle into later steps whose units are already paid for, so the area the pure height lost should come back without giving up the latency the height was meant to buy.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 91ef8a6d50e5e4b8e7c947984ad7cb37b681bd54
+
+parent commit: ad9fd268dbe2d628b88da3432690532c1b304995
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.45,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.555157783825; best 0.555471467681
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.555158 against a bar of 0.555471, so it accepts, but by 0.056 percent, the thinnest margin on this pair so far. The tuned score is the same 0.555158: the winner is the attribution trial itself, flags/t001, and none of the five proposals beat it. The gain is not the one the hypothesis predicted. Against the incumbent run, gen-08/flags/on-incumbent, cycles are flat, 60881 against 60886, and control steps and FSM states both rise, 76 to 79 and 90 to 93, so the slack penalty did not shorten the schedule. Area rose too, 57157.816 to 58229.793, up 1.88 percent, with muxes 192 to 201 and MUX2_X1 3739 to 3963: the area the pure height lost did not come back, and the computed priority still spreads the work over more interconnect by about the same 1.9 percent it cost the parent. The whole of the margin is the achieved critical path, 3.869582 ns to 3.816978 ns, down 1.36 percent, which carries the latency term 1.37 percent and just outweighs the area at the 0.6 to 0.4 weights. That is a synthesis-side effect of which operations share a step, not the mechanism that was argued for, so the node is accepted on its number and the mechanism is not confirmed. Performance conflicts fall 420 to 0, as expected from a branch that does not carry the incumbent relaxed chaining budget. The clock_scale ladder under this patch is not monotone and has its minimum at the incumbent value: 1.30 0.556913, 1.38 0.571566, 1.45 0.555158, 1.52 0.560983, so the 1.38 point is a spike worth re-measuring before any node tunes the clock again. inline_max_cost 30 scored 0.555158, exactly the attribution trial, so the threshold has no effect between 30 and 60 and the called float helpers are inlined at neither. enable_fsmx was measured for the first time on this pair and is slightly worse, 0.557928. The reference trial is 0.768466.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index 33a409889..b79044e2d 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -520,6 +520,23 @@ void parametric_list_based::CheckSchedulabilityConditions(
+ 
+ const double parametric_list_based::EPSILON = 0.000000001;
+ 
++/// Weight of the slack penalty carried by the computed fixed priority.
++///
++/// The computed priority of an operation is its height, the longest path in execution time from it to a
++/// sink of the region. The height alone credits every tall subtree, whether or not that subtree lies on the
++/// longest path of the region: an operation that heads a tall but off-critical subtree leaves the ready
++/// list ahead of an operation that is on the longest path, takes the leftover chaining budget of the
++/// current control step, and pushes the critical operation into the next one. The schedule does not get
++/// shorter, and the off-critical work that started early needs its own functional units and its own
++/// interconnect.
++///
++/// The penalty charges an operation for its slack, the difference between the longest path of the region
++/// and the longest path through that operation, both in execution time. At weight one, an operation gives
++/// up exactly one unit of priority per unit of slack, so operations on the longest path keep their height
++/// order among themselves and every other operation falls behind them in proportion to how far off the
++/// longest path it sits.
++static const double SLACK_PENALTY = 1.0;
++
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
+ enum ResourceAttribute
+@@ -1034,7 +1051,12 @@ bool parametric_list_based::exec(
+          /// starts a long dependence chain then leaves the ready list first, and because the height is
+          /// measured in time rather than in control steps it also orders operations that share a control
+          /// step. A priority read from the constraints file always wins over the computed one.
++         ///
++         /// The height is charged a penalty for the slack of the operation, see SLACK_PENALTY. The slack
++         /// needs the depth of the operation as well, the longest path in execution time from a source of
++         /// the region to it, so both lengths are computed by the same walk in opposite directions.
+          CustomUnorderedMap<OpGraph::vertex_descriptor, double> op_height;
++         CustomUnorderedMap<OpGraph::vertex_descriptor, double> op_slack;
+          {
+             /// Time charged to one operation: its execution time, or the control steps it occupies when it
+             /// spans more than one.
+@@ -1049,52 +1071,93 @@ bool parametric_list_based::exec(
+                }
+                return charged;
+             };
+-            /// flow_graph is the region's dependence graph without the feedback edges, so it is acyclic and
+-            /// a post-order walk of it visits every successor of an operation before the operation itself.
+-            /// The walk keeps its own stack: a function can hold thousands of operations in one chain.
+-            CustomUnorderedSet<OpGraph::vertex_descriptor> visited;
+-            std::vector<std::pair<OpGraph::vertex_descriptor, bool>> to_visit;
+-            for(const auto seed : Operations)
+-            {
+-               if(visited.find(seed) != visited.end())
+-               {
+-                  continue;
++            /// The operations adjacent to one operation, downstream when forward is true and upstream when
++            /// it is false. Collected into a vector so that one walk serves both directions.
++            const auto adjacent = [&](const OpGraph::vertex_descriptor v,
++                                      bool forward) -> std::vector<OpGraph::vertex_descriptor> {
++               std::vector<OpGraph::vertex_descriptor> result;
++               if(forward)
++               {
++                  for(const auto& oe : flow_graph.out_edges(v))
++                  {
++                     result.push_back(flow_graph.target(oe));
++                  }
+                }
+-               to_visit.emplace_back(seed, false);
+-               while(!to_visit.empty())
++               else
+                {
+-                  const auto current = to_visit.back();
+-                  to_visit.pop_back();
+-                  if(current.second)
++                  for(const auto& ie : flow_graph.in_edges(v))
+                   {
+-                     double successor_height = 0.0;
+-                     for(const auto& oe : flow_graph.out_edges(current.first))
+-                     {
+-                        const auto target = flow_graph.target(oe);
+-                        const auto height_it = op_height.find(target);
+-                        if(height_it != op_height.end())
+-                        {
+-                           successor_height = std::max(successor_height, height_it->second);
+-                        }
+-                     }
+-                     op_height[current.first] = successor_height + op_time(current.first);
+-                     continue;
++                     result.push_back(flow_graph.source(ie));
+                   }
+-                  if(visited.find(current.first) != visited.end())
++               }
++               return result;
++            };
++            /// flow_graph is the region's dependence graph without the feedback edges, so it is acyclic and
++            /// a post-order walk of it visits every operation adjacent to an operation in the direction of
++            /// the walk before the operation itself. The walk keeps its own stack: a function can hold
++            /// thousands of operations in one chain. The length of an operation is the longest path from it
++            /// to the far end of the region in that direction, its own time included.
++            const auto longest_path = [&](bool forward,
++                                          CustomUnorderedMap<OpGraph::vertex_descriptor, double>& length) {
++               CustomUnorderedSet<OpGraph::vertex_descriptor> visited;
++               std::vector<std::pair<OpGraph::vertex_descriptor, bool>> to_visit;
++               for(const auto seed : Operations)
++               {
++                  if(visited.find(seed) != visited.end())
+                   {
+                      continue;
+                   }
+-                  visited.insert(current.first);
+-                  to_visit.emplace_back(current.first, true);
+-                  for(const auto& oe : flow_graph.out_edges(current.first))
++                  to_visit.emplace_back(seed, false);
++                  while(!to_visit.empty())
+                   {
+-                     const auto target = flow_graph.target(oe);
+-                     if(operations.find(target) != operations.end() && visited.find(target) == visited.end())
++                     const auto current = to_visit.back();
++                     to_visit.pop_back();
++                     if(current.second)
++                     {
++                        double adjacent_length = 0.0;
++                        for(const auto next : adjacent(current.first, forward))
++                        {
++                           const auto length_it = length.find(next);
++                           if(length_it != length.end())
++                           {
++                              adjacent_length = std::max(adjacent_length, length_it->second);
++                           }
++                        }
++                        length[current.first] = adjacent_length + op_time(current.first);
++                        continue;
++                     }
++                     if(visited.find(current.first) != visited.end())
++                     {
++                        continue;
++                     }
++                     visited.insert(current.first);
++                     to_visit.emplace_back(current.first, true);
++                     for(const auto next : adjacent(current.first, forward))
+                      {
+-                        to_visit.emplace_back(target, false);
++                        if(operations.find(next) != operations.end() && visited.find(next) == visited.end())
++                        {
++                           to_visit.emplace_back(next, false);
++                        }
+                      }
+                   }
+                }
++            };
++            CustomUnorderedMap<OpGraph::vertex_descriptor, double> op_depth;
++            longest_path(true, op_height);
++            longest_path(false, op_depth);
++            /// The longest path through an operation charges its own time once. The longest path of the
++            /// region is the largest of them, so every slack is at or above zero up to rounding.
++            CustomUnorderedMap<OpGraph::vertex_descriptor, double> op_through;
++            double critical_path = 0.0;
++            for(const auto op : Operations)
++            {
++               const auto through = op_depth[op] + op_height[op] - op_time(op);
++               op_through[op] = through;
++               critical_path = std::max(critical_path, through);
++            }
++            for(const auto op : Operations)
++            {
++               op_slack[op] = std::max(0.0, critical_path - op_through[op]);
+             }
+          }
+          for(auto op : Operations)
+@@ -1107,7 +1170,8 @@ bool parametric_list_based::exec(
+             else
+             {
+                /// A thousandth of a control step is the resolution of the computed priority.
+-               priority_value[op] = static_cast<int>(op_height[op] * 1000.0 / clock_cycle);
++               priority_value[op] =
++                   static_cast<int>((op_height[op] - SLACK_PENALTY * op_slack[op]) * 1000.0 / clock_cycle);
+             }
+          }
+          Priority = refcount<priority_data<int>>(new priority_fixed(priority_value));

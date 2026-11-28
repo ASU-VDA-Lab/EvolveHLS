@@ -1,0 +1,149 @@
+# symm, generation 32
+# commit d50c8d083e890f31912ba2fbd8501f27d24f4a88
+
+experiment: polybench-lane-b__nangate45__symm
+
+itr-count: 32
+
+summary: the fixed-priority list metric charges each operation the longest chain of unchainable calls still waiting behind it, each weighted by its span, instead of giving every operation the same priority and letting the alphabetical order of SSA names decide
+
+hypothesis: under scheduler=list1 the STATIC_FIXED metric has no heuristic in it at all. get_scheduling_priority is written by an XML constraints file and there is none, so reading that empty map by vertex name default-constructs 0 for every operation and PrioritySorter falls through to its tie-break: the order inside each functional unit ready queue is the alphabetical order of the SSA names. On symm the contended queues are the one-channel BMEMORY_CTRLN, which carries three loads and a store per iteration of BB2, and the one-instance soft-float helpers, so that order is what sets the length of the body. Merge the three references into it. gen-02 found what a late placement costs: an unregistered, non-pipelined, multi-cycle EXTERNAL call may not start in the step its operand arrives in, which is cannotBeChained3 in this file, and nothing can be chained into the step it ends in either, so such a call moves a whole control step whenever an operation it depends on moves one. gen-03 found that a non-pipelined unit is held for every cycle of each operation, so the call costs its whole span and not one cycle. gen-27 found that one instance behind one multiplexer is paid for only when the schedule keeps its call points apart, which is a reason to rank the operations that feed the shared helper against each other rather than by name. So charge every operation the longest chain of such calls that still has to happen after it, each weighted by its span and reached by looking through chainable work, and leave a priority the user wrote deciding first. It should cut cycles: the loads that feed a chain of calls take the single memory channel ahead of the store that ends one, so the calls behind them do not each slip a control step, and BB2 runs at ii 4 on 21890 cycles today.
+
+suite fingerprint: c21da0913407fd8c7ef96af92e5c6f0e50598b06246ce4c0b3abce5919b8b08b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 44dec8e27a9f31ca51b81b8d819d50d688fe5152
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: e1 516e996ad659248338b11dbaee008aec72f1e6a3 3e6c2eae59e55983a4186ca20d27315180bcbeb7 b6373d12784f235468d7283ca13c484a0744a3f2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.6,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.681114744828; best 0.623018719858
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the order reaches the netlist and buys multiplexers with a slot of II. The attribution trial is not inert this time, its rtl.diff is non-empty, and it scores 0.681115 against the bar 0.623019, a reject. What moved: BB2 goes from ii 4 to ii 5 at iteration latency 6, control steps 23 to 24, states 23 to 27 and cycles 21890 to 26048, 19 percent more latency, while area moves only 15781.515 to 15866.634 and the path stays put at 3.33 ns with 4.628 ns of slack. The multiplexer side went the way gen-27 predicted: MUX2_X1 1023 to 962, 61 cells fewer, at unchanged 21 registers and 579 flip flops, with muxes 34 to 38 and storage values 47 to 52. At weight 0.6 on latency a 6 percent cut in multiplexer cells cannot pay for a slot of II. The reading is that the debt measure has the wrong sign for operations that feed one saturated unit: ranking by the unchainable work waiting behind an operation makes every feeder of the one-instance soft-float adder race for the earliest step it can reach, so both adder calls come ready in adjacent slots, and gen-03 measured that II=4 on this loop exists only when the two calls start two slots apart, which the greedy walk then loses. gen-27 named the rule this breaks: one instance behind one multiplexer is paid for by the call points the schedule keeps apart, and this priority makes them compete instead. The next step in this component is the same measure with that sign, spreading the debt across the slots of one saturated non-pipelined unit rather than racing it, and keeping the debt order only between operations on different units. Four flag facts on this netlist. cprf is not inert and 0.9 is a real optimum, 1.0 costing 0.712238 and 0.8 costing 0.703184. clock_scale is still a plateau at 1.6 on the new schedule, 1.5 at 0.708409 and 1.7 at 0.743182, and cprf=1.0 with clock_scale=1.45 is the worst of the pair at 0.776529. no_chain_memories=true costs 0.810600, so memory chaining is carrying this schedule. fsm_encoding=one-hot costs 0.728733, and inline_max_cost=20 is bit-identical to the attribution trial at 0.681114744828, so the inlining decision does not move anywhere between 20 and 300. No proposal beat the attribution trial, so the tuned score is the attribution score, 0.681115, against reference 0.989676.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..3044e4f14 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -1027,9 +1027,107 @@ bool parametric_list_based::exec(
+       {
+          CustomUnorderedMapUnstable<OpGraph::vertex_descriptor, int> priority_value;
+          CustomMap<std::string, int> string_priority_value = HLS->HLS_C->get_scheduling_priority();
++         /// What an operation costs when it is placed one control step later, measured in whole
++         /// control steps rather than in the time its own unit takes.
++         ///
++         /// An unregistered, non-pipelined, multi-cycle external call may not start in the step its
++         /// operand arrives in, however early that is: it is cannotBeChained3 above that says so,
++         /// and nothing can be chained into the step it ends in either. Such a call therefore moves
++         /// a whole control step whenever an operation it depends on moves one, and it occupies its
++         /// unit for every cycle of its latency and not just the cycle it starts in, so what it
++         /// costs is its whole span. Work that can be chained costs nothing by itself: it rides in
++         /// the step the operation ahead of it ends in, so the cost of delaying it is the cost of
++         /// the first call behind it.
++         ///
++         /// So charge every operation the longest chain of such calls that still has to happen
++         /// after it, each weighted by its span and reached by looking through chainable work. The
++         /// operations that compete for one functional unit in the same step are then ranked by
++         /// what their own placement costs: the loads that feed a chain of calls go before the
++         /// store that ends one, and the call points of a one-instance shared helper are ordered by
++         /// the work waiting behind each of them rather than by the alphabetical order of their SSA
++         /// names, which is all the stock metric leaves to decide between them -- the priority it
++         /// reads is written by an XML constraints file and is otherwise zero for every operation.
++         const auto step_cost = [&](const OpGraph::vertex_descriptor v) -> int {
++            if(!(flow_graph.CGetNodeInfo(v).node_type & TYPE_EXTERNAL))
++            {
++               return 0;
++            }
++            unsigned int fu_of_v = 0;
++            /// a call is bound to the single unit that implements it; anything else is chainable
++            /// work as far as this reading goes
++            if(!HLS->allocation_information->is_vertex_bounded_with(v, fu_of_v))
++            {
++               return 0;
++            }
++            if(HLS->allocation_information->get_initiation_time(fu_of_v, v) != 0)
++            {
++               return 0;
++            }
++            const auto n_cycles = HLS->allocation_information->get_cycles(fu_of_v, v, flow_graph);
++            if(n_cycles <= 1 || HLS->allocation_information->is_operation_PI_registered(flow_graph, v, fu_of_v))
++            {
++               return 0;
++            }
++            return static_cast<int>(n_cycles);
++         };
++         /// post-order walk of the operations of this region, so that every operation is charged
++         /// after the operations that follow it have been
++         CustomUnorderedMap<OpGraph::vertex_descriptor, int> step_debt;
++         for(const auto root : Operations)
++         {
++            if(step_debt.find(root) != step_debt.end())
++            {
++               continue;
++            }
++            std::vector<std::pair<OpGraph::vertex_descriptor, bool>> to_visit;
++            to_visit.emplace_back(root, false);
++            while(!to_visit.empty())
++            {
++               const auto current = to_visit.back();
++               to_visit.pop_back();
++               if(!current.second)
++               {
++                  if(step_debt.find(current.first) != step_debt.end())
++                  {
++                     continue;
++                  }
++                  /// charged zero while its successors are being walked, which is also what a
++                  /// cycle in the graph would be charged
++                  step_debt[current.first] = 0;
++                  to_visit.emplace_back(current.first, true);
++                  for(const auto& eo : flow_graph.out_edges(current.first))
++                  {
++                     const auto next = flow_graph.target(eo);
++                     if(operations.count(next) && step_debt.find(next) == step_debt.end())
++                     {
++                        to_visit.emplace_back(next, false);
++                     }
++                  }
++               }
++               else
++               {
++                  int debt = 0;
++                  for(const auto& eo : flow_graph.out_edges(current.first))
++                  {
++                     const auto next = flow_graph.target(eo);
++                     if(!operations.count(next))
++                     {
++                        continue;
++                     }
++                     const auto behind = step_debt.find(next);
++                     const auto through = step_cost(next) + (behind == step_debt.end() ? 0 : behind->second);
++                     debt = through > debt ? through : debt;
++                  }
++                  step_debt[current.first] = debt < CTRL_STEP_MULTIPLIER ? debt : (CTRL_STEP_MULTIPLIER - 1);
++               }
++            }
++         }
+          for(auto op : Operations)
+          {
+-            priority_value[op] = string_priority_value[flow_graph.CGetNodeInfo(op).vertex_name];
++            /// a priority the user wrote still decides first: it is scaled past every debt this
++            /// reading can charge, and the debt only orders the operations it says nothing about
++            priority_value[op] = string_priority_value[flow_graph.CGetNodeInfo(op).vertex_name] * CTRL_STEP_MULTIPLIER +
++                                 step_debt.at(op);
+          }
+          Priority = refcount<priority_data<int>>(new priority_fixed(priority_value));
+          break;

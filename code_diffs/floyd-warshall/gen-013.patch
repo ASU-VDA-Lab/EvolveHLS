@@ -1,0 +1,162 @@
+# floyd-warshall, generation 13
+# commit 859d5c32c1cc8b3199a21ef77c78a50dad52336d
+
+experiment: polybench-lane-b__nangate45__floyd-warshall
+
+itr-count: 13
+
+summary: price a pair with the multiplexer area and delay it would really force before giving it a compatibility edge, instead of with input counts alone
+
+hypothesis: the pairwise compatibility test in cdfc module binding decides whether two operations may share one functional unit instance out of counts alone. weight_computation calls estimate_muxes with do_estimation false, so the two numbers that say what sharing costs, the area of the multiplexers the pair would force on the unit input ports and their delay, are never computed; what survives is total_muxes against the number of inputs. The two tests that can still zero the weight ask whether that count stays under twice the number of inputs, and whether one unit-wide 2-to-1 multiplexer delay fits the slack, whatever multiplexer the pair actually forces. A pair whose operations feed many common consumers escapes both, because n_shared lifts its weight over the threshold and then nothing asks what its own multiplexers cost. The same economics is applied later in slack_based_filtering, but only to an already formed clique, which it can dismantle one vertex at a time, and only for units whose instance count is not externally forced. The new mechanism asks the question at the edge. estimate_muxes now reports the area and delay for this pair, and the compatibility edge is refused when the multiplexer area is not paid back by the one unit instance that sharing saves, or when its delay does not fit the tighter of the two slacks that have to hold it. Dropping the edge is the only move that reaches the netlist here, since the weighted clique solvers in use read an edge weight only as present or absent. Fewer multiplexers in front of the shared units should shorten the achieved critical path, which at 0.6 latency weight is what this pair pays for, and should not cost cycles, because binding runs after scheduling and the schedule is untouched.
+
+suite fingerprint: 9ddfca34be52c259dd3b8e697a568854536d20e18c8bf49638956a8504bbaf2b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: bfaf7e93f3c713c9e6c50a2cc54590b73cf9ac6b
+
+parent commit: 479ac4384b1b27c04b59a8c105a7e23fe13b5b62
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":10,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.511048479548; best 0.511048479548
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism is inert on this kernel. The attribution trial, the patch under the incumbent flags, scores 0.511048479548 against the bar 0.511048479548, equal to twelve digits and not strictly below, so reject. It is not a near miss that better flags could close. No rtl.diff was written beside the attribution run, so the RTL is identical to the incumbent, and every digest field agrees exactly, area 7073.738, 82862 cycles, 11 control steps, 9 states, 4 multiplexers, 4904 instances, 5270 nets, path 1.33ns, effective period 1.36876ns, cell by cell the same netlist. The new price therefore rejected no compatibility edge that the stock tests would have kept. The reason is visible in the run. fu_counts gives nearly one instance per operation, 49 ui_and_node_FU, 41 ui_shr_node_FU, 39 ui_shl_node_FU, 28 ui_select_node_FU, and easy binding already takes 21 of 50 operations before the clique binder runs. These units are small, so the stock cond2 veto, precision at most 8 or normalized area under 2.0, has already zeroed their weight, and the compatibility graph holds no surviving edge for a stricter price to refuse. That matches the pre-run exactly, where every clique solver returns the same RTL and only UNIQUE differs, at 0.994. The sharing UNIQUE removes is not in the population this patch can reach, because cond1 is false for the channel-bound memory units and the new tests are gated on cond1 with it. The flag search added nothing, 7 proposals measured, 0 failed, 0 dropped, and the winner is the attribution trial, so tuned 0.511048479548 equals the attribution score. The search also corrects how the earlier flag trace reads. inline_max_cost=100 is worse here, 0.528752730479, not the 0.514 its rows showed, because those rows sit on compilers whose own attribution was near 1.0 and that plateau was only better than their own broken baseline; 1000 returns the same 0.528752730479, so the plateau above 100 is real but it sits above the incumbent 10, not below it. shared_input_registers=true alone returns 0.511048479548 to the last digit, so the preliminary register binding does not move what the new test measures, which is consistent with the test never firing. fsm_encoding=binary with inline_max_cost=100 gives 0.528752730479, identical to the knob alone, so auto already resolves to binary. enable_fsmx=true is the one untried knob that is not inert, 0.521232170480, still above the bar. registered_inputs=yes is the worst at 0.544154296739. The reference trial, stock low-level values, is 0.542568223654, so the incumbent flag configuration is still worth 0.031 of cost on this compiler. Timing closes with 8.631ns of slack on the nominal clock. What this rules out for the next step in this component is the whole cond1 population. The only functional unit sharing left to change on this kernel sits behind disabling_slack_based_binding, where bambu applies no area or delay test at all, and where the UNIQUE row says the sharing it leaves in is slightly harmful.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp, src/HLS/binding/module/cdfc_module_binding.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..f3b72776c 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -1424,12 +1424,36 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+                   continue;
+                }
+ 
++               pair_sharing_estimate pair_cost;
+                _w = weight_computation(cond1, cond2, *cv1_it, *cv2_it, local_mux_time, dfg, fu, slack_time,
+                                        starting_time,
+ #ifdef HC_APPROACH
+                                        hc,
+ #endif
+-                                       con_rel, controller_delay, fu_prec);
++                                       con_rel, controller_delay, fu_prec, &pair_cost);
++
++               /// Price the pair before it ever reaches the clique solver. The weight above is built out of
++               /// input counts, and the two tests that can still zero it ask whether those counts stay under
++               /// twice the number of inputs, and whether one unit-wide 2-to-1 multiplexer delay fits the
++               /// slack whatever multiplexer the pair actually forces. A pair whose operations feed many
++               /// common consumers escapes both, because n_shared lifts its weight over the threshold, and
++               /// then nothing asks what its own multiplexers cost. Ask here, with the numbers measured for
++               /// this pair: sharing buys multiplexers in exchange for exactly one instance of the unit, so
++               /// refuse the compatibility edge when their area is not paid back by that instance, and
++               /// refuse it when their delay does not fit the slack that has to hold them. Dropping the edge
++               /// is the only move that reaches the netlist here: the weighted clique solvers in use read an
++               /// edge's weight only as present or absent.
++               if(_w > 0 && cond1 && pair_cost.muxes > 0 &&
++                  (pair_cost.mux_delay > pair_cost.tight_slack || pair_cost.mux_area >= resource_area))
++               {
++                  INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                 "---Sharing not paid for between " + cv1_info.vertex_name + " and " +
++                                     cv2_info.vertex_name + ": muxes=" + STR(pair_cost.muxes) + " mux_area=" +
++                                     STR(pair_cost.mux_area) + " resource_area=" + STR(resource_area) +
++                                     " mux_delay=" + STR(pair_cost.mux_delay) + " slack=" +
++                                     STR(pair_cost.tight_slack));
++                  _w = 0;
++               }
+                // std::cerr << "possible sharing between " << cv1_info.vertex_name << " and " << GET_NAME(sdg,
+                // *cv2_it) << ", but.... maybe next time " << _w << " " << mux_time  << " -- " + STR(s2c[*cv1_it]) +
+                // "->" + STR(s2c[*cv2_it])<<  std::endl;
+@@ -2487,7 +2511,7 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+                                             spec_hierarchical_clustering& hc,
+ #endif
+                                             connection_relation& con_rel, double controller_delay,
+-                                            unsigned long long prec)
++                                            unsigned long long prec, pair_sharing_estimate* estimate)
+ {
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                   "-->Weight computation of " + fsdg.CGetNodeInfo(v1).vertex_name + "-->" +
+@@ -2497,6 +2521,10 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+    size_t in1 = con_rel.find(v1)->second.size();
+    size_t in2 = con_rel.find(v2)->second.size();
+    unsigned int total_muxes = 0;
++   /// The multiplexers this pair would force are what sharing really costs: their delay sits in series with
++   /// the unit and their area is paid once per input port. estimate_muxes can report both, so ask it for
++   /// them here and hand them back through estimate, instead of deciding on input counts alone.
++   double mux_area_estimation = 0.0, mux_time_estimation = 0.0;
+    if(in1 == in2)
+    {
+       // std::cerr << "same number of operand" << std::endl;
+@@ -2509,9 +2537,8 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+       converter[v2] = v2;
+       cluster[1] = v2;
+       unsigned int n_shared;
+-      double mux_area_estimation, mux_time_estimation;
+-      estimate_muxes<false, false>(con_rel, prec, mux_time_estimation, mux_area_estimation, cluster, total_muxes,
+-                                   n_shared, converter, HLSMgr, HLS, debug_level);
++      estimate_muxes<true, false>(con_rel, prec, mux_time_estimation, mux_area_estimation, cluster, total_muxes,
++                                  n_shared, converter, HLSMgr, HLS, debug_level);
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "---total_muxes=" + STR(total_muxes) + " n_shared=" + STR(n_shared) +
+                          " n_inputs=" + STR(n_inputs));
+@@ -2586,6 +2613,15 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+    {
+       _w = 31;
+    }
++   if(estimate)
++   {
++      estimate->muxes = total_muxes;
++      estimate->mux_area = mux_area_estimation;
++      estimate->mux_delay = mux_time_estimation;
++      /// the multiplexer stands in front of the unit in the control step the two operations would share, so
++      /// the smaller of the two slacks is the one that has to absorb its delay
++      estimate->tight_slack = std::min(v1_slack, v2_slack);
++   }
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                   "<--Weight of " + fsdg.CGetNodeInfo(v1).vertex_name + "-->" + fsdg.CGetNodeInfo(v2).vertex_name +
+                       " is " + STR(_w));
+diff --git a/src/HLS/binding/module/cdfc_module_binding.hpp b/src/HLS/binding/module/cdfc_module_binding.hpp
+index 4f15537ac..4fbd495b8 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.hpp
++++ b/src/HLS/binding/module/cdfc_module_binding.hpp
+@@ -176,6 +176,21 @@ using connection_relation = CustomUnorderedMap<
+     gc_vertex_descriptor,
+     std::vector<CustomOrderedSet<std::pair<conn_code, std::pair<unsigned int, gc_vertex_descriptor>>>>>;
+ 
++/// What letting two operations share one functional unit instance would cost, as the pairwise weight
++/// computation already measures it on its way to the compatibility weight. The compatibility weight itself
++/// is a small integer built out of counts, so these numbers cannot be read back out of it.
++struct pair_sharing_estimate
++{
++   /// number of multiplexer inputs the pair forces on the unit's input ports, beyond the first of each port
++   unsigned int muxes{0};
++   /// area of those multiplexers, in the same normalized units as compute_normalized_area
++   double mux_area{0.0};
++   /// delay of the deepest of those multiplexers, which sits in series with the unit
++   double mux_delay{0.0};
++   /// the tighter of the two operations' slacks, which is what has to absorb mux_delay
++   double tight_slack{0.0};
++};
++
+ /**
+  * Class managing the module allocation.
+  */
+@@ -205,7 +220,8 @@ class cdfc_module_binding : public fu_binding_creator
+ #ifdef HC_APPROACH
+                           spec_hierarchical_clustering& hc,
+ #endif
+-                          connection_relation& con_rel, double controller_delay, unsigned long long prec);
++                          connection_relation& con_rel, double controller_delay, unsigned long long prec,
++                          pair_sharing_estimate* estimate = nullptr);
+ 
+    void update_slack_starting_time(const OpGraph& fdfg, OpVertexSet& sorted_vertices,
+                                    CustomUnorderedMap<gc_vertex_descriptor, double>& slack_time,

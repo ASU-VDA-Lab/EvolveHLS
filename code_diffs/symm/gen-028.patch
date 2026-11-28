@@ -1,0 +1,57 @@
+# symm, generation 28
+# commit dcc1e67945b2692554b053b30c575542d0d15ce6
+
+experiment: polybench-lane-b__nangate45__symm
+
+itr-count: 28
+
+summary: the setup-hold time credited back to every operation is two register crossings instead of one
+
+hypothesis: under the incumbent flags the setup-hold time is the only padding the scheduler charges and the only per-operation delay credit, so it alone decides how long a chain fits in a control step. timing_model SIMPLE sets estimate_logic_and_connections false, which returns EstimateControllerDelay 0 at allocation_information.cpp:2264 and GetConnectionTime 0 at line 3025, and mux_margins 0 switches off the addCtrlDelay term at parametric_list_based.cpp:781; the chaining test at parametric_list_based.cpp:510 then reduces to op_end plus get_setup_hold_time against the step end. The same constant is the base of get_correction_time at line 2329, which GetTimeLatency subtracts from every library execution time at line 1965. For one operation the two uses cancel exactly, credited delay lib_exec minus s and the test adding s back; for a chain of k operations in one step the total is sum of lib_exec minus k-1 times s, so s is the per-boundary discount and nothing else. A library functional unit is characterised standalone between an input register and an output register and so carries two crossings, while a chain of k of them crosses k+1 boundaries and not 2k, and setup_multiplier sits at an untuned default of 1.0 that removes one crossing and leaves the other double counted on every operation but the first. Two removes both, the factor this file already uses on the same grounds in the single-variable correction at line 2737, cur_sv_exec_time minus 2 setup_time. On nangate45 CGetSetupHoldTime is 0.14314146208305156 ns from ASSIGN_SINGLE_UNSIGNED_FU, so the discount goes 0.1431 to 0.2863 ns and a four-operation chain gains 0.43 ns inside the 7.2 ns budget, about 6 percent more logic per step. It should cut control steps and cycles at unchanged area, the half of the score only gen-15 has moved on this kernel, and it is orthogonal to clock_scale, which lengthens the step rather than discounting the boundary and which gen-24 measured closed on a plateau from 1.55 to 1.60. The risk is that the credit now runs 0.1431 ns per boundary ahead of the truth and a path misses the nominal 5.0 ns clock; the incumbent closes at 3.4057 ns with 1.6 ns of margin.
+
+suite fingerprint: c21da0913407fd8c7ef96af92e5c6f0e50598b06246ce4c0b3abce5919b8b08b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 44dec8e27a9f31ca51b81b8d819d50d688fe5152
+
+parent commit: 2bac8a1219df38aac86009ba3f0c2b243c297e4b
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.6,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: FAIL
+
+verification: FAIL symm, nangate45: co-simulation mismatch. The attribution trial built and simulated but the RTL writes the wrong values into the output array, 477 of 600 elements of memory parameter 4 reported as mismatch with respect to gold reference, then MDPI driver Co-simulation called abort and Sim Driver aborted, exit_code 1 and no result.json
+
+decision: reject
+
+reason: the patch is functionally wrong, not merely too aggressive, and the FAIL is the result. 8 of the 10 trials failed and the attribution trial is one of them, so there is no score for the compiler change: flags/t001 at the incumbent clock_scale 1.60 aborts co-simulation with 477 of 600 output elements wrong, and flags/t003 1.55, t004 1.50, t005 1.45, t006 1.40, t008 timing_model EC at 1.75, t009 rom_duplication and t010 registered_inputs yes all fail the same way. Only two trials survive, and they say exactly where the boundary is: flags/t007, clock_scale 1.65 and otherwise the incumbent configuration, passes at 0.6550034605912658, and the reference trial flags/t002 passes at 0.8187101760548154. So the failure is monotone in the step length, every trial at or below 1.60 wrong and the one above it correct, which is the signature of a credit that lets the scheduler chain a path the hardware cannot complete inside one step: doubling the discount removes 0.1431 ns per boundary, and below a 1.65 step that is enough to place a dependent operation in the same control step as its producer and read the value before it is there. The hypothesis is refuted on its own terms. It argued that a chain of k units crosses k+1 register boundaries and not 2k, so one crossing per operation is double counted; the measurement says the model is not carrying a spare crossing to give back, and the 0.1431 ns that setup_multiplier 1.0 leaves in place is load bearing rather than slack. Three facts for later generations. First, setup_multiplier is closed upward in this component: 2.0 produces incorrect hardware on symm at every clock_scale at or below 1.60, so the only remaining question about it is whether a value below 1.0 helps, and the direction of this failure says it would be worse. Second, the per-operation delay credit and the chaining test share one constant, get_setup_hold_time, and they cancel for a single operation, so any future patch that wants to buy chaining room has to change one of the two uses and not the constant; get_correction_time at line 2329 and parametric_list_based.cpp:510 are the two sites. Third, t007 is a real measurement on this compiler and is not a reason to keep the patch: 0.6550034605912658 is worse than the incumbent 0.6230187224413372, so even the one configuration where the patch is correct loses, and it loses while the attribution trial is a functional failure. The flag search added nothing because there was no valid baseline for it to improve on, and winner is null.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 213dc4a42..86716a158 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3461,7 +3461,15 @@ void AllocationInformation::Initialize()
+ {
+    controller_delay_multiplier =
+        hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("controller_delay_multiplier", HLS_D, 1.0);
+-   setup_multiplier = hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("setup_multiplier", HLS_D, 1.0);
++   /// A library functional unit is characterised standalone, between an input register and an output
++   /// register, so its execution time carries two register crossings. A chain of k such units inside
++   /// one control step crosses k+1 boundaries and not 2k, and the setup-hold time is the per-boundary
++   /// discount that decides how long a chain fits: get_correction_time subtracts one of it from every
++   /// operation's credited delay, and the only padding the chaining test still charges under
++   /// timing-model SIMPLE is one of it on the whole step. One unit removes one crossing and leaves the
++   /// other double counted on every operation but the first; two removes both, the factor this file
++   /// already uses on the same grounds in the single-variable correction below
++   setup_multiplier = hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("setup_multiplier", HLS_D, 2.0);
+    time_multiplier = hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("time_multiplier", HLS_D, 1.0);
+    mux_time_multiplier =
+        hls_manager->GetParameterFromParameterOrDeviceOrDefault<double>("mux_time_multiplier", HLS_D, 1.0);

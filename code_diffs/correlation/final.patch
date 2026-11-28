@@ -1,0 +1,543 @@
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..cc00d096b 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -37,10 +37,13 @@
+ #include "liveVariables.hpp"
+ #include "reg_binding.hpp"
+ #include "storage_value_information.hpp"
++#include "structural_objects.hpp"
+ #include "utility.hpp"
+ 
+ #include <boost/graph/sequential_vertex_coloring.hpp>
+ 
++#include <algorithm>
++#include <limits>
+ #include <vector>
+ 
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+@@ -172,6 +175,130 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                                          boost::graph_traits<conflict_graph>::null_vertex()),
+        color);
+ 
++   /// Width-priced affinity recoloring.
++   /// The elimination order above fixes how many registers are needed, but first fit then hands
++   /// each storage value the lowest register that happens to be free, so which values share a
++   /// register is arbitrary, and that grouping alone decides the muxes feeding the registers and
++   /// the functional unit ports. Choosing the register whose occupants a value is most related to
++   /// does cut that mux network, but it pays for it in flip-flops: reg_binding::compute_bitsize
++   /// sizes every register by its widest occupant, and are_storage_value_compatible only forces
++   /// an equal size on integer and real values, so two unsigned values of the same ceil_pow2
++   /// class but different width may share a register and widen it. So keep the order and the
++   /// register count, and spend the freedom first fit throws away with width as the first key:
++   /// among the registers free for this value, prefer the ones that already cover its width, and
++   /// take the one whose current occupants it is most related to. get_compatibility_weight ranks
++   /// exactly those relations (5 for the same unit instance, 4 for common inputs, 3 for a direct
++   /// producer-consumer pair, 2 for the same unit type, 1 for nothing) and only the weighted
++   /// clique allocator ever reads it; score a register by the summed excess over the
++   /// no-relation baseline of 1, so an unrelated register scores 0 however many values it holds
++   /// and a tie falls back to the lowest register, which is what first fit would pick. An empty
++   /// register takes this value's width whatever is done with it, so it is charged no growth and
++   /// scores 0, and a register is widened only when every free one is too narrow, and then by as
++   /// few bits as possible. A merge therefore never adds a flip-flop, and the register count can
++   /// never rise: the walk only ever uses the registers first fit proved sufficient, and if it
++   /// cannot finish inside them the first-fit binding is kept.
++   const auto reg_count = static_cast<cg_vertices_size_type>(num_colors);
++   const auto NO_COLOR = std::numeric_limits<cg_vertices_size_type>::max();
++   const std::vector<cg_vertices_size_type> first_fit_color(color_vec);
++   std::vector<cg_vertices_size_type> affine_color(cg_num_vertices, NO_COLOR);
++   std::vector<bool> reg_in_use(reg_count, false);
++   std::vector<bool> reg_blocked(reg_count, false);
++   std::vector<long long> reg_affinity(reg_count, 0);
++   /// the width every register has been grown to, and the width every storage value needs: the
++   /// same measure reg_binding::compute_bitsize uses to size the register it builds
++   std::vector<unsigned long long> reg_width(reg_count, 0);
++   std::vector<unsigned long long> sv_width(cg_num_vertices, 0);
++   const auto& svi = HLS->storage_value_information;
++   const auto BH = HLSMgr->CGetFunctionBehavior(funId)->CGetBehavioralHelper();
++   for(unsigned int sv = 0; sv < cg_num_vertices; ++sv)
++   {
++      structural_type_descriptor sv_type(svi->get_variable(sv).first, BH);
++      sv_width[sv] = STD_GET_SIZE(&sv_type);
++   }
++   auto affinity_complete = true;
++
++   for(unsigned int i = 0; i < cg_num_vertices; ++i)
++   {
++      const auto vx = vertex_order[i];
++      const auto vx_index = static_cast<unsigned int>(get(boost::vertex_index, cg, vx));
++      std::fill(reg_blocked.begin(), reg_blocked.end(), false);
++      std::fill(reg_affinity.begin(), reg_affinity.end(), 0);
++      /// a register holding a value this one conflicts with is out of the question
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         const auto adj_color = affine_color[get(boost::vertex_index, cg, adj)];
++         if(adj_color != NO_COLOR)
++         {
++            reg_blocked[adj_color] = true;
++         }
++      }
++      /// any already placed value whose register is still free here is a non-conflicting one, so
++      /// its weight is worth collecting
++      for(unsigned int placed = 0; placed < cg_num_vertices; ++placed)
++      {
++         const auto placed_color = affine_color[placed];
++         if(placed_color != NO_COLOR && !reg_blocked[placed_color])
++         {
++            reg_affinity[placed_color] += svi->get_compatibility_weight(vx_index, placed) - 1;
++         }
++      }
++      auto chosen = NO_COLOR;
++      auto chosen_growth = std::numeric_limits<long long>::max();
++      auto chosen_affinity = -1LL;
++      for(cg_vertices_size_type r = 0; r < reg_count; ++r)
++      {
++         if(reg_blocked[r])
++         {
++            continue;
++         }
++         const auto growth = (reg_in_use[r] && reg_width[r] < sv_width[vx_index]) ?
++                                 static_cast<long long>(sv_width[vx_index] - reg_width[r]) :
++                                 0LL;
++         if(growth < chosen_growth || (growth == chosen_growth && reg_affinity[r] > chosen_affinity))
++         {
++            chosen_growth = growth;
++            chosen_affinity = reg_affinity[r];
++            chosen = r;
++         }
++      }
++      if(chosen == NO_COLOR)
++      {
++         /// this walk cannot finish inside the register count first fit proved sufficient; never
++         /// pay extra registers for affinity, just keep the first-fit binding
++         affinity_complete = false;
++         break;
++      }
++      affine_color[vx_index] = chosen;
++      reg_in_use[chosen] = true;
++      reg_width[chosen] = std::max(reg_width[chosen], sv_width[vx_index]);
++   }
++
++   if(affinity_complete)
++   {
++      /// renumber onto a contiguous range: reg_binding walks 0..used_regs-1 and wants a storage
++      /// value in every one of them
++      std::vector<cg_vertices_size_type> remap(reg_count, NO_COLOR);
++      cg_vertices_size_type next_reg = 0;
++      for(unsigned int i = 0; i < cg_num_vertices; ++i)
++      {
++         THROW_ASSERT(affine_color[i] != NO_COLOR, "every storage value needs a register");
++         if(remap[affine_color[i]] == NO_COLOR)
++         {
++            remap[affine_color[i]] = next_reg;
++            ++next_reg;
++         }
++      }
++      for(unsigned int i = 0; i < cg_num_vertices; ++i)
++      {
++         color_vec[i] = remap[affine_color[i]];
++      }
++      num_colors = next_reg;
++   }
++   else
++   {
++      std::copy(first_fit_color.begin(), first_fit_color.end(), color_vec.begin());
++   }
++
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));
+    const auto states = HLS->fsm_info->vertices();
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..17434aada 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -57,6 +57,9 @@
+ #include "utility.hpp"
+ #include <boost/range/adaptor/reversed.hpp>
+ 
++#include <algorithm>
++#include <set>
++
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+                                                    const HLSFlowStep_Type _hls_flow_step_type)
+@@ -112,6 +115,19 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// Operations whose functional unit carries a result across its own width, so that one copy of it
++/// costs the design more than the operand multiplexer which sharing that copy adds. A carry-propagate
++/// chain or a multiplier array spends about a full adder per bit; steering one more operand into a unit
++/// spends about one two-to-one multiplexer per bit, and this technology prices a full adder above a
++/// multiplexer once the carry is real. Every other operation this pass could cap -- a bitwise and, or,
++/// exclusive or, not, a select, a shift, a concatenation, a type conversion, an equality test -- spends
++/// at most one gate per bit on operands this kernel keeps narrow, below the multiplexer that steering it
++/// would cost, so folding one is a loss at any width and it is left at one instance per operation.
++static const std::set<std::string> carry_width_units = {
++    "add_node",        "sub_node",        "addsub_node", "neg_node",   "ternary_add_node",
++    "ternary_as_node", "ternary_sa_node", "ternary_ss_node", "gep_node",
++    "mul_node",        "widen_mul_node",  "idiv_node",   "irem_node",  "fdiv_node"};
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -204,6 +220,81 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+          }
+       }
+    }
++   /// Stop building copies of an arithmetic unit that no schedule of this function can use at once.
++   ///
++   /// The loop above is the whole of what this pass decides on a kernel whose helpers are all wildcard
++   /// constrained: how many instances of a called *function* the design builds, one each. The same
++   /// question about the units inside each function is left unanswered -- an operation type with no
++   /// instance limit is allocated with none -- and module binding then settles it with a delay test,
++   /// can_be_clustered, which refuses to share any unit whose execution time is under a nanosecond. That
++   /// test stands in for an area question and answers it the wrong way for a wide unit: every
++   /// cheap-but-not-free arithmetic unit gets one copy per operation, and the design pays for copies
++   /// that can never be busy together.
++   ///
++   /// The quantity that says how many copies can ever be busy together is the one the constraint above
++   /// is sized by, measured on units instead of calls: the operations of one type inside a single basic
++   /// block. Two operations in two different blocks are never issued in the same control step, so they
++   /// can always share one unit; inside one block, each operation of the type may need its own copy,
++   /// both when the block is scheduled sequentially and when it is pipelined, because at an initiation
++   /// interval of one every operation of the body is live in its own stage. Capping a type at its
++   /// busiest block's count therefore leaves today's schedule feasible -- it cannot add a control step
++   /// or raise an initiation interval -- and removes only the replication across blocks.
++   ///
++   /// The cap is spent on the types that carry a result across their width, where one unit costs more
++   /// than the multiplexer that steers a second operand into it, and never on the narrow bitwise, select
++   /// and conversion units this kernel is mostly built from.
++   for(const auto funID : reached_from_all)
++   {
++      const auto function_behavior = HLSMgr->CGetFunctionBehavior(funID);
++      if(!function_behavior->CGetBehavioralHelper()->has_implementation())
++      {
++         continue;
++      }
++      /// for each type, its operations in this function and the most of them in any one basic block
++      CustomMap<std::string, unsigned int> type_operations;
++      CustomMap<std::string, CustomMap<unsigned int, unsigned int>> type_operations_per_bb;
++      const auto cfg = function_behavior->GetOpGraph(FunctionBehavior::CFG);
++      for(const auto v : cfg.vertices())
++      {
++         const auto& op_info = cfg.CGetNodeInfo(v);
++         const auto op_name = ir_helper::NormalizeTypename(op_info.GetOperation());
++         if(!carry_width_units.count(op_name))
++         {
++            continue;
++         }
++         ++type_operations[op_name];
++         ++type_operations_per_bb[op_name][op_info.bb_index];
++      }
++      if(type_operations.empty())
++      {
++         continue;
++      }
++      const auto fun_HLS = HLSMgr->get_HLS(funID) ? HLSMgr->get_HLS(funID) : HLS_manager::create_HLS(HLSMgr, funID);
++      for(const auto& [op_name, operations] : type_operations)
++      {
++         unsigned int concurrent = 0;
++         for(const auto& [bb_index, bb_operations] : type_operations_per_bb.at(op_name))
++         {
++            concurrent = std::max(concurrent, bb_operations);
++         }
++         /// no block holds fewer than the function does, so the cap would be the stock behaviour
++         if(concurrent == 0 || operations <= concurrent)
++         {
++            continue;
++         }
++         /// an explicit constraint on this type was someone else's decision, not ours
++         if(fun_HLS->HLS_C->get_number_fu(op_name, WORK_LIBRARY) != INFINITE_UINT)
++         {
++            continue;
++         }
++         fun_HLS->HLS_C->set_number_fu(op_name, WORK_LIBRARY, concurrent);
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                        "---Capping " + op_name + " in " +
++                            function_behavior->CGetBehavioralHelper()->GetFunctionName() + " at " + STR(concurrent) +
++                            " instances: " + STR(operations) + " operations over its blocks, at most " +
++                            STR(concurrent) + " in one of them");
++      }
++   }
+    if(!parameters->isOption(OPT_top_functions_names))
+    {
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+diff --git a/src/HLS/module_allocation/allocation.cpp b/src/HLS/module_allocation/allocation.cpp
+index d4464fd7d..1d6cdd657 100644
+--- a/src/HLS/module_allocation/allocation.cpp
++++ b/src/HLS/module_allocation/allocation.cpp
+@@ -1089,6 +1089,98 @@ void allocation::add_tech_constraint(technology_nodeRef cur_fu, unsigned int tec
+    }
+ }
+ 
++unsigned int allocation::instances_worth_their_multiplexers(unsigned int fu) const
++{
++   const auto constraint = allocation_information->get_number_fu(fu);
++   const auto n_ops = allocation_information->max_number_of_operations(fu);
++   const auto ports = allocation_information->operand_mux_ports(fu);
++   const auto fu_prec = allocation_information->get_prec(fu);
++   const auto unit_area = allocation_information->get_area(fu);
++   if(unit_area <= 0.0 || ports == 0 || n_ops <= constraint)
++   {
++      return constraint;
++   }
++   /// Whole silicon of pinning n_ops operations onto k instances: the k copies of the unit, plus the
++   /// ceil(n_ops/k)-to-1 operand multiplexer that each of the ports operand ports of each copy needs.
++   /// estimate_muxNto1_area counts an N-to-1 multiplexer as N-1 two-to-one ones and returns 0 for N<2,
++   /// so the term disappears exactly when a queue stops existing.
++   const auto silicon = [&](unsigned int k) -> double {
++      const auto queue = (n_ops + k - 1) / k;
++      return static_cast<double>(k) *
++             (unit_area +
++              static_cast<double>(ports) * allocation_information->estimate_muxNto1_area(fu_prec, queue));
++   };
++   auto best_k = constraint;
++   auto best_silicon = silicon(constraint);
++   for(auto k = constraint + 1; k <= n_ops; ++k)
++   {
++      const auto k_silicon = silicon(k);
++      if(k_silicon < best_silicon)
++      {
++         best_k = k;
++         best_silicon = k_silicon;
++      }
++   }
++   return best_k;
++}
++
++void allocation::price_sharing_against_its_multiplexers()
++{
++   /// Make the decision that builds an operand multiplexer network pay for it.
++   ///
++   /// The parent node priced a unit against the whole network its sharing builds, one two-to-one
++   /// multiplexer per operand port, but read that price in cdfc_module_binding::compute_condition2,
++   /// whose compute_condition1 requires an unconstrained unit outside WORK_LIBRARY and PROXY_LIBRARY.
++   /// Every multiplexer on a soft-float kernel is in the caller's operand trees in front of the
++   /// operator modules the caller is pinned to one instance of, which is exactly the case that gate
++   /// excludes, so the price was never read. The reference node's principle says where it should be
++   /// read: the decision that builds a steering network is the decision that must pay for it, and the
++   /// decision that builds these trees is the instance count, which this component owns. So price the
++   /// instance count here, with the parent's measure of the network, and admit the instances that cost
++   /// less than the multiplexers they remove.
++   ///
++   /// Only a unit whose instances are a free choice is touched: a memory or channel-constrained unit,
++   /// a proxy, a directly bound vertex and an already unconstrained type are all left exactly as the
++   /// allocation left them, and the count never falls below the constraint it was given.
++   for(unsigned int fu = 0; fu < allocation_information->get_number_fu_types(); ++fu)
++   {
++      const auto constraint = allocation_information->get_number_fu(fu);
++      if(constraint == INFINITE_UINT || constraint == 0)
++      {
++         continue;
++      }
++      if(!allocation_information->has_to_be_synthetized(fu) || allocation_information->is_vertex_bounded(fu))
++      {
++         continue;
++      }
++      if(allocation_information->is_memory_unit(fu) || allocation_information->is_proxy_memory_unit(fu) ||
++         allocation_information->is_indirect_access_memory_unit(fu) ||
++         allocation_information->get_number_channels(fu) >= 1)
++      {
++         continue;
++      }
++      if(allocation_information->proxy_function_units.count(fu) ||
++         allocation_information->proxy_wrapped_units.count(fu))
++      {
++         continue;
++      }
++      if(!allocation_information->fus_to_node_id.count(fu) || !allocation_information->precision_map.count(fu))
++      {
++         continue;
++      }
++      const auto instances = instances_worth_their_multiplexers(fu);
++      if(instances > constraint)
++      {
++         INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, output_level,
++                        "---Instances of " + allocation_information->get_string_name(fu) + " raised from " +
++                            STR(constraint) + " to " + STR(instances) + ": its " +
++                            STR(allocation_information->max_number_of_operations(fu)) +
++                            " operations build a larger operand multiplexer network than that");
++         allocation_information->tech_constraints[fu] = instances;
++      }
++   }
++}
++
+ bool allocation::check_templated_units(double clock_period, node_kind_prec_infoRef node_info,
+                                        const library_managerRef library, technology_nodeRef current_fu,
+                                        operation* curr_op)
+@@ -2323,6 +2415,9 @@ DesignFlowStep_Status allocation::InternalExec()
+       }
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                      "---Number of complex operations: " + STR(allocation_information->n_complex_operations));
++      /// fus_to_node_id is now filled, so every unit type knows how many operations queue on it and the
++      /// operand multiplexer network its instance count builds can be priced.
++      price_sharing_against_its_multiplexers();
+    }
+    if(!allocation_information->node_id_to_fus.empty() and bb_version == 0)
+    {
+diff --git a/src/HLS/module_allocation/allocation.hpp b/src/HLS/module_allocation/allocation.hpp
+index 81a63fbc9..8a8755294 100644
+--- a/src/HLS/module_allocation/allocation.hpp
++++ b/src/HLS/module_allocation/allocation.hpp
+@@ -156,6 +156,22 @@ class allocation : public HLSFunctionStep
+ 
+    void add_tech_constraint(technology_nodeRef cur_fu, unsigned int tech_constrain_value, unsigned int pos,
+                             bool proxy_constrained);
++
++   /**
++    * Instance count of a functional unit type that is worth the operand multiplexer network it avoids.
++    *
++    * Pinning the n operations mapped on a type onto k instances puts a ceil(n/k)-to-1 multiplexer in front
++    * of every operand port of every instance; that network is what the sharing decision builds, and this
++    * returns the k that minimizes the whole silicon of the choice, instances and network together.
++    * @param fu is the functional unit id
++    * @return the chosen number of instances, never below the current constraint
++    */
++   unsigned int instances_worth_their_multiplexers(unsigned int fu) const;
++
++   /**
++    * Revise every finite instance constraint so that the decision pays for the network it builds.
++    */
++   void price_sharing_against_its_multiplexers();
+    bool check_templated_units(double clock_period, node_kind_prec_infoRef node_info, const library_managerRef library,
+                               technology_nodeRef current_fu, operation* curr_op);
+    bool check_for_memory_compliancy(bool Has_extern_allocated_data, technology_nodeRef current_fu,
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..b3862cd89 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2323,6 +2323,12 @@ std::string AllocationInformation::get_latency_string(const std::string& lat) co
+ }
+ 
+ #define ARRAY_CORRECTION 0
++
++/// Largest share of a single-cycle unit's credited delay that the chained-operation register
++/// overhead credit may take back. Half keeps every unit at least half of its own logic delay, so
++/// the credit can only matter where the characterization overhead dominates the logic.
++static const double CHAINING_OVERHEAD_FRACTION = 0.5;
++
+ double AllocationInformation::get_correction_time(unsigned int fu, const std::string& operation_name,
+                                                   unsigned int n_ins) const
+ {
+@@ -2739,6 +2745,35 @@ double AllocationInformation::get_correction_time(unsigned int fu, const std::st
+          res_value = res_value + correction;
+       }
+    }
++   /// Chained-operation register overhead credit.
++   /// A unit's characterized execution time is a register-to-register measurement: besides the one
++   /// setup time removed above it still carries the launching register's clock-to-output delay and
++   /// the load the characterization drove. That overhead is paid once by the control step, not by
++   /// every operation chained inside it, so charging it per operation counts it again at each link
++   /// of a chain. Credit one further register delay to the combinational, non-memory units, and
++   /// never take more than CHAINING_OVERHEAD_FRACTION of the delay the unit is about to be credited
++   /// with, so that a wide or deep unit -- whose time is real logic -- keeps its delay while the
++   /// shallow bit-level operations stop paying the overhead over and over along a chain.
++   if(memory_type.empty() && memory_ctrl_type.empty() && elmt_bitsize == 0 && !is_a_proxy && !is_single_variable &&
++      has_to_be_synthetized(fu))
++   {
++      const auto fu_operation =
++          GetPointerS<functional_unit>(current_fu)->get_operation(ir_helper::NormalizeTypename(operation_name));
++      const auto op_timing = fu_operation ? GetPointer<operation>(fu_operation) : nullptr;
++      if(op_timing && op_timing->time_m && op_timing->time_m->get_cycles() == 0 &&
++         op_timing->time_m->get_initiation_time() == 0u)
++      {
++         const auto credited_delay = time_m_execution_time(op_timing) - res_value;
++         if(credited_delay > 0.0)
++         {
++            const auto overhead_credit =
++                std::min(get_setup_hold_time(), CHAINING_OVERHEAD_FRACTION * credited_delay);
++            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                           "---Applying chained-operation register overhead credit " + STR(overhead_credit));
++            res_value = res_value + overhead_credit;
++         }
++      }
++   }
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Correction is " + STR(res_value));
+    return res_value;
+ }
+@@ -2793,11 +2828,58 @@ double AllocationInformation::estimate_call_delay() const
+    return call_delay;
+ }
+ 
++unsigned int AllocationInformation::operand_mux_ports(const unsigned int fu_name) const
++{
++   THROW_ASSERT(fu_name < get_number_fu_types(), "functional unit id not meaningful");
++   const auto fu_nodes = fus_to_node_id.find(fu_name);
++   if(fu_nodes == fus_to_node_id.end())
++   {
++      return 1;
++   }
++   unsigned int ports = 0;
++   for(const auto node_id : fu_nodes->second)
++   {
++      if(node_id == ENTRY_ID || node_id == EXIT_ID)
++      {
++         continue;
++      }
++      std::vector<std::tuple<unsigned int, unsigned int>> required;
++      ir_helper::get_required_values(required, IRM->GetIRNode(node_id));
++      const auto node_ports = static_cast<unsigned int>(required.size());
++      if(node_ports > ports)
++      {
++         ports = node_ports;
++      }
++   }
++   return ports > 0 ? ports : 1;
++}
++
+ double AllocationInformation::compute_normalized_area(unsigned int fu_s1) const
+ {
+-   double mux_area = estimate_mux_area(fu_s1);
+-   double resource_area =
+-       is_single_bool_test_select_node_units(fu_s1) ? (mux_area > 1 ? (mux_area - 1) : 0) : get_area(fu_s1);
++   const double single_mux_area = estimate_mux_area(fu_s1);
++   double resource_area = is_single_bool_test_select_node_units(fu_s1) ?
++                              (single_mux_area > 1 ? (single_mux_area - 1) : 0) :
++                              get_area(fu_s1);
++   /// Price a unit against the whole operand multiplexer network its own sharing builds.
++   ///
++   /// This ratio is the only question module binding asks about a unit's area: compute_condition2
++   /// drops the compatibility edge between two operations, so forbidding them a shared instance,
++   /// when the unit they would share is worth less than a couple of multiplexers. The measure it
++   /// reads is built from estimate_mux_area, one two-to-one multiplexer of the unit's precision,
++   /// while sharing an instance between two operations puts one such multiplexer in front of
++   /// *every* operand port the unit reads: a two-operand adder is credited half the network its
++   /// own sharing builds and a three-operand select a third of it. That is the same gap the
++   /// reference node found on the delay side, a multiplexer that the decision building it is not
++   /// charged for, and here it biases every decision one way, towards sharing.
++   ///
++   /// So divide the unit's area by one two-to-one multiplexer per operand port. A unit whose own
++   /// silicon is smaller than that network -- the bit-level adders, subtractors, shifters and
++   /// comparators the soft-float operator modules are full of -- falls under the threshold and its
++   /// cheap pairs lose their compatibility edge, so binding gives them an instance each instead of
++   /// a multiplexer, while a multiplier or a divider, worth many multiplexers whichever way it is
++   /// counted, keeps sharing. The numerator is left exactly as it was, single multiplexer included,
++   /// because a single-bool-test select node *is* one multiplexer however many ports it reads.
++   const double mux_area = single_mux_area * static_cast<double>(operand_mux_ports(fu_s1));
+    if(resource_area > mux_area && resource_area - mux_area < 4)
+    {
+       resource_area = mux_area;
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..487267d5d 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -746,6 +746,18 @@ class AllocationInformation
+     */
+    std::string get_string_name(unsigned int fu_name) const;
+ 
++   /**
++    * Number of operand ports of a functional unit type that a sharing decision has to multiplex.
++    *
++    * Sharing one instance of a unit between two operations puts a two-to-one multiplexer in front
++    * of every operand port the unit reads, not just one: the port count is therefore the number of
++    * multiplexers the sharing decision builds. It is taken as the largest number of values any
++    * operation mapped on the type reads, and never less than one.
++    * @param fu_name is the functional unit id
++    * @return the number of operand ports of fu_name, at least 1
++    */
++   unsigned int operand_mux_ports(unsigned int fu_name) const;
++
+    /**
+     * compute a number representing the "weight" of the functional unit
+     * @param fu_s1 is the functional unit id

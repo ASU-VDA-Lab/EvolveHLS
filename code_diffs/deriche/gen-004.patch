@@ -1,0 +1,123 @@
+# deriche, generation 4
+# commit b200f8ea31bf46a49febb89a107b3a2c264f4174
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 04
+
+summary: chordal register coloring picks the free register a value has the most affinity with instead of the lowest numbered one
+
+hypothesis: chordal_coloring_register colors the conflict graph with boost::sequential_vertex_coloring, which hands every storage value the smallest color its already colored neighbours leave free. The choice among the free colors is thrown away, and it is not a free choice: every distinct functional unit writing a value bound to one register is one more source on that register data input, which mux_connection_binding turns into a mux tree. bambu already measures that affinity in StorageValueInformation::get_compatibility_weight -- 5 for the same unit instance, 4 for common inputs, 3 and 2 for the same unit, 1 for no relation -- but only the weighted clique allocator reads it, so under the incumbent CHORDAL_COLORING it reaches nothing. The patch walks the same maximum cardinality search order and, among the registers still free for a value, takes the one with the largest summed weight above the indifferent 1; a new register is opened only when none is free, so the register count keeps the bound first fit reaches, and ties go to the smallest index, so a value with no affinity lands exactly where first fit put it. deriche holds 32 bit float temporaries written by the __float_mule, __float_adde and __float_sube instances, so giving each register one producer should cut MUX2 cells (area, weight 0.4) and shorten the register input path, hence the effective period (latency, weight 0.6, since latency is cycles times effective period) at unchanged cycles.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.45,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.593463543204; best 0.583470637028
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.593464 against a bar of 0.583471, so the compiler change is 1.7 percent worse than the incumbent and rejects. The mechanism fired and reached the netlist: rtl.diff is non-empty in flags/t001, and against the incumbent run at the identical flags the mux count falls exactly as the hypothesis predicted, MUX2_X1 5111 to 4524 (down 11.5 percent), mux objects 206 to 196, total area 69821.016 to 68297.094 (down 2.2 percent), with the register count unmoved at 35 (LB 34), storage values unmoved at 221 and cycles identical at 62663 over 77 control steps. It still lost, and it lost on the half of the cost that weighs more: the achieved critical path grew from 3.513 ns to 3.694 ns (up 5.2 percent), and with cycles equal that is the whole latency term, 5.2 percent at weight 0.6 against 2.2 percent of area at weight 0.4. Both runs critical paths start at the controller present_state and end at a register input (reg_0.reg_out1), so the likely cause is that concentrating the high affinity values into one register deepens that one register mux and its select decode even while the total mux count drops, and the period follows the worst register, not the average one. The next step in this component is to cap how many values one register may collect, or to weigh the affinity against the depth the register already has. The tuned score is 0.582120, from proposal 3, shared_input_registers true with clock_scale 1.45, measured at flags/t005: 60894 cycles over 76 control steps, 68573.734 area, 188 muxes, MUX2_X1 4204 and zero performance conflicts against the attribution trials 12. That is the first configuration on this pair to beat the incumbent bar, by 0.23 percent, and it is a direct consequence of the patch: shared_input_registers is the switch for the 6, 7 and 8 weights of get_compatibility_weight, the ones that reward two values driving the same operand port of a multiplier or ternary adder, and before this patch no chordal binding read them. Alone it is worse than the attribution trial (0.602684 at flags/t004), so it only pays once the clock budget is relaxed. The clock_scale ladder under this patch puts the optimum near 1.40 to 1.45: 1.33 is 0.593464, 1.40 0.583661, 1.45 0.584407, 1.52 0.586688, and 1.52 with shared_input_registers 0.590675. constmultdiv_score is inert here, area and delay both score 0.593464, equal to the attribution trial to twelve digits.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..de66a36ef 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -165,12 +165,76 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+       }
+    }
+ 
+-   /// sequential vertex coloring based on left edge sorting
+-   auto num_colors = boost::sequential_vertex_coloring(
+-       cg,
+-       boost::make_iterator_property_map(vertex_order.begin(), boost::identity_property_map(),
+-                                         boost::graph_traits<conflict_graph>::null_vertex()),
+-       color);
++   /// Sequential vertex coloring over the same left edge sorting, but the free
++   /// register is picked by affinity instead of by the smallest index.
++   ///
++   /// boost::sequential_vertex_coloring gives every storage value the smallest
++   /// colour its already coloured neighbours leave free. Which values end up in
++   /// one register is then an accident of the numbering, and it is not a free
++   /// choice: every distinct functional unit writing a value bound to a register
++   /// is one more source on that register's data input, which
++   /// mux_connection_binding turns into a mux tree. get_compatibility_weight
++   /// already measures that affinity -- 5 for the same unit instance, 4 for
++   /// common inputs, 3 and 2 for the same unit, 1 for no relation -- but only
++   /// the weighted clique allocator reads it.
++   ///
++   /// A new register is opened only when no existing one is free, so the number
++   /// of registers keeps the bound first fit reaches, and ties go to the
++   /// smallest index, so a value with no affinity anywhere lands exactly where
++   /// first fit put it.
++   const auto UNCOLORED = static_cast<cg_vertices_size_type>(cg_num_vertices);
++   for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
++   {
++      color[boost::vertex(vindex, cg)] = UNCOLORED;
++   }
++   cg_vertices_size_type num_colors = 0;
++   /// the storage values already bound to each register, to weigh a candidate against
++   std::vector<std::vector<unsigned int>> color_members;
++   std::vector<bool> taken_by_neighbour;
++   for(unsigned int i = 0; i < cg_num_vertices; ++i)
++   {
++      const auto vx = vertex_order[i];
++      const auto vx_index = static_cast<unsigned int>(get(boost::vertex_index, cg, vx));
++      taken_by_neighbour.assign(num_colors, false);
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         const auto adj_color = color[adj];
++         if(adj_color != UNCOLORED)
++         {
++            taken_by_neighbour[adj_color] = true;
++         }
++      }
++      /// the free register this value shares the most with; -1 means none is free
++      long long best_affinity = -1;
++      cg_vertices_size_type chosen = num_colors;
++      for(cg_vertices_size_type c = 0; c < num_colors; ++c)
++      {
++         if(taken_by_neighbour[c])
++         {
++            continue;
++         }
++         long long affinity = 0;
++         for(const auto member : color_members[c])
++         {
++            /// only what the weight says above the indifferent 1, so a register
++            /// holding many unrelated values does not win on size alone
++            affinity += HLS->storage_value_information->get_compatibility_weight(vx_index, member) - 1;
++         }
++         if(affinity > best_affinity)
++         {
++            best_affinity = affinity;
++            chosen = c;
++         }
++      }
++      if(best_affinity < 0)
++      {
++         chosen = num_colors;
++         ++num_colors;
++         color_members.emplace_back();
++      }
++      color[vx] = chosen;
++      color_members[chosen].push_back(vx_index);
++   }
+ 
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));

@@ -1,0 +1,114 @@
+# symm, generation 3
+# commit 3e6c2eae59e55983a4186ca20d27315180bcbeb7
+
+experiment: polybench-lane-b__nangate45__symm
+
+itr-count: 03
+
+summary: a multi-cycle operation takes a step of a pipelined loop only when its unit is free in every slot the operation spans, not only in the slot it starts in
+
+hypothesis: in the modulo schedule of a pipelined loop (exec<true>), the unit of a non-pipelined multi-cycle operation is booked one slot at a time: the start slot when the operation is placed, and the later slots only one cycle afterwards, when the operation turns up in live_vertices. By then the step is chosen, so a unit already taken in a later slot is not a reason to pick another step -- it is the end of the whole attempt at this II (tabu_table.clear(); return false). On symm BB2 the soft-float adder is a one-instance two-cycle call used twice per iteration, so it alone asks for four of the II slots: II=4 is exactly feasible and demands the two calls start two slots apart, while the greedy walk commits to the first free start slot and learns of the clash a cycle too late. Look the span ahead and read a taken slot as a busy unit, so the operation waits for a step whose whole span is free and the II survives. It should cut cycles, and so latency: the log reports minII=3, maxII=7, II=5 for BB2, and cycles track the II almost exactly (II=6 gave 31610, II=5 gives 26993), so one slot off the II is worth about a fifth of the latency, at no area.
+
+suite fingerprint: c21da0913407fd8c7ef96af92e5c6f0e50598b06246ce4c0b3abce5919b8b08b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.65,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.7378761041; best 0.7378761041
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: inert under the incumbent flags. The attribution trial carries rtl_fingerprint 37849b10fa1c0681, the same hash as the incumbent run, so area 15887.647, cycles 26993, the 3.745 ns path, 26 control steps, 29 states and BB2 at minII=3, maxII=7, II=5, iteration latency 7 are all unchanged, and the score matches the bar to the last digit, 0.737876 against 0.737876, a reject. The lookahead never fired: a successful attempt cannot trip it, which II=5 confirms, and the II=4 attempt still died on a condition it does not see. Two readings for the next step. First, the resource bound on this loop is 4, not the minII=3 the log prints: compute_minmaxII takes resMII as ceil(ops/instances) and so charges the adder 2 for two operations, while a non-pipelined unit is held for every cycle of each operation, 2 x 2 = 4 of the slots; the multiplier, one cycle and three operations, asks 3, and the single BMEMORY_CTRLN carries three loads and one store. So II=4 needs two saturated resources packed perfectly at once and II=3 is impossible, which is where the attempt that is still being tried and still failing goes. Second, what to look at in exec<true> is the hard abort rather than the slot: a live vertex that finds its unit, its LOAD_STORE_OP or its RW_F attribute taken in the slot ends the II outright, as do the feedback pair check and the rule that a MULTIIF must land in the last slot of the window; none of these postpones anything. The flag search found far more than the patch: tuned 0.690523 on proposal 4, enable_fsmx with clock_scale=1.65, against reference 0.989676. It keeps cycles at 26993 and takes the path from 3.745 ns to 3.315 ns for 0.7 percent more area, 15991.9 against 15887.6, and the critical path leaves the adder proxy (p_float_adde8m23b_127nih_72 registers at 3.70 ns) for reg_18 in the kernel datapath at 3.28 ns. The two knobs interact: enable_fsmx alone at 1.75 cost 0.752931, worse than the attribution trial, and clock_scale=1.65 alone 0.718759, while together they reach 0.690523; 1.9 gave 0.731524, 1.55 0.768372, so the period floor sits at 1.65, below the 1.75 the pair had adopted.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..00f78c762 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -548,6 +548,9 @@ struct resource_table
+    bool hasResource(unsigned fu);
+    void initResource(unsigned fu, unsigned n);
+    unsigned& getRefResource(unsigned fu);
++   /// how many instances of fu are taken in the slot of control step cs, counted from the
++   /// first step of this schedule; for a modulo schedule that is the slot cs belongs to
++   unsigned getResource(unsigned fu, unsigned cs);
+    unsigned& getRefAttribute();
+    unsigned& getRefAttribute(unsigned cs);
+    unsigned getDConstraint(unsigned constraintID);
+@@ -587,6 +590,12 @@ struct resource_table<true>
+       THROW_ASSERT(hasResource(fu), "unexpected condition");
+       return used_resources.at(current_cycle).at(fu);
+    }
++   unsigned getResource(unsigned fu, unsigned cs)
++   {
++      const auto& slot = used_resources.at(cs % II);
++      const auto fu_it = slot.find(fu);
++      return fu_it == slot.end() ? 0 : fu_it->second;
++   }
+    unsigned getDConstraint(unsigned constraintID)
+    {
+       if(Dconstraints.at(current_cycle).find(constraintID) == Dconstraints.at(current_cycle).end())
+@@ -644,6 +653,11 @@ struct resource_table<false>
+       THROW_ASSERT(hasResource(fu), "unexpected condition");
+       return used_resources.at(fu);
+    }
++   unsigned getResource(unsigned fu, unsigned)
++   {
++      const auto fu_it = used_resources.find(fu);
++      return fu_it == used_resources.end() ? 0 : fu_it->second;
++   }
+    unsigned& getRefAttribute()
+    {
+       return used_attribute;
+@@ -1253,6 +1267,39 @@ bool parametric_list_based::exec(
+                }
+                bool schedulable =
+                    used_resources.getRefResource(fu_type) != HLS->allocation_information->get_number_fu(fu_type);
++               /// A non-pipelined multi-cycle operation holds its unit for every cycle of its latency, so in a
++               /// modulo schedule the unit has to be free in every slot the operation spans, not only in the
++               /// slot it starts in: the later slots are the slots the following iterations start in. Those
++               /// slots are only asked for one cycle later, when the operation is already placed and live, and
++               /// a unit taken there is not a reason to pick another step but the end of the whole attempt at
++               /// this II. Look the span ahead and read a taken slot as a busy unit, so that the operation
++               /// waits for a step whose whole span is free. This decides the II on a unit whose operations
++               /// fill every slot of it: there the only arrangement that fits is the one where each operation
++               /// starts its span between the spans of the others, and a greedy walk that commits to the first
++               /// free start slot finds it only by luck.
++               if(LPBB_predicate && schedulable)
++               {
++                  const auto span = HLS->allocation_information->get_cycles(fu_type, current_vertex, flow_graph);
++                  const auto pipelined_unit =
++                      HLS->allocation_information->get_initiation_time(fu_type, current_vertex) != 0;
++                  if(!pipelined_unit && span > 1)
++                  {
++                     const auto available = HLS->allocation_information->get_number_fu(fu_type);
++                     /// a span longer than the II would overlap itself, which minIIBC already rules out
++                     const unsigned int held_span = span < LP_II ? span : LP_II;
++                     for(unsigned int held = 1; held < held_span; ++held)
++                     {
++                        if(used_resources.getResource(fu_type, current_cycle + held - initialCycle) >= available)
++                        {
++                           INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                          "---No free resource in the slot of cycle " + STR(current_cycle + held) +
++                                              ", which " + current_info.vertex_name + " would still hold");
++                           schedulable = false;
++                           break;
++                        }
++                     }
++                  }
++               }
+                auto update_Infeasible = [&]() -> bool {
+                   unsigned infeasable_value;
+                   if(infeasable_counter.find(current_vertex) == infeasable_counter.end())

@@ -1,0 +1,152 @@
+# gramschmidt, generation 41
+# commit 029c6b6fb51e8a62c5e45410217371d702587aa0
+
+experiment: polybench-lane-b__nangate45__gramschmidt
+
+itr-count: 41
+
+summary: scheduling: order two equally mobile ready operations by the deadline their own ALAP measured, instead of by which of their statement names comes first in the alphabet
+
+hypothesis: the parent carries no change in this component, so the heuristic here is the stock list scheduler, and the new mechanism is a second key on its ready list. The priority list0 uses is the mobility asap minus alap, which is the width of an operation scheduling window and not where that window sits, so every operation on one chain carries the same number and two operations on two chains of the same slack are indistinguishable to it. PrioritySorter, the comparator of the per unit ready set whose first element is the operation the control step is offered to, then falls back on op_graph.CGetNodeInfo(x).vertex_name, the GIMPLE statement name, which says nothing about the schedule at all. priority_data now carries a deadline beside each priority, the two mobility schemes record the ALAP control step there, and the comparator serves the nearer deadline first between equal priorities, keeping the name only as a last resort; a scheme that records no deadline, such as priority_fixed, gives every vertex the same answer and keeps the order it had. This is earliest deadline first, the standard rule for an infeasible modulo schedule, and the kernel schedule shows exactly that gap: BB7 reports minII=1 and settles for II=2, and BB11 is not pipelinable, so the operation that takes the saturated unit at II=1 is chosen by a name today. Expected the cycles and the control steps to fall at latency weight 0.6, against whatever longer lifetimes the reordering costs the registers at weight 0.4.
+
+suite fingerprint: 3ed2b2c7388755f46811ae7006b2fceb36381514623ef2c66807ca2284937b37
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: bcc01683a3e01cda7ba7bac162b30c23e3551aca
+
+parent commit: 347ccfa445e9b30ce083537dc477c44e37076a78
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"area","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"binary","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":30,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.546173620982; best 0.54012431258
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the tie break reaches the netlist and buys no latency whatever, and the measurement that says so rules out the whole family of ready list ordering moves on this design. The attribution trial (flags/t001, the candidate under the incumbent flags) scores 0.546173620982 against a bar of 0.540124312580, 1.12 per cent worse, so the decision is reject; the evaluator wrote an rtl.diff for it, so the patch is live and not inert. Every latency measure is identical to the incumbent run to the last digit: 19145 cycles, 26 control steps, 37 states, 15 registers, 43 storage values, 356 flip flops, 3181.36 sequential area and a scheduler slack of 1.6641188540688745, with BB7 still at II=2 against its own minII=1 and BB15 and BB16 still at II=1. The new order therefore permutes which operations share a control step without changing how many steps there are, and the whole effect lands in the module binder: modules 110 to 107, so three more groups shared, paid for with muxes 64 to 69, instances 12709 to 13156 and nets 14504 to 14950, MUX2_X1 1338 to 1385, INV_X1 1339 to 1447, OAI21_X1 796 to 909, AOI21_X1 900 to 967 and HA_X1 670 to 696 against FA_X1 547 to 520, for a real area of 19917.281 against 19416.67, up 2.58 per cent, on an unchanged 3.68 ns path. At area weight 0.4 that 2.58 per cent is the 1.12 per cent loss. The lesson for this component is that the order within a priority class cannot move latency here: the mobility key already fixes the cycle count, the control steps, the states and the scheduler slack, so a latency win has to come from the priority metric itself or from the modulo scheduling feasibility test, not from how its ties are broken, and a scheduling change that only permutes a step contents is an area change routed through module binding, where more sharing has now cost more than it saved for the third time on this kernel. The tuned score is 0.537822612583 from flags/t003, the first proposal, enable_fsmx=true and nothing else changed: 1.53 per cent below the attribution trial and 0.43 per cent below the bar, on 19145 cycles, 19669.371 area, 12987 instances, 107 modules, 69 muxes, MUX2_X1 1362 and a 3.61 ns path. It reproduces the area 19669.371 that gen-36 flags/t008 measured on a different compiler, so it is a configuration win independent of this patch and the next generation should propose it again. flags/t008 adds cprf=0.9 to it and returns the same 0.537822612583, and the four remaining proposals each reproduce the attribution score to twelve decimals and so are the same RTL here: cprf=0.9 (flags/t004), cprf=0.8 (flags/t005), inline_max_cost=40 (flags/t006) and constmul_kcm_enable=false (flags/t007). The reference trial (flags/t002, the incumbent high level values with stock low level values) scores 0.765595604876.
+
+targeted files: src/HLS/scheduling/priority.hpp, src/HLS/scheduling/priority.cpp, src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..6b6a8d65f 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -79,6 +79,21 @@ bool PrioritySorter::operator()(OpGraph::vertex_descriptor x, OpGraph::vertex_de
+    {
+       return x_priority > y_priority;
+    }
++   /// Equal priority means equal mobility, not equal urgency: the priority is the
++   /// width of the scheduling window and two vertices on two different chains of
++   /// the same slack carry the same width wherever their windows sit. The first
++   /// element of this set is the operation the control step is offered to, and
++   /// the stock order hands it to whichever of them has the smaller statement
++   /// name, which is no statement about the schedule at all. Serve the nearer
++   /// deadline first instead: the vertex whose ALAP step comes earlier has the
++   /// less time left, so giving it the unit costs the other one nothing it can
++   /// still afford, while the reverse spends slack the first one does not have.
++   const auto x_deadline = priority->deadline(x);
++   const auto y_deadline = priority->deadline(y);
++   if(x_deadline != y_deadline)
++   {
++      return x_deadline < y_deadline;
++   }
+    return op_graph.CGetNodeInfo(x).vertex_name < op_graph.CGetNodeInfo(y).vertex_name;
+ }
+ #endif
+diff --git a/src/HLS/scheduling/priority.cpp b/src/HLS/scheduling/priority.cpp
+index 5fa28cd2d..00dd7e7af 100644
+--- a/src/HLS/scheduling/priority.cpp
++++ b/src/HLS/scheduling/priority.cpp
+@@ -45,6 +45,15 @@ priority_static_mobility::priority_static_mobility(const ASLAP& aslap)
+       }
+       /// Note that usually high priority in list based means low mobility.
+       operator[](v) = static_cast<int>(asap.get_cstep(v).second - alap.get_cstep(v).second);
++      /// The mobility is the width of the window, not where the window sits. Two
++      /// vertices on two chains of the same slack get the same priority however
++      /// far apart their windows are, and the ready list then falls back on the
++      /// vertex name, which says nothing about either. Keep the ALAP step beside
++      /// the priority so that the list can serve the nearer deadline first.
++      if(alap.is_scheduled(v))
++      {
++         set_deadline(v, static_cast<int>(alap.get_cstep(v).second));
++      }
+    }
+ }
+ 
+@@ -64,6 +73,13 @@ priority_dynamic_mobility::priority_dynamic_mobility(const ASLAP& aslap, const O
+       }
+       /// Note that usually high priority in list based means low mobility.
+       operator[](v) = static_cast<int>(asap.get_cstep(v).second - alap.get_cstep(v).second);
++      /// The same deadline the static scheme records: this scheme raises the
++      /// priority of the nodes that stay ready, so the window it starts from is
++      /// the one the ALAP measured.
++      if(alap.is_scheduled(v))
++      {
++         set_deadline(v, static_cast<int>(alap.get_cstep(v).second));
++      }
+    }
+ }
+ 
+diff --git a/src/HLS/scheduling/priority.hpp b/src/HLS/scheduling/priority.hpp
+index 067de14b8..d047f7bea 100644
+--- a/src/HLS/scheduling/priority.hpp
++++ b/src/HLS/scheduling/priority.hpp
+@@ -37,6 +37,8 @@
+ #include "op_graph.hpp"
+ #include "refcount.hpp"
+ 
++#include <limits>
++
+ class ASLAP;
+ 
+ /**
+@@ -72,9 +74,42 @@ struct priority_data
+       return priority_values[_a];
+    }
+ 
++   /**
++    * Return the deadline recorded for the vertex: the last control step at which
++    * it can start without pushing out the bound the priority was measured
++    * against. A priority is a difference of two such steps, so every vertex on
++    * one chain carries the same one and the priority alone cannot say which of
++    * two equally mobile vertices is the nearer to running out of time; the
++    * deadline can, and it orders only vertices whose priority is already equal.
++    * A scheme that records no deadline gives every vertex the same answer here
++    * and so keeps the order it had.
++    * @param _a is the vertex
++    */
++   int deadline(OpGraph::vertex_descriptor _a) const
++   {
++      const auto found = deadline_values.find(_a);
++      return found != deadline_values.end() ? found->second : std::numeric_limits<int>::max();
++   }
++
++ protected:
++   /**
++    * Record the deadline of a vertex, in the same control step unit the
++    * priority is measured in.
++    * @param _a is the vertex
++    * @param value is the last control step at which the vertex can start
++    */
++   void set_deadline(OpGraph::vertex_descriptor _a, int value)
++   {
++      deadline_values[_a] = value;
++   }
++
+  private:
+    /// data structure storing the priority values.
+    vertex2obj<dataType> priority_values;
++
++   /// data structure storing the deadline of every vertex whose priority scheme
++   /// measured one; a vertex missing from it has no deadline to claim.
++   vertex2obj<int> deadline_values;
+ };
+ 
+ /**

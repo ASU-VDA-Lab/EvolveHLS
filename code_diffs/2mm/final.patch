@@ -1,0 +1,550 @@
+diff --git a/src/HLS/binding/interconnection/mux_connection_binding.cpp b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+index bcaf78c71..22c9c2356 100644
+--- a/src/HLS/binding/interconnection/mux_connection_binding.cpp
++++ b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+@@ -68,6 +68,9 @@
+ #include "technology_node.hpp"
+ #include "utility.hpp"
+ 
++#include <algorithm>
++#include <vector>
++
+ #define USE_ALIGNMENT_INFO 1
+ 
+ namespace
+@@ -1480,6 +1483,125 @@ unsigned int mux_connection_binding::input_logic(const conn_binding::ConnectionS
+       }
+    }
+ 
++   /// Order the sources by when they arrive, earliest first, and by the width they carry inside each
++   /// arrival class, narrow first.
++   ///
++   /// The loop below builds a balanced tree of 2:1 multiplexers out of to_allocate: it pops the two
++   /// front entries, makes a multiplexer of them and pushes that multiplexer to the back. The number
++   /// of multiplexers is one less than the number of sources and the overall depth of the tree is the
++   /// logarithm of that number, whatever the order is. Two things do depend on the order.
++   ///
++   /// The first is how deep each individual source sits. The two front entries are consumed first and
++   /// meet at level zero, so they reach the target through the whole depth of the tree, while the last
++   /// entry is joined to the root and reaches the target through one multiplexer. Depth is delay: the
++   /// combinational path from a source to this port is its own arrival time plus one multiplexer per
++   /// level above it. The source that arrives last therefore belongs at the back, where it pays for
++   /// one level, and a source that is already stable when the cycle begins can afford the front.
++   ///
++   /// The second is how wide each multiplexer is. mux_obj::add_bitsize keeps the maximum width of
++   /// every data transfer routed through a multiplexer, and conn_binding::specialise_mux builds that
++   /// many bits of multiplexer cells, so the cells this port costs are the sum, over the internal
++   /// nodes of the tree, of the widest transfer in the subtree below each one. A wide source placed
++   /// next to narrow ones widens every multiplexer on the way from it to the root, while the same
++   /// wide sources placed together confine that width to one subtree.
++   ///
++   /// The stock rule decides depth with one test, get_type() != REGISTER, pushing registers to the
++   /// front and everything else to the back. That is a two-class guess at arrival time and it misreads
++   /// both halves. A constant and a top-level parameter are dataport_obj, that is DATA_PORT: a constant
++   /// is wired and a parameter is held for the whole call, so both are as stable at the clock edge as a
++   /// register is, yet both are pushed to the shallow end. A chained functional unit output arrives
++   /// last of all, after the unit's own execution delay, yet it shares that shallow end with them and
++   /// can be left deeper than a constant that happens to sit beside it.
++   ///
++   /// So classify each source by when its value is ready instead:
++   ///   0  stable at the clock edge: a register output, a constant or parameter data port, a command
++   ///      port driven by the controller's state register;
++   ///   1  one stage of combinational glue past an edge-stable value: the address adders, the width
++   ///      and sign converters, the assignment objects and any nested connection element;
++   ///   2  a functional unit output, which carries the unit's execution delay and is the one source a
++   ///      chain into this port has to wait for.
++   /// Ascending class puts the earliest sources deepest and leaves the single level in front of the
++   /// root to the latest, which is the path the scheduler chained. Width stays the secondary key, so
++   /// the width argument still decides among sources that arrive together, and ties keep their stock
++   /// relative order. A port whose sources are all of one class and one width gets exactly the tree it
++   /// got before.
++   ///
++   /// That arrival argument only holds where the path through this tree is data-limited, and whether
++   /// it is depends on what the tree feeds. Measuring the arrival key at every port showed the two
++   /// halves pulling against each other: the trees got cheaper, but the longest paths left the shared
++   /// float unit's datapath, which is the target the key was aimed at, and reappeared at the data
++   /// inputs of the registers, still starting at the controller's state register. A path that starts
++   /// at the state register is select-limited: what is in series is not a source value racing to the
++   /// port but the decoded select of each multiplexer the value passes, and the select of a deep
++   /// multiplexer has to cross every level above it as well. On such a tree no source arrives late
++   /// enough for the shallow end to be worth anything, and pushing the edge-stable constants and
++   /// parameters down to the deep end only lengthens the select cone in series.
++   ///
++   /// So gate the key on the target. In front of a functional unit the tree carries an operand into a
++   /// unit the scheduler may have chained to, the late source is the one that decides the step, and
++   /// the arrival key applies. In front of anything else -- a register above all, which is where the
++   /// select-limited paths end -- fall back to the stock two-class depth split, registers deepest and
++   /// the rest nearest the root, with the width key inside each group. The insertion above already
++   /// leaves the registers at the front of the list, so a stable sort on that split reproduces the
++   /// preceding tree at those ports exactly rather than approximating it.
++   {
++      /// true where the tree feeds an operand port of a functional unit, which is the data-limited
++      /// case the arrival key was derived for.
++      const bool arrival_limited = tgt->get_type() == generic_obj::FUNCTIONAL_UNIT;
++      const auto carried_width = [&obj2var](const generic_objRef& source) {
++         unsigned int width = 0;
++         const auto vars = obj2var.find(source);
++         if(vars != obj2var.end())
++         {
++            for(const auto& var : vars->second)
++            {
++               width = std::max(width, std::get<1>(var));
++            }
++         }
++         return width;
++      };
++      const auto arrival_class = [](const generic_objRef& source) -> unsigned int {
++         switch(source->get_type())
++         {
++            case generic_obj::REGISTER:
++            case generic_obj::DATA_PORT:
++            case generic_obj::COMMAND_PORT:
++               return 0;
++            case generic_obj::FUNCTIONAL_UNIT:
++               return 2;
++            case generic_obj::MULTI_UNBOUNDED_OBJ:
++            case generic_obj::CONNECTION_ELEMENT:
++            case generic_obj::ADDER_CONN_OBJ:
++            case generic_obj::UU_CONV_CONN_OBJ:
++            case generic_obj::UI_CONV_CONN_OBJ:
++            case generic_obj::IU_CONV_CONN_OBJ:
++            case generic_obj::II_CONV_CONN_OBJ:
++            case generic_obj::FF_CONV_CONN_OBJ:
++            case generic_obj::I_ASSIGN_CONN_OBJ:
++            case generic_obj::U_ASSIGN_CONN_OBJ:
++            case generic_obj::F_ASSIGN_CONN_OBJ:
++            default:
++               return 1;
++         }
++      };
++      /// The stock depth split, kept for every target the arrival argument does not cover: a register
++      /// source is deepest, everything else is nearer the root.
++      const auto stock_class = [](const generic_objRef& source) -> unsigned int {
++         return source->get_type() == generic_obj::REGISTER ? 0u : 1u;
++      };
++      std::map<generic_objRef, std::pair<unsigned int, unsigned int>, GenericObjSorter> order_key;
++      for(const auto& source : to_allocate)
++      {
++         order_key[source] =
++             std::make_pair(arrival_limited ? arrival_class(source) : stock_class(source), carried_width(source));
++      }
++      /// std::list::sort is stable, so sources of the same class and width keep the order the
++      /// insertion above gave them.
++      to_allocate.sort([&order_key](const generic_objRef& a, const generic_objRef& b) {
++         return order_key.find(a)->second < order_key.find(b)->second;
++      });
++   }
++
+    std::string tgt_string = tgt->get_string() + "_" + STR(op);
+    if(to_allocate.size() > 1)
+    {
+diff --git a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+index 573ff2f64..93124a2a8 100644
+--- a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
++++ b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+@@ -38,8 +38,12 @@
+ #include "liveVariables.hpp"
+ #include "reg_binding.hpp"
+ #include "storage_value_information.hpp"
++#include "structural_objects.hpp"
+ 
++#include <algorithm>
+ #include <filesystem>
++#include <utility>
++#include <vector>
+ 
+ template <typename vertex_type>
+ struct register_filter_clique : public filter_clique<vertex_type>
+@@ -61,12 +65,29 @@ struct register_filter_clique : public filter_clique<vertex_type>
+       size_t acc_cost = 0;
+       auto max_weight = HLS->storage_value_information->get_max_weight();
+       auto vv1 = static_cast<unsigned>(v1);
++      unsigned long long clique_bitsize = 0;
+       for(auto v2 : candidate_clique)
+       {
+          auto vv2 = static_cast<unsigned>(v2);
+          auto deltaCost = 1 + max_weight - HLS->storage_value_information->get_compatibility_weight(vv1, vv2);
+          THROW_ASSERT(deltaCost > 0, "unexpected value");
+          acc_cost += static_cast<size_t>(deltaCost);
++         clique_bitsize = std::max(clique_bitsize, get_sv_bitsize(vv2));
++      }
++      /// A register is as wide as the widest storage value bound to it, so a merge costs flip-flops
++      /// only when the joining value is wider than everything already in the clique. Charge exactly
++      /// those added flip-flops, scaled so that one of them outweighs any affinity difference: the
++      /// assignment then picks the register that adds the fewest flip-flops, and uses the affinity
++      /// score, which is what this cost used to be on its own, only to break the remaining ties.
++      /// An empty clique is charged nothing, so this never biases opening a register against
++      /// joining one; it only decides which of the occupied registers a value joins.
++      if(!candidate_clique.empty())
++      {
++         const auto own_bitsize = get_sv_bitsize(vv1);
++         if(own_bitsize > clique_bitsize)
++         {
++            acc_cost += bit_cost * static_cast<size_t>(own_bitsize - clique_bitsize);
++         }
+       }
+       return acc_cost;
+    }
+@@ -74,13 +95,25 @@ struct register_filter_clique : public filter_clique<vertex_type>
+    {
+       return false;
+    }
+-   register_filter_clique(const hlsRef _HLS) : HLS(_HLS)
++   register_filter_clique(const hlsRef _HLS, std::vector<unsigned long long> _sv_bitsize, size_t _bit_cost)
++       : HLS(_HLS), sv_bitsize(std::move(_sv_bitsize)), bit_cost(_bit_cost)
+    {
+    }
+ 
+  private:
+    /// HLS data structure of the function to be analyzed
+    const hlsRef HLS;
++
++   /// width in bits of every storage value, indexed by storage value, as reg_binding measures it
++   const std::vector<unsigned long long> sv_bitsize;
++
++   /// cost charged for one flip-flop added to a register by a merge
++   const size_t bit_cost;
++
++   unsigned long long get_sv_bitsize(unsigned int sv) const
++   {
++      return sv < sv_bitsize.size() ? sv_bitsize[sv] : 0ULL;
++   }
+ };
+ 
+ WeightedCliqueRegisterBindingSpecialization::WeightedCliqueRegisterBindingSpecialization(
+@@ -202,8 +235,22 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+       {
+          register_clique->writeDot(FB->GetDotPath() / "HLS_RegisterBinding.dot");
+       }
++      /// width of each storage value, measured the way reg_binding sizes the register that holds it
++      const auto BH = FB->CGetBehavioralHelper();
++      std::vector<unsigned long long> sv_bitsize(number_of_storage_values, 0ULL);
++      for(auto vi = 0U; vi < number_of_storage_values; ++vi)
++      {
++         structural_type_descriptor sv_type(HLS->storage_value_information->get_variable(vi).first, BH);
++         sv_bitsize[vi] = STD_GET_SIZE(&sv_type);
++      }
++      /// One added flip-flop must outweigh every affinity difference. The affinity part of
++      /// sharing_cost spends at most (1 + max_weight) per clique member and a clique never holds
++      /// more than number_of_storage_values members, so this is the smallest cost per bit that
++      /// orders the two terms lexicographically: flip-flops first, affinity second.
++      const size_t bit_cost = static_cast<size_t>(1 + HLS->storage_value_information->get_max_weight()) *
++                              static_cast<size_t>(number_of_storage_values);
+       /// performing clique covering
+-      register_filter_clique<unsigned> fc(HLS);
++      register_filter_clique<unsigned> fc(HLS, std::move(sv_bitsize), bit_cost);
+       register_clique->exec(fc);
+       /// vertex to clique map
+       CustomUnorderedMap<unsigned, unsigned int> v2c;
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..a170f5a9f 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -117,6 +117,146 @@ bool fun_dominator_allocation::HasToBeExecuted() const
+    return !already_executed;
+ }
+ 
++/// Flat part of the correction applied to the scheduling clock of a function pinned to a finite
++/// number of instances. It carries two terms of opposite sign and is the net of them.
++///
++/// The first term is a charge, and it is what this constant was first fitted to: the callee's first
++/// operations do not begin at its own register edge, they begin after the caller's state register
++/// and the state decode that enables the call. Every pinned callee sits behind that front end,
++/// whatever its call graph looks like, so that part is flat. This design's own timing report prices
++/// it at about 0.5 ns, roughly a twentieth of the period, which is the 0.05 fitted here before.
++///
++/// The second term is a credit, it is far larger, and it was missing. The budget this constant
++/// scales is spent in the units of the delay model the callee's own scheduler works against, not in
++/// silicon, and that model over-estimates this callee by about a factor of two: the chain it prices
++/// at 6.473 ns measures 3.14 ns in the netlist. A pinned callee is therefore charged twice over --
++/// once for a front end it really does sit behind, and once for a datapath depth it does not have.
++///
++/// The net correction is the credit less the charge, so it is negative here and the share it yields
++/// is above one. What it buys is a step count. Under-budgeted, the soft-float adder splits into two
++/// states, and two states is precisely what the caller reads as `Minimum II=2 ... due to
++/// multi-cycles operations`, which sets the initiation interval of both pipelined loops and with it
++/// the whole design's cycle count. Budgeted at its real depth the adder closes in one state, the
++/// bound on the initiation interval falls with it, and the cycles follow.
++static constexpr double CONTROLLER_CLOCK_CHARGE = -1.15;
++
++/// Share of the scheduling clock a pinned callee loses per level of the input multiplexer in front
++/// of the shared unit it is pinned to. That multiplexer is built in the caller's datapath, one data
++/// source per call site, so its depth is a property of the call graph this step already has, and a
++/// callee reached from two call sites does not sit behind the same front end as one reached from
++/// eight. This is the part of the charge that tells them apart.
++static constexpr double MUX_LEVEL_CLOCK_CHARGE = 0.025;
++
++/// Floor on the share a pinned callee keeps, whatever its multiplexer depth. The budget is what the
++/// callee's own scheduler packs chains into, and a callee whose latency sits in a loop-carried
++/// recurrence pays a whole initiation interval for one extra control step, so the floor is the bound
++/// that keeps the per-level charge from ever taking a callee's step count back.
++///
++/// It is raised with the flat correction for the same reason. The adder forms its longest chain
++/// flush against its chaining bound at every budget measured so far -- 6.473 ns of 6.475, 7.52 of
++/// 7.571, 7.70 of 8.0 -- and it is two states at all three, so the depth it has to fit in one state
++/// is above 8.0 ns and at most 12.95 ns, the most the second state can hold at the tightest of them.
++/// A floor of 2.0 keeps the bound above 14.8 ns at the incumbent's clock scale, which clears that
++/// upper estimate with margin and does not depend on the per-level term to do it.
++static constexpr double MIN_PINNED_CALLEE_CLOCK_SHARE = 2.0;
++
++/**
++ * @brief Number of data sources entering the input multiplexer of a shared unit.
++ *
++ * Counts the direct call points to a function over every caller the synthesis reaches. Each call
++ * point drives the operands of the shared unit the callee is pinned to through that unit's input
++ * multiplexer, so this is the fan-in of that multiplexer. Indirect call points are not counted:
++ * they do not resolve to a fixed set of sources here.
++ *
++ * @param called_fun_id is the index of the pinned function
++ * @param CGM is the call graph manager
++ * @param reachable is the set of functions the synthesis reaches
++ * @return the number of direct call points reaching the function
++ */
++static unsigned int SharedUnitFanIn(unsigned int called_fun_id, const CallGraphManager& CGM,
++                                    const CustomOrderedSet<unsigned int>& reachable)
++{
++   if(!CGM.IsVertex(called_fun_id))
++   {
++      return 0u;
++   }
++   const auto& CG = CGM.GetCallGraph();
++   const auto called_vertex = CGM.GetVertex(called_fun_id);
++   unsigned int call_points = 0u;
++   for(const auto& ie : CG.in_edges(called_vertex))
++   {
++      const auto caller_id = CGM.get_function(CG.source(ie));
++      if(caller_id == called_fun_id || reachable.find(caller_id) == reachable.end())
++      {
++         continue;
++      }
++      call_points += static_cast<unsigned int>(CG.CGetEdgeInfo(ie).direct_call_points.size());
++   }
++   return call_points;
++}
++
++/**
++ * @brief Levels of the balanced multiplexer tree that joins a given number of sources.
++ *
++ * @param fan_in is the number of data sources
++ * @return the number of multiplexer levels in series in front of the shared unit
++ */
++static unsigned int MuxLevels(unsigned int fan_in)
++{
++   unsigned int levels = 0u;
++   while((1u << levels) < fan_in)
++   {
++      ++levels;
++   }
++   return levels;
++}
++
++/**
++ * @brief Correct a pinned callee's scheduling clock for the front end it sits behind.
++ *
++ * Rescales the scheduling clock period of a function this step pins to a finite number of instances.
++ * The rescaled period is the one its own scheduler, its own module allocation and its own module
++ * binding work against, and add_library records it on the unit the caller allocates, so the caller's
++ * model of the call stays consistent with the schedule the callee really got. The correction nets a
++ * charge for the caller's controller and the multiplexer the callee is reached through against a
++ * credit for the depth the delay model reads into the callee and the silicon does not have, and the
++ * multiplexer part is counted rather than assumed: it grows one step per level of the tree that
++ * joins the callee's call sites. A function left unpinned is replicated rather than shared, is
++ * scheduled against no caller's front end, and keeps the budget it was given.
++ *
++ * @param called_fun_id is the index of the pinned function
++ * @param fu_name is its functional unit name, for the log line
++ * @param fan_in is the number of call points feeding the shared unit
++ * @param HLSMgr is the HLS manager
++ * @param output_level is the output level of the caller of this function
++ */
++static void ScalePinnedCalleeClock(unsigned int called_fun_id, const std::string& fu_name, unsigned int fan_in,
++                                   const HLS_managerRef HLSMgr, int output_level)
++{
++   const auto called_hls = HLSMgr->get_HLS(called_fun_id);
++   if(!called_hls || !called_hls->HLS_C)
++   {
++      return;
++   }
++   const auto full_period = called_hls->HLS_C->get_clock_period();
++   if(full_period <= 0.0)
++   {
++      return;
++   }
++   const auto levels = MuxLevels(fan_in);
++   auto share = 1.0 - CONTROLLER_CLOCK_CHARGE - MUX_LEVEL_CLOCK_CHARGE * static_cast<double>(levels);
++   if(share < MIN_PINNED_CALLEE_CLOCK_SHARE)
++   {
++      share = MIN_PINNED_CALLEE_CLOCK_SHARE;
++   }
++   const auto corrected_period = full_period * share;
++   called_hls->HLS_C->set_clock_period(corrected_period);
++   INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                  "Rescaling the scheduling clock of pinned function " + fu_name + " from " + STR(full_period) +
++                      " to " + STR(corrected_period) + " for " + STR(fan_in) + " call points behind " + STR(levels) +
++                      " multiplexer levels");
++}
++
+ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ {
+    already_executed = true;
+@@ -174,6 +314,7 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                                      (splitted.at(0).size() > 1 && splitted.at(0).at(0) == '*' &&
+                                       fu_name.find(splitted.at(0).substr(1)) == 0)))
+             {
++               const auto newly_constrained = functions_constrained.find(funid) == functions_constrained.end();
+                functions_constrained.insert(funid);
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+@@ -200,6 +341,17 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ 
+                INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
+                               "Constraining function " + fu_name + " with " + STR(num_resources) + " resources");
++
++               /// The function is now pinned to a finite number of instances, so its callers reach it
++               /// through the caller's controller and through the input multiplexer of the shared
++               /// unit. Correct the clock budget its own schedule packs chains into for that front
++               /// end, sized by the multiplexer its own call sites build, and for the depth the
++               /// delay model reads into the callee itself.
++               if(newly_constrained)
++               {
++                  ScalePinnedCalleeClock(funid, fu_name, SharedUnitFanIn(funid, CGM, reached_from_all), HLSMgr,
++                                         parameters->getOption<int>(OPT_output_level));
++               }
+             }
+          }
+       }
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..860fe3425 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2743,6 +2743,75 @@ double AllocationInformation::get_correction_time(unsigned int fu, const std::st
+    return res_value;
+ }
+ 
++double AllocationInformation::EstimateModuleTailDelay() const
++{
++   if(!hls || !hls->Rsch)
++   {
++      return -1.0;
++   }
++   if(hls_manager->CGetFunctionBehavior(function_index)->is_function_pipelined())
++   {
++      return -1.0;
++   }
++   const auto clock_budget = HLS_C->get_clock_period_resource_fraction() * HLS_C->get_clock_period();
++   if(clock_budget <= 0.0)
++   {
++      return -1.0;
++   }
++   const auto& schedule = hls->Rsch;
++   const auto operations = op_graph.CGetOperations();
++   /// The last control step this function has anything in: the step a caller is waiting on.
++   unsigned int last_step = 0;
++   bool any_scheduled = false;
++   for(const auto operation : operations)
++   {
++      const auto operation_index = op_graph.CGetNodeInfo(operation).GetNodeId();
++      if(operation_index == ENTRY_ID || operation_index == EXIT_ID || !schedule->is_scheduled(operation_index))
++      {
++         continue;
++      }
++      const auto ending_step = schedule->get_cstep_end(operation_index).second;
++      if(!any_scheduled || ending_step > last_step)
++      {
++         last_step = ending_step;
++         any_scheduled = true;
++      }
++   }
++   if(!any_scheduled)
++   {
++      return -1.0;
++   }
++   /// How far into that step its operations run. Ending times are absolute, so the start of the step is
++   /// last_step clock budgets from the start of the schedule.
++   const auto step_start = static_cast<double>(last_step) * clock_budget;
++   double tail_delay = 0.0;
++   for(const auto operation : operations)
++   {
++      const auto operation_index = op_graph.CGetNodeInfo(operation).GetNodeId();
++      if(operation_index == ENTRY_ID || operation_index == EXIT_ID || !schedule->is_scheduled(operation_index))
++      {
++         continue;
++      }
++      if(schedule->get_cstep_end(operation_index).second != last_step)
++      {
++         continue;
++      }
++      const auto settled = schedule->GetEndingTime(operation_index) - step_start;
++      if(settled > tail_delay)
++      {
++         tail_delay = settled;
++      }
++   }
++   if(tail_delay > clock_budget)
++   {
++      tail_delay = clock_budget;
++   }
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                  "---Module tail delay is " + STR(tail_delay) + " of a clock budget of " + STR(clock_budget) +
++                      " in control step " + STR(last_step));
++   return tail_delay;
++}
++
+ double AllocationInformation::estimate_call_delay() const
+ {
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Estimating call delay");
+@@ -2785,6 +2854,22 @@ double AllocationInformation::estimate_call_delay() const
+       /// first clock cycle and the registered input used in the following cycles
+       call_delay += EstimateControllerDelay();
+    }
++   else
++   {
++      /// A bounded module ends when its last control step ends, not when the clock budget does. Charge the
++      /// caller the time that step really takes, so that the caller may chain into what the module leaves of
++      /// it, and keep the budget as the cap and the controller delay as the floor: the result still has to
++      /// cross the output mux and be decoded, and no estimate below that is credible. Measuring the step is
++      /// what makes this safe; where there is no schedule to measure the stock budget stands.
++      const auto tail_delay = EstimateModuleTailDelay();
++      if(tail_delay >= 0.0)
++      {
++         const auto settled_delay = tail_delay + get_setup_hold_time();
++         call_delay = std::max(ctrl_delay, std::min(call_delay, settled_delay));
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---Call delay from the measured last control step " + STR(call_delay));
++      }
++   }
+    if(call_delay >= clock_budget - scheduling_mux_margins)
+    {
+       call_delay = clock_budget - scheduling_mux_margins;
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..b99a7ca7c 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -765,6 +765,27 @@ class AllocationInformation
+     */
+    bool has_to_be_synthetized(const unsigned int fu_name) const;
+ 
++   /**
++    * How deep into its own last control step this module's outputs really settle.
++    *
++    * A bounded module is handed to its callers as an operation that occupies minCycles control steps and
++    * whose delay in the last one is estimate_call_delay(). That last figure is the whole clock budget, so a
++    * caller may never chain anything after a call: the module is modelled as filling its final step from
++    * edge to edge. The schedule of this function says what the final step really costs. The operations that
++    * end in it stop at their own ending time, and the distance from the start of that step to the latest of
++    * those ending times is the time the outputs of the module actually need; the rest of the step is idle
++    * logic the caller could be using.
++    *
++    * Operations rescheduled into a later step without their time being refreshed give an ending time that
++    * sits before the step, hence a negative distance; those only lower the maximum and are ignored by it.
++    *
++    * @return the time from the start of the last control step to the latest ending time in it, never more
++    * than the clock budget, or -1.0 when there is no schedule to measure, when the function is pipelined,
++    * so that its stage period and not its last step is what a caller waits for, or when the budget is not
++    * positive
++    */
++   double EstimateModuleTailDelay() const;
++
+    /**
+     *
+     * @return an estimation of the delay of a call_node

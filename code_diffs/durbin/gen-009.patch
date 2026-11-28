@@ -1,0 +1,251 @@
+# durbin, generation 9
+# commit b4d83652282fbccbbd6066b2d868b8bbb266996c
+
+experiment: polybench-lane-c__nangate45__durbin
+
+itr-count: 09
+
+summary: list scheduling postpones an operation to the next control step when chaining it into the current one can free no register, spending one step of its mobility
+
+hypothesis: the list scheduler chains an operation into the current control step whenever the timing model allows it, even when every value it reads there is written into a register anyway, because another operation reads that value later or because the value leaves the basic block. Such a chain removes no storage value and no register: it only lengthens the combinational path inside the step and gives the datapath a second source, the producer output, for a value the register already carries. The incumbent hls.log reports a model slack of exactly 1.80 ns on a 9 ns period, so every control step is filled to the 7.2 ns the clock period resource fraction allows, while OpenROAD closes the same netlist at 3.2992 ns against a 5 ns nominal clock, and the ten worst paths run from the controller present_state into a datapath register input. The cycle count is pinned at ii 2 by the 2-cycle softfloat adder, so what is left to win on durbin is the achieved period and the interconnect. The new mechanism is a register-aware chaining test over the data edges of the operation about to be scheduled: for every producer it would chain after in this step, the pass asks whether that value is read outside the basic block, read by a phi, or read by an operation that is not ready and so cannot run in this step; when every chained producer is already registered for one of those reasons the chain can save nothing, and the operation is postponed to the next step boundary instead. The move is funded by mobility: the operation must have at least one control step between its asap and its alap, counted as the slack above the smallest slack in the block so that the alap inflation of a partial schedule cancels, and its latest allowed step must still be ahead of the current one. Each operation is postponed at most once, so the schedule terminates; control operations, memory operations, multi-cycle operations and the pipelined schedules keep the stock behaviour so that the initiation interval search is untouched. Registers and storage values should not move, the longest chain inside a step should get shorter, and the achieved period should fall at equal cycles.
+
+suite fingerprint: e6db299bd98b6775f8756a094385c2d1f6df0c64fd64ee84b2863713a08d8962
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: fc8dc035567d99300169ce5e3e6d0a9555c411f9
+
+parent commit: fc8dc035567d99300169ce5e3e6d0a9555c411f9
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.90683730715; best 0.773849076495
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial flags/t001, the candidate under the incumbent flags, scored 0.906837 against the incumbent bar of 0.773849, and the tuned score 0.814835, flags/t008 with cprf 1.0 and clock_scale 2.0, is still well short of the bar, so the compiler change loses and the flag search cannot rescue it. Mobility did not pay for the move. The softfloat adder is scheduled by this same pass, and it gained a control step: its operation latency went 2 to 3, so the min_ii the scheduler derives for both pipelined inner loops went 2 to 3, BB2 and BB9 were scheduled at ii 3, and cycles went 5443 to 6886, up 26.5 percent, with control steps 31 to 34 and states 48 to 49. The asap and alap window said those operations had a step to spare, but that window is resource-free and timing-free: the next step was already full, so the postponed work opened a new step instead of joining the following one. Breaking the chains also cost the thing it was meant to protect: storage values 67 to 77 and DFF_X1 2184 to 2235, against muxes 63 to 60 and MUX2_X1 4613 to 4488, for area 34630.008 to 34823.656, up 0.6 percent. The period moved the wrong way too, 3.2992 to 3.4258 ns, and the ten worst paths still start at Controller present_state and end at a datapath register input, reg_9 and reg_12 here, so what sets this period is the state decode and the register input multiplexer, not the data chains this patch cut; cutting them bought nothing and the extra state widened the decode. The flag search is what this generation is worth keeping. cprf had never been moved on this pair, and it matters: at cprf 1.0 with clock_scale 2.0 the chaining budget is 10 ns instead of 7.2, which handed the patched compiler the whole schedule back, ii 2 on every loop, 5443 cycles, 31 control steps, 48 states, 67 storage values, register_SE 71 to 53 and area 34294.582, the smallest area of the generation, but the achieved period went to 3.6502 ns, up 10.6 percent on the incumbent, so the extra chaining is paid for in the netlist and the 20 percent the clock period resource fraction reserves is doing real work rather than wasting model time. cprf 1.0 alone scored 0.909807 (t003) and cprf 0.9 alone 0.928527 (t004), both worse than the attribution trial on the same compiler. fsm_encoding one-hot, aimed straight at the present_state decode the worst paths start from, is a clear loss on this design: 0.987534 alone (t005), 0.935926 with cprf 1.0 (t006), 0.972590 with cprf 0.9 (t010). clock_scale 2.0 alone scored 0.919325 (t007) and cprf 1.0 with clock_scale 1.6 the same 0.919325 (t009). The reference trial on stock low-level values scored 0.831569. The lesson for the next step in scheduling is that mobility from asap and alap is not a safe currency inside an already full control step, and that a postponement rule needs to know the next step has room before it spends it.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..6dd5322ec 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -1009,18 +1009,62 @@ bool parametric_list_based::exec(
+    THROW_ASSERT(ready_vertices.size(), "At least one vertex is expected");
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "   Number of vertices: " + STR(ready_vertices.size()));
+ 
++   /// Mobility of each operation, in control steps, and the latest control step it may take
++   /// without lengthening the critical path. Both come from the asap and alap bounds, and both
++   /// are used by the register-aware chaining rule below, never by the priority.
++   vertex2obj<unsigned int> op_mobility;
++   vertex2obj<unsigned int> op_latest_cstep;
++   /// The alap of a basic block scheduled after a partial schedule is bounded by the number of
++   /// operations, not by the critical path, so every slack carries the same constant inflation.
++   /// Subtracting the smallest slack removes it: the critical operations get mobility zero and
++   /// the others the control steps they really have to spare.
++   const auto compute_mobility = [&](const ASLAP& aslap) {
++      const auto& asap_bound = aslap.CGetASAP();
++      const auto& alap_bound = aslap.CGetALAP();
++      CustomUnorderedMap<OpGraph::vertex_descriptor, std::pair<unsigned int, unsigned int>> asap_slack;
++      auto min_slack = std::numeric_limits<unsigned int>::max();
++      for(const auto op : operations)
++      {
++         if(!asap_bound.is_scheduled(op) || !alap_bound.is_scheduled(op))
++         {
++            continue;
++         }
++         const auto asap_cs = asap_bound.get_cstep(op).second;
++         const auto alap_cs = alap_bound.get_cstep(op).second;
++         const auto slack = alap_cs > asap_cs ? alap_cs - asap_cs : 0u;
++         asap_slack[op] = std::make_pair(asap_cs, slack);
++         min_slack = std::min(min_slack, slack);
++      }
++      if(min_slack == std::numeric_limits<unsigned int>::max())
++      {
++         return;
++      }
++      for(const auto& op_bounds : asap_slack)
++      {
++         const auto mobility = op_bounds.second.second - min_slack;
++         op_mobility[op_bounds.first] = mobility;
++         op_latest_cstep[op_bounds.first] = op_bounds.second.first + mobility;
++      }
++   };
++
+    /// Setting priority
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "   Setting priority...");
+    refcount<priority_data<int>> Priority;
+    switch(parametric_list_based_metric)
+    {
+       case ParametricListBased_Metric::STATIC_MOBILITY:
+-         Priority = refcount<priority_data<int>>(new priority_static_mobility(get_aslap()));
++      {
++         const ASLAP& aslap = get_aslap();
++         compute_mobility(aslap);
++         Priority = refcount<priority_data<int>>(new priority_static_mobility(aslap));
+          break;
++      }
+       case ParametricListBased_Metric::DYNAMIC_MOBILITY:
+       {
+-         Priority = refcount<priority_data<int>>(
+-             new priority_dynamic_mobility(get_aslap(), ready_vertices, CTRL_STEP_MULTIPLIER));
++         const ASLAP& aslap = get_aslap();
++         compute_mobility(aslap);
++         Priority =
++             refcount<priority_data<int>>(new priority_dynamic_mobility(aslap, ready_vertices, CTRL_STEP_MULTIPLIER));
+          break;
+       }
+       case ParametricListBased_Metric::STATIC_FIXED:
+@@ -1032,6 +1076,7 @@ bool parametric_list_based::exec(
+             priority_value[op] = string_priority_value[flow_graph.CGetNodeInfo(op).vertex_name];
+          }
+          Priority = refcount<priority_data<int>>(new priority_fixed(priority_value));
++         compute_mobility(get_aslap());
+          break;
+       }
+       default:
+@@ -1058,6 +1103,96 @@ bool parametric_list_based::exec(
+    CustomUnorderedSet<OpGraph::vertex_descriptor> RW_stmts;
+    compute_RW_stmts(RW_stmts, flow_graph, HLSMgr, funId);
+ 
++   /// Operations already postponed once by the register-aware chaining rule.
++   CustomUnorderedSet<OpGraph::vertex_descriptor> chain_deferred;
++
++   /// True when the value produced by u is written into a register whatever v does: it is read
++   /// outside this basic block, read by a phi, or read by an operation that is not ready yet and
++   /// so cannot run in control step cs. Chaining v after such a producer removes no storage
++   /// value; it only makes the combinational path inside cs longer.
++   const auto registered_anyway = [&](OpGraph::vertex_descriptor u, OpGraph::vertex_descriptor v,
++                                      unsigned int cs) -> bool {
++      for(const auto& eo : flow_graph.out_edges(u))
++      {
++         if(!(flow_graph_with_feedbacks.GetSelector(eo) & (DFG_SCA_SELECTOR | FB_DFG_SCA_SELECTOR)))
++         {
++            continue;
++         }
++         const auto w = flow_graph.target(eo);
++         if(w == v)
++         {
++            continue;
++         }
++         if(operations.find(w) == operations.end())
++         {
++            return true;
++         }
++         if(flow_graph.CGetNodeInfo(w).node_type & (TYPE_PHI | TYPE_VPHI))
++         {
++            return true;
++         }
++         if(schedule.is_scheduled(w))
++         {
++            if(schedule.get_cstep(w).second > cs)
++            {
++               return true;
++            }
++            continue;
++         }
++         if(ready_vertices.find(w) == ready_vertices.end())
++         {
++            return true;
++         }
++      }
++      return false;
++   };
++
++   /// True when chaining v into control step cs can still remove a storage value, either because
++   /// v reads nothing produced in cs or because one of the values it reads there is read by
++   /// nothing else that forces it into a register.
++   const auto chaining_frees_a_register = [&](OpGraph::vertex_descriptor v, unsigned int cs) -> bool {
++      auto chained_producers = 0u;
++      for(const auto& ei : flow_graph.in_edges(v))
++      {
++         if(!(flow_graph_with_feedbacks.GetSelector(ei) & (DFG_SCA_SELECTOR | FB_DFG_SCA_SELECTOR)))
++         {
++            continue;
++         }
++         const auto u = flow_graph.source(ei);
++         if(operations.find(u) == operations.end() || !schedule.is_scheduled(u))
++         {
++            continue;
++         }
++         if(flow_graph.CGetNodeInfo(u).node_type & (TYPE_PHI | TYPE_VPHI))
++         {
++            continue;
++         }
++         if(schedule.get_cstep_end(u).second != cs)
++         {
++            continue;
++         }
++         ++chained_producers;
++         if(!registered_anyway(u, v, cs))
++         {
++            return true;
++         }
++      }
++      return chained_producers == 0;
++   };
++
++   /// True when v produces a value some other operation reads: a branch condition and a store
++   /// have no such successor, and postponing one of those would only move the end of the block.
++   const auto has_data_successor = [&](OpGraph::vertex_descriptor v) -> bool {
++      for(const auto& eo : flow_graph.out_edges(v))
++      {
++         if(flow_graph_with_feedbacks.GetSelector(eo) & (DFG_SCA_SELECTOR | FB_DFG_SCA_SELECTOR))
++         {
++            return true;
++         }
++      }
++      return false;
++   };
++
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "   Starting scheduling...");
+    resource_table<LPBB_predicate> used_resources;
+    bool LPBB_satisfied = !LPBB_predicate;
+@@ -1753,6 +1888,40 @@ bool parametric_list_based::exec(
+                   continue;
+                }
+ 
++               /// Register-aware chaining. The scheduler chains an operation into the current
++               /// control step whenever the timing model allows it, even when every value it
++               /// reads there is written into a register anyway. That chain removes no storage
++               /// value and no register: it only lengthens the combinational path inside the
++               /// step and gives the datapath a second source, the producer output, for a value
++               /// the register already carries. So chain only when the chain can pay for itself,
++               /// and otherwise start the operation at the next step boundary -- but only with
++               /// mobility to spend, so that the critical path and the number of control steps
++               /// do not move. Each operation is postponed at most once, the operation that
++               /// fills the step is scheduled as before, and the pipelined schedules keep the
++               /// stock behaviour so that the initiation interval search is untouched.
++               if(!LPBB_predicate && is_current_vertex_bounded && n_cycles <= 1 &&
++                  !(curr_vertex_type & (TYPE_PHI | TYPE_VPHI | TYPE_RET | TYPE_GOTO | TYPE_MULTIIF | TYPE_LABEL |
++                                        TYPE_INIT | TYPE_NOP | TYPE_FIRST_OP | TYPE_LAST_OP | TYPE_LOAD |
++                                        TYPE_STORE)) &&
++                  current_starting_time > (current_cycle_starting_time + (10 * EPSILON)) &&
++                  chain_deferred.find(current_vertex) == chain_deferred.end() &&
++                  op_mobility.find(current_vertex) != op_mobility.end() &&
++                  op_mobility.find(current_vertex)->second > 0 &&
++                  op_latest_cstep.find(current_vertex)->second > current_cycle && has_data_successor(current_vertex) &&
++                  !chaining_frees_a_register(current_vertex, current_cycle))
++               {
++                  INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                 "---Chaining of " + current_info.vertex_name +
++                                     " frees no register: postponed to the next control step");
++                  if(black_list.find(fu_type) == black_list.end())
++                  {
++                     black_list.emplace(fu_type, OpVertexSet(&FB->GetOpGraphsCollection()));
++                  }
++                  black_list.at(fu_type).insert(current_vertex);
++                  chain_deferred.insert(current_vertex);
++                  continue;
++               }
++
+                /// scheduling is now possible
+                ++n_scheduled_ops;
+                /// update resource usage

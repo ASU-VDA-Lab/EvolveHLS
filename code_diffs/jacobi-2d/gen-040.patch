@@ -1,0 +1,160 @@
+# jacobi-2d, generation 40
+# commit c70e546e2808e1a08525b05be73b6c11c3837bf1
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 40
+
+summary: ask the single shared instance of a called leaf to accept a call every cycle, instead of buying a second copy to take the next one
+
+hypothesis: a function the catch-all holds to one instance is a plain state machine: it takes a call, walks the L states of the callee and only then comes back to the state where it can take the next, so a block issuing n calls pays n times L issue cycles and the caller's loop carries that product as its initiation interval. Every earlier node in this component attacked only the n over c factor, the copy count, which is the expensive one: a copy costs its own module, the call multiplexer tree in front of it and the values live across the deeper schedule behind it. L is the other factor and the stock heuristic never touches it. A fixed-rate pipelined instance keeps its L cycles of latency but accepts a call every cycle, so one instance clears the block's n calls in n cycles instead of n times L, paying only the callee's own stage registers. Keep the count the constraint asked for and pipeline the leaf, for leaves whose calls are all statically resolved and whose body is one basic block. On jacobi-2d the body calls the adder four times, so both loops should fall from II=8 to II=4 and cycles from 43862 to about 25000 on a single adder and a single multiplier, moving the 0.6 latency term by about forty percent while the 0.4 area term rises only by the callee's stage registers, well short of the 15 percent a second adder module cost at gen-05.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: e1b4a798781ac6e3e1a23db10a9deb6aa1298e1f
+
+parent commit: 757f33e8ced2b63edd84a1d4d23903a9bffa308b
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.3,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.449010574916; best 0.407035256123
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the patch under the incumbent flags, costs 0.449011 against a bar of 0.407035, so the compiler change loses; the flag search added 7.2 percent on top, to a tuned 0.416767 with flags/t003, clock_scale=1.3 alone, which is the closest this subtree has come to the incumbent and still 2.4 percent above it. The mechanism fired exactly as designed and the prediction was quantitative. hls.log reports Single instance of __float_adde8m23b_127nih: pipelined, one call per cycle, and the same line for the multiplier; each leaf's own scheduler then answers minII=1 with an II=1 solution found at iteration latency 2; and both caller loops move to minII=4 with an II=4 solution found for loop BB2 and for loop BB10, against the stock II=8. That is the n over c bound with L removed: four adder calls per block on one copy that now takes a call every cycle. Cycles fall 43862 to 24342, 44.5 percent, and the price is the stage registers alone, area 18137.5 against the parent's 19364.8, lower rather than higher, with modules 145, muxes 63, registers 21 at a lower bound of 21 and flip-flops 579. So the L axis is real and it is cheap, and it is better value than the copy axis at every point measured: gen-05 and gen-08 bought the same II=4 with a second adder module and paid 22251.4 of area, 22.7 percent more than this netlist pays for the same 24342-cycle class. What it cannot do alone is reach the incumbent, because the incumbent is a different point of the same product: gen-30 pipelines two copies for II=2 and 15382 cycles, and with 0.6 of the cost on latency against 0.4 on area, halving the cycles is worth more than the 23 percent of area the second copy costs. The flag search confirms this schedule wants a longer period than the incumbent's deep one: clock_scale 1.3 is the optimum at 0.416767, cutting area 18137.5 to 16979.0 and nets 13159 to 12262 at identical 24342 cycles, 100 states and 38 control steps, while 1.45 is 0.428672, 1.6 is 0.432145 and 1.05 is 0.429940, so the gain is one-sided and peaks just above the incumbent's 1.18. registered_inputs is the second real lever and both of its probes beat the attribution trial, auto with clock_scale=1.12 at 0.423182 and yes at 0.423502, the first time yes has been measured in this experiment, which fits ten worst paths that all end inside the pipelined adder's own stage registers at 2.33 ns of slack. enable_fsmx is worth nothing, 0.430298, 3.2 percent worse than 1.3 alone. The reference trial sits at 0.436297, so none of this is a flag-baseline artefact. The direction this opens for the next node in this component is the product, not either factor: two pipelined copies are the incumbent's own netlist, so what is left is to cut the call multiplexer tree the second copy brings with it, or to set the count from the block's call count divided by the callee's own initiation interval rather than from a fixed floor.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..e7ff1f41b 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -30,6 +30,7 @@
+ #include "Parameter.hpp"
+ #include "SemiNCADominance.hpp"
+ #include "application_frontend_flow_step.hpp"
++#include "basic_block.hpp"
+ #include "behavioral_helper.hpp"
+ #include "call_graph.hpp"
+ #include "call_graph_manager.hpp"
+@@ -112,6 +113,90 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/**
++ * Make the single shared instance of a called leaf accept a new call every cycle.
++ *
++ * A function constrained to one instance is also the resource bound of every
++ * block that calls it, and the instance is a plain state machine: it takes a
++ * call, walks the L states of the callee, and only then comes back to the state
++ * where it can take the next one. Every call therefore holds the instance for
++ * the whole of L, so a block issuing n calls cannot issue them in fewer than
++ * n*L cycles and the caller's loop carries that product as its initiation
++ * interval.
++ *
++ * There are two factors in that product and only one of them is expensive. The
++ * instance count divides n: buying it costs a whole extra module, the call
++ * multiplexer tree in front of the copies, and the values that stay live across
++ * the deeper schedule behind them. L is the other factor and nothing here has
++ * ever touched it. A fixed-rate pipelined instance keeps its L cycles of
++ * latency but accepts a call every cycle, so the same single instance clears
++ * the block's n calls in n cycles instead of n*L. It buys the issue rate of L
++ * copies and pays for it only inside the callee, in the stage registers that
++ * let one call follow another down the same pipeline -- never in a second
++ * module, a second multiplexer tree, or a second port on the registers that
++ * feed them.
++ *
++ * The decision belongs with the count, because it is the count that makes the
++ * callee's latency the caller's problem: a function given one instance is the
++ * one whose L no schedule can hide. The count itself is left exactly as the
++ * constraint asked.
++ *
++ * Three things have to hold for the leaf. It must be a leaf: a caller carries
++ * its whole callee subtree into the pipeline, and a recursive vertex cannot be
++ * pipelined at all. Every call to it must be resolved statically, since a call
++ * through a pointer cannot be steered into a fixed-rate pipeline. And its body
++ * must be a single basic block -- entry, body, exit -- because calls can only
++ * be overlapped in a region that can be predicated whole, and a multi-block
++ * callee is dropped back to a plain state machine downstream anyway. Asking
++ * here keeps the decision where it is reasoned about.
++ */
++static bool PipelineSingleInstanceLeaf(const HLS_managerRef& HLSMgr, const CallGraphManager& CGM, unsigned int fun_id)
++{
++   const auto& CG = CGM.GetCallGraph();
++   const auto v = CGM.GetVertex(fun_id);
++   if(CG.out_degree(v) != 0)
++   {
++      return false;
++   }
++   bool directly_called = false;
++   for(const auto& ie : CG.in_edges(v))
++   {
++      const auto& info = CG.CGetEdgeInfo(ie);
++      /// A call that is not resolved statically cannot be steered into a
++      /// fixed-rate pipeline.
++      if(info.indirect_call_points.size() || info.function_addresses.size())
++      {
++         return false;
++      }
++      if(info.direct_call_points.size())
++      {
++         directly_called = true;
++      }
++   }
++   /// A leaf nothing calls directly is not a shared instance at all.
++   if(!directly_called)
++   {
++      return false;
++   }
++   const auto FB = HLSMgr->GetFunctionBehavior(fun_id);
++   if(!FB || FB->is_function_pipelined())
++   {
++      return false;
++   }
++   const auto BH = FB->CGetBehavioralHelper();
++   if(!BH || !BH->has_implementation())
++   {
++      return false;
++   }
++   /// entry, one body block, exit
++   if(FB->GetBBGraph(FunctionBehavior::BB).num_vertices() != 3)
++   {
++      return false;
++   }
++   FB->enable_function_pipelining();
++   return true;
++}
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -200,6 +285,20 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ 
+                INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
+                               "Constraining function " + fu_name + " with " + STR(num_resources) + " resources");
++
++               /// A function held to a single instance is the one whose own
++               /// latency becomes every caller's initiation interval, since no
++               /// second copy exists to take the next call. Ask that instance to
++               /// accept a call every cycle instead, which costs the callee's
++               /// stage registers and no second module. The count the constraint
++               /// asked for is left untouched.
++               if(num_resources == 1)
++               {
++                  const auto pipelined = PipelineSingleInstanceLeaf(HLSMgr, CGM, funid);
++                  INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                                 "---Single instance of " + fu_name +
++                                     (pipelined ? ": pipelined, one call per cycle" : ": not pipelinable"));
++               }
+             }
+          }
+       }

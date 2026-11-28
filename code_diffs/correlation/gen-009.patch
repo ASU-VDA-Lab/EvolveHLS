@@ -1,0 +1,102 @@
+# correlation, generation 9
+# commit 9bded35ec6ecb1d171e903528cb52537f4647aa4
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 09
+
+summary: defer a chained operation that still has a whole control step of ASAP/ALAP mobility out of a control step whose modelled path has already passed three quarters of the budget, so depth leaves the deepest step at an unchanged step count
+
+hypothesis: the scored latency is cycles times the synthesised period, and the two are set by different things: the step count by the critical chain, the period by the single deepest control step. The incumbent measurement shows the scheduler has no room left on the first and plenty of room on the second. It schedules at a 10 ns step, clock_scale 2.0 over the 5 ns manifest period, and the deepest step of kernel_correlation consumes 9.534 ns of it, scheduler_slack_ns 0.46593, while the netlist closes at 4.3873 ns with 5.6127 ns of slack: the modelled path is 2.17 times the real one and clock_scale is already at its domain maximum, so no flag can buy more budget. List scheduling is greedy in depth, chaining into a step until the modelled path fills the whole budget, so a step not on the critical chain can be packed to 9.5 ns and pay for it twice, once in its own path and once in every other step the clock has to cover. An operation whose ASAP and ALAP control steps differ may start a step later without lengthening the schedule, and the list2 priority is exactly asap - alap in units of the clock over CTRL_STEP_MULTIPLIER, so the slack is already computed at the decision point. STEP_BALANCE_FRACTION is 0.75 of the budget, measured with the same expression MultiCond0 uses for the hard budget test, with STEP_BALANCE_MIN_MOBILITY one whole control step of slack and only for an operation that starts strictly after the step boundary, which is also what makes it terminate: once past its in-step predecessors the operation starts at a boundary and is placed. Loop pipelining is excluded, because there a deferral lengthens the iteration and the II search would have to pay for it, and BB19, BB21 and BB22 all hold II=1 solutions worth more than any period this can buy. Cycles should then be frozen and the gain, if any, pure period, the same shape as the gen-07 win.
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+parent commit: 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.604991743106; best 0.604991743106
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the patched compiler under the incumbent flags, scores 0.604992 against the bar of 0.604992, so the patch is refused for not being strictly better, and the tuned score is the same 0.604992 because no proposal beat it. The rule never fired once: cycles 29648, control steps 36, states 53, registers 18 against a lower bound of 17, muxes 78, 452 flip-flops, area 33224.996, effective period 4.3873 ns, every per-function minimum slack and every one of the 25701 nets and 22673 instances are the incumbent numbers to the digit, the run left no rtl.diff, and every maxII is unchanged, 2 for BB19, 4 for BB21, 3 for BB22 and 4 for BB7, so even the unpipelined probe that measures them scheduled identically. The per-function slacks say why, and they say the two clauses were asking for opposite things. The deepest step is over the line only in kernel_correlation, 9.534 ns of the 10 ns budget, and there no chained operation has a whole control step of ASAP/ALAP mobility, which is close to necessary rather than accidental: depth accumulates along the chain that ALAP also calls critical, so the operation deepest in a step is the one with least mobility, and the conjunction is near empty. Everywhere else the line was never reached: the soft-float functions that actually own the critical path run much shallower, __internal_sqrtf at 6.58 ns of modelled depth, minimum slack 3.4197, and __ieee754_sqrtf at 6.72 ns, both under the 7.5 ns line, and the measured path is a reg_5 to reg_0 hop of 4.35 ns inside fu_internal_sqrtf with the float_divSRT4 datapath next at 4.33 ns, so the block that sets the period was out of reach of a 0.75 threshold whatever the mobility test did. The flag side confirms the schedule did not move: cprf 0.9 as t003, cprf 0.95 as t004 and mux_margins 0.1 as t005 all score exactly 0.604992 with identical RTL, and cprf 0.9 and mux_margins 0.1 were already inert on the incumbent compiler in gen-06, so tightening the frame still changes nothing. Of the two knobs never measured on this pair, no_chain_memories true as t006 costs 0.665113 and enable_fsmx true as t007 costs 0.608758, both worse, and constmultdiv_score delay as t008 is inert at 0.604992; the reference trial scores 0.932605. The next step on this path should drop the global ASAP/ALAP mobility test, which is anti-correlated with depth, for a block-local question, whether deferring this operation pushes the block its own last step, and should set the fraction from the block being scheduled rather than holding it at a constant 0.75, since the function that owns the critical path never reaches two thirds of its budget.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..50979b2f7 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -522,6 +522,26 @@ const double parametric_list_based::EPSILON = 0.000000001;
+ 
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
++/// Share of the control step budget above which a chained operation that still has slack is pushed
++/// to the next control step instead of being chained here.
++///
++/// List scheduling is greedy in depth: it keeps chaining operations into the current step until the
++/// modelled register-to-register path fills the whole budget, so one step can carry nearly the whole
++/// clock period of combinational depth while the step beside it carries almost none. How many steps
++/// the block takes is set by its critical chain, but the clock period the netlist then closes at is
++/// set by the single deepest step, and the latency that is scored is the product of the two. So the
++/// depth packed into a step that is not on the critical chain is paid for twice and bought nothing.
++/// An operation whose ASAP and ALAP control steps differ may start later without lengthening the
++/// schedule, which is what makes moving it out of an already deep step free: the chain that ends at
++/// its predecessor stays where it is, and the operation itself restarts from a register in the next
++/// step, so the deepest path in the block falls at an unchanged step count.
++static const double STEP_BALANCE_FRACTION = 0.75;
++
++/// Slack an operation must have before the balancing rule above may defer it. The list priority is
++/// asap - alap expressed in units of the clock period over CTRL_STEP_MULTIPLIER, so this asks for
++/// one whole control step of mobility and not a fraction of one.
++static const int STEP_BALANCE_MIN_MOBILITY = CTRL_STEP_MULTIPLIER;
++
+ enum ResourceAttribute
+ {
+    NONE = 0,
+@@ -1738,6 +1758,35 @@ bool parametric_list_based::exec(
+                   black_list.at(fu_type).insert(current_vertex);
+                   continue;
+                }
++               /// The operation may be chained here, but this step is already deep and the operation
++               /// has a whole control step of mobility, so chaining it would raise the clock period
++               /// the netlist closes at without saving a step. Defer it and let the next step carry
++               /// it from a register. Only an operation that starts strictly after the step boundary
++               /// is a candidate, which is also what makes this terminate: once deferred past its
++               /// in-step predecessors the operation starts at a boundary and is placed. Loop
++               /// pipelining is left alone, because there a deferral lengthens the iteration and the
++               /// II search would have to pay for it.
++               else if(!LPBB_predicate && (current_starting_time > (current_cycle_starting_time + (10 * EPSILON))) &&
++                       (-(*Priority)(current_vertex) >= STEP_BALANCE_MIN_MOBILITY) &&
++                       (current_ending_time - (std::max(1u, n_cycles) - 1) * clock_cycle + setup_hold_time +
++                            phi_extra_time +
++                            (((current_ending_time - current_starting_time) > setup_hold_time) ? scheduling_mux_margins :
++                                                                                                0.0) >
++                        current_cycle_starting_time + STEP_BALANCE_FRACTION * clock_cycle))
++               {
++                  PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                "                  Chaining is possible but this step is already deeper than "
++                                "STEP_BALANCE_FRACTION and the operation has slack -> starting time " +
++                                    std::to_string(current_starting_time) +
++                                    " ending time: " + std::to_string(current_ending_time) + " mobility: " +
++                                    std::to_string(-(*Priority)(current_vertex)));
++                  if(black_list.find(fu_type) == black_list.end())
++                  {
++                     black_list.emplace(fu_type, OpVertexSet(&FB->GetOpGraphsCollection()));
++                  }
++                  black_list.at(fu_type).insert(current_vertex);
++                  continue;
++               }
+                if(!schedulable)
+                {
+                   if(LPBB_predicate)

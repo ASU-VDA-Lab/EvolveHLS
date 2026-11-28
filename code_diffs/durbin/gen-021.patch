@@ -1,0 +1,231 @@
+# durbin, generation 21
+# commit acbbc2dab9d00e44a97ca3592f3fa359296e8892
+
+experiment: polybench-lane-c__nangate45__durbin
+
+itr-count: 21
+
+summary: the sharing test prices a functional unit by the multiplexer the interconnection really builds for it, one input per operand port per distinct writer, amortized over the instances the sharing would save, instead of by one flat 2-to-1 multiplexer
+
+hypothesis: cdfc_module_binding divides the area of one instance of a unit by compute_normalized_area, calls the unit too small to share below small_normalized_resource_area (2.0) and then zeroes every compatibility edge of its operations, so the unit gets one instance per operation. The denominator is estimate_mux_area, one 2-to-1 multiplexer of the unit width, which is wrong in the three ways the references each found one of: gen-02 showed sharing steers every operand through its own multiplexer, so the cost is one multiplexer per operand port and not one in total; gen-12 showed a multiplexer input belongs to one writing instance and not to one value, so a port whose operands come from the same writer costs nothing; gen-03 showed a decision taken on a unit kind and area alone never reads the operations waiting for the unit. Merged, the cost of sharing is the multiplexer tree a shared instance needs -- per operand port one input per distinct writer over the operations mapped on the unit, counted by the functional unit type the defining operation sits on, with an unnameable source counting one input of its own -- divided by the n-1 instances that collapsing n operations onto one would save. gen-02 is the n=2 case of this and gen-12 is what makes a port free. durbin runs almost unshared, 137 ui_shr, 132 ui_shl, 144 ui_and and 76 ui_select instances, and its achieved period is set by the controller present_state decode, not by the datapath, with 5.95 ns of slack left over, so admitting the sharings whose multiplexer is cheap should cut instances and area at an unchanged cycle count and under a period the decode still owns.
+
+suite fingerprint: e6db299bd98b6775f8756a094385c2d1f6df0c64fd64ee84b2863713a08d8962
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: fc8dc035567d99300169ce5e3e6d0a9555c411f9
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: e1 1e9c5235e126b6b83a3504c6538acc9fd3bbd187 fbfddd15744e76a076d5507055553c29df0a5a8d 8e660442fdda11098181c23222aca94e283a4e70
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.6,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.8,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.817729606148; best 0.773849072981
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism is live and the trade it buys is bad. The attribution trial flags/t001, the candidate under the incumbent flags, scored 0.817729606148 against the incumbent bar of 0.773849072981, 5.7 percent worse, and the tuned score 0.816086663063 at flags/t005, clock_scale 1.6, took only 0.2 percent of that back, so no proposal rescued the patch and the flag search added almost nothing. Unlike gen-02 and gen-12 the patch is not inert: against the incumbent run gen-07/flags/t001 the evaluator records an rtl.diff and the netlist moved exactly where the new denominator aims. Sharing was admitted -- modules fell 87 to 82 and ui_eq_node_FU 60 to 57, three equality comparators collapsed -- and the interconnection was charged for it: muxes 63 to 77, MUX2_GATE 67 to 82, MUX2_X1 4613 to 5547, 934 cells more, DFF_X1 2182 to 2208, instances 19665 to 20067, area 34630.008 to 35532.551, plus 2.6 percent. The schedule is untouched, 5443 cycles over 31 control steps and 48 states with 67 storage values and 71 register_SE on both, so the whole loss is in the period: 3.299161 to 3.572460 ns, plus 8.3 percent, with the ten worst paths still running from Controller present_state into the same Datapath reg_11 and reg_6 register inputs. The added multiplexer now sits in that path and it costs more than the three comparators save. The flaw is the amortization: dividing the multiplexer tree by n-1 assumes all n operations of a type can collapse onto one instance, while on durbin the compatibility graph and the performance conditions let almost none of them, so for a type with 57 operations the denominator came out two orders of magnitude too small and the sharing test lost its grip. The flag search also closed three questions for this pair: fsm_encoding one-hot scored 0.844361 alone and 0.859889 with clock_scale 1.6, so one-hot costs more than the state decode it removes even though that decode owns the critical path; inline_max_cost 200 scored 0.838628 and inline_max_cost 20 scored 0.817729606148, bit-identical to the attribution trial, so durbin holds nothing between cost 20 and 60 and more inlining only grows it; rom_duplication scored 0.817729606148, also bit-identical, so it changes no RTL under ALL_BRAM. clock_scale 2.0 scored 0.821455 and timing_model SIMPLE with clock_scale 1.6 scored 0.819256, both worse than the incumbent scale. The reference trial on stock low-level values scored 0.992803. The lesson for this component is that the sharing cost must be amortized over the sharings the compatibility graph can actually make, not over the operation count of the unit type: a next step should count, per unit, the operations that are pairwise compatible and not in performance conflict, and charge the multiplexer against that.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..4c39dbf98 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2793,14 +2793,133 @@ double AllocationInformation::estimate_call_delay() const
+    return call_delay;
+ }
+ 
++unsigned int AllocationInformation::GetValueWriter(const unsigned int value_index) const
++{
++   if(!value_index)
++   {
++      return 0;
++   }
++   const auto sn = GetPointer<const ssa_node>(IRM->GetIRNode(value_index));
++   if(!sn)
++   {
++      return 0;
++   }
++   const auto def_stmt = sn->GetDefStmt();
++   if(!def_stmt || !def_stmt->index)
++   {
++      return 0;
++   }
++   const auto def_index = def_stmt->index;
++   if(def_index == ENTRY_ID || def_index == EXIT_ID)
++   {
++      return 0;
++   }
++   unsigned int bound_fu = 0;
++   if(is_vertex_bounded_with(def_index, bound_fu))
++   {
++      return bound_fu + 1;
++   }
++   if(!CanImplementSetNotEmpty(def_index))
++   {
++      return 0;
++   }
++   const auto& fu_set = can_implement_set(def_index);
++   /// GetFuType throws on an ambiguous candidate set; an ambiguous writer is no writer here
++   if(fu_set.size() != 1)
++   {
++      return 0;
++   }
++   return *(fu_set.begin()) + 1;
++}
++
++double AllocationInformation::EstimateSharingMuxArea(unsigned int fu_s1) const
++{
++   const auto cached = sharing_mux_areas.find(fu_s1);
++   if(cached != sharing_mux_areas.end())
++   {
++      return cached->second;
++   }
++   const double mux_area = estimate_mux_area(fu_s1);
++   const auto operations = fus_to_node_id.find(fu_s1);
++   if(operations == fus_to_node_id.end() || operations->second.size() < 2)
++   {
++      /// nothing to share on this unit: the flat estimate is as good as any
++      sharing_mux_areas[fu_s1] = mux_area;
++      return mux_area;
++   }
++   /// For every operand port, the distinct sources the operations mapped on this unit read that port from.
++   /// Sources are counted by writer -- the functional unit type the defining operation is mapped on -- because
++   /// mux_connection_binding gives one multiplexer input to one writing instance, not to one value: two operands
++   /// produced by the same unit arrive over one input and add nothing. A source whose writer cannot be named, a
++   /// constant, a parameter or a value defined outside, is wired from its own place and counts one input of its own.
++   std::vector<CustomOrderedSet<unsigned int>> port_sources;
++   size_t n_operations = 0;
++   for(const auto node_id : operations->second)
++   {
++      if(node_id == ENTRY_ID || node_id == EXIT_ID)
++      {
++         continue;
++      }
++      std::vector<HLS_manager::io_binding_type> required;
++      ir_helper::get_required_values(required, IRM->GetIRNode(node_id));
++      ++n_operations;
++      unsigned int port = 0;
++      for(const auto& value : required)
++      {
++         const auto value_index = std::get<0>(value);
++         if(value_index)
++         {
++            if(port_sources.size() <= port)
++            {
++               port_sources.resize(port + 1);
++            }
++            const auto writer = GetValueWriter(value_index);
++            /// a named writer is a functional unit type plus one, so it cannot collide with a value index
++            port_sources[port].insert(writer ? writer : value_index);
++         }
++         ++port;
++      }
++   }
++   if(n_operations < 2)
++   {
++      sharing_mux_areas[fu_s1] = mux_area;
++      return mux_area;
++   }
++   /// The multiplexer tree one shared instance needs: per port one input per distinct source, which is one
++   /// 2-to-1 multiplexer for every input past the first, and one multiplexer at the least because a shared
++   /// instance always steers something. Sharing the n operations of this unit onto one instance saves n-1
++   /// instances of it, so this is what one sharing costs.
++   const auto fu_prec = get_prec(fu_s1);
++   double total_mux_area = 0.0;
++   for(const auto& sources : port_sources)
++   {
++      total_mux_area += estimate_muxNto1_area(fu_prec, static_cast<unsigned int>(sources.size()));
++   }
++   if(total_mux_area < mux_area)
++   {
++      total_mux_area = mux_area;
++   }
++   const double ret = total_mux_area / static_cast<double>(n_operations - 1);
++   sharing_mux_areas[fu_s1] = ret;
++   return ret;
++}
++
+ double AllocationInformation::compute_normalized_area(unsigned int fu_s1) const
+ {
+-   double mux_area = estimate_mux_area(fu_s1);
++   const double mux_area = estimate_mux_area(fu_s1);
++   /// cdfc_module_binding divides the area of one instance of this unit by this figure and calls the unit too
++   /// small to share, zeroing every compatibility edge of its operations, when the ratio falls below
++   /// small_normalized_resource_area. The flat area of one 2-to-1 multiplexer is the wrong denominator for that
++   /// test: it never looks at the operations waiting for the unit, it charges one multiplexer where the
++   /// interconnection builds one per operand port, and it charges a port whose operands all come from the same
++   /// writer as if they came from different ones. EstimateSharingMuxArea prices what one sharing really costs,
++   /// so the test now compares the area one sharing saves against the multiplexer that sharing adds.
++   const double share_cost = EstimateSharingMuxArea(fu_s1);
+    double resource_area =
+        is_single_bool_test_select_node_units(fu_s1) ? (mux_area > 1 ? (mux_area - 1) : 0) : get_area(fu_s1);
+-   if(resource_area > mux_area && resource_area - mux_area < 4)
++   if(resource_area > share_cost && resource_area - share_cost < 4)
+    {
+-      resource_area = mux_area;
++      resource_area = share_cost;
+    }
+    const auto fu_name = list_of_FU[fu_s1]->get_name();
+    if(parameters->IsParameter("no-share-max") && parameters->GetParameter<int>("no-share-max") &&
+@@ -2808,7 +2927,7 @@ double AllocationInformation::compute_normalized_area(unsigned int fu_s1) const
+    {
+       resource_area = 0.0;
+    }
+-   return (resource_area / mux_area);
++   return (resource_area / share_cost);
+ }
+ 
+ unsigned int AllocationInformation::get_n_complex_operations() const
+@@ -3475,6 +3594,7 @@ void AllocationInformation::Initialize()
+    single_bool_test_select_node_units.clear();
+    simple_gep_node.clear();
+    connection_times.clear();
++   sharing_mux_areas.clear();
+    std::tie(DSP_x_db, DSP_y_db) = InitializeDSPDB(this);
+ }
+ 
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..4faa2613f 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -208,6 +208,9 @@ class AllocationInformation
+    /// Cached connection times between scheduled operations.
+    mutable CustomMap<std::pair<unsigned int, unsigned int>, double> connection_times;
+ 
++   /// Cached multiplexer area one sharing of a functional unit costs, see EstimateSharingMuxArea.
++   mutable CustomUnorderedMap<unsigned int, double> sharing_mux_areas;
++
+    /// store DSP x sizes
+    std::vector<unsigned int> DSP_x_db;
+ 
+@@ -274,6 +277,23 @@ class AllocationInformation
+     */
+    double GetPhiConnectionLatency(const unsigned int statement_index) const;
+ 
++   /**
++    * Return the writer of a value: the functional unit type the operation defining it is mapped on.
++    * Two values with the same writer reach a port over one multiplexer input, so this is the fan-in the
++    * interconnection pays for.
++    * @param value_index is the index of the value
++    * @return the functional unit type plus one, or 0 when no single writer can be named
++    */
++   unsigned int GetValueWriter(const unsigned int value_index) const;
++
++   /**
++    * Return the multiplexer area that sharing one further operation onto one instance of a functional unit costs.
++    * It is the multiplexer the interconnection really builds, amortized over the instances the sharing saves.
++    * @param fu_s1 is the functional unit id
++    * @return the multiplexer area of one sharing of fu_s1
++    */
++   double EstimateSharingMuxArea(unsigned int fu_s1) const;
++
+    /**
+     * Return true if the two operations can be mapped on the same LUT
+     * @param first_operation is the index of the first operation

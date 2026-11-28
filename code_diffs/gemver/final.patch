@@ -1,0 +1,732 @@
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..877e7f13a 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -1429,7 +1429,7 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+ #ifdef HC_APPROACH
+                                        hc,
+ #endif
+-                                       con_rel, controller_delay, fu_prec);
++                                       con_rel, controller_delay, fu_prec, resource_area);
+                // std::cerr << "possible sharing between " << cv1_info.vertex_name << " and " << GET_NAME(sdg,
+                // *cv2_it) << ", but.... maybe next time " << _w << " " << mux_time  << " -- " + STR(s2c[*cv1_it]) +
+                // "->" + STR(s2c[*cv2_it])<<  std::endl;
+@@ -1885,7 +1885,7 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+ #ifdef HC_APPROACH
+                                        hc,
+ #endif
+-                                       con_rel, controller_delay, fu_prec);
++                                       con_rel, controller_delay, fu_prec, resource_area);
+                if(_w > 0)
+                {
+                   module_clique->add_edge(src, tgt, _w);
+@@ -2018,7 +2018,7 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+ #ifdef HC_APPROACH
+                                              hc,
+ #endif
+-                                             con_rel, controller_delay, fu_prec);
++                                             con_rel, controller_delay, fu_prec, resource_area);
+                      if(_w > 0)
+                      {
+                         module_clique->add_edge(src, tgt, _w);
+@@ -2487,7 +2487,7 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+                                             spec_hierarchical_clustering& hc,
+ #endif
+                                             connection_relation& con_rel, double controller_delay,
+-                                            unsigned long long prec)
++                                            unsigned long long prec, double normalized_resource_area)
+ {
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                   "-->Weight computation of " + fsdg.CGetNodeInfo(v1).vertex_name + "-->" +
+@@ -2497,6 +2497,10 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+    size_t in1 = con_rel.find(v1)->second.size();
+    size_t in2 = con_rel.find(v2)->second.size();
+    unsigned int total_muxes = 0;
++   /// total_muxes is only computed on the branch below, where the two operations
++   /// have the same number of operands. Everywhere else it stays 0 and says
++   /// nothing, so the area veto has to keep its stock form there.
++   const bool mux_count_known = (in1 == in2);
+    if(in1 == in2)
+    {
+       // std::cerr << "same number of operand" << std::endl;
+@@ -2577,7 +2581,60 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+       }
+ #endif
+    }
+-   else if((cond2 && _w <= threshold2))
++   /// The area ground for refusing a share, charged at the multiplexers this
++   /// pair actually buys rather than at the worst case for its width.
++   ///
++   /// cond2 is an area claim: a unit too small to repay the multiplexers that
++   /// sharing it costs should not be shared. It reduces to
++   /// resource_area < small_normalized_resource_area, and
++   /// compute_normalized_area returns get_area(fu) / estimate_mux_area(fu) --
++   /// the unit's area counted in 2-to-1 multiplexers of its own width. So the
++   /// stock test reads: refuse unless the unit is worth at least
++   /// small_normalized_resource_area multiplexers, a constant fixed at 2.0.
++   ///
++   /// Two is not a threshold. It is the cost of sharing a two-input unit
++   /// between two operations that have no operand in common -- the worst case,
++   /// assumed for every pair. The number the pair actually costs is sitting in
++   /// this function already: estimate_muxes has just computed total_muxes as
++   /// the sum over the input ports of the distinct sources on that port less
++   /// one, in the same multiplexers-of-width-prec that normalized area is
++   /// measured in. For a pair of two-input operations it is exactly 0, 1 or 2 --
++   /// 2 when they share nothing, 1 when one operand is common, 0 when both are.
++   ///
++   /// The parent corrected the *price* of a multiplexer that this same test
++   /// weighs a share against; the characterized MUX2_GATE_STD macro charged
++   /// about five times what the mapped netlist pays for a select, and 24
++   /// modules merged once the ratio was right. This corrects the other factor
++   /// of the same product, the *quantity*: how many multiplexers the share buys.
++   /// A share is refused on area when the multiplexers it buys cost at least
++   /// the unit it saves, and not otherwise. For a pair that shares nothing that
++   /// is 2 >= resource_area, the stock rule unchanged. For a pair that already
++   /// shares one operand it is 1 >= resource_area, which admits the band of
++   /// units worth between one and two multiplexers -- the band the parent's
++   /// repricing has just moved units into. For a pair that shares both operands
++   /// it is 0 >= resource_area, which is false for any unit with area at all:
++   /// a share that costs no multiplexer is never worth refusing.
++   ///
++   /// This matters because cond2 is not a per-pair judgement in the stock code.
++   /// With threshold2 = threshold1 + n_shared = 2*n_inputs + n_shared and
++   /// _w = 1 + 2*n_inputs - total_muxes + n_shared, _w <= threshold2 holds for
++   /// every pair that needs any multiplexer at all, so cond2 being true means
++   /// no two operations of that functional unit type ever get a compatibility
++   /// edge. The whole type is refused on one number read once. Charging the
++   /// pair's own total_muxes is what makes the test ask about the pair.
++   ///
++   /// The fu_prec <= 8 arm of cond2 goes through the same door, deliberately.
++   /// It is the same kind of claim -- a narrow unit cannot be worth its
++   /// multiplexers -- stated as a width instead of as a cost, and a narrow unit
++   /// is measured against narrow multiplexers, so the cost comparison already
++   /// carries everything the width was standing in for.
++   ///
++   /// Nothing on the timing side moves. The cond1 branch above is untouched,
++   /// so a share this admits is still one the binder judged it has the slack
++   /// for, and the clique solver's own slack_based_filtering and the
++   /// post-clique feasibility test still hold their stock margins.
++   else if(cond2 && _w <= threshold2 &&
++           (!mux_count_known || static_cast<double>(total_muxes) >= normalized_resource_area))
+    {
+       _w = 0;
+    }
+diff --git a/src/HLS/binding/module/cdfc_module_binding.hpp b/src/HLS/binding/module/cdfc_module_binding.hpp
+index 4f15537ac..b301dd878 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.hpp
++++ b/src/HLS/binding/module/cdfc_module_binding.hpp
+@@ -205,7 +205,8 @@ class cdfc_module_binding : public fu_binding_creator
+ #ifdef HC_APPROACH
+                           spec_hierarchical_clustering& hc,
+ #endif
+-                          connection_relation& con_rel, double controller_delay, unsigned long long prec);
++                          connection_relation& con_rel, double controller_delay, unsigned long long prec,
++                          double normalized_resource_area);
+ 
+    void update_slack_starting_time(const OpGraph& fdfg, OpVertexSet& sorted_vertices,
+                                    CustomUnorderedMap<gc_vertex_descriptor, double>& slack_time,
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..f1844f79b 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -165,12 +165,177 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+       }
+    }
+ 
+-   /// sequential vertex coloring based on left edge sorting
+-   auto num_colors = boost::sequential_vertex_coloring(
+-       cg,
+-       boost::make_iterator_property_map(vertex_order.begin(), boost::identity_property_map(),
+-                                         boost::graph_traits<conflict_graph>::null_vertex()),
+-       color);
++   /// Sequential vertex coloring on the chordal order, choosing among the free
++   /// colors by register sharing affinity instead of by lowest index.
++   /// The order computed above is a perfect elimination order, so the already
++   /// colored neighbours of each vertex form a clique. If every color in use is
++   /// blocked, that clique together with the vertex needs one more color than is
++   /// in use, so a new color is unavoidable. Taking any free color, and opening a
++   /// new one only when none is free, therefore still uses the optimal number of
++   /// registers. That freedom is spent on the storage value compatibility weight,
++   /// which is above its floor of 1 exactly when sharing one register saves
++   /// interconnect: 5 for two values written by the same functional unit instance
++   /// or by a PHI and its source, 4 for the same unit type with common inputs,
++   /// 3 when one value feeds the other, 2 for the same unit type. Values with no
++   /// affinity score 0, so they fall back to the lowest free color as before.
++   ///
++   /// Which color that freedom picks is scored per color, and the score has to
++   /// be comparable between a color holding one value and a color holding ten.
++   /// A sum over everything already in a color is not: every extra value in a
++   /// color can only add to its total, so the score rises with the crowd and a
++   /// color that is merely full outbids a color that is genuinely compatible.
++   /// Nothing in the rule pushes the other way, and the two halves of what it
++   /// decides are not symmetric -- the affinity it reads is a property of one
++   /// pair of values, while what a color costs is a property of the whole
++   /// register, so summing one against the other lets a quantity that only
++   /// grows stand in for a quantity that has two sides. So a color is scored by
++   /// the *strongest* affinity any value already in it has to this value. A max
++   /// is a property of the pair that justified sharing, as the weight itself
++   /// is: it says what this value has to gain from this register and stops the
++   /// crowd from scoring on its own.
++   ///
++   /// A weight above its floor of 1 is rare, so most colors tie on affinity and
++   /// the tie-break is what actually decides this pass. What it should defend is
++   /// written in this pass's own report, two lines below: "a sub-optimal result:
++   /// 16 registers (LB:15)". The lower bound is the widest live set, the count
++   /// is what the greedy produced, and the gap between them is the only thing
++   /// here that costs whole flip-flops. The measurement says the same. Driving
++   /// the tie-break by register load instead, to shorten the write multiplexer,
++   /// took the count from 16 to 18 and the two extra registers were 64 more
++   /// flip-flops and the entire 7.0 percent area rise that followed, while the
++   /// multiplexer it shortened bought nothing: a register's write multiplexer is
++   /// a tree of MUX2_GATEs whose selects arrive from the controller long before
++   /// the data, so only its last stage is in series, and the design's 11-input
++   /// multiplexer tail measured *shorter* than the 5-input one that replaced it.
++   /// Fan-in sets a multiplexer's area, not its delay. The count sets both.
++   ///
++   /// The tie-break therefore defends the count, and it does so by measuring the
++   /// one thing that makes a color run out. A color is never used up by being
++   /// used; it is used up when the values that still need a color can no longer
++   /// take it. Putting this value in color c costs exactly the still uncolored
++   /// values in conflict with this one that could have taken c and now cannot.
++   /// So among the free colors of equal affinity, take the one with the smallest
++   /// such cost: a color this value's rivals are already excluded from is free
++   /// to spend, and a color every one of them could still take is the one whose
++   /// use forces a new color to be opened later. Load is the crude proxy for
++   /// this -- a fuller color is more often already blocked to a rival -- and the
++   /// proxy is what pointed the wrong way; the count of rivals actually lost is
++   /// the quantity itself. Lowest index stays the last tie-break, so where no
++   /// rival is lost either way the binding is the one it has always been.
++   ///
++   /// This cannot make the coloring invalid or the count worse than the greedy's
++   /// own guarantee: a new color is still opened only when every color in use is
++   /// blocked. What it can do is reach the bound the report names, and each
++   /// register it saves is 32 flip-flops against the one extra two-to-one
++   /// multiplexer that holding one more value in a register costs, while the
++   /// read side -- an operand port selects among the registers that hold its
++   /// sources -- gets shorter rather than longer. The schedule above is fixed
++   /// before binding and is untouched either way.
++   cg_vertices_size_type num_colors = 0;
++   std::vector<bool> blocked;
++   std::vector<long long> affinity;
++   /// per free color, how many still uncolored values in conflict with this one
++   /// would lose that color by this one taking it
++   std::vector<unsigned int> rivals_lost;
++   /// the colors one such rival is already excluded from, and the rivals already
++   /// counted: the conflict graph carries one parallel edge per state in which
++   /// two values are live together, so each rival must be counted once
++   std::vector<bool> rival_blocked;
++   std::vector<bool> rival_counted(cg_num_vertices, false);
++   for(unsigned int i = 0; i < cg_num_vertices; ++i)
++   {
++      const auto vx = vertex_order[i];
++      const auto vx_index = static_cast<unsigned int>(get(boost::vertex_index, cg, vx));
++      blocked.assign(static_cast<size_t>(num_colors), false);
++      affinity.assign(static_cast<size_t>(num_colors), 0);
++      rivals_lost.assign(static_cast<size_t>(num_colors), 0);
++      /// a color carried by a conflicting neighbour already colored is not free
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         const auto adj_index = static_cast<unsigned int>(get(boost::vertex_index, cg, adj));
++         if(seq[adj_index] < i)
++         {
++            blocked[static_cast<size_t>(color[adj])] = true;
++         }
++      }
++      /// a free color's affinity is the strongest affinity any value already in
++      /// it has to this value, so holding more values is not itself a score
++      for(unsigned int j = 0; j < i; ++j)
++      {
++         const auto u = vertex_order[j];
++         const auto u_color = static_cast<size_t>(color[u]);
++         if(!blocked[u_color])
++         {
++            const auto u_index = static_cast<unsigned int>(get(boost::vertex_index, cg, u));
++            const long long u_affinity =
++                HLS->storage_value_information->get_compatibility_weight(vx_index, u_index) - 1;
++            if(u_affinity > affinity[u_color])
++            {
++               affinity[u_color] = u_affinity;
++            }
++         }
++      }
++      /// what each free color costs: the still uncolored values in conflict with
++      /// this one that can take that color now and could not once this value
++      /// holds it
++      rival_counted.assign(cg_num_vertices, false);
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         const auto adj_index = static_cast<unsigned int>(get(boost::vertex_index, cg, adj));
++         if(seq[adj_index] < i || rival_counted[adj_index])
++         {
++            /// already colored, so it is not waiting for one; or already counted
++            continue;
++         }
++         rival_counted[adj_index] = true;
++         /// the colors this rival is already excluded from cost it nothing more
++         rival_blocked.assign(static_cast<size_t>(num_colors), false);
++         for(const auto radj : boost::make_iterator_range(boost::adjacent_vertices(adj, cg)))
++         {
++            const auto radj_index = static_cast<unsigned int>(get(boost::vertex_index, cg, radj));
++            if(seq[radj_index] < i)
++            {
++               rival_blocked[static_cast<size_t>(color[radj])] = true;
++            }
++         }
++         for(cg_vertices_size_type c = 0; c < num_colors; ++c)
++         {
++            if(!blocked[static_cast<size_t>(c)] && !rival_blocked[static_cast<size_t>(c)])
++            {
++               ++rivals_lost[static_cast<size_t>(c)];
++            }
++         }
++      }
++      cg_vertices_size_type chosen = num_colors;
++      long long best_affinity = 0;
++      unsigned int best_rivals_lost = 0;
++      bool reused = false;
++      for(cg_vertices_size_type c = 0; c < num_colors; ++c)
++      {
++         if(blocked[static_cast<size_t>(c)])
++         {
++            continue;
++         }
++         const auto c_affinity = affinity[static_cast<size_t>(c)];
++         const auto c_rivals_lost = rivals_lost[static_cast<size_t>(c)];
++         /// strongest affinity first, then the fewest colors taken away from the
++         /// values that still need one, then the lowest index as before
++         if(!reused || c_affinity > best_affinity ||
++            (c_affinity == best_affinity && c_rivals_lost < best_rivals_lost))
++         {
++            reused = true;
++            chosen = c;
++            best_affinity = c_affinity;
++            best_rivals_lost = c_rivals_lost;
++         }
++      }
++      if(!reused)
++      {
++         chosen = num_colors;
++         ++num_colors;
++      }
++      color[vx] = chosen;
++   }
+ 
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..f95250ff4 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -117,6 +117,164 @@ bool fun_dominator_allocation::HasToBeExecuted() const
+    return !already_executed;
+ }
+ 
++/// Period budget of a leaf helper function.
++///
++/// Every function is scheduled against the same clock period, the one asked of
++/// the top. A leaf helper -- a function that calls nothing itself -- is not a
++/// design of its own: it is instantiated inside a caller's datapath, and its
++/// own clock budget is what the caller is billed for the call. The budget does
++/// two separate jobs. It sets the helper's latency in control steps, which
++/// lower-bounds the initiation interval of every caller loop that holds a call
++/// site; and it is handed to the caller as the execution time of one call
++/// cycle, so a caller control step holding the call is charged the helper's
++/// whole budget whatever the helper's chain really costs.
++///
++/// Granting every leaf the same budget therefore overcharges the shallow ones:
++/// a leaf whose dependence chain ends well inside the budget still bills the
++/// caller for all of it, and the caller gives up the remainder of that control
++/// step for nothing. Leaves are not interchangeable here.
++///
++/// What tells them apart is already computed below, and until now it was thrown
++/// away: fun_dependence_depth() measures each leaf's longest dependence chain in
++/// operations, and only the *ranking* of those numbers was used -- deepest, or
++/// not deepest. The magnitude is the better signal, because the quantity a
++/// budget has to cover is exactly that chain. A budget set in proportion to a
++/// leaf's depth gives every leaf the same proportional room: enough for its
++/// chain to hold in one control step, and no more of the caller's time billed
++/// for a chain that is not there.
++///
++/// The proportion is anchored on the deepest leaf, the one whose state count
++/// lower-bounds the caller's initiation interval, by
++/// FUN_LEAF_DEEPEST_BUDGET_SCALE; every shallower leaf takes that budget scaled
++/// by its own depth over the deepest depth.
++///
++/// Depth predicts the chain well enough to spend a budget on. Each leaf's
++/// scheduling log gives its chain directly, as its budget less the minimum slack
++/// reported for it, and a chain holds in one control step only while it is at
++/// most cprf of the budget. Measured on this design, from two separate runs
++/// that agree to the digit: depths 52 and 87, a ratio of 1.673, against chains
++/// of 6.278 ns and 11.068 ns, a ratio of 1.763. Depth is 5.1 per cent low, which
++/// the margin below absorbs.
++///
++/// The anchor is above one, not at it. The period asked of the design is one
++/// number for the whole of it, and nothing says a helper's chain happens to fit
++/// inside it: on this design the deepest leaf's 11.068 ns chain needs a budget of
++/// at least 12.30 ns, which a 10.0 ns period does not give it, so the chain is
++/// cut in two and every caller loop holding a call site is held to two cycles by
++/// it. The old rule pinned that leaf at the period for a sound but one-sided
++/// reason -- cutting its budget can only cost it a control step. That argues
++/// against making the deepest leaf slower and says nothing about making it
++/// faster, which is what a budget wide enough to hold its chain does.
++///
++/// FUN_LEAF_DEEPEST_BUDGET_SCALE is set from the two ends it is bounded between,
++/// both measured. The floor is the fold: at a 10.0 ns period the deepest leaf
++/// needs 1.230 of it and the shallowest, at its own depth share, needs 1.167, so
++/// nothing below 1.23 folds at all. The ceiling is the overcharge: whatever the
++/// budget is, the caller is billed all of it for the call, so every nanosecond
++/// past the chain is residue taken away from the caller's own work at the end of
++/// that control step -- the quantity the caller's relaxation below exists to
++/// create. 1.30 is set just above the floor: it gives the deepest leaf 13.0 ns,
++/// 5.7 per cent of margin over its chain, and the shallowest 7.77 ns, 11.3 per
++/// cent over its own, while billing the caller 2.0 ns less for every call to the
++/// deepest leaf and 0.23 ns less for every call to the shallowest than a flat
++/// 1.5 on the one and a flat 0.80 on the other.
++///
++/// What this cannot do here is worth recording, because one scale now sets both
++/// leaves and they pull against each other. The caller's own resource budget is
++/// 10.35 ns, and the deepest leaf cannot fold on less than 12.30 ns, so the
++/// residue behind a call to it is negative at every scale that folds it: that
++/// call fills its control step whatever happens, and the 2.0 ns saved there buys
++/// chaining only if some other limit is what binds. The residue that can be
++/// bought outright is the shallowest leaf's, 2.58 ns against the 2.35 ns a flat
++/// 0.80 leaves, and raising the scale for the deepest leaf's margin spends it.
++///
++/// A leaf's budget is cut, never raised, by its depth share, so a very shallow
++/// leaf could in principle be starved below its own chain. The share is
++/// therefore floored at FUN_LEAF_MIN_BUDGET_FRACTION, just above the 0.698 of a
++/// 10.0 ns period at which the shallow helper measured here stops holding its
++/// chain in one step. On this design the share does not reach the floor.
++///
++/// The budget stays with the helper, and the caller's is set separately below.
++static constexpr double FUN_LEAF_DEEPEST_BUDGET_SCALE = 1.30;
++static constexpr double FUN_LEAF_MIN_BUDGET_FRACTION = 0.70;
++static constexpr unsigned FUN_LEAF_MIN_CALL_POINTS = 2;
++
++/// Period budget of the function that holds the call sites.
++///
++/// One period is asked of the whole design and every function is scheduled
++/// against it, so the caller and its helpers hold the same number. They do not
++/// want the same number, because the two budgets buy different things.
++///
++/// A helper's budget buys its own state count, and nothing else the caller can
++/// see: the latency of a call, in caller cycles, is the helper's number of
++/// states, and the initiation interval of every caller loop holding a call site
++/// is bounded below by it. The caller's budget cannot move any call's latency,
++/// since that is already fixed. What it sets is how much of the caller's own
++/// work -- the addressing, the comparisons, the loads and stores standing
++/// between the calls -- chains into the same state, and so how many states the
++/// caller needs at all.
++///
++/// The two budgets meet at one number, the residue a call leaves at the end of
++/// its control step: the caller's budget, minus what that call is charged. A
++/// call is charged the helper's budget, so when the two are equal the residue
++/// is zero, the call fills its state exactly, and every piece of the caller's
++/// own work has to start a state of its own. Widening the caller leaves a
++/// residue for that work to chain into, and the states shed this way are paid
++/// back once per iteration of every loop holding them.
++///
++/// The leaf rule above moves the other term of the same difference, and moves
++/// it for every call. A leaf is charged its own depth share of
++/// FUN_LEAF_DEEPEST_BUDGET_SCALE, so the residue behind its call is
++/// FUN_TOP_BUDGET_RELAXATION minus that share: widest behind the shallowest
++/// leaf, which asks least, and narrowest behind the deepest, which asks most
++/// because its chain is the longest one any call has to hold. The caller's own
++/// work is therefore offered the most room exactly where offering it costs
++/// nothing, and the deepest call is billed for its chain rather than for the
++/// whole period -- the residue there is the part of this lever the ranking rule
++/// could not reach, since a leaf pinned at the period leaves none at all.
++///
++/// The price is that a wider state chains more real logic, so the path the
++/// design finally achieves grows, and total latency is cycles times that path.
++/// FUN_TOP_BUDGET_RELAXATION is therefore kept small: enough of a residue for
++/// the caller's own operations to chain behind a call, far short of the
++/// relaxation at which the caller stops splitting its deep chains at all.
++///
++/// The relaxation stays with the caller, and is spent only where it buys that
++/// separation -- where there is a deepest leaf for it to be measured against, so
++/// that the period the backend constrains the design with is the one asked of
++/// it. With no helper at all, moving the caller's budget alone would be nothing
++/// but a change of the period asked for.
++static constexpr double FUN_TOP_BUDGET_RELAXATION = 1.15;
++
++/// Longest dependence chain, counted in operations, through a function's data
++/// flow graph. The data flow graph carries no feedback edge, so it is a DAG and
++/// one topological pass gives the longest path.
++static unsigned fun_dependence_depth(const OpGraph& dfg)
++{
++   std::list<OpGraph::vertex_descriptor> sorted_vertices;
++   dfg.TopologicalSort(sorted_vertices);
++   CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> depth;
++   unsigned max_depth = 0;
++   for(const auto v : sorted_vertices)
++   {
++      unsigned current = 0;
++      for(const auto& ie : dfg.in_edges(v))
++      {
++         const auto found = depth.find(dfg.source(ie));
++         if(found != depth.end() && found->second + 1U > current)
++         {
++            current = found->second + 1U;
++         }
++      }
++      depth[v] = current;
++      if(current > max_depth)
++      {
++         max_depth = current;
++      }
++   }
++   return max_depth;
++}
++
+ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ {
+    already_executed = true;
+@@ -147,6 +305,120 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       }
+    }
+ 
++   /// Set the period budget of every leaf helper function reached from a root.
++   /// A leaf's budget is the price the caller pays for one call cycle, so the
++   /// leaf that bounds the caller's initiation interval -- the deepest one --
++   /// keeps the period the caller asked for, and every shallower leaf gives
++   /// back the part of the caller's control step its own chain cannot use.
++   /// Only a leaf is touched: a function that calls something carries its own
++   /// callees' latency inside it, and moving a caller and its callee would
++   /// compound.
++   size_t pinned_leaf_count = 0;
++   {
++      const auto& call_graph = CGM.GetCallGraph();
++      std::vector<std::pair<unsigned int, unsigned>> leaf_depths;
++      for(const auto fun_id : reached_from_all)
++      {
++         if(root_functions.count(fun_id))
++         {
++            continue;
++         }
++         const auto fun_vertex = CGM.GetVertex(fun_id);
++         if(call_graph.out_degree(fun_vertex) != 0)
++         {
++            continue;
++         }
++         /// Indirect call points and function addresses are not counted: they
++         /// do not expose a call site whose loop carries the helper's latency.
++         unsigned call_points = 0;
++         for(const auto& ie : call_graph.in_edges(fun_vertex))
++         {
++            const auto caller_id = CGM.get_function(call_graph.source(ie));
++            if(caller_id == fun_id || reached_from_all.find(caller_id) == reached_from_all.end())
++            {
++               continue;
++            }
++            call_points += static_cast<unsigned>(call_graph.CGetEdgeInfo(ie).direct_call_points.size());
++         }
++         if(call_points < FUN_LEAF_MIN_CALL_POINTS)
++         {
++            continue;
++         }
++         const auto fun_hls = HLSMgr->get_HLS(fun_id);
++         if(!fun_hls || !fun_hls->HLS_C)
++         {
++            continue;
++         }
++         const auto fun_behavior = HLSMgr->CGetFunctionBehavior(fun_id);
++         leaf_depths.push_back(
++             std::make_pair(fun_id, fun_dependence_depth(fun_behavior->GetOpGraph(FunctionBehavior::DFG))));
++      }
++      unsigned deepest = 0;
++      for(const auto& leaf : leaf_depths)
++      {
++         if(leaf.second > deepest)
++         {
++            deepest = leaf.second;
++         }
++      }
++      /// With no measurable chain anywhere there is no share to scale by, so
++      /// every leaf keeps the period asked for and the caller's relaxation
++      /// below, which counts the deepest leaf, does not fire either.
++      for(const auto& leaf : leaf_depths)
++      {
++         if(!deepest)
++         {
++            break;
++         }
++         const auto leaf_hls = HLSMgr->get_HLS(leaf.first);
++         const auto shallow = leaf.second < deepest;
++         /// One rule for every leaf: the budget the deepest chain is given,
++         /// scaled by this leaf's share of that chain. Nothing is ranked --
++         /// the depth is spent, not compared.
++         const auto depth_share = static_cast<double>(leaf.second) / static_cast<double>(deepest);
++         const auto scaled = FUN_LEAF_DEEPEST_BUDGET_SCALE * depth_share;
++         const auto fraction = scaled < FUN_LEAF_MIN_BUDGET_FRACTION ? FUN_LEAF_MIN_BUDGET_FRACTION : scaled;
++         const auto budget = leaf_hls->HLS_C->get_clock_period() * fraction;
++         leaf_hls->HLS_C->set_clock_period(budget);
++         if(!shallow)
++         {
++            /// The deepest leaf is what the caller's own relaxation below is
++            /// measured against, whatever budget it was given here.
++            ++pinned_leaf_count;
++         }
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                        "Leaf function " + functions::GetFUName(leaf.first, HLSMgr) + ": dependence depth " +
++                            STR(leaf.second) + " of " + STR(deepest) + ", period budget " + STR(budget) + " ns");
++      }
++   }
++
++   /// Widen the budget of every function that holds the call sites, past the
++   /// budget its helpers are charged for a call. The helpers keep whatever the
++   /// discount above left them, so no call's latency in states moves and the
++   /// initiation interval they bound stays where it is, while the caller gets a
++   /// residue at the end of each call's state for its own work to chain into,
++   /// and sheds the states that work would otherwise have taken. The residue is
++   /// widest behind the discounted calls and narrowest behind the deepest leaf,
++   /// which is the one that must not be touched. Applied only where a helper is
++   /// still standing on the period asked for, so the relaxation separates the
++   /// caller from a helper instead of simply restating the period.
++   if(pinned_leaf_count)
++   {
++      for(const auto top_fid : root_functions)
++      {
++         const auto top_hls = HLSMgr->get_HLS(top_fid);
++         if(!top_hls || !top_hls->HLS_C)
++         {
++            continue;
++         }
++         const auto budget = top_hls->HLS_C->get_clock_period() * FUN_TOP_BUDGET_RELAXATION;
++         top_hls->HLS_C->set_clock_period(budget);
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                        "Caller function " + functions::GetFUName(top_fid, HLSMgr) + ": " + STR(pinned_leaf_count) +
++                            " leaf helpers left on the period asked for, period budget " + STR(budget) + " ns");
++      }
++   }
++
+    // manage function constraints first
+    CustomOrderedSet<unsigned int> functions_constrained;
+    if(parameters->isOption(OPT_function_constraints))
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..18c050666 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2217,6 +2217,52 @@ unsigned int AllocationInformation::GetFuType(const unsigned int operation) cons
+    return fu_type;
+ }
+ 
++/// What one bound multiplexer input is worth against the area of the unit it
++/// lets two operations share, on a standard-cell target.
++///
++/// This number is a denominator and nothing else. It reaches the netlist only
++/// through estimate_muxNto1_area and estimate_mux_area, and those two feed the
++/// module binder's two area tests, both of which decide whether a compatibility
++/// edge exists at all: compute_condition2 sets an edge's weight to 0 when
++/// get_area(fu) / estimate_mux_area(fu) falls below small_normalized_resource_area,
++/// and slack_based_filtering drops a vertex from a clique when
++/// mux_area_estimation + area_resource is no smaller than the area of the
++/// separate units the clique replaces. Neither test reads the two areas apart;
++/// each reads their ratio, so only the ratio has to be right.
++///
++/// The characterized MUX2_GATE_STD macro makes that ratio wrong, in one
++/// direction, by about seven. This design's own run says so: the model charges
++/// 55290 area units for the 55 allocated two-to-one multiplexers, 1005 apiece,
++/// and 74270 for the resources, while the netlist those same numbers describe
++/// spends 1905 on all 1018 MUX2_X1 and 2 MUX2_X2 cells out of 20386 in total.
++/// Both figures are the AREA attribute of library cells -- for this device
++/// area_estimation::get_lut_equivalent_area returns it unscaled -- so they
++/// compare directly: the resources are over-predicted about four times and the
++/// multiplexers about twenty-nine. The asymmetry is structural rather than
++/// noise. A functional unit is a block of gates that synthesis can shrink only
++/// so far, while a two-to-one select is the one function the mapper almost
++/// never buys as a cell: it folds it into the AOI22 and OAI22 gates already on
++/// the path, and shares the select fan-out across all the bits at once. The
++/// macro prices a multiplexer as if it were built standing alone.
++///
++/// So the price is scaled to the share of it that the netlist actually pays.
++/// One fifth, not the full twenty-nine: a multiplexer of 32 bits still costs
++/// about 200 units, which keeps the whole band of bit-level glue in this design
++/// -- the hundreds of and, or, select and converter units, each far below that
++/// -- on the far side of the condition2 threshold, where the stock model
++/// already puts them and where sharing them would buy a multiplexer per
++/// operand and save nothing. What moves across is the band between one fifth of
++/// a multiplexer and a whole one: the wide units whose area is real.
++///
++/// Only area moves. mux_time_unit_raw is untouched, so every timing guard in
++/// the binder -- the mux_time test that zeroes an edge, the mux_time_estimation
++/// against min_slack test that breaks a clique, the 2 * mux_time floor in
++/// can_be_clustered -- keeps the stock margin it had, charged at the stock
++/// pessimistic multiplexer delay. A share this lets through is one the binder
++/// already judged it has the slack for; what changes is only whether it judged
++/// it worth the area.
++#define MUX_AREA_MAPPED_FRACTION 0.2
++
+ double AllocationInformation::mux_area_unit_raw(unsigned long long fu_prec) const
+ {
+    const auto vendor = hls_manager->GetParameterFromParameterOrDeviceOrDefault<std::string>("vendor", HLS_D, "");
+@@ -2234,7 +2280,7 @@ double AllocationInformation::mux_area_unit_raw(unsigned long long fu_prec) cons
+    THROW_ASSERT(f_unit_mux, "Library miss component: " + std::string(MUX2_GATE_STD) + STR("_1_") + STR(fu_prec) + "_" +
+                                 STR(fu_prec) + "_" + STR(fu_prec));
+    auto* fu_mux = GetPointerS<functional_unit>(f_unit_mux);
+-   double area = area_estimation::get_lut_equivalent_area(HLS_D, fu_mux->area_m);
++   double area = area_estimation::get_lut_equivalent_area(HLS_D, fu_mux->area_m) * MUX_AREA_MAPPED_FRACTION;
+    if(area > 0.0)
+    {
+       area -= 1.0;
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..aded71d08 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -132,10 +132,20 @@ struct resource_ordering_functor
+    }
+ 
+    /**
+-    * functor function used to compare two resources with respect to their performances
++    * functor function used to compare two resources with respect to the cost of refusing them
+     * @param a is the first resource
+     * @param b is the second resource
+-    * @return true when a is faster than b
++    * @return true when a has to bid for the current control step before b
++    *
++    * Within one control step the unit types bid in this order, and the first
++    * ones set the step attributes (UNBOUNDED, RW_F, LOAD_STORE_OP,
++    * cstep_vuses_ARRAYs, proxy_functions_used) that may then refuse the later
++    * ones. The order therefore has to rank a type by what it costs to refuse
++    * it, not by how cheap it is. A type with a bounded number of instances
++    * slips a whole control step when it is refused; an unconstrained type
++    * chains into any later step for free. So the scarce types bid first, and
++    * among them the slowest, which is the hardest one to place, bids first.
++    * Unconstrained types keep the original fastest-then-smallest order.
+     */
+    bool operator()(const unsigned int& a, const unsigned int& b) const
+    {
+@@ -153,12 +163,31 @@ struct resource_ordering_functor
+ 
+       unsigned char wm_a = all->is_indirect_access_memory_unit(a) ? 1 : 0;
+       unsigned char wm_b = all->is_indirect_access_memory_unit(b) ? 1 : 0;
++      if(wm_a != wm_b)
++      {
++         return wm_a > wm_b;
++      }
++
++      /// a type with a bounded number of instances loses a whole control step
++      /// when the step refuses it, so it bids before an unconstrained one
++      unsigned char sc_a = all->get_number_fu(a) != INFINITE_UINT ? 1 : 0;
++      unsigned char sc_b = all->get_number_fu(b) != INFINITE_UINT ? 1 : 0;
++      if(sc_a != sc_b)
++      {
++         return sc_a > sc_b;
++      }
++
+       double we_a = all->get_worst_execution_time(a);
+       double we_b = all->get_worst_execution_time(b);
+       double wa_a = all->get_area(a);
+       double wa_b = all->get_area(b);
+-      return ((wm_a > wm_b) || (wm_a == wm_b && we_a < we_b) || (wm_a == wm_b && we_a == we_b && wa_a < wa_b) ||
+-              (wm_a == wm_b && we_a == we_b && wa_a == wa_b && aFunName < bFunName));
++      if(sc_a)
++      {
++         /// among the scarce types the slowest one is the hardest to place
++         return ((we_a > we_b) || (we_a == we_b && wa_a > wa_b) ||
++                 (we_a == we_b && wa_a == wa_b && aFunName < bFunName));
++      }
++      return ((we_a < we_b) || (we_a == we_b && wa_a < wa_b) || (we_a == we_b && wa_a == wa_b && aFunName < bFunName));
+    }
+ };
+ 

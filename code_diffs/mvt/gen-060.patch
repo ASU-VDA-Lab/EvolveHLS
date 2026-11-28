@@ -1,0 +1,112 @@
+# mvt, generation 60
+# commit 2046b1c5c9e86e82933c4563815e0d687ce39030
+
+experiment: polybench-lane-e__nangate45__mvt
+
+itr-count: 60
+
+summary: a resource count is given to an operation type whose unit is deeper than the multiplexer tree its own operation count would build, which clears the per-literal unit key and lets binding collapse the deep types
+
+hypothesis: every node on this path records the same netlist, one unit instance per operation, 924 of them, and the cause is in this component rather than in the sharing screen in binding: allocation keys a functional unit on the pair (max_prec, constant_id), at allocation.cpp line 2136, so two operations of one name that read different literals become two unit types of one operation each and module binding has no pair of that name to share, whatever the screen decides. A finite resource count is what clears that key, at lines 2108 to 2113, which is why the incumbent gen-43 won 2.0 percent of area by naming four types from function_allocation and why the parent concluded that the resource count, not the ratio, is the lever; the parent does not carry that work and sits at 14760.871 of area against the incumbent 13879.614. The open question is which types the count should name, and the two measurements on this pair answer it with depth. gen-43 collapsed gep and sub, carry-chain arithmetic, and paid about 72 of area per collapse. gen-58 opened the screen for the whole floor and lost 3.4 percent, about 17 of area per collapse, on and, or, select, shl and shr, which are multiplexer-sized hardware. What a collapse builds is a multiplexer tree with one input per operation, and a multiplexer is bit-parallel, so its delay is a technology constant and only the depth of the tree grows, with the logarithm of the operation count; a unit shallower than that tree is hardware the tree is made of and trading a copy of it for another level of multiplexing buys nothing, while a carry chain is worth far more than the levels that share it. So allocation names a combinational, non-memory, non-proxy type, with the count set to its own number of operations so nothing is forbidden and no schedule can lengthen, exactly when the execution time the library characterized for its unit, less one setup and hold time, exceeds the tree depth times half a setup and hold time, the same constant this component already falls back to for one multiplexer level. The metric is area, 0.4-weighted and the whole of what is left at this operating point, through fewer unit instances, with the realized period, 0.6-weighted through 2925 pinned cycles, as the risk gen-43 also paid.
+
+suite fingerprint: bbf7feed0ac431bb5b2ec3ecb833a4dee872c72c0874bba82e715a16205d14a3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9d8fabddd9a613c10930f6912641b9cef8683c30
+
+parent commit: c009e1c1dfeca3d71a94533dde4fe920913ccb4b
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: FAIL
+
+verification: FAIL mvt, nangate45: bambu aborts inside module allocation on every trial -- "error -> This point should never be reached - Multiple fus not supported: %10555 = shl_node i64 %10554, i32 63" -- so all six trials, the attribution trial included, exit 1 with no result.json and there is nothing to score
+
+decision: reject
+
+reason: the mechanism fired and it broke the allocation it was written into, and the two reasons are both findings about where a resource count may come from and what depth costs. The hls log holds 320 "Sharing enabled for deep operation" lines, so the selector fired, but it fired once per library unit that offers the name rather than once per name: add_node with 16 resources appears 12 times, gep_node with 8 ten times, ternary_add_node with 2 twenty times. That is the abort. This loop walks every library unit that can implement an operation, and clearing the constant characterization on all of them leaves one operation with several unspecialized candidates, which is the condition AllocationInformation::GetFuType refuses outright. gen-43 and gen-59 work because they name the operation in the function constraints before this loop runs, where line 1919 reads the count once and it applies to whatever unit the loop reaches first; a selector sited inside the loop has to be narrowed to the single candidate the operation would otherwise have used, or it does not belong here at all. The second finding is the threshold, and it closes the version of the test measured here: half a setup and hold time per multiplexer level is no screen on this library, because the names it admitted include shl_node with 122 operations, select_node with 64, ne_node with 32 and lt_node with 4, that is every combinational type and not the carry chains alone, while gen-58 measured select, shl and shr as exactly the collapses that lose area. The characterized execution times of these units are large against half a setup and hold, so a successor taking this direction must read the level cost off the multiplexer the library characterizes, mux_time_unit_raw at the unit own width, which is what estimate_muxNto1_delay already does, and not off the setup and hold constant; on that reading select_node lands at one level by construction and is refused. Nothing was measured: no index.json, no score, and the configuration stays the incumbent one. The patch is committed as it ran.
+
+targeted files: src/HLS/module_allocation/allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation.cpp b/src/HLS/module_allocation/allocation.cpp
+index d4464fd7d..c7e1dc758 100644
+--- a/src/HLS/module_allocation/allocation.cpp
++++ b/src/HLS/module_allocation/allocation.cpp
+@@ -1350,6 +1350,45 @@ bool allocation::check_generated_bambu(structural_managerRef structManager_obj,
+    return false;
+ }
+ 
++/// Smallest number of operations of one name worth naming with a resource count: two, because a name with one
++/// operation has no second instance to collapse into it.
++static constexpr size_t SHARING_MIN_OPERATIONS = 2;
++
++/// True where one copy of this unit is deeper hardware than the multiplexer tree that sharing it would build in
++/// front of it.
++///
++/// This pass keys a functional unit on the pair (max_prec, constant_id), so two operations of one name that read
++/// different literals become two unit types of one operation each, and module binding has no pair of that name to
++/// share: one unit instance per operation is then the only netlist this component can produce, whatever the sharing
++/// screen in binding decides. A finite resource count is what clears that key -- it is the condition under which
++/// the constant characterization is dropped and the general unit allocated -- so the count is also the decision of
++/// which names are allowed to share at all, and the question is which names deserve it.
++///
++/// The answer is depth, because depth is what the trade is made of. Collapsing the operations of one name onto
++/// fewer units saves copies of the unit and builds, at each input of what is left, a multiplexer tree with one
++/// input per operation. A multiplexer is bit-parallel hardware: its delay is a technology constant and does not
++/// grow with the data width, only the depth of the tree grows, and it grows with the logarithm of the number of
++/// operations. So a unit whose own combinational delay is shorter than that tree is hardware the tree is made of:
++/// trading one copy of it for one more level of multiplexing buys nothing and lengthens the path. A unit whose
++/// delay is many times the tree is a carry chain, and one copy of it is worth far more than the levels that share
++/// it. The cost of one level is read off the same technology constant this component already falls back to for a
++/// multiplexer's delay, half a setup-and-hold time, so the test needs nothing of the unit but the delay the
++/// library characterized for it.
++static bool is_deeper_than_its_sharing_tree(double unit_delay, double setup_hold_time, size_t n_operations)
++{
++   if(n_operations < SHARING_MIN_OPERATIONS)
++   {
++      return false;
++   }
++   size_t tree_levels = 0;
++   for(size_t covered_inputs = 1; covered_inputs < n_operations; covered_inputs <<= 1U)
++   {
++      ++tree_levels;
++   }
++   const auto mux_level_delay = 0.5 * setup_hold_time;
++   return unit_delay > static_cast<double>(tree_levels) * mux_level_delay;
++}
++
+ DesignFlowStep_Status allocation::InternalExec()
+ {
+    const auto& HLS_C = HLS->HLS_C;
+@@ -1921,6 +1960,25 @@ DesignFlowStep_Status allocation::InternalExec()
+                {
+                   tech_constraint_value = op_name_constraint;
+                }
++               else if(!lib_is_proxy_or_work && fu_memory_ctrl_type.empty() && fu_channels_type.empty() &&
++                       curr_op->time_m && curr_op->time_m->get_cycles() == 0 &&
++                       vertex_to_analyse_partition.find(curr_op_name) != vertex_to_analyse_partition.end() &&
++                       is_deeper_than_its_sharing_tree(
++                           allocation_information->time_m_execution_time(curr_op) -
++                               allocation_information->get_setup_hold_time(),
++                           allocation_information->get_setup_hold_time(),
++                           vertex_to_analyse_partition.at(curr_op_name).size()))
++               {
++                  /// the count is the number of operations of the name, so nothing the unconstrained design
++                  /// already builds is forbidden and no schedule can lengthen; what the name changes is that
++                  /// the unit stops being keyed on the literal each operation reads, so the operations of one
++                  /// deep type land on one unit type and binding is free to collapse them.
++                  tech_constraint_value =
++                      static_cast<unsigned int>(vertex_to_analyse_partition.at(curr_op_name).size());
++                  INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                                 "Sharing enabled for deep operation " + curr_op_name + " with " +
++                                     STR(tech_constraint_value) + " resources");
++               }
+             }
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Considering operation: " + curr_op_name);
+             if(vertex_to_analyse_partition.find(curr_op_name) == vertex_to_analyse_partition.end())

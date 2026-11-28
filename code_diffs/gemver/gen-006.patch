@@ -1,0 +1,93 @@
+# gemver, generation 6
+# commit afb309a113d852399b24fa688610240b44f4d781
+
+experiment: polybench-lane-a__nangate45__gemver
+
+itr-count: 06
+
+summary: give an operation that is being chained after another only 0.9 of the control step, while the operation that starts the step keeps the whole step
+
+hypothesis: on this pair the control step count is set by resources and dependences, not by the clock budget. csteps stay 36 and cycles 17244 for every clock_scale from 1.35 to 1.7, while the achieved period climbs 3.39 to 3.55 ns, so every extra link the scheduler chains in that band buys zero cycles and costs combinational depth. Uniform tightening is not the cure: clock_scale 1.35 shortened the path to 3.39 ns but pushed area 17146 to 17520 and MUX2_X1 920 to 1006, because it also re-times the multi-cycle units and the ASAP and ALAP bounds. CheckSchedulabilityConditions tests a chained operation against current_cycle_ending_time in three places, pipeliningCond, the second conjunct of cannotBeChained0 and the third disjunct of MultiCond0, and all three are already guarded by the test that current_starting_time exceeds ccst, so replacing that bound with current_cycle_starting_time plus 0.9 of clock_cycle refuses only the last marginal link of a chain. The first operation of each step, the cycle latency of every multi-cycle unit and the mobility bounds all keep the full period. The achieved period should fall below 3.42 ns with cycles unchanged at 17244 and area within noise of 17106.
+
+suite fingerprint: b89906b735fa86d57ed221f869ccabf2e43efb127dfc9d4b85d512de9facfe6c
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 60ae1f162a01fd5bf6ae82fca46fb32925c5e6a4
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.55,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.640677217797; best 0.587762402016
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, flags/t001, the patch under the incumbent flags, scores 0.640677217797 against the incumbent 0.587762402016, a loss of 0.0529, the largest compiler loss measured on this pair. The patch is an exact uniform rescale of the clock budget and the search proves it with three bit-identical netlists. The patched compiler at clock_scale c reproduces the parent compiler at 0.9c: flags/t005 at 1.5 has rtl.sha 34f9f59f140df2f2, the parent at 1.35, flags/t006 at 1.55 has e9236d3e2e5339b6, the parent at 1.4, and flags/t007 at 1.6 has 63e6c3513343b0f5, the parent at 1.45, every one a byte match. That is the generalizable finding and it closes a direction: on gemver essentially every operation that decides a control step is a chained operation, so the chained budget is the step budget, a chained-only reparameterization has no degree of freedom that clock_scale does not already have, and no rewriting of the chaining bound inside scheduling can be a lever here. The second finding contradicts the premise outright. Refusing the last link did not shorten the critical path, it lengthened it: at the incumbent 1.4 the chained budget 1.26 fell past the known 1.3 cliff, control steps rose 36 to 38 and cycles 17244 to 17318 as expected, but states rose 52 to 64, the critical path 3.42 to 3.70 ns and the effective period 3.4608 to 3.7327, with area 17146.359 to 18756.725, instances 11479 to 12884, nets 13117 to 14523, muxes 74 to 84 and MUX2_X1 920 to 979. Both runs report the path starting at Controller_i.present_state, so on this design a shorter chain costs more than it saves: the extra control steps deepen the FSM decode that the path begins in, and the decode grows faster than the datapath chain shrinks. A future scheduling generation should therefore not attack chain depth at all. The cprf controls settled a third question. cprf is not the uniform twin of this patch: cprf 0.9 at clock_scale 1.4, flags/t009, scores 0.720250 against the patch own 0.640677 at the same 1.26 chained budget, and cprf 0.9 at 1.55, flags/t010, scores 0.715467, because cprf also scales every multi-cycle unit cycle latency and the ASLAP bounds, which this patch leaves alone. The tuned score is 0.588960053838, flags/t006, clock_scale 1.55, the winning proposal: it is the parent own netlist and the parent own score, so the flag search recovered the parent and no more, and the 0.0012 it still sits above the incumbent is the gen-04 register affinity patch this branch inherited, not this patch. The rest of the curve on the patched compiler is 0.715467 at 1.35, 0.614022 at 1.45, 0.591665 at 1.5, 0.604104 at 1.6 and 0.602611 at 1.7. The reference trial, flags/t002, stock low-level values, scores 0.894012080237.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..be0bd5ef2 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -364,6 +364,14 @@ static bool has_element_in_common(const std::set<std::string>& set1, const std::
+    return false;
+ }
+ 
++/// Fraction of a control step that an operation which is being chained after another operation may occupy. The first
++/// operation of a control step keeps the whole step; a chained operation must leave the remainder of the step unused.
++/// The control step count of a resource-bound schedule is set by the resource and dependence constraints, not by the
++/// clock budget, so the last marginal link of a chain costs combinational depth without saving a control step. Cutting
++/// the budget here refuses that link only. It is not a tightening of the clock: the first operation of each step, the
++/// cycle latency of every multi-cycle unit and the ASAP and ALAP bounds all keep the full clock period.
++#define CHAINING_BUDGET_FRACTION 0.9
++
+ void parametric_list_based::CheckSchedulabilityConditions(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor& current_vertex,
+     unsigned int current_cycle, double& current_starting_time, double& current_ending_time,
+@@ -384,6 +392,10 @@ void parametric_list_based::CheckSchedulabilityConditions(
+       return;
+    }
+    auto ccst = current_cycle_starting_time + (10 * EPSILON);
++   /// budget of a chained operation: every test below that uses it is already guarded by current_starting_time > ccst,
++   /// so an operation that starts the control step is never measured against it
++   const auto chained_cycle_ending_time =
++       current_cycle_starting_time + (CHAINING_BUDGET_FRACTION * clock_cycle);
+    compute_starting_ending_time_asap(operations, current_vertex, fu_type, current_cycle, current_starting_time,
+                                      current_ending_time, current_stage_period, cannotBeChained1, res_binding, schedule,
+                                      phi_extra_time, setup_hold_time);
+@@ -393,7 +405,7 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    pipeliningCond = is_pipelined && (current_starting_time > ccst) &&
+                     ((current_stage_period + current_starting_time + setup_hold_time + phi_extra_time +
+                               (complex_op ? scheduling_mux_margins : 0) >
+-                          (current_cycle_ending_time) ||
++                          (chained_cycle_ending_time) ||
+                       unbounded_chaining));
+    if(pipeliningCond)
+    {
+@@ -405,7 +417,7 @@ void parametric_list_based::CheckSchedulabilityConditions(
+        (current_starting_time >= current_cycle_ending_time) ||
+        ((!is_pipelined && !(curr_vertex_type & TYPE_RET) && n_cycles == 0 && (current_starting_time > ccst)) &&
+         (current_ending_time + setup_hold_time + phi_extra_time + (complex_op ? scheduling_mux_margins : 0) >
+-         current_cycle_ending_time) &&
++         chained_cycle_ending_time) &&
+         (current_ending_time - current_starting_time) > (10 * EPSILON));
+    if(cannotBeChained0)
+    {
+@@ -441,7 +453,7 @@ void parametric_list_based::CheckSchedulabilityConditions(
+                 ((!is_pipelined && n_cycles > 0 && current_starting_time > ccst) &&
+                  current_ending_time - (n_cycles - 1) * clock_cycle + setup_hold_time + phi_extra_time +
+                          (complex_op ? scheduling_mux_margins : 0) >
+-                     current_cycle_ending_time);
++                     chained_cycle_ending_time);
+    if(MultiCond0)
+    {
+       return;

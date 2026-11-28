@@ -1,0 +1,186 @@
+# syrk, generation 51
+# commit 139ff6f9ba8fd55fc0ce6f4cce23fc37a3c870d0
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 51
+
+summary: compute_exec_stage_time charges a bounded call to a flat-cone callee the cone that callee own scheduling measured, its budget less its minimum slack, instead of the whole clock budget estimate_call_delay caps every correction back at
+
+hypothesis: every cycle on this pair is in two inner loop bodies and each body is three control steps set by one number, the charge the caller pays for a call to __float_mule or __float_adde. estimate_call_delay has to price the callee before the caller is scheduled, so it starts from the callee whole clock budget and caps every correction back at it: each call is charged 5.0 ns of the caller 10 ns step, while the callee own scheduling measured its cone at 2.714 ns (mule, minimum slack 2.2858 of 5.0) and 4.706 ns (adde, 0.29387 of 5.0). The FSM shows the cost exactly: BB8 runs S_6 with two BRAM loads, then S_7 with the mule alone, then S_8 with adde 5.0 plus store 2.394 = 7.394, the fullest step and the source of the reported scheduler slack 2.6058; that is 6902 iterations times 3 = 20706 of the 23410 cycles, and BB2 runs S_0 load, S_1 mule, S_2 store, 406 times 3 = 1218. The callee is scheduled before its caller and left the measurement behind in its minimum slack, so charging the measured cone frees 2.3 ns in the mule step, which is what the load before it needs to chain into it: no step exceeds 7.394 so the loads are charged at most that, and more than 3.8 since the 5.0 mule does not fit after them today, so a 2.714 mule fits after any load charge up to about 6.1. Both bodies should then drop to two states, about 7300 cycles, and a value consumed inside its producer step needs no register, so storage values should fall with them. The patch can only lower a charge, never raise one, and leaves pipelined units alone.
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 173c1594def084164bdd878477242d49779432d4
+
+parent commit: 5152515135e388c4a49bcda6e5388461d240629f
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: FAIL
+
+verification: FAIL syrk, nangate45: no trial produced a result.json. Five trials simulate correctly and miss the nominal clock. The attribution trial at flags/t001 closes 6.910291423560199 ns against the 5.0 ns constraint, cprf 0.95 at t003 the same 6.910291423560199, clock_scale 1.5 at t006 6.862973106289758, enable_fsmx=False at t008 7.128758007900125, no_chain_memories=True at t009 7.022514990509258. The other four do not simulate: the reference trial at t002, cprf 0.9 at t004, clock_scale 1.8 at t005 and clock_scale 1.8 with cprf 0.9 at t007 each report 406 of the 900 C elements mismatched against the gold reference
+
+decision: reject
+
+reason: the patch is unsound and it is also a timing loss, and both halves are worth keeping. The unsoundness first, because it is the finding: the cone test asks what kinds of operation a callee holds and never asks how many states its scheduling produced, and at clock_scale 1.8 (t005, t007) and at cprf 0.9 (t004) __float_adde takes 4 control steps in 2 states, not 3 in 1. Its result is then not available in the state its caller starts it in, the caller charged the measured cone anyway and chained the consumer into that state, and 406 of 900 C elements come out wrong. A flat datapath callee is one combinational cone only while its own budget holds that cone in one state, and that is a property of the callee schedule, not of its operation kinds. Which also says gen-11 half-period leaf budget is what keeps these two modules single-state at all, and that any charge built on single-stateness has to read the callee state count. Second, where the schedule did stay correct the step budget and the real path came apart. At the incumbent flags, t001, the patch fired as intended and the modelled occupancy of the fullest step went from 7.394 to 9.958 of the 10 ns step, kernel_syrk minimum slack 2.6058087592594887 to 0.04234502515789984, but the control steps stayed 15, the states 13 and the cycles 23410: nothing merged, the scheduler only packed the same steps deeper. The real path went 3.381058 to 6.910291 ns. That is the number to keep: the incumbent runs a 2.19 model-to-real ratio, 7.394 modelled against 3.381 real, and this run a 1.44 one, 9.958 against 6.910, so the over-estimate the pre-run paid for with clock_scale 2.0 lives in the boundary charges and not in chained logic, and clock_scale 2.0 is safe only while the steps stay half-empty. That closes the budget route in this component: no scheduling change that fills the existing step budget can close the 5.0 ns clock on this pair, which is also why clock_scale 1.5 at t006 still misses at 6.863 with a modelled slack of 2.2485 out of 7.5. Third, a direction gen-48 declared closed is open: at identical cycles the same patch cut storage values 26 to 25, register_SE 18 to 17, flip-flops 452 to 420 and estimated area 12382.034 to 12324.578, so chaining a value into its producer step does remove registers, and the way to collect that is a chaining rule that spends a bounded part of a step rather than the whole of it. There is nothing to score and nothing to run again, and the flag search closed no knob because every trial failed
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp, src/HLS/scheduling/parametric_list_based.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..2e9553836 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2412,6 +2412,75 @@ void parametric_list_based::compute_starting_ending_time_asap(
+                       STR(stage_period) + " phi_extra_time " + STR(phi_extra_time));
+ }
+ 
++bool parametric_list_based::IsFlatDatapathCallee(unsigned int callee)
++{
++   const auto memoized = is_flat_datapath_callee.find(callee);
++   if(memoized != is_flat_datapath_callee.end())
++   {
++      return memoized->second;
++   }
++   /// The root function owns the interface and the memory controller: it is never a plain cone of logic.
++   auto is_flat = !HLSMgr->CGetCallGraphManager().GetRootFunctions().count(callee);
++   if(is_flat)
++   {
++      const auto callee_graph = HLSMgr->CGetFunctionBehavior(callee)->GetOpGraph(FunctionBehavior::CFG);
++      for(const auto cv : callee_graph.vertices())
++      {
++         if(callee_graph.CGetNodeInfo(cv).node_type &
++            (TYPE_LOAD | TYPE_STORE | TYPE_MEMCPY | TYPE_RW | TYPE_EXTERNAL))
++         {
++            is_flat = false;
++            break;
++         }
++      }
++   }
++   is_flat_datapath_callee[callee] = is_flat;
++   return is_flat;
++}
++
++bool parametric_list_based::FlatDatapathCallCone(OpGraph::vertex_descriptor v, const unsigned int fu_type, double& cone)
++{
++   const auto& op_info = flow_graph.CGetNodeInfo(v);
++   /// Exactly one called function, and no memory traffic of its own at this call site.
++   if(!(op_info.node_type & TYPE_EXTERNAL) || (op_info.node_type & (TYPE_RW | TYPE_MEMCPY)) ||
++      op_info.called.size() != 1)
++   {
++      return false;
++   }
++   /// Only a bounded call. The claim being made is that the callee asserts its result inside the state the caller
++   /// starts it in, which is what lets the caller chain its own logic after it; an unbounded call is the case where
++   /// that is exactly what is not known, and it keeps the conservative charge.
++   if(!HLS->allocation_information->is_operation_bounded(flow_graph, v, fu_type))
++   {
++      return false;
++   }
++   const auto callee = *op_info.called.begin();
++   if(callee == funId || !IsFlatDatapathCallee(callee))
++   {
++      return false;
++   }
++   const auto callee_hls = HLSMgr->get_HLS(callee);
++   if(!callee_hls || !callee_hls->allocation_information || !callee_hls->HLS_C)
++   {
++      return false;
++   }
++   /// The callee is scheduled before its caller, so its minimum slack is the cone its own scheduling measured against
++   /// its own budget. An unset slack means it has not been scheduled: then there is nothing measured to use.
++   const auto slack = callee_hls->allocation_information->getMinimumSlack();
++   if(slack <= 0.0 || slack == std::numeric_limits<double>::max())
++   {
++      return false;
++   }
++   const auto callee_budget =
++       callee_hls->HLS_C->get_clock_period_resource_fraction() * callee_hls->HLS_C->get_clock_period();
++   if(callee_budget - slack <= 0.0)
++   {
++      return false;
++   }
++   cone = callee_budget - slack;
++   return true;
++}
++
+ void parametric_list_based::compute_exec_stage_time(const unsigned int fu_type, double& stage_period,
+                                                     const unsigned int cs, const OpGraph& op_graph,
+                                                     OpGraph::vertex_descriptor v, double& op_execution_time,
+@@ -2422,6 +2491,21 @@ void parametric_list_based::compute_exec_stage_time(const unsigned int fu_type,
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Computing exec stage time of " + op_info.vertex_name);
+    std::tie(op_execution_time, stage_period) = HLS->allocation_information->GetTimeLatency(v, fu_type);
+ 
++   /// A call to a flat datapath callee is priced at the callee's whole clock budget, because the price has to be set
++   /// before the caller is scheduled and every correction in it is capped back at that budget. By the time this step
++   /// schedules the caller the callee has been scheduled and has measured its own cone, so charge the measured cone:
++   /// the step then has the rest of its budget left for the operations this call is chained with, and whether any of
++   /// them fits is decided, as for every other operation, by the conditions that follow. This can only lower a charge,
++   /// never raise one, and it leaves a pipelined unit alone, whose occupancy is its stage period and not this time.
++   double measured_cone;
++   if(stage_period == 0.0 && FlatDatapathCallCone(v, fu_type, measured_cone) && measured_cone < op_execution_time)
++   {
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Flat datapath call " + op_info.vertex_name + " charged its measured cone " +
++                         STR(measured_cone) + " instead of " + STR(op_execution_time));
++      op_execution_time = measured_cone;
++   }
++
+    /// check for PHIs attached to the output. They may require one or more muxes.
+    phi_extra_time = HLS->allocation_information->GetConnectionTime(op_info.GetNodeId(), 0, false);
+ 
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..6412e0506 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -120,6 +120,33 @@ class parametric_list_based : public SchedulingStep
+                                 const OpGraph& op_graph, OpGraph::vertex_descriptor v, double& op_execution_time,
+                                 double& phi_extra_time, double current_starting_time, double setup_hold_time);
+ 
++   /**
++    * @brief FlatDatapathCallCone reports the cone a call to a flat datapath callee really occupies in the step of its
++    * caller, as that callee's own scheduling measured it.
++    *
++    * A callee holding no memory operation and no call of its own is one combinational cone from its inputs to its
++    * outputs: it has no state of its own to wait in, and its whole path is charged to the state of the caller that
++    * starts it. AllocationInformation::estimate_call_delay has to price that path before the caller is scheduled, so it
++    * starts from the callee's whole clock budget and caps every correction it then applies back at that budget, which
++    * charges the call the callee's entire budget whatever its cone measured. The callee has by then been scheduled, and
++    * that scheduling left the measurement behind in its minimum slack: the cone is the callee's budget less its slack.
++    * Charging that frees the rest of the caller's step for the operations the call is chained with.
++    *
++    * @param v is the operation under consideration
++    * @param fu_type is the functional unit v would be assigned to
++    * @param cone is where the measured cone is stored
++    * @return true when v is a bounded call to a flat datapath callee whose cone has been measured
++    */
++   bool FlatDatapathCallCone(OpGraph::vertex_descriptor v, const unsigned int fu_type, double& cone);
++
++   /**
++    * @brief IsFlatDatapathCallee answers whether a called function's datapath is one flat cone of logic, memoized by
++    * function id because the answer is a property of the callee alone.
++    * @param callee is the index of the called function
++    * @return true when the callee holds no memory operation and no call of its own
++    */
++   bool IsFlatDatapathCallee(unsigned int callee);
++
+    unsigned computeLatestStep(unsigned cs_vertex, const OpGraph& opDFG, OpGraph::vertex_descriptor first_vertex,
+                               const OpVertexSet& Operations, Schedule& schedule, unsigned int level,
+                               std::list<OpGraph::vertex_descriptor>& phi_list, double connectionOffset,
+@@ -147,6 +174,9 @@ class parametric_list_based : public SchedulingStep
+    /// memoization table used for connection estimation
+    CustomUnorderedMapUnstable<std::pair<OpGraph::vertex_descriptor, unsigned int>, bool> is_complex;
+ 
++   /// memoization table of IsFlatDatapathCallee, indexed by the called function's index
++   CustomUnorderedMap<unsigned int, bool> is_flat_datapath_callee;
++
+    /// reachable proxy from a given function
+    std::map<std::string, std::set<std::string>> reachable_proxy_functions;
+ 

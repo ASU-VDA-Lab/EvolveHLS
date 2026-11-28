@@ -1,0 +1,208 @@
+# jacobi-2d, generation 34
+# commit 3b8d71db41c4b9bd7dfd09ba2e8cb726b3c1fb50
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 34
+
+summary: cap an unconstrained single-cycle unit at the instances its own block bottleneck can keep busy, instead of leaving it one instance per operation
+
+hypothesis: every node on this path changed how many instances of a unit exist, and the scores say the same thing twice: gen-05 sized a constrained multi-cycle unit from the busy time it absorbs per loop body and reached 0.500120, gen-11 bought one copy per call and lost ground at 0.513415 because copies are paid in area, and gen-30 bought throughput per copy instead of copies and won at 0.439158. The direction is to match instances to the work rate the body really demands and never pay for an idle one. Where that still has room is not the adder: both loops sit at II=2 and that II is the adder own resource bound, 4 calls over 2 instances, so more copies is a dead lever and the measured split says so -- against the origin the latency term is 0.116 and the area term is 0.306, 72 percent of the 0.422 cost. It has room in the units nobody constrained. Their tech_constraints is INFINITE_UINT, so resMII skips them and module binding may instantiate one module per operation, which is what it does: the caller holds 146 modules for 161 operations. But a block whose constrained units already force it to take M cycles per iteration issues its n operations on a unit over those M cycles, so ceil(n/M) instances carry the whole block and every instance past that is idle for M-1 cycles in M, buying no initiation interval and costing a whole module. This patch computes M per basic block as the scheduler own resMII, caps each unconstrained single-cycle bounded unit at ceil(n/M) in loop bodies and at n outside them, and skips any unit worth less than the two multiplexers an extra sharer puts in front of its operands, which is binding own small-resource test. By construction ceil(n/cap) <= M in every block, so the initiation interval cannot rise; the gain should be modules, and with them area, at unchanged cycles.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f8344361c3e61c813e1aed4421c834004cf8cb12
+
+parent commit: f8344361c3e61c813e1aed4421c834004cf8cb12
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.3,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.422103927299; best 0.422103927299
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, costs 0.422103927299 against an incumbent bar of 0.422103927299 -- equal, not strictly below -- so the patch is rejected, and the equality is exact because the cap never fired. The mechanism is inert on this design: hls.log of flags/t001 carries no "capped from unconstrained" line at all, no rtl.diff was written beside the attribution run, and every number is the incumbent to the digit -- 14742 cycles, 22372.729 area, 38 control steps, 180 states, 146 modules, 89 multiplexers, 40546 of estimated multiplexer area, 3.09 ns of slack. The guard that killed it is the one meant to keep the cap honest: a unit is only capped if it is worth at least the two operand multiplexers an extra sharer adds, and on jacobi-2d nothing qualifies. The only units expensive enough are the two float leaves, and those sit in WORK_LIBRARY already constrained to 2 and 1 by the parent rule, so the cap had nothing left to act on. That is itself the finding this node contributes, and it is the same test binding applies: with 146 modules for 161 operations, functional-unit sharing in the caller is already almost nil, so the 40546 of estimated multiplexer area -- 41 percent of the caller 97863 of resource area -- is not bought by sharing functional units at all. It is bought by the register file, 31 registers holding 125 storage values, whose input multiplexers are built in interconnection binding and priced by register allocation, not by module allocation. Capping instances cannot reach it; a future node that wants this area has to go there. The flag search did find something, and it is a flag result rather than a compiler one: flags/t007, timing_model=EC alone at the incumbent clock_scale of 1.3, is the winner at a tuned 0.420178437079, cutting area 22372.729 to 22271.381 and estimated multiplexer area 40546 to 38703 for three fewer multiplexers, at identical 14742 cycles, 38 control steps and 180 states, so EC prices the interconnect the scheduler builds a little better than SIMPLE without changing the schedule. Nothing else helped: clock_scale 1.18 costs 0.426742, 1.05 0.428271, 1.45 0.431915 and 1.12 0.441876, so the incumbent 1.3 is still the optimum on this netlist; EC at 1.12 costs 0.424009, worse than EC alone; fsm_encoding=binary at 1.12 lands on 0.441876, identical to 1.12 alone and so a verified no-op; and registered_inputs=yes at 1.12 is much the worst probe at 0.494422. The reference trial sits at 0.495916, so none of this is a flag-baseline artefact.
+
+targeted files: src/HLS/module_allocation/allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation.cpp b/src/HLS/module_allocation/allocation.cpp
+index 03fdbd395..b9cb8a4ba 100644
+--- a/src/HLS/module_allocation/allocation.cpp
++++ b/src/HLS/module_allocation/allocation.cpp
+@@ -2441,6 +2441,167 @@ DesignFlowStep_Status allocation::InternalExec()
+       }
+    }
+ 
++   /// Cap an unconstrained unit at the instances the block's own bottleneck can
++   /// keep busy, instead of leaving it free to take one instance per operation.
++   ///
++   /// The rule above sizes a *constrained* multi-cycle unit up to the busy time
++   /// it has to absorb. This is the same argument read from the other side, for
++   /// the units nobody constrained at all. Their count is INFINITE_UINT, so
++   /// resMII skips them and module binding is free to instantiate one module per
++   /// operation -- which is what it does, because its own profitability test
++   /// only ever asks whether *this* pair of operations is worth a multiplexer
++   /// and never whether the copies it is keeping can be kept busy.
++   ///
++   /// They cannot. A block whose constrained units already force it to take M
++   /// cycles per iteration issues its n operations on a unit over those M
++   /// cycles, so ceil(n/M) instances carry the whole block and every instance
++   /// past that one is idle for M-1 cycles out of every M. It buys no initiation
++   /// interval -- the bound is M whatever happens -- and costs a whole module,
++   /// which is exactly the trade the scores on this path have rejected twice.
++   ///
++   /// The cap is built so that it can never move the bound it was read off:
++   /// ceil(n/cap) <= M holds in every loop body by construction, and a block
++   /// outside a loop keeps its operation count, so no block is ever constrained
++   /// below the parallelism it already has. Only single-cycle bounded operations
++   /// are capped: a multi-cycle unit holds its instance for the whole operation,
++   /// so ceil(n/cap) would understate its real bound, and that is the case the
++   /// rule above already owns. A unit worth less than the two multiplexers an
++   /// extra sharer puts in front of its operands is left alone too -- duplicating
++   /// it is genuinely cheaper than sharing it, and that is binding's own test.
++   if(!allocation_information->node_id_to_fus.empty())
++   {
++      /// The multiplexers an extra sharer adds in front of a two-operand unit.
++      /// Below this, in units of one multiplexer of the unit's own width, a copy
++      /// costs less than the sharing of it would.
++      const double MIN_SHARABLE_MUXES = 2.0;
++      const auto bb_graph = FB->GetBBGraph(FunctionBehavior::BB);
++      /// block -> whether it is inside a loop, and block -> unit -> operations
++      std::map<unsigned int, bool> bb_in_loop;
++      std::map<unsigned int, std::map<unsigned int, unsigned int>> bb_fu_ops;
++      std::map<unsigned int, unsigned int> node_id_to_bb;
++      for(const auto bb : bb_graph.vertices())
++      {
++         const auto& bb_info = bb_graph.CGetNodeInfo(bb);
++         const auto bb_index = bb_info.get_bb_index();
++         bb_in_loop[bb_index] = bb_info.loop_id != 0;
++         for(const auto stmt : bb_info.statements_list)
++         {
++            node_id_to_bb[cfg.CGetNodeInfo(stmt).GetNodeId()] = bb_index;
++         }
++      }
++      /// Demand that cannot go anywhere else, counted per block: an operation
++      /// with more than one candidate unit may be bound off this one.
++      for(const auto& op : allocation_information->node_id_to_fus)
++      {
++         const auto node_id = op.first.first;
++         if(node_id == ENTRY_ID || node_id == EXIT_ID || op.second.size() != 1)
++         {
++            continue;
++         }
++         const auto bb_it = node_id_to_bb.find(node_id);
++         if(bb_it == node_id_to_bb.end())
++         {
++            continue;
++         }
++         bb_fu_ops[bb_it->second][*(op.second.begin())] += 1;
++      }
++      /// A unit may be capped only if every one of its operations takes exactly
++      /// one cycle and is bounded, it is not a memory, channel or proxy unit,
++      /// and it is worth more than the multiplexers sharing it would cost.
++      std::map<unsigned int, bool> is_candidate;
++      const auto candidate = [&](unsigned int fu) -> bool {
++         const auto known = is_candidate.find(fu);
++         if(known != is_candidate.end())
++         {
++            return known->second;
++         }
++         bool ok = fu < allocation_information->tech_constraints.size() &&
++                   allocation_information->tech_constraints[fu] == INFINITE_UINT &&
++                   !allocation_information->is_memory_unit(fu) && !allocation_information->is_proxy_memory_unit(fu) &&
++                   !allocation_information->is_direct_access_memory_unit(fu) &&
++                   !allocation_information->is_indirect_access_memory_unit(fu) &&
++                   !allocation_information->is_proxy_wrapped_unit(fu) &&
++                   allocation_information->get_number_channels(fu) < 1 &&
++                   allocation_information->get_fu_name(fu).second != PROXY_LIBRARY &&
++                   allocation_information->get_fu_name(fu).second != WORK_LIBRARY &&
++                   allocation_information->get_prec(fu) > 0;
++         if(ok)
++         {
++            for(const auto& node_id : allocation_information->fus_to_node_id[fu])
++            {
++               if(node_id == ENTRY_ID || node_id == EXIT_ID)
++               {
++                  continue;
++               }
++               if(!allocation_information->is_operation_bounded(node_id, fu) ||
++                  allocation_information->get_cycles(fu, node_id) > 1)
++               {
++                  ok = false;
++                  break;
++               }
++            }
++         }
++         if(ok)
++         {
++            ok = allocation_information->compute_normalized_area(fu) >= MIN_SHARABLE_MUXES;
++         }
++         is_candidate[fu] = ok;
++         return ok;
++      };
++      std::map<unsigned int, unsigned int> cap;
++      for(const auto& bb_ops : bb_fu_ops)
++      {
++         /// What the block already costs per iteration: the largest number of
++         /// turns any constrained unit has to take on its own instances. This is
++         /// resMII as the scheduler computes it, read before the schedule exists.
++         unsigned int bound = 1;
++         for(const auto& fu_ops : bb_ops.second)
++         {
++            const auto fu = fu_ops.first;
++            if(fu >= allocation_information->tech_constraints.size())
++            {
++               continue;
++            }
++            const auto n_instances = allocation_information->tech_constraints[fu];
++            if(n_instances == INFINITE_UINT || n_instances == 0)
++            {
++               continue;
++            }
++            bound = std::max(bound, (fu_ops.second + n_instances - 1) / n_instances);
++         }
++         const auto in_loop = bb_in_loop[bb_ops.first];
++         for(const auto& fu_ops : bb_ops.second)
++         {
++            if(!candidate(fu_ops.first))
++            {
++               continue;
++            }
++            /// Outside a loop an instance buys parallelism once and no
++            /// initiation interval, so the block keeps everything it has.
++            const auto demand = in_loop ? ((fu_ops.second + bound - 1) / bound) : fu_ops.second;
++            cap[fu_ops.first] = std::max(cap[fu_ops.first], std::max(1u, demand));
++         }
++      }
++      for(const auto& fu_cap : cap)
++      {
++         const auto fu = fu_cap.first;
++         const auto target = fu_cap.second;
++         const auto total_ops = static_cast<unsigned int>(allocation_information->fus_to_node_id[fu].size());
++         /// A cap that cannot bind anything away is not worth making the unit
++         /// constrained: that alone charges every edge out of it an output
++         /// multiplexer in the timing model.
++         if(target >= total_ops)
++         {
++            continue;
++         }
++         allocation_information->tech_constraints[fu] = target;
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                        "---Unit " + allocation_information->get_fu_name(fu).first + " has " + STR(total_ops) +
++                            " operations its blocks can keep busy on " + STR(target) +
++                            " instances: capped from unconstrained to " + STR(target));
++      }
++   }
++
+    if(!allocation_information->node_id_to_fus.empty() and bb_version == 0)
+    {
+       for(const auto& op : allocation_information->node_id_to_fus)

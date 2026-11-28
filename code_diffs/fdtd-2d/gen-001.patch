@@ -1,0 +1,133 @@
+# fdtd-2d, generation 1
+# commit 5a3e510b7c354cc42a7551c14aa5414aee7596dc
+
+experiment: polybench-lane-c__nangate45__fdtd-2d
+
+itr-count: 01
+
+summary: pin a called function to one instance only where a single basic block reuses it
+
+hypothesis: under the default BAMBU-BALANCED-MP setup this step receives a bare wildcard function constraint and pins every called function to exactly one hardware instance, with no look at how the callee is used; the origin log shows it pinning all three soft-float helpers of this kernel. A one-instance pin only removes hardware where a callee is reused inside one basic block, because only there could two uses be scheduled together and so be replicated. Uses spread over distinct basic blocks already execute sequentially and share one module on their own, so the pin removes no area and only tells the list scheduler the unit is scarce. New mechanism MaxCallPointsPerBB counts, per caller, the direct call points to a callee that share a basic block, and takes the worst; a bare wildcard pattern now pins only callees whose worst count reaches concurrent_reuse_threshold of 2, and leaves the rest unconstrained for module binding to count. An explicit per-function resource count is still honoured. Should cut latency by freeing the schedule, at a bounded area risk if binding replicates a released unit.
+
+suite fingerprint: d2429c20903fd1d29dd2ccc0b9c122ab01b4773088c26510b6e3ae0ed5531402
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.4974925171701263,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.80519168469; best 0.724926314398
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch did exactly what it was designed to do and the design got worse. The attribution hls.log keeps __float_sube8m23b_127nih pinned, since 3 call points share BB18, and prints Not constraining for __float_mule8m23b_127nih and __float_adde8m23b_127nih, 1 per basic block. That costs 11 percent: attribution 0.80519168469 against the bar of 0.724926314398, the incumbent compiler under the same flags; 74066 cycles, area 26419.92, 54 control steps, 183 modules and 36860 of estimated mux area, with ui_mul_node_FU back up to 2. So releasing a resource bound the stock flow had set did not free the schedule, it steered the list scheduler into a longer one and let binding spend units and muxes. The tuned score 0.704286355716 came from the winning proposal function_proxy=true in flags/t003, which beats the bar but earns the compiler nothing: --enable-function-proxy stops the function constraints option from defaulting to the wildcard, so the constraints loop never runs and this patch is inert in that trial, its hls.log printing neither Constraining nor Not constraining. The reference trial scored 0.914328505591. The lesson for this component is sharp and points the opposite way from the per-basic-block criterion: t003 releases all three helpers and opens the dominator path, and its critical path runs through p_float_sube8m23b_127nih_107, a proxy instance of the very subtractor this heuristic chose to keep pinned, for 59582 cycles and area 22123.49. The gain lives in the shared-function proxy path, not in leaving a released unit unconstrained, and the hot callee is what wants proxying. Per-basic-block reuse is the wrong discriminator.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp, src/HLS/function_allocation/fun_dominator_allocation.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..6d64811d0 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,11 +112,44 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++const unsigned int fun_dominator_allocation::concurrent_reuse_threshold = 2;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+ }
+ 
++unsigned int fun_dominator_allocation::MaxCallPointsPerBB(unsigned int called_id) const
++{
++   const auto& CGM = HLSMgr->GetCallGraphManager();
++   if(!CGM.IsVertex(called_id))
++   {
++      return 0;
++   }
++   const auto IRM = HLSMgr->get_ir_manager();
++   const auto& call_graph = CGM.GetCallGraph();
++   unsigned int worst = 0;
++   for(const auto& ie : call_graph.in_edges(CGM.GetVertex(called_id)))
++   {
++      CustomMap<unsigned int, unsigned int> per_bb;
++      for(const auto call_id : call_graph.CGetEdgeInfo(ie).direct_call_points)
++      {
++         const auto call_stmt = GetPointer<const node_stmt>(IRM->GetIRNode(call_id));
++         if(!call_stmt)
++         {
++            /// the basic block of this call point is unknown: assume the worst and keep the pin
++            return concurrent_reuse_threshold;
++         }
++         ++per_bb[call_stmt->bb_index];
++      }
++      for(const auto& bb_count : per_bb)
++      {
++         worst = std::max(worst, bb_count.second);
++      }
++   }
++   return worst;
++}
++
+ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ {
+    already_executed = true;
+@@ -174,6 +207,23 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                                      (splitted.at(0).size() > 1 && splitted.at(0).at(0) == '*' &&
+                                       fu_name.find(splitted.at(0).substr(1)) == 0)))
+             {
++               /// A bare wildcard pattern says nothing about the callee: it pins every called
++               /// function to a single instance whatever its reuse. The pin only removes hardware
++               /// where a callee is reused inside one basic block, because only there could two
++               /// uses be scheduled together and so be replicated. Uses spread over distinct basic
++               /// blocks already execute sequentially and share one module on their own, so the pin
++               /// costs schedule freedom and buys nothing. Pin what a basic block reuses; leave the
++               /// rest unconstrained and let module binding's clique covering count its instances.
++               /// An explicit `=N` is the user's number and is always honoured.
++               const auto bare_wildcard =
++                   splitted.size() == 1 && !splitted.at(0).empty() && splitted.at(0).at(0) == '*';
++               if(bare_wildcard && MaxCallPointsPerBB(funid) < concurrent_reuse_threshold)
++               {
++                  INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                                 "Not constraining function " + fu_name +
++                                     ": no basic block reuses it, module binding decides its instances");
++                  continue;
++               }
+                functions_constrained.insert(funid);
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.hpp b/src/HLS/function_allocation/fun_dominator_allocation.hpp
+index 64759e7c0..4c0d366e1 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.hpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.hpp
+@@ -40,6 +40,20 @@ class fun_dominator_allocation : public function_allocation
+    /// list of trivial function that does not require to be proxied
+    static const std::set<std::string> simple_functions;
+ 
++   /// How many uses of a callee inside a single basic block make a one-instance pin worth its
++   /// schedule cost. Below this the uses are sequential anyway, so the pin removes no hardware.
++   static const unsigned int concurrent_reuse_threshold;
++
++   /**
++    * Largest number of direct call points to a callee that sit in one basic block of one caller.
++    * This is a lower bound on how many instances of the callee the hardware would need if it were
++    * left unconstrained: uses spread over distinct basic blocks execute sequentially and can share
++    * a single module, while two uses in the same basic block may be scheduled together.
++    * @param called_id is the function id of the callee
++    * @return the worst per-basic-block count of direct call points, 0 when the callee is not called
++    */
++   unsigned int MaxCallPointsPerBB(unsigned int called_id) const;
++
+  public:
+    fun_dominator_allocation(
+        const ParameterConstRef _parameters, const HLS_managerRef HLSMgr, const DesignFlowManager& design_flow_manager,

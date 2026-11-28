@@ -1,0 +1,720 @@
+diff --git a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+index 573ff2f64..396e98adb 100644
+--- a/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
++++ b/src/HLS/binding/register/algorithms/weighted_clique_register.cpp
+@@ -32,14 +32,22 @@
+ #include "cdfc_module_binding.hpp"
+ #include "clique_covering.hpp"
+ #include "cpu_time.hpp"
++#include "fu_binding.hpp"
+ #include "function_behavior.hpp"
+ #include "hls.hpp"
+ #include "hls_manager.hpp"
+ #include "liveVariables.hpp"
++#include "op_graph.hpp"
+ #include "reg_binding.hpp"
+ #include "storage_value_information.hpp"
+ 
++#include <algorithm>
+ #include <filesystem>
++#include <map>
++#include <set>
++#include <tuple>
++#include <utility>
++#include <vector>
+ 
+ template <typename vertex_type>
+ struct register_filter_clique : public filter_clique<vertex_type>
+@@ -182,6 +190,167 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+             }
+          }
+ 
++         /// Budgeted low-affinity register sharing.
++         ///
++         /// get_compatibility_weight returns 1 for a pair of storage values that share
++         /// nothing: produced by different functional units, or one of them a parameter.
++         /// Every larger weight means the two values already have a reason to live in the
++         /// same register. Dropping the weight-1 edges, as this loop used to, is not a
++         /// preference for the better pairs but a ban on the others: two values that never
++         /// interfere still cannot share a register unless the same unit produced them. The
++         /// clique cover then degenerates towards one register per functional unit type,
++         /// and a value whose producer is the only one of its kind keeps a private register
++         /// for its whole lifetime.
++         ///
++         /// Admitting every weight-1 edge instead would put a multiplexer in front of
++         /// nearly every register, paying in area and in setup time for the register that
++         /// closes the critical path. Spend a bounded budget: a storage value may take at
++         /// most MAX_LOW_AFFINITY_EDGES low-affinity partners, and the pairs are offered
++         /// the budget in order of how little sharing their endpoints already have, so it
++         /// goes first to the values the old rule left isolated and never to values that
++         /// are already free to share. The solver makes this a mop-up rather than a
++         /// preference on its own: it covers one weight level at a time from the highest
++         /// down, so a weight-1 edge is only ever used on what the high-affinity levels
++         /// could not merge.
++         ///
++         /// The budget is split by what reads the two values, not by what wrote them.
++         ///
++         /// get_compatibility_weight is producer-side and nothing but producer-side: it
++         /// asks which functional unit, and which instance of it, assigned each value, and
++         /// returns 1 whenever the two answers differ. Not one branch of it looks at a
++         /// reader. So every rule built on top of that weight, this budget included, has
++         /// been spending a register on evidence from half the circuit.
++         ///
++         /// The other half is where the merge is paid for. A register drives the input
++         /// ports of every functional unit that reads any value bound to it, and
++         /// mux_connection_binding puts one multiplexer in front of each of those ports,
++         /// selecting among the distinct sources that port can take. Merging v1 into v2's
++         /// register therefore does one of two opposite things to the read side:
++         ///
++         ///   - If some unit instance reads both values on the same input port, that port
++         ///     used to take two sources and now takes one. The merge removes a
++         ///     multiplexer input and adds no destination the register did not already
++         ///     drive. It is free on the read side, and strictly a saving.
++         ///   - If their readers are disjoint, the register still costs one less, but its
++         ///     output cone now reaches ports it never reached. The merge buys the
++         ///     register by adding fanout.
++         ///
++         /// The flat budget cannot tell those apart and spends the same two partners on
++         /// both, which is how gen-04 bought twenty-one registers and gave the period back
++         /// with interest. The answer is not to refuse merges -- gen-20 refused them on a
++         /// producer-side measurement, ended with more registers than it started with and
++         /// lost on area and period together, with the finding that a binding heuristic
++         /// that wants the period must measure the register over all its writers and
++         /// readers rather than the one value joining it. Measure the readers, then, and
++         /// spend more where the read side is free rather than less where it is not.
++         ///
++         /// A reader port is the triple (functional unit, instance of it, operand
++         /// position): the exact multiplexer mux_connection_binding will build. Pairs are
++         /// offered the budget in decreasing count of reader ports their two values share,
++         /// and a pair that shares at least one draws on its own budget, because that class
++         /// of merge does not grow the register's output cone. The neediest-first order
++         /// survives as the tie-break inside each class, so what the old rule decided
++         /// between equally free pairs it still decides.
++         ///
++         /// Both classes are allowed the same number of partners, and the split is an
++         /// ordering preference rather than a ration.
++         ///
++         /// The rationed class carried two partners because that is the number the first
++         /// node in this component picked, before any classification existed and before a
++         /// widened port cost anything. Every measurement on this design since has said
++         /// that more weight-1 partners is better, on both sides of the split: admitting no
++         /// weight-1 edge at all against a flat two cost twenty-one registers; raising a
++         /// flat two to four was accepted; a mutually compatible group of five beat the
++         /// same rule bounded at three; and the one node that refused weight-1 merges, on a
++         /// producer-side measurement, ended with more registers than it started with and
++         /// lost on area and period together. The rationed class is the only place on this
++         /// path that was never raised, because the classification raised its own class and
++         /// left this one at the original number.
++         ///
++         /// What makes four safe here and not merely larger is the area credit a port is
++         /// now charged. estimate_muxNto1_area credits an N-source port one unit per
++         /// multiplexer tree level above the first on top of the N-1 data-path units, so
++         /// the cost of a port is convex in its width. A merge in this class buys its
++         /// register by adding fanout: the register's output reaches ports it never drove,
++         /// which can only push some port up that ladder. Under the flat credit the budget
++         /// was the only thing standing between that merge and the period, which is why it
++         /// was rationed. Under the convex credit the merge is priced where it is paid for,
++         /// in the area test in slack_based_filtering, and module binding refuses the
++         /// sharing that the widened port no longer justifies. So let the budget stop
++         /// deciding which fanout-growing merges are affordable and let the credit decide
++         /// it, with the budget back to the number measured on this design.
++         constexpr unsigned MAX_LOW_AFFINITY_EDGES = 4;
++         constexpr unsigned MAX_PORT_SHARING_EDGES = 4;
++
++         /// The reader ports of each variable. One pass over the data flow graph: for every
++         /// scheduled operation bound to a functional unit, each operand it reads is a
++         /// source of that unit instance's multiplexer at that operand position. Constants
++         /// read as variable 0 and are not sources a register can supply.
++         using reader_port = std::tuple<unsigned int, unsigned int, unsigned int>;
++         std::map<unsigned int, std::set<reader_port>> reader_ports;
++         {
++            const auto data = FB->GetOpGraph(FunctionBehavior::DFG);
++            const auto& Rfu = HLS->Rfu;
++            for(const auto op : data.vertices())
++            {
++               const auto& op_info = data.CGetNodeInfo(op);
++               if(op_info.node_type & (TYPE_ENTRY | TYPE_EXIT))
++               {
++                  continue;
++               }
++               if(!Rfu || !Rfu->is_assigned(op))
++               {
++                  continue;
++               }
++               const auto unit = Rfu->get_assign(op);
++               const auto unit_index = Rfu->get_index(op);
++               const auto required = HLSMgr->get_required_values(funId, op);
++               for(auto position = 0U; position < required.size(); ++position)
++               {
++                  const auto read_variable = std::get<0>(required[position]);
++                  if(read_variable)
++                  {
++                     reader_ports[read_variable].insert(reader_port(unit, unit_index, position));
++                  }
++               }
++            }
++         }
++
++         /// How many reader ports two storage values already have in common. A value no
++         /// operation reads through a bound unit -- a return value above all -- has no
++         /// entry and shares nothing, which puts it in the rationed class where the flat
++         /// rule already had it.
++         const auto shared_reader_ports = [&](unsigned v_a, unsigned v_b) {
++            const auto a = reader_ports.find(HLS->storage_value_information->get_variable(v_a).first);
++            if(a == reader_ports.end())
++            {
++               return 0U;
++            }
++            const auto b = reader_ports.find(HLS->storage_value_information->get_variable(v_b).first);
++            if(b == reader_ports.end())
++            {
++               return 0U;
++            }
++            auto shared = 0U;
++            for(const auto& port : a->second)
++            {
++               if(b->second.count(port))
++               {
++                  ++shared;
++               }
++            }
++            return shared;
++         };
++
++         struct low_affinity_pair_info
++         {
++            unsigned v1;
++            unsigned v2;
++            unsigned shared_ports;
++         };
++         std::vector<unsigned> high_affinity_degree(number_of_storage_values, 0);
++         std::vector<low_affinity_pair_info> low_affinity_pairs;
++
+          for(auto v2 = 1U; v2 < number_of_storage_values; ++v2)
+          {
+             // std::cerr << "v2 " << v2 << " tot " << number_of_storage_values << "\n";
+@@ -194,9 +363,53 @@ DesignFlowStep_Status weighted_clique_register::RegisterBinding()
+                   if(edge_weight > 1)
+                   {
+                      register_clique->add_edge(v1, v2, edge_weight);
++                     ++high_affinity_degree[v1];
++                     ++high_affinity_degree[v2];
++                  }
++                  else
++                  {
++                     low_affinity_pairs.push_back({v1, v2, shared_reader_ports(v1, v2)});
+                   }
+                }
+          }
++
++         /// The freest pair first, and the neediest among equally free ones: the more
++         /// reader ports the endpoints already share, the less the merged register's output
++         /// cone grows, and the fewer high-affinity partners they have, the more a register
++         /// is lost by leaving them unconnected. stable_sort keeps the enumeration order of
++         /// the pairs that tie on both, so the budget is spent the same way on every run.
++         std::stable_sort(low_affinity_pairs.begin(), low_affinity_pairs.end(),
++                          [&high_affinity_degree](const low_affinity_pair_info& a, const low_affinity_pair_info& b) {
++                             if(a.shared_ports != b.shared_ports)
++                             {
++                                return a.shared_ports > b.shared_ports;
++                             }
++                             return high_affinity_degree[a.v1] + high_affinity_degree[a.v2] <
++                                    high_affinity_degree[b.v1] + high_affinity_degree[b.v2];
++                          });
++
++         std::vector<unsigned> low_affinity_budget(number_of_storage_values, MAX_LOW_AFFINITY_EDGES);
++         std::vector<unsigned> port_sharing_budget(number_of_storage_values, MAX_PORT_SHARING_EDGES);
++         for(const auto& low_affinity_pair : low_affinity_pairs)
++         {
++            const auto v1 = low_affinity_pair.v1;
++            const auto v2 = low_affinity_pair.v2;
++            /// The two classes draw on separate budgets, so a value spending its free
++            /// merges never uses up the room it is allowed for a merge that costs fanout.
++            /// With the two budgets equal, what the split still decides is the order: the
++            /// free merges are offered first and a fanout-growing merge only ever uses the
++            /// room the free ones left.
++            auto& budget = low_affinity_pair.shared_ports ? port_sharing_budget : low_affinity_budget;
++            if(budget[v1] && budget[v2])
++            {
++               --budget[v1];
++               --budget[v2];
++               register_clique->add_edge(v1, v2, 1);
++               PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                             "---Low-affinity register sharing admitted between storage values " + STR(v1) + " and " +
++                                 STR(v2) + ", sharing " + STR(low_affinity_pair.shared_ports) + " reader ports");
++            }
++         }
+       }
+       if(parameters->getOption<bool>(OPT_print_dot))
+       {
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..31dfd3ea5 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -44,6 +44,7 @@
+ #include "hls_constraints.hpp"
+ #include "hls_device.hpp"
+ #include "hls_manager.hpp"
++#include "ir_basic_block.hpp"
+ #include "ir_helper.hpp"
+ #include "ir_manager.hpp"
+ #include "ir_node.hpp"
+@@ -57,6 +58,8 @@
+ #include "utility.hpp"
+ #include <boost/range/adaptor/reversed.hpp>
+ 
++#include <algorithm>
++
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+                                                    const HLSFlowStep_Type _hls_flow_step_type)
+@@ -149,6 +152,150 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ 
+    // manage function constraints first
+    CustomOrderedSet<unsigned int> functions_constrained;
++
++   /// Two questions decide an instance budget for a called function: would a second
++   /// instance be used, and could it ever pay for itself. The bare wildcard constraint
++   /// below is bambu's default answer to both, and it asks neither: it pins every called
++   /// function to exactly one instance, whatever the function costs and whatever the
++   /// callers do with it. Size that default on the two measurements instead.
++   ///
++   /// The benefit measurement. parametric_list_based::compute_minmaxII bounds a pipelined
++   /// loop by resMII = ceil(operations of the unit in the block / instances of the unit),
++   /// so a second instance raises throughput only for call points that share one basic
++   /// block: those are issued in the same iteration and queue on each other. Call points
++   /// in different blocks already run in different states whatever the instance count, and
++   /// a second instance bought for them is hardware that idles. Count the call points of
++   /// the busiest single basic block, therefore, not the call points of the whole caller.
++   ///
++   /// The cost measurement. A second instance duplicates the function's entire datapath.
++   /// For a soft-float helper built from shifters, selects and a mantissa adder the
++   /// standard-cell netlist absorbs the copy almost for free; for one that multiplies two
++   /// non-constant values the copy is a whole multiplier array, and that single unit
++   /// outweighs everything else in the function. bambu cannot read this off its own
++   /// pre-synthesis estimate, which counts bit-level modules and so ranks the soft-float
++   /// adder above the soft-float multiplier -- the opposite of the netlist. Read it off the
++   /// IR: a wide multiplication between two non-constant operands marks a function whose
++   /// second instance is not affordable, whatever the call pressure on it.
++   constexpr unsigned long long WIDE_MULTIPLIER_BITS = 16;
++
++   /// Where the ceiling comes from. The in-block pressure above sizes the grant by
++   /// throughput alone: two call points in one block queue on one instance, a second
++   /// instance halves the queue, and a third is not helped because the other resources of
++   /// the block hold the bound up. That is why the ceiling used to be the constant two.
++   ///
++   /// But the instance count does not only set the queue. It also sets the width of the
++   /// operand port every call point has to be fed through. A callee with c call points and
++   /// g instances puts ceil(c/g) sources on the busiest instance's ports, and mux
++   /// connection binding builds a multiplexer and a select cone there, on every operand bit
++   /// of the callee. At c = 3 and g = 2 that is ragged: one instance's two 32-bit operand
++   /// ports carry two sources each and a select cone, the other's carry one and nothing.
++   /// It is the same shape the module-allocation branch of this tree spent four nodes on --
++   /// a port that does not fill the structure its sources force -- and that branch's finding
++   /// was that the binder will not refuse the ragged merge on its own; it has to be denied
++   /// the merge. This step is the only place that can deny it, because it is the only place
++   /// that fixes g.
++   ///
++   /// So take the ceiling from the callee's own call-point count instead of from a constant:
++   /// one instance per call point, and no call point shares a port. The grant is still
++   /// earned by throughput -- a callee never called twice in one block gains nothing and is
++   /// left at one instance by the pressure test below -- and it is still refused to a callee
++   /// whose copy is a multiplier array, by the cost test above. What changes is only how far
++   /// an earned grant goes: far enough that the call-site multiplexer is not built at all,
++   /// rather than just far enough to halve the queue.
++   ///
++   /// The schedule cannot move. compute_minmaxII's resMII is ceil(ops/instances), already 1
++   /// at two instances, and minII is floored by the callee's own multi-cycle latency, so
++   /// cycles and the initiation interval are fixed whatever is granted above the pressure.
++   /// This is a port-width trade and nothing else: one more copy of a cheap datapath
++   /// against the multiplexers and select cones that feeding three call points through two
++   /// ports forces.
++   const auto program_call_points = [&](unsigned int called_id) -> unsigned {
++      const auto& CG = CGM.GetCallGraph();
++      unsigned points = 0;
++      for(const auto& ie : CG.in_edges(CGM.GetVertex(called_id)))
++      {
++         const auto caller_id = CGM.get_function(CG.source(ie));
++         if(caller_id == called_id || !reached_from_all.count(caller_id))
++         {
++            continue;
++         }
++         points += static_cast<unsigned>(CG.CGetEdgeInfo(ie).direct_call_points.size());
++      }
++      return points;
++   };
++
++   const auto in_block_call_pressure = [&](unsigned int called_id) -> unsigned {
++      const auto& CG = CGM.GetCallGraph();
++      const auto TM = HLSMgr->get_ir_manager();
++      unsigned pressure = 0;
++      for(const auto& ie : CG.in_edges(CGM.GetVertex(called_id)))
++      {
++         const auto caller_id = CGM.get_function(CG.source(ie));
++         if(caller_id == called_id || !reached_from_all.count(caller_id))
++         {
++            continue;
++         }
++         CustomMap<unsigned int, unsigned> calls_per_block;
++         for(const auto call_id : CG.CGetEdgeInfo(ie).direct_call_points)
++         {
++            const auto call_stmt = GetPointer<const node_stmt>(TM->GetIRNode(call_id));
++            if(call_stmt)
++            {
++               const auto calls = ++calls_per_block[call_stmt->bb_index];
++               pressure = std::max(pressure, calls);
++            }
++         }
++      }
++      return pressure;
++   };
++
++   const auto carries_wide_multiplier = [&](unsigned int called_id) -> bool {
++      const auto TM = HLSMgr->get_ir_manager();
++      const auto fd = GetPointer<const function_val_node>(TM->GetIRNode(called_id));
++      if(!fd || !fd->body)
++      {
++         /// No body to read: assume the worst and leave the function at one instance.
++         return true;
++      }
++      const auto sl = GetPointer<const statement_list_node>(fd->body);
++      if(!sl)
++      {
++         return true;
++      }
++      for(const auto& block : sl->list_of_bloc)
++      {
++         for(const auto& stmt : block.second->CGetStmtList())
++         {
++            const auto ga = GetPointer<const assign_stmt>(stmt);
++            if(!ga)
++            {
++               continue;
++            }
++            const auto op_kind = ga->op1->get_kind();
++            if(op_kind != mul_node_K && op_kind != widen_mul_node_K)
++            {
++               continue;
++            }
++            const auto be = GetPointer<const binary_node>(ga->op1);
++            if(!be)
++            {
++               continue;
++            }
++            /// A multiplication by a constant never becomes an array: the constant
++            /// multiplication lowering turns it into shifts and adds before this point.
++            if(ir_helper::IsConstant(be->op0) || ir_helper::IsConstant(be->op1))
++            {
++               continue;
++            }
++            if(std::min(ir_helper::Size(be->op0), ir_helper::Size(be->op1)) >= WIDE_MULTIPLIER_BITS)
++            {
++               return true;
++            }
++         }
++      }
++      return false;
++   };
++
+    if(parameters->isOption(OPT_function_constraints))
+    {
+       auto tmp_string = parameters->getOption<std::string>(OPT_function_constraints);
+@@ -179,6 +326,19 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                if(splitted.size() == 1)
+                {
+                   num_resources = 1;
++                  /// Only a wildcard is sized. An exact function name is a count a user
++                  /// wrote for that function and keeps its stated meaning of one.
++                  if(splitted.at(0) != fu_name)
++                  {
++                     const auto pressure = in_block_call_pressure(funid);
++                     if(pressure > 1 && !carries_wide_multiplier(funid))
++                     {
++                        /// The pressure is what earns the grant; the call-point count is how
++                        /// far it goes, so that no call point shares an operand port. See the
++                        /// note on the ceiling above.
++                        num_resources = std::max(pressure, program_call_points(funid));
++                     }
++                  }
+                }
+                else if(splitted.size() == 2)
+                {
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..b550b9292 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -1001,7 +1001,82 @@ double AllocationInformation::estimate_muxNto1_area(unsigned long long fu_prec,
+       return 0;
+    }
+    fu_prec = resize_1_8_pow2(fu_prec);
+-   const double ret = static_cast<double>(mux_ins - 1) * mux_area_unit_raw(fu_prec);
++   /// Charge the port its select cone as well as its data path.
++   ///
++   /// The flat (mux_ins - 1) count says that one more source on a port costs the same
++   /// whatever is already on it: the cost of a merge is a count of admitted sources, one
++   /// pair at a time. Both ends of the datapath have now measured that this is the wrong
++   /// count. Admitting strictly fewer but mutually compatible register edges cut
++   /// OAI211_X2 109 to 89 and NAND2_X1 892 to 819 while MUX2_X1 rose 950 to 1008 and the
++   /// total area still fell; moving this very credit the other way, so the filter kept one
++   /// merge more, left the multiplexers alone -- MUX2_X1 1008 to 1004, MUX2_X2 3 to 0 --
++   /// and paid for the merge in OAI21_X1 575 to 660, AOI21_X1 678 to 720, NAND2_X1 819 to
++   /// 863 and NOR4_X1 92 to 109, about 190 extra one-bit cells, and 4.08 percent of the
++   /// period. MUX2 cells track mux_ins; what the merge costs does not. What it costs is
++   /// the select cone, and the library has no cell for a select cone, so it maps into that
++   /// irregular OAI/AOI/NAND logic.
++   ///
++   /// The delay twin already knows the port is a tree: estimate_muxNto1_delay charges
++   /// computeMuxTreeLevels(mux_ins) levels. This one does not. A two-source port takes one
++   /// select line the controller already produces, so it is free and must stay exactly
++   /// free -- estimate_mux_area calls this with mux_ins = 2, and moving that would retax
++   /// every module binding weight and every memory and phi correction instead of the deep
++   /// ports this is aimed at. Every level above the first is a new select line, decoded
++   /// out of the state over about half the sources. The ~190 one-bit cells above size one
++   /// such level at one to two multiplexer units on nangate45, where the 32-bit MUX2_GATE
++   /// is characterized at 1844 over a harness near 1040.
++   ///
++   /// So credit (mux_ins - 1) data-path units plus one unit per level above the first:
++   /// identical at 2 sources, one unit more at 3 and 4, two more at 5 through 8. The cost
++   /// is convex in the width of the port, which is the (functional unit, instance, operand
++   /// position) triple estimate_muxes already loops over. Giving that triple a larger
++   /// budget when it was shared concentrated the whole enlargement inside the one shared
++   /// unit that sets the period, because port sharing is mostly a measure of which module
++   /// a value lives in. Taxing depth on the triple instead concentrates nothing: it falls
++   /// only where the cone is deep, which is the sprawling merge the register side refused
++   /// and this side identified as the one to refuse next.
++   ///
++   /// This reaches exactly one decision, the area test in slack_based_filtering, and only
++   /// for a candidate clique that puts three or more sources on one port. It feeds no
++   /// delay and no scheduler, so the control steps and the cycle count cannot move; only
++   /// which operations share an instance can.
++   ///
++   /// Charge the tree the port really builds, not the sources it happens to carry.
++   ///
++   /// Both terms above are still anchored to mux_ins: (mux_ins - 1) data-path units and
++   /// one select unit per level above the first. The register side has already made the
++   /// separation this misses. There, a count of admitted edges was not a count of merges:
++   /// a degree-4 neighbourhood that is not a clique spends its degree on a sprawl the
++   /// cover cannot close, and restricting every admitted edge to a mutually compatible
++   /// group -- strictly fewer edges, one merge less -- still cut the total area, because a
++   /// mutually compatible group builds a plain multiplexer tree while a sprawl builds
++   /// enable and select logic that the library has no cell for. That is the same
++   /// OAI/AOI/NAND logic this credit was moved here to charge.
++   ///
++   /// A count of admitted sources is not the size of the multiplexer tree. A port with
++   /// computeMuxTreeLevels(mux_ins) levels builds a tree of 2^levels leaves whatever
++   /// mux_ins is; the 2^levels - mux_ins leaves it does not use are not free. They are the
++   /// don't-care half of the decode: the select cone must qualify the partial level so the
++   /// unused codes never drive the port, and that qualification has no cell either. A
++   /// 4-source port is the clean case, a full two-level tree with every code used. A
++   /// 3-source port pays for the same two levels and leaves one leaf ragged -- the same
++   /// shape the register side refused, one level down the datapath.
++   ///
++   /// So credit (2^levels - 1) data-path units plus one unit per level above the first.
++   /// At 2 sources this is 1 unit exactly as before, which it must be: estimate_mux_area
++   /// calls this with mux_ins = 2 to normalize every module binding weight and every
++   /// memory and phi correction, and that normalizer must not move. It is unchanged at 4
++   /// and 8 sources, and dearer by 1 at 3, by 3 at 5, by 2 at 6 and by 1 at 7. The credit
++   /// becomes a step function of the port width, flat inside a level and rising only when
++   /// a source opens a new one, so what it prices is the shape of the port -- whether the
++   /// group fills the tree it forces -- and no longer the depth alone. The previous node
++   /// left open whether the gain lay in the first level above two sources or in the deep
++   /// ports; this says it lies in neither, but in the ragged ones.
++   const auto select_cone_levels = computeMuxTreeLevels(mux_ins);
++   const auto tree_leaves = 1ULL << select_cone_levels;
++   const auto data_path_units = tree_leaves - 1ULL;
++   const auto select_cone_units = static_cast<unsigned long long>(select_cone_levels - 1U);
++   const double ret = static_cast<double>(data_path_units + select_cone_units) * mux_area_unit_raw(fu_prec);
+    THROW_ASSERT(ret != 0.0, "unexpected condition");
+    return ret;
+ }
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..cd0d0baef 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -63,6 +63,7 @@
+ #include "utility.hpp"
+ #include "xml_document.hpp"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #if !HAVE_UNORDERED
+@@ -925,8 +926,12 @@ bool parametric_list_based::exec(
+    double scheduling_mux_margins =
+        parameters->getOption<double>(OPT_scheduling_mux_margins) * HLS->allocation_information->mux_time_unit(32);
+ 
+-   /// The clock cycle
+-   clock_cycle = clock_period_resource_fraction * HLS->HLS_C->get_clock_period();
++   /// The clock cycle.
++   ///
++   /// clock_budget_fraction is the per basic block tightening Exec applies when it balances
++   /// a block's chain over the steps the block already uses; it is 1.0 for every block Exec
++   /// has not balanced, and the expression is then the stock one.
++   clock_cycle = clock_budget_fraction * clock_period_resource_fraction * HLS->HLS_C->get_clock_period();
+    if(clock_cycle < scheduling_mux_margins)
+    {
+       THROW_ERROR("Mux margins too constrained");
+@@ -2598,6 +2603,7 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+    std::list<BBGraph::vertex_descriptor> vertices;
+    bbg.TopologicalSort(vertices);
+    auto ctrl_steps = 0u;
++   control_step_budget.clear();
+    /// compute single basic loop pipelinable
+    CustomUnorderedSet<OpGraph::vertex_descriptor> LPBB;
+    CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> tabu_table_dummy;
+@@ -2777,6 +2783,101 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+       else
+       {
+          exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
++
++         /// Balance the chain over the control steps this block already uses.
++         ///
++         /// The clock the netlist runs at is the longest control step, not the average one.
++         /// The list scheduler fills the earliest step up to the whole clock budget before
++         /// it opens the next, so it leaves the step delays as unequal as the dependences
++         /// allow: the first step pressed against the budget and the ones after it half
++         /// empty. Nothing in the scheduler ever looks at that imbalance, because within
++         /// one block every placement costs the same number of cycles and the scheduler
++         /// counts cycles. The period pays for it.
++         ///
++         /// The budget is the lever, and the only form of it the compiler offers is the
++         /// global clock_period_resource_fraction: one number for every block of every
++         /// function, tightened or not at all. That is the blunt default. Tightened
++         /// globally it loses, because it buys a shorter longest step in the blocks that
++         /// had room and pays a whole extra control step in the blocks that had none.
++         ///
++         /// Size it per block instead, and spend it only where it is free. Re-schedule the
++         /// block against progressively tighter budgets and keep the tightest one that
++         /// costs nothing: the block must end on the same control step and must occupy the
++         /// same number of control steps as it did at the full budget. The second test is
++         /// the one that matters, because the FSM builds a state from an occupied step, so
++         /// a block that keeps its occupancy keeps its latency, and a called function that
++         /// keeps its latency keeps the initiation interval of every loop that calls it.
++         /// A block whose longest step cannot be shortened without an extra step simply
++         /// keeps the stock schedule, which is what a global tightening could not do.
++         ///
++         /// Only blocks that are not pipelined loop bodies are balanced. In a pipelined
++         /// body the step an operation lands in also decides whether the modulo reservation
++         /// admits it, so a tighter budget there can cost an initiation interval rather than
++         /// a control step, and the initiation interval is worth far more than the period.
++         const auto occupied_steps = [&]() {
++            std::set<unsigned int> steps;
++            for(const auto& op : operations)
++            {
++               if(HLS->Rsch->is_scheduled(op))
++               {
++                  steps.insert(HLS->Rsch->get_cstep(op).second);
++               }
++            }
++            return steps;
++         };
++         const auto reschedule = [&](double fraction) {
++            for(const auto& op : operations)
++            {
++               HLS->Rsch->remove_sched(op);
++            }
++            clock_budget_fraction = fraction;
++            exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
++            clock_budget_fraction = 1.0;
++         };
++
++         /// The ladder. The step is fine enough that the budget kept is close to the
++         /// shortest longest step the block admits, and the floor is the one the global
++         /// fraction already allows, so no block is ever scheduled against a budget the
++         /// rest of the scheduler has not already been asked to work with.
++         constexpr double BALANCE_LADDER_STEP = 0.05;
++         constexpr double BALANCE_LADDER_FLOOR = 0.60;
++         const auto baseline_last_step = HLS->Rsch->get_csteps();
++         const auto baseline_occupancy = occupied_steps().size();
++         auto kept = 1.0;
++         auto kept_is_in_place = true;
++         for(auto fraction = 1.0 - BALANCE_LADDER_STEP; fraction > BALANCE_LADDER_FLOOR - BALANCE_LADDER_STEP / 2;
++             fraction -= BALANCE_LADDER_STEP)
++         {
++            reschedule(fraction);
++            kept_is_in_place = false;
++            if(HLS->Rsch->get_csteps() != baseline_last_step || occupied_steps().size() != baseline_occupancy)
++            {
++               break;
++            }
++            kept = fraction;
++            kept_is_in_place = true;
++         }
++         if(!kept_is_in_place)
++         {
++            reschedule(kept);
++         }
++         if(kept < 1.0)
++         {
++            const auto budget = kept * HLS->HLS_C->get_clock_period_resource_fraction() *
++                                HLS->HLS_C->get_clock_period();
++            for(const auto step : occupied_steps())
++            {
++               const auto previous = control_step_budget.find(step);
++               control_step_budget[step] =
++                   previous == control_step_budget.end() ? budget : std::min(previous->second, budget);
++            }
++            INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, output_level,
++                           "---  Balanced BB" + STR(BBI.block->number) + " over " + STR(baseline_occupancy) +
++                               " control steps at " + STR(budget) + " ns per step");
++         }
++         /// exec left the member set to the budget of its last call; every later reader,
++         /// compute_minmaxII above all, must see the block-independent one again.
++         clock_cycle = HLS->HLS_C->get_clock_period_resource_fraction() * HLS->HLS_C->get_clock_period();
+       }
+ 
+       ctrl_steps = HLS->Rsch->get_csteps();
+@@ -2799,7 +2900,15 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+ 
+       double endingTime = operation.second;
+       const auto endControlStep = HLS->Rsch->get_cstep_end(operation.first).second;
+-      double slack = double(endControlStep + 1) * clock_cycle - endingTime + realClock - clock_cycle -
++      /// The step's own budget: an operation of a balanced block was placed on a timeline
++      /// whose steps are that budget long, so the room left in its step must be measured
++      /// against it. Reading the block-independent budget here would report the balanced
++      /// block as having far more slack than it has, and buildFSM decides whether a
++      /// constrained function gets registered inputs from this number.
++      const auto step_budget_it = control_step_budget.find(endControlStep);
++      const double step_budget =
++          step_budget_it == control_step_budget.end() ? clock_cycle : step_budget_it->second;
++      double slack = double(endControlStep + 1) * step_budget - endingTime + realClock - step_budget -
+                      HLS->allocation_information->get_setup_hold_time();
+       if(slack < 0)
+       {
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..a3f8a93dc 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -33,6 +33,7 @@
+ #define PARAMETRIC_LIST_BASED_HPP
+ 
+ #include <iosfwd>
++#include <map>
+ #include <set>
+ #include <vector>
+ 
+@@ -144,6 +145,24 @@ class parametric_list_based : public SchedulingStep
+    /// The clock cycle
+    double clock_cycle;
+ 
++   /// Fraction of the clock budget granted to the basic block currently being scheduled.
++   ///
++   /// The scheduler hands every basic block of every function the same budget, the clock
++   /// period times the global clock_period_resource_fraction, and the list scheduler then
++   /// fills the earliest control step up to it before opening the next one. The period the
++   /// netlist runs at is the longest step, not the average one, so greedy earliest fit
++   /// leaves the step delays as unequal as the dependences allow: one step pressed against
++   /// the budget and the rest half empty. This fraction lets Exec re-schedule one basic
++   /// block against a tighter budget, which spreads the same chain over the same steps, and
++   /// keep the result only when it costs no step. It multiplies the global fraction rather
++   /// than replacing it, so the user's own reserve is still honoured.
++   double clock_budget_fraction{1.0};
++
++   /// The budget actually granted to each control step, for the control steps whose basic
++   /// block kept a tightened one. The minimum slack is reported against the step's own
++   /// budget, so a balanced block reports the room really left in its longest step.
++   std::map<unsigned int, double> control_step_budget;
++
+    /// memoization table used for connection estimation
+    CustomUnorderedMapUnstable<std::pair<OpGraph::vertex_descriptor, unsigned int>, bool> is_complex;
+ 

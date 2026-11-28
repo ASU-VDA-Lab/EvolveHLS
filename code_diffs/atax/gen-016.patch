@@ -1,0 +1,162 @@
+# atax, generation 16
+# commit ffaa01dc78fa30e2847b6b0374f3757a29721e96
+
+experiment: polybench-lane-a__nangate45__atax
+
+itr-count: 16
+
+summary: break a list scheduling priority tie by register pressure, taking the ready operation that grows the live value set least
+
+hypothesis: the path from the origin spent the register binder free choice on the interconnect and found the register count is not free to spend. gen-04 took, among the admissible registers, the one whose values share a driver and held 9 registers, the allocator own lower bound, for 0.591633; gen-07 scored the same choice in distinct drivers instead and opened a tenth register, 0.610294, 258 flip-flops against 226 and 474 mux2 cells against 333. So in binding the register count is a floor rather than a variable, and the floor is the largest number of scalar values live together at one state boundary, which only the schedule sets. PrioritySorter::operator() breaks every priority tie by vertex_name, a string, which is the same free choice gen-04 found in the colour order and is spent on nothing. Spend it on the live values: count statically, for each operation, the scalar values it opens, the ones it defines that somebody reads, minus the ones it closes, the ones it reads whose only reader in the function is this operation, and among ready operations of equal mobility serve the smaller delta first, so a consumer that retires its operands goes before a producer that opens a new value. Equal priority means equal mobility, so by the metric the scheduler schedules with the choice costs no control step: cycles should stay at 9887 and 19 states, and the peak liveness handed to the binder, and with it the registers, the flip-flops and the register data multiplexers, should come down.
+
+suite fingerprint: b89861fda1fe7a265da7f36131822464979570b30b991000e8ea35ae272642eb
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 5e49cc1e1ae080c8e4985885be508f4b0ebc574a
+
+parent commit: 1c094bb4c42b29f20d070b7e8d1fd78013f00938
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.85,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.75,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.591483581479; best 0.578432748349
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial scores 0.591484 against the incumbent bar of 0.578433, so it misses by 0.0131 and rejects; the tuned score is the same number, because no proposal beat the attribution trial and the winner is flags/t001 itself, the candidate under the incumbent flags. The patch is inert, and three independent comparisons prove it rather than suggest it. The scheduler slack of flags/t001 is 2.583325847494436, which is the scheduler slack of gen-13 flags/t001 to the last digit, and gen-13 is a sibling cut from the same parent that touched only the register binder, so the schedule under these flags is the parent schedule and the tie-break moved no operation. The reference trial, flags/t002, is byte for byte the parent reference trial: area 14407.625, 27557 cycles, 33 states, 50 storage values, 577 mux2 cells and scheduler slack 0.0006725725647243053 in both. flags/t003 at clock_scale 1.95 reproduces the parent attribution netlist exactly, area 12400.389, 474 mux2 cells, 28 muxes, 10 registers and 258 flip-flops, so the cost difference between this generation and the parent 0.610294 is clock_scale 1.85 against 1.988 and not the patch. The cause is visible in the source and in the digest together. priority_queues is indexed by functional unit type, so the tie-break only ever ranks operations that compete for the same unit, and this design allocates 85 modules for 94 operations with 46 of them easy bound, so nearly every operation owns its unit, the queues hold one element and there is no tie whose outcome a criterion could change. A later step that wants the scheduling order to matter must either bound the instance count first, in module_allocation, or put the liveness term in the priority itself in priority.cpp, where it would outrank mobility instead of waiting for a tie. The flag search is where the new information is, and all six proposals lost. no_chain_memories=true at flags/t006 is a hard negative, 0.757902, the first measurement of that knob on this pair and the larger of the two that were still unmeasured in this stage. constmul_enable=False at flags/t007 costs 0.623726, so the constant multiplier path is worth keeping; its companion constmul_kcm_enable=False was bit identical in gen-07, so that pair is now closed in both directions. clock_scale is settled around the incumbent: 1.95 at flags/t003 and 2.0 at flags/t004 both cost 0.610294, 1.7 at flags/t005 costs 0.619750, and 1.85 stands alone, so the pre-run value is a sharp local optimum and the earlier gen-14 reading of 1.95 as a relative gain was that generation own patch, not the knob. constmultdiv_score=atp crossed with 1.95 at flags/t008 costs 0.606666, better than 1.95 alone but still worse than the incumbent, which repeats what gen-12, gen-13 and gen-14 measured: atp pays at clock_scale 1.988 and costs at 1.85.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp src/HLS/scheduling/parametric_list_based.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..76420b8ae 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -69,6 +69,66 @@
+ PrioritySorter::PrioritySorter(refcount<priority_data<int>> _priority, const OpGraph& _op_graph)
+     : priority(std::move(_priority)), op_graph(_op_graph)
+ {
++   /// Register pressure of each operation, for the tie-break in operator().
++   ///
++   /// A scalar value that is defined in one control step and read in a later one has to be held in a
++   /// register, and the number of registers the binder can reach is bounded below by the largest number
++   /// of such values that are live together at one state boundary. The binder cannot move that bound:
++   /// it only decides which value takes which of the registers the bound already forces. The schedule
++   /// sets the bound, because it decides when each value is produced and when its last reader runs.
++   ///
++   /// So count, for every operation, the values it opens and the values it closes. It opens the scalar
++   /// values it defines that some operation reads - a value nobody reads needs no register. It closes
++   /// the scalar values it reads whose only reader in the whole function is this operation, because
++   /// after it runs no later reader can need them. Virtual SSA names are not in these sets, so the
++   /// count is over real data values only. The difference, opens minus closes, is how much this
++   /// operation grows the set of live values; a consumer of two dying values is -1, a load that opens
++   /// its result and closes nothing is +1.
++   ///
++   /// The count is static and reads the function once, which is what a std::set comparator must be: it
++   /// may not change while the ready queues hold elements. It is an approximation in one known way: a
++   /// value whose single reader is a phi is counted as closed at that phi, while the loop keeps it live
++   /// to the next iteration.
++   auto pressure_map = std::make_shared<CustomUnorderedMap<OpGraph::vertex_descriptor, int>>();
++   CustomUnorderedMap<unsigned int, unsigned int> readers;
++   for(const auto v : _op_graph.vertices())
++   {
++      for(const auto var : getVariablesScalarUse(_op_graph, v))
++      {
++         ++readers[var];
++      }
++   }
++   for(const auto v : _op_graph.vertices())
++   {
++      int opens = 0;
++      for(const auto var : getVariablesScalarDef(_op_graph, v))
++      {
++         if(readers.find(var) != readers.end())
++         {
++            ++opens;
++         }
++      }
++      int closes = 0;
++      for(const auto var : getVariablesScalarUse(_op_graph, v))
++      {
++         if(readers.at(var) == 1)
++         {
++            ++closes;
++         }
++      }
++      (*pressure_map)[v] = opens - closes;
++   }
++   pressure = pressure_map;
++}
++
++int PrioritySorter::get_pressure(OpGraph::vertex_descriptor x) const
++{
++   if(!pressure)
++   {
++      return 0;
++   }
++   const auto it = pressure->find(x);
++   return it == pressure->end() ? 0 : it->second;
+ }
+ 
+ bool PrioritySorter::operator()(OpGraph::vertex_descriptor x, OpGraph::vertex_descriptor y) const
+@@ -79,6 +139,17 @@ bool PrioritySorter::operator()(OpGraph::vertex_descriptor x, OpGraph::vertex_de
+    {
+       return x_priority > y_priority;
+    }
++   /// Equal priority means equal mobility, so the list scheduler is free to take either operation
++   /// first and the choice costs no control step by the metric it schedules with. Spend that free
++   /// choice on the live values: take the operation that grows the set of live values least, so a
++   /// consumer that closes its operands is served before a producer that opens a new value, and the
++   /// peak liveness - the lower bound on the register count the binder is handed - comes down.
++   const auto x_pressure = get_pressure(x);
++   const auto y_pressure = get_pressure(y);
++   if(x_pressure != y_pressure)
++   {
++      return x_pressure < y_pressure;
++   }
+    return op_graph.CGetNodeInfo(x).vertex_name < op_graph.CGetNodeInfo(y).vertex_name;
+ }
+ #endif
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..9bbe697e9 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -33,6 +33,7 @@
+ #define PARAMETRIC_LIST_BASED_HPP
+ 
+ #include <iosfwd>
++#include <memory>
+ #include <set>
+ #include <vector>
+ 
+@@ -62,6 +63,11 @@ struct PrioritySorter
+    /// The operation graph
+    const OpGraph& op_graph;
+ 
++   /// The register pressure delta of each operation: the number of scalar values it opens minus the
++   /// number it closes. Shared, because every ready queue copies this comparator, and constant for the
++   /// whole scheduling, because a std::set comparator may not change while the set holds elements.
++   std::shared_ptr<const CustomUnorderedMap<OpGraph::vertex_descriptor, int>> pressure;
++
+    /**
+     * Constructor
+     * @param priority is the priority associated with each vertex
+@@ -76,6 +82,12 @@ struct PrioritySorter
+     * @return true if index of x is less than y
+     */
+    bool operator()(OpGraph::vertex_descriptor x, OpGraph::vertex_descriptor y) const;
++
++   /**
++    * Return the register pressure delta of an operation, zero when it has none recorded
++    * @param x is the operation
++    */
++   int get_pressure(OpGraph::vertex_descriptor x) const;
+ };
+ 
+ using PriorityQueues = std::vector<std::set<OpGraph::vertex_descriptor, PrioritySorter>>;

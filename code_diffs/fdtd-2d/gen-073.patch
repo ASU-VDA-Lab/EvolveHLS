@@ -1,0 +1,197 @@
+# fdtd-2d, generation 73
+# commit 2a1e722249a45eb1303ce7974fc46f3e2ed646d4
+
+experiment: polybench-lane-c__nangate45__fdtd-2d
+
+itr-count: 73
+
+summary: the unit reuse cap becomes a property of the whole function -- the caps a basic block ends with are carried to the next block, which relaxes only the ones it cannot meet inside its own stock control step count
+
+hypothesis: the instances module binding opens for a unit type are the maximum, over the basic blocks of the function, of the starts of that type in one control step, because operations of one type that share a control step are never compatible. The accepted gen-09 descent spends its cap one block at a time, so a cap it wins on one block removes an instance only when every other block honours the same cap, and otherwise it is a schedule distorted for nothing. The path says this is the direction to push: the one accepted move in this component is that cap, every move that added a second constraint per control step (gen-16 register pressure, gen-54 combinational depth) or kept the cap off part of the design (gen-35, wide blocks only) scored worse, and what restored the score at gen-22 was a gate that refuses every pressure cap, which is why gen-25, gen-70, gen-71 and gen-72 all reproduce the parent RTL exactly. So the cap becomes a property of the function: the caps a block ends with are proposed to the next block before its own descent starts, so the tightest cap any block reached is the one the whole function is driven to, and the carried caps arrive together, which is a joint tightening the greedy one-type-at-a-time walk cannot reach because it closes a type on its first failure. A block that cannot meet a carried cap relaxes it rather than dropping the seed, the cap furthest below its own stock peak first and half-way back towards that peak, under a six trial budget, so a hard block raises the design-wide cap to what it can really hold. The invariant is the descent own one, a kept cap must still fit in the control steps this block stock schedule used, so the cycle count cannot grow. Should lower the functional unit counts module binding opens, and with them area, at unchanged cycles and control steps.
+
+suite fingerprint: d2429c20903fd1d29dd2ccc0b9c122ab01b4773088c26510b6e3ae0ed5531402
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 32426bfefd48f313817c6e7a7a426c54ceb48130
+
+parent commit: 59ab9542414bb61959a4b0b4e2fa288998dbbf51
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.55,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":1000,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.596095502225; best 0.595159460865
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired and the premise behind it did not hold. The RTL changed against the incumbent at the identical configuration (the diff is in the attribution run flags/t001), and the invariant held exactly: 40826 cycles and 38 control steps either way. But the functional unit counts the cap exists to lower are identical type by type -- 338 ui_and_node_FU, 327 ui_shr_node_FU, 323 ui_shl_node_FU, 197 ui_select_node_FU, 43 register_SE, 41 ui_add_node_FU, all unchanged -- and the only two entries that moved went the wrong way, MUX2_GATE 192 to 197 and UUdata_converter_FU 256 to 258, with storage values 196 to 201. Every type design-wide peak was therefore already at the floor the per-block descent reaches on its own: the carried caps were either already met or relaxed, and all they did was reshuffle which operations share a control step. The netlist still came out 2.35 percent smaller, area 27906.33 to 27249.57 and 19696 to 19243 cells, but the achieved path went 2.9541 to 3.0646 ns, 3.7 percent, on the same register-to-register path into Datapath_i.reg_1 that the extra multiplexing widens. At 0.6 latency and 0.4 area that trade loses by a hair: attribution 0.596095502225 against the bar 0.595159460865, 0.16 percent short. The tuned score is the same 0.596095502225 -- no proposal beat the attribution trial, flags/t001 won the search outright. Of the seven proposals, clock_scale 1.8 and 1.7 did not recover the period, inline_max_cost 400 traded 40826 cycles for 59582 as it does on every generation of this pair, and mux_margins 0.1, the one knob aimed at this patch own risk and untested anywhere in the trace, did not buy the path back either, so the multiplexer this sharing inserts is not something the scheduler margin can hide. The reference trial scored 0.918727262715. The lesson for the next step in this component: the per-block descent has already taken every instance the blocks of this design will give up at an unchanged control step count, so more unit reuse is not where the remaining area is, and the 453 cells this schedule did save cost 3.7 percent of period, which the 0.6 latency weight will not pay for.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp, src/HLS/scheduling/parametric_list_based.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index 08b8c325c..97b418b49 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2898,6 +2898,97 @@ void parametric_list_based::ScheduleWithUnitReuse(const OpVertexSet& operations,
+    const auto base_span = base.second;
+    auto reached_peak = fu_type_peak;
+ 
++   /// The instances module binding opens for a unit type are the maximum, over the basic blocks of this
++   /// function, of the starts of that type in one control step: operations of one type that share a control
++   /// step are mutually incompatible, and the binding has to serve the worst block. The descent below is spent
++   /// one block at a time, so a cap it wins here removes an instance only when every other block of the
++   /// function honours the same cap -- and otherwise it is a schedule distorted for nothing.
++   ///
++   /// This is the step the path asks for. The one accepted move on it is this cap, and every move that added a
++   /// second constraint per control step or kept the cap off part of the design scored worse, so what the
++   /// scores reward is more instances removed at an unchanged control step count and nothing else per control
++   /// step. The cap becomes a property of the function instead of a property of one block: the caps the
++   /// earlier blocks ended with are proposed to this block before its own descent starts, so the tightest cap
++   /// any block has reached is the one the whole function is driven to, and the greedy one-type-at-a-time walk
++   /// is no longer the only way down -- the carried caps arrive together, which is a joint tightening the walk
++   /// cannot reach because it closes a type on its first failure.
++   ///
++   /// A block that cannot meet a carried cap relaxes it rather than dropping the whole seed: the cap furthest
++   /// below this block's own stock peak first, half-way back towards that peak, under a trial budget. A hard
++   /// block therefore raises the design-wide cap to what it can really hold. The invariant is the descent's
++   /// own -- a kept cap must still fit in the control steps this block's stock schedule used -- so the cycle
++   /// count of the design cannot grow here either.
++   const auto stock_peak = fu_type_peak;
++   CustomMap<unsigned int, unsigned int> seed;
++   for(const auto& type_cap : fu_type_sticky)
++   {
++      const auto peak = stock_peak.find(type_cap.first);
++      if(peak != stock_peak.end() && peak->second > type_cap.second &&
++         HLS->allocation_information->get_number_fu(type_cap.first) == INFINITE_UINT)
++      {
++         seed[type_cap.first] = type_cap.second;
++      }
++   }
++   if(!seed.empty())
++   {
++      auto seed_holds = false;
++      unsigned int seed_budget = 6;
++      while(!seed.empty())
++      {
++         fu_type_cap = seed;
++         const auto trial = schedule_once();
++         if(trial.first && trial.second <= base_span)
++         {
++            seed_holds = true;
++            reached_peak = fu_type_peak;
++            INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, output_level,
++                           "---   unit reuse: " + STR(seed.size()) +
++                               " cap(s) carried from the earlier blocks of this function hold in " +
++                               STR(base_span) + " steps");
++            break;
++         }
++         if(!seed_budget)
++         {
++            break;
++         }
++         --seed_budget;
++         /// relax the carried cap that sits furthest below this block's own stock peak
++         auto worst = seed.begin();
++         unsigned int worst_gap = 0;
++         for(auto it = seed.begin(); it != seed.end(); ++it)
++         {
++            const auto gap = stock_peak.at(it->first) - it->second;
++            if(gap >= worst_gap)
++            {
++               worst_gap = gap;
++               worst = it;
++            }
++         }
++         const auto relaxed = worst->second + std::max(1u, worst_gap / 2);
++         if(relaxed >= stock_peak.at(worst->first))
++         {
++            /// back at this block's own stock peak: the carried cap does not bind it any more
++            seed.erase(worst);
++         }
++         else
++         {
++            worst->second = relaxed;
++         }
++      }
++      if(!seed_holds)
++      {
++         /// no relaxation of the carried caps fitted the stock control step count: rebuild this block's stock
++         /// schedule and let its own descent start from there, exactly as before
++         INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, output_level,
++                        "---   unit reuse: the caps carried from the earlier blocks of this function do not fit "
++                        "in " +
++                            STR(base_span) + " steps");
++         fu_type_cap.clear();
++         schedule_once();
++         reached_peak = fu_type_peak;
++      }
++   }
++
+    /// Walk the cap of one unit type down at a time, most replicated type first, and keep a cap only while
+    /// the block still fits in the control steps the stock schedule used. The control step count of the block
+    /// is therefore never worse than the stock one, so the cycle count of the design cannot grow; what the cap
+@@ -3018,6 +3109,15 @@ void parametric_list_based::ScheduleWithUnitReuse(const OpVertexSet& operations,
+ 
+    /// The last pressure trial may have been the rejected one as well, so rebuild from everything kept.
+    schedule_once();
++
++   /// Hand the caps this block ends with to the next block of this function. A cap this block met is the cap
++   /// the next one has to meet for the instance to disappear, and a cap this block had to relax is what the
++   /// design really pays for the type, so the carried value is in both cases the one worth proposing next.
++   for(const auto& type_cap : fu_type_cap)
++   {
++      fu_type_sticky[type_cap.first] = type_cap.second;
++   }
++
+    fu_type_cap.clear();
+    pressure_cap = 0;
+    write_charge = 0;
+@@ -3036,9 +3136,11 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+    std::list<BBGraph::vertex_descriptor> vertices;
+    bbg.TopologicalSort(vertices);
+    auto ctrl_steps = 0u;
+-   /// no reuse cap and no pressure cap are in force outside ScheduleWithUnitReuse
++   /// no reuse cap and no pressure cap are in force outside ScheduleWithUnitReuse, and the caps carried from
++   /// block to block belong to one function only
+    fu_type_cap.clear();
+    fu_type_peak.clear();
++   fu_type_sticky.clear();
+    pressure_cap = 0;
+    pressure_peak = 0;
+    write_charge = 0;
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index 040c4dccf..51fc5c267 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -161,6 +161,14 @@ class parametric_list_based : public SchedulingStep
+    /// is forced to open, because operations sharing a control step are never compatible.
+    CustomMap<unsigned int, unsigned int> fu_type_peak;
+ 
++   /// The per-control-step cap of each unit type that the basic blocks of this function scheduled so far ended
++   /// with. The instances module binding opens for a type are the maximum, over the blocks of the function, of
++   /// the starts of that type in one control step, so a cap one block wins removes an instance only when every
++   /// block honours it. This carries the caps already won to the next block, which tries to meet them before
++   /// its own descent starts and relaxes the ones it cannot meet inside the control steps its own stock
++   /// schedule used. It is filled only by ScheduleWithUnitReuse and cleared at the start of every function.
++   CustomMap<unsigned int, unsigned int> fu_type_sticky;
++
+    /// Self-imposed limit on the forward register pressure of a basic block: how many bits of value produced by
+    /// the operations already placed may still be waiting to be read when one more operation starts in the
+    /// control step under construction. Those bits are the register file the block needs at that point of the
+@@ -189,7 +197,10 @@ class parametric_list_based : public SchedulingStep
+ 
+    /**
+     * Schedule one basic block with the list based heuristic, then spend the schedule's slack on functional
+-    * unit reuse instead of parallelism: lower the per-control-step cap of the most replicated unconstrained
++    * unit reuse instead of parallelism: first try to meet the caps the earlier basic blocks of this function
++    * ended with, since the instance count of a type is the maximum of the per-control-step starts over all of
++    * them, relaxing the ones this block cannot meet; then lower the per-control-step cap of the most
++    * replicated unconstrained
+     * unit type by one and schedule again, keeping the result only while the control step count does not grow.
+     * Then do the same with the bits of value the block holds across a control step, walking the register
+     * pressure cap down under the same control step count invariant and under the width-weighted write-state

@@ -1,0 +1,145 @@
+# syr2k, generation 5
+# commit 83dd91c68377aa71542413216b995e5ab8592ad4
+
+experiment: polybench-lane-e__nangate45__syr2k
+
+itr-count: 05
+
+summary: module_allocation reads a bounded multi-cycle callee call tail from the last control step of the callee own schedule instead of sharing its worst step out evenly
+
+hypothesis: the parent charges a bounded multi-cycle call clk times minCycles minus one, plus call_delay over minCycles, where call_delay is the clock budget minus the minimum slack over every operation of the callee, that is the callee worst control step. The caller reads back only the tail of that number, so the tail is what an operation chained into the cycle where the call finishes must wait for, and the quantity that actually gates that chaining is the callee last control step, not an even share of its worst one. Schedule::ending_times already holds the absolute ending time of every callee operation and AllocationInformation is a friend of Schedule, so the last step own critical path is computable exactly, as the maximum of ending_time minus last_step times clock_budget over the operations that end in the last step, the same arithmetic the list scheduler uses to place them. If the callee last step is cheaper than its worst step, rounding and normalization against mantissa alignment and add in the soft-float adder, the tail falls below the parent call_delay over minCycles and more of the finish cycle is free for the dependent add and the store. The value is clamped into the parent window of the controller delay and call_delay, so the estimate can never become more pessimistic than the parent, and the parent amortized share stays as the fallback when the schedule carries no timing. Control steps and cycles should fall; no functional unit is added or removed. The risk is timing, since the design has 1.5 ns of real headroom to the 5.0 ns nominal clock and a shorter tail invites a longer real chain into the callee finish cycle.
+
+suite fingerprint: a53491eb0e96632d251d63f41ce99dd5978b53659b3a46724ea13aac2f21e66f
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9ccff91323fba137d66b77d6cdb0e5ed415bba1f
+
+parent commit: 9ccff91323fba137d66b77d6cdb0e5ed415bba1f
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.58513661772; best 0.58513661772
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired and bought nothing: the attribution score is 0.58513661772 against an incumbent bar of 0.58513661772, equal to all sixteen digits, and the tuned score is the same because no proposal beat the attribution trial. The netlist is bit-identical to the incumbent compiler under these flags, 64822 cycles, 21 control steps, 19 states, 34 storage values, 28 muxes, area 14306.81 and the same ten critical paths at 3.49 ns, so not one scheduling decision moved. The run log says why, and it corrects the parent arithmetic. The soft-float adder is scheduled in 4 control steps with minCycles 2 and a minimum slack of 1.1499 ns, so call_delay is 7.850 of the 9.0 ns budget and the parent already amortized the tail to 3.925 ns, leaving 5.07 ns of the finish cycle free; nothing in the inner body fits there, so cutting the tail further cannot free a step. Worse, the step this patch measures is not the step the call finishes in: the callee 4 scheduled control steps against minCycles equal maxCycles equal 2 means those steps lie on mutually exclusive branches of the rounding code, so the last control step of the whole schedule is one branch final step, not the step a 2-cycle execution ends in. The number is therefore both inconsequential here and not the right one. What the log does expose is the next lever, and it is the same double-charge one component over: the soft-float multiplier is scheduled in 3 control steps with minCycles equal maxCycles equal 1 and a minimum slack of 3.7217 ns, so it is charged 5.278 ns, the worst of three mutually exclusive branch steps, for an execution that only ever pays one of them, and two chained multiplies at 10.56 ns do not fit the 9.0 ns budget. Restricting estimate_call_delay to the steps reachable on the minCycles path, rather than every operation of the function, would cut that charge; measuring per state or per basic block is what both this patch and the parent needed and neither had. Of the five proposals two failed outright, inline_max_cost 1000 alone and with one-hot encoding, which says the soft-float bodies cannot be inlined at that threshold rather than that inlining is bad. fsm_encoding one-hot cost 0.629076, worse, and it lengthened the real path from 3.53 to 4.02 ns, so the present_state fanout is not what the critical path wants. registered_inputs yes cost 0.755102 and added 5 control steps and 34511 cycles. no_async_memories was bit-identical to the attribution trial. reference 0.814746.
+
+targeted files: src/HLS/module_allocation/add_library.cpp, src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/add_library.cpp b/src/HLS/module_allocation/add_library.cpp
+index b46ab5689..a2ff76a8b 100644
+--- a/src/HLS/module_allocation/add_library.cpp
++++ b/src/HLS/module_allocation/add_library.cpp
+@@ -228,7 +228,14 @@ DesignFlowStep_Status add_library::InternalExec()
+                /// The worst step is already paid by one of the clk * (minCycles - 1) full cycles
+                /// in front of the tail; amortize it over the callee's steps instead, and never go
+                /// below the callee's own controller delay, which its last step must pay anyway.
+-               auto tail_delay = call_delay / static_cast<double>(minCycles);
++               /// The step the call finishes in is this callee's own *last* control step, and its
++               /// critical path is the whole of what a chained operation in the caller must wait for.
++               /// Read it from the schedule instead of sharing the worst step out evenly, which only
++               /// ever guessed at it; fall back to that even share when the schedule carries no timing.
++               const auto last_step_delay =
++                   HLS->allocation_information ? HLS->allocation_information->estimate_last_step_delay() : 0.0;
++               auto tail_delay =
++                   last_step_delay > 0.0 ? last_step_delay : call_delay / static_cast<double>(minCycles);
+                const auto tail_floor =
+                    HLS->allocation_information ? HLS->allocation_information->EstimateControllerDelay() : 0.0;
+                if(tail_delay < tail_floor)
+@@ -240,8 +247,9 @@ DesignFlowStep_Status add_library::InternalExec()
+                   tail_delay = call_delay;
+                }
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+-                              "---Amortized call tail delay " + STR(tail_delay) + " over " + STR(minCycles) +
+-                                  " steps (worst step was " + STR(call_delay) + ")");
++                              "---Call tail delay " + STR(tail_delay) + " over " + STR(minCycles) +
++                                  " steps (last step was " + STR(last_step_delay) + ", worst step was " +
++                                  STR(call_delay) + ")");
+                return clk * (minCycles - 1) + tail_delay;
+             }
+             return call_delay;
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..8aa29ebe3 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2793,6 +2793,53 @@ double AllocationInformation::estimate_call_delay() const
+    return call_delay;
+ }
+ 
++double AllocationInformation::estimate_last_step_delay() const
++{
++   /// estimate_call_delay() returns the *worst* control step of this function, because minimumSlack is the
++   /// minimum taken over every operation of its schedule. A caller that chains an operation into the cycle
++   /// where a call to this function finishes only has to wait for the step the call finishes in, which is
++   /// this function's last control step. The scheduler left the absolute ending time of every operation in
++   /// the schedule, so that step and its own critical path are both recoverable here, with the same
++   /// arithmetic the list scheduler used to place the operation: the step is floor(ending_time/clock_cycle)
++   /// and the path inside it is ending_time minus the step's start.
++   if(!hls || !hls->Rsch)
++   {
++      return 0.0;
++   }
++   const auto clock_budget = HLS_C->get_clock_period_resource_fraction() * HLS_C->get_clock_period();
++   if(clock_budget <= 0.0)
++   {
++      return 0.0;
++   }
++   const auto& ending_times = hls->Rsch->ending_times;
++   long long last_step = -1;
++   for(const auto& ending_time : ending_times)
++   {
++      const auto step = static_cast<long long>(floor(ending_time.second / clock_budget + 0.0001));
++      if(step > last_step)
++      {
++         last_step = step;
++      }
++   }
++   if(last_step < 0)
++   {
++      return 0.0;
++   }
++   const auto last_step_start = static_cast<double>(last_step) * clock_budget;
++   double last_step_delay = 0.0;
++   for(const auto& ending_time : ending_times)
++   {
++      const auto step = static_cast<long long>(floor(ending_time.second / clock_budget + 0.0001));
++      if(step == last_step && ending_time.second - last_step_start > last_step_delay)
++      {
++         last_step_delay = ending_time.second - last_step_start;
++      }
++   }
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                  "---Delay of the last control step (" + STR(last_step) + ") is " + STR(last_step_delay));
++   return last_step_delay;
++}
++
+ double AllocationInformation::compute_normalized_area(unsigned int fu_s1) const
+ {
+    double mux_area = estimate_mux_area(fu_s1);
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..63dddf2a9 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -771,6 +771,15 @@ class AllocationInformation
+     */
+    double estimate_call_delay() const;
+ 
++   /**
++    * Compute the delay of the *last* control step of this function's own schedule. estimate_call_delay()
++    * returns the worst step over the whole function, but an operation chained by a caller into the cycle
++    * where a call to this function finishes only has to wait for the step the call finishes in.
++    * @return the critical path inside the last occupied control step, 0.0 when the schedule carries no
++    * timing information
++    */
++   double estimate_last_step_delay() const;
++
+    /**
+     * Checks if the functional unit has to be shared
+     * @param fu_name is the id of the functional unit.

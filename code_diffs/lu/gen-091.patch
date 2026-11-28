@@ -1,0 +1,73 @@
+# lu, generation 91
+# commit cc787a859f231b15ff61c950f1b1ec27896ad655
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 91
+
+summary: an unconstrained leaf callee is budgeted one instance in each caller, because a module driven by a start and done handshake can only have one call running at a time
+
+hypothesis: a callee that calls nothing is a whole synthesized module driven by a start and done handshake, so the caller controller can only have one of its calls running at a time and a second instance of it can never be busy: it can only be dead area. fun_dominator_allocation leaves such a callee INFINITE_UINT whenever the user gave no explicit function constraints, which under the incumbent enable-function-proxy is every call in this kernel, and lets module binding rediscover the single instance from the schedule; the incumbent RTL confirms it finds it, with exactly one p_float_mule8m23b_127nih and one p_float_sube8m23b_127nih instantiated in datapath_kernel_lu. Stating the budget instead of discovering it should make the allocator admit exactly one unit, so the sharing is a constraint the binder has to meet rather than an outcome it has to find. The metric to move is area, through steering the binder no longer has to justify; cycles should be neutral, because the schedule already settles on one instance. A callee that itself calls other functions keeps its unconstrained budget, since replicating one of those can break a serialization chain its own callees impose. The budget is written only into the caller HLS_C, after the dominator bookkeeping, so it cannot change which callees the sharing analysis considers and is not visible to the rest of the flow as a user constraint.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: 79b2bbf11b07513a6b68e885a8bc35f67634147c
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.68,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":160,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.613412232181; best 0.530709203208
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the hypothesis was wrong in its cheapest claim, that cycles would be neutral. The attribution trial scores 0.613412232181 against an incumbent of 0.530709203208: the patch costs 89186 cycles against 74276, 26 control steps against 24 and 25 states against 23, and it does not even buy the area it was after, 16436.406 against 15937. The single instance module binding picks on its own is not the same object as a budget of one. With INFINITE_UINT the list scheduler may start a call of a module whose earlier call is still in flight and let binding sort the overlap out afterwards; with tech_constraints at 1 it refuses, so the two call sites of each soft float callee serialize against everything else in their control step, and performance_conflicts goes 64 to 68. The attribution digest is identical, cell for cell, to the function_proxy=False row the flag trace already carried from gen-65: 89186 cycles, 16436.406 area, 2.85 ns path, 26 steps, 50 muxes, 31 registers. That row 20 percent cycle penalty was never the proxy machinery, it was the wildcard function constraint that disable-function-proxy switches on behind it, and this patch reproduces it from inside the compiler with the proxy still enabled. The lesson for the next generation in this component is that the instance budget is the wrong lever on a single caller kernel in either direction: the kernel calls are unbounded operations that already take a control step each, so no budget can create parallelism and any finite budget spends the slack the unconstrained model leaves. The flag search recovered part of the area and none of the cycles: the tuned score is 0.599605956614 from the proposal clock_scale=1.68, flags/t009, which keeps 89186 cycles and 25 states while cutting area to 16024.107 and the path to 2.79 ns, against a reference trial of 0.957323232353. None of the six proposals that moved the previously untouched constant multiply knobs, constmultdiv_score and the two constmul switches, beat the attribution trial, so that corner of this stage is now measured and flat. Acceptance rests on the attribution trial, which is well above the bar.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..9ea5bc019 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -378,6 +378,33 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                      indirectlyCalled[called_fu_name] = false;
+                   }
+                }
++               /// Budget an unconstrained leaf callee one instance in this caller.
++               /// A callee that calls nothing is a whole synthesized module driven by a start/done
++               /// handshake, so the caller's controller can only have one of its calls running at a
++               /// time and a second instance of it can never be busy: it can only be dead area. The
++               /// stock heuristic leaves such a callee INFINITE_UINT and lets module binding
++               /// rediscover the single instance from the schedule; stating the budget makes the
++               /// allocator admit exactly one unit, so the sharing is a constraint the binder has to
++               /// meet rather than an outcome it has to find. A callee that itself calls other
++               /// functions keeps its unconstrained budget, because replicating one of those can
++               /// break a serialization chain its own callees impose.
++               /// This sits after the bookkeeping above on purpose, so it cannot change which
++               /// callees the sharing analysis considers, and it is deliberately not recorded in
++               /// global_resource_constraints: it is this caller's own budget, not a user
++               /// constraint, and must not make the callee look constrained to the rest of the flow.
++               if(functions_constrained.find(called_fu_id) == functions_constrained.end() &&
++                  subgraph.out_degree(subgraph.target(eo)) == 0 &&
++                  subgraph.CGetEdgeInfo(eo).direct_call_points.size() &&
++                  HLS_C->get_number_fu(called_fu_name, WORK_LIBRARY) == INFINITE_UINT &&
++                  HLS_C->get_number_fu(called_fu_name, INTERFACE_LIBRARY) == INFINITE_UINT)
++               {
++                  INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                                 "---Leaf callee " + called_fu_name + " budgeted one instance in " +
++                                     HLSMgr->CGetFunctionBehavior(current_id)
++                                         ->CGetBehavioralHelper()
++                                         ->GetFunctionName());
++                  HLS_C->set_number_fu(called_fu_name, WORK_LIBRARY, 1);
++               }
+                INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
+                               "---Dominator vertex: " +
+                                   HLSMgr->CGetFunctionBehavior(CGM.get_function(vert_dominator))

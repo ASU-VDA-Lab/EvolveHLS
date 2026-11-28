@@ -1,0 +1,75 @@
+# floyd-warshall, generation 9
+# commit 075b8cbe4da934090727fa0f86c4dc24c84be25d
+
+experiment: polybench-lane-b__nangate45__floyd-warshall
+
+itr-count: 09
+
+summary: let a write be chained behind a read that the memory controller issued in an earlier control step
+
+hypothesis: this pair sits on a floor of three cycles per inner iteration, 82862 cycles, where the timing budget has stopped binding: cprf, clock_scale and even the SDC scheduler all return the same netlist. check_non_direct_operation_chaining bans chaining any load or store behind a LOAD that ends in the same control step whenever the memory unit is controller based, so the loads end in one step, the add, min and select chain into it, and the write of the path element is pushed to the next step and spends the third cycle. That ban is right for a dependent read, which asks the controller to return data inside the step, but a write only asks the controller to sample an address and a datum at the clock edge and returns nothing inside the step. When the predecessor read issued its request in an earlier control step the controller is merely presenting read data in this step and its request port is free, so the write may be chained behind the read it depends on; the timing conditions cannotBeChained0 and MultiCond0 still refuse the chain if the path from read data through the address and datum computation does not close inside the step. If the write chains, the inner body drops from three cycles to two and latency falls by about a third.
+
+suite fingerprint: 9ddfca34be52c259dd3b8e697a568854536d20e18c8bf49638956a8504bbaf2b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: bfaf7e93f3c713c9e6c50a2cc54590b73cf9ac6b
+
+parent commit: d9801840008643c9d64307ddd4092b95305bddd9
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.6,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":10,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 1.03024752691; best 0.511048479548
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired and lost on both scored axes. The attribution trial, the patch under the incumbent flags, admits the chained write and the schedule gets worse rather than better: 13 control steps and 11 states against the incumbent run 11 and 9, and 136862 cycles against 82862, which is exactly the stock 13 step schedule this pair had before gen-03. Letting the write into the step the reads end in therefore costs two control steps of packing elsewhere. The realized path is the larger loss: 3.04ns against the incumbent 1.36ns, 2.2 times longer, and all ten worst paths start at reg_1 in the top datapath and end inside the called fu_kernel_floyd_warshall submodule at reg_3 or reg_5, which is precisely the chain this patch admitted, read data through min and select through the address and datum computation into the controller write port. The effective period follows, 3.0781ns against 1.3688ns, so latency is 421278ns against 113418ns, and area is 7750.708 against 7073.738 with 13 registers against 10, 6 muxes against 4 and 385 flip-flops against 289. Attribution score 1.03024752691 against the bar 0.511048479548, worse than the origin itself: reject. The flag search rescues nothing, 8 proposals measured, 0 failed, 0 dropped, and the winner is clock_scale 1.6 at 0.973823962164, 5.5 percent better than the attribution trial on the same 136862 cycles with the period at 2.8773ns. That winner is the one positive finding: the scheduling budget binds again on this compiler, where on the incumbent every budget from 0.8 to 2.0 produced one netlist, so the chained write is what put the timing budget back in play. inline_max_cost 20 and 30 returned the attribution score to the last digit, 40 is worse at 1.09935893134, fsm_encoding one-hot is worse at 1.08333710086 both alone and with inline_max_cost 20, and cprf 0.9 is worse at 1.09879298733 both alone and with inline_max_cost 20. The reference trial, stock low-level values, is 0.906513765682, better than this compiler under the incumbent configuration, so the incumbent flags are tuned to a schedule this patch destroys. The finding to carry forward in this component: the three cycles per inner iteration are not a modelling artefact that chaining can remove. The design holds one BMEMORY_CTRLN instance, so the inner body is memory port bound, and relaxing the indirect chaining ban buys no cycle at all while it lengthens the realized path and loses packing. Timing still closes, slack 6.92ns on the nominal clock.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..2e9a4cf69 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2958,6 +2958,15 @@ bool parametric_list_based::check_non_direct_operation_chaining(
+                                                 HLS->allocation_information->get_proxy_memory_var(v_fu_type)) >
+            HLS->allocation_information->get_number_channels(v_fu_type);
+ 
++   /// A write asks the memory controller to sample an address and a datum at the end of the control step.
++   /// Unlike a read it does not ask the controller to return anything inside the step, so a write may be
++   /// chained behind a read whose request was issued in an earlier control step: in this step that
++   /// controller is only presenting read data and its request port is free. The dependent read, which does
++   /// need the controller to answer inside the step, keeps the ban.
++   const auto& current_v_info = flow_graph.CGetNodeInfo(current_v);
++   const bool v_is_write_only =
++       (current_v_info.node_type & TYPE_STORE) && !(current_v_info.node_type & TYPE_LOAD);
++
+    /// Set of already analyzed operations
+    CustomUnorderedSet<OpGraph::vertex_descriptor> already_analyzed_operations;
+ 
+@@ -2985,7 +2994,17 @@ bool parametric_list_based::check_non_direct_operation_chaining(
+               HLS->allocation_information->is_one_cycle_direct_access_memory_unit(from_fu_type)) or
+              HLS->allocation_information->is_indirect_access_memory_unit(from_fu_type)))
+          {
+-            return true;
++            /// The read is still issuing its own request in this step when it both starts and ends here;
++            /// only a read that started earlier leaves the request port free for the chained write.
++            const bool read_issued_earlier = schedule.get_cstep(current_op).second != cs;
++            if(!v_is_write_only || !read_issued_earlier)
++            {
++               return true;
++            }
++            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                           "---Write " + current_v_info.vertex_name + " chained after read " +
++                               flow_graph.CGetNodeInfo(current_op).vertex_name +
++                               " issued in an earlier control step");
+          }
+          for(const auto ie : flow_graph.in_edges(current_op))
+          {

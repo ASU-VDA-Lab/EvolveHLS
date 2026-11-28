@@ -1,0 +1,117 @@
+# cholesky, generation 4
+# commit 011ea7f4c7c9d320002ef1a8db3d8ab38b8a92eb
+
+experiment: polybench-lane-c__nangate45__cholesky
+
+itr-count: 04
+
+summary: chordal register coloring picks, among the feasible registers, the one whose members the value is most compatible with, instead of the lowest numbered one
+
+hypothesis: chordal_coloring_register numbers the conflict graph by maximum cardinality search and then colors it left edge, so every storage value takes the lowest numbered register no conflicting neighbour already holds. The count it reaches is the chordal optimum, but which values land together is an artifact of the search numbering: the pass never asks what sharing a register costs in interconnect. StorageValueInformation::get_compatibility_weight already answers that, ranking a pair of values 1 to 8 by how much they have in common (same functional unit instance 5, common inputs 4, one feeding the other 3, same unit 2, nothing 1, and 6 to 8 for two values driving the same port of a multiplier or ternary adder), and only weighted_clique_register consults it -- which treats weight 1 as no sharing worth having. So give the colorer the same signal: among the registers no neighbour forbids, take the one whose current members score highest, counting only the excess over the floor of 1, and open a new register only when every existing one is forbidden, which is the very condition the left edge rule opens one on. The register count should therefore hold while each register gathers values written by the same unit, which narrows its input multiplexer: fewer multiplexer cells and a shorter path through them, so area and the critical path should fall at unchanged cycles
+
+suite fingerprint: 260acf2d92ac68bf3667aff87dc9c14d6d01b9cfc753a51ffbd2dc0a6ed9e964
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f120694eae3db0cdb6417efdfb20b81d32540161
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":32,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.722940523316; best 0.683178304049
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.722941 against the incumbent 0.683178, 5.8% worse, so this rejects. The mechanism itself did work in isolation. Measured against the origin RTL under these same flags, which is what gen-03 scored at 0.726985, the register count held exactly at 37 against its lower bound of 29 -- the new rule never opened a register the left edge rule would not have -- while flip flops fell 764 to 723 and MUX2_X1 cells 866 to 812, and the worst path fell 2.14 to 2.11 ns. Same 37 registers holding 41 fewer bits of state means the affinity rule changed the width mix, not just the labels. That is 0.6% of cost over the origin, far too little to matter here, because the operator cut this branch from the origin and so the candidate does not carry the select_node bound gen-02 accepted: 34 control steps and 68684 cycles against the incumbent 32 and 60842. The flag search is the real finding. Proposal 8, shared_input_registers with clock_scale 1.0, scored 0.672173, 1.6% below the incumbent and the first configuration in this pair to go under it. The two knobs only pay together: shared_input_registers alone cost 0.740507, worse than the attribution trial, and clock_scale 1.0 alone 0.689969. With both, estimated multiplexer area fell 14744 to 9215 (-37.5%) and muxes 99 to 91, which bought 34 control steps down to 30 and 68684 cycles down to 60212 at 2.288 ns of slack widening to 3.033 of the 5.0 ns nominal, for 27518 to 28862 of area. That is the hypothesis working through the weight branch that shared_input_registers enables, the one that scores two values driving the same multiplier port at 6 to 8, but only once the scheduling period is long enough to spend the multiplexer saving on chaining. clock_scale 0.95 alone scored 0.699571 and with shared_input_registers 0.690654, and 0.92 with it 0.737167, so 1.0 is the right end of the bracket. inline_max_cost=600 is inert at this design point, exactly as gen-03 found: t009 reproduced the attribution score to every digit and t008 reproduced t003. The reference trial scored 0.961459. The lesson for this component: the affinity hook is worth keeping, but it needs shared_input_registers and a clock_scale near 1.0 to pay, and it must be rebuilt on gen-02 rather than on the origin to be judged fairly
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..78f46ed7f 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -165,12 +165,70 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+       }
+    }
+ 
+-   /// sequential vertex coloring based on left edge sorting
+-   auto num_colors = boost::sequential_vertex_coloring(
+-       cg,
+-       boost::make_iterator_property_map(vertex_order.begin(), boost::identity_property_map(),
+-                                         boost::graph_traits<conflict_graph>::null_vertex()),
+-       color);
++   /// Affinity-aware sequential coloring over the maximum-cardinality-search order.
++   /// The plain left-edge greedy gives every storage value the lowest-numbered
++   /// register no conflicting neighbour already holds, so which values share a
++   /// register is an artifact of the search numbering. Here a value takes the
++   /// feasible register whose current members it is most compatible with, and a new
++   /// register is opened only when no existing register is feasible -- the very
++   /// condition the left-edge greedy opens one on. The register count is therefore
++   /// unchanged, while each register gathers values written by the same functional
++   /// unit, which narrows its input multiplexer.
++   const auto UNCOLORED = static_cast<cg_vertices_size_type>(cg_num_vertices);
++   for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
++   {
++      color[boost::vertex(vindex, cg)] = UNCOLORED;
++   }
++   cg_vertices_size_type num_colors = 0;
++   /// the storage values already bound to each register
++   std::vector<std::vector<unsigned int>> members;
++   std::vector<bool> forbidden;
++   for(unsigned int i = 0; i < cg_num_vertices; ++i)
++   {
++      const auto vx = vertex_order[i];
++      const auto vx_index = static_cast<unsigned int>(get(boost::vertex_index, cg, vx));
++      /// a register holding a conflicting neighbour cannot hold this value
++      forbidden.assign(num_colors, false);
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         const auto adj_color = color[adj];
++         if(adj_color != UNCOLORED)
++         {
++            forbidden[adj_color] = true;
++         }
++      }
++      auto best_color = num_colors;
++      int best_affinity = -1;
++      for(cg_vertices_size_type c = 0; c < num_colors; ++c)
++      {
++         if(forbidden[c])
++         {
++            continue;
++         }
++         int affinity = 0;
++         for(const auto member : members[c])
++         {
++            /// a weight of one is the floor: the two values have nothing in common.
++            /// Only the excess over the floor is affinity, so a register the value
++            /// is merely allowed to join scores zero and the lowest-numbered
++            /// feasible register still wins every tie, as before.
++            affinity += HLS->storage_value_information->get_compatibility_weight(vx_index, member) - 1;
++         }
++         if(affinity > best_affinity)
++         {
++            best_affinity = affinity;
++            best_color = c;
++         }
++      }
++      if(best_color == num_colors)
++      {
++         /// every existing register is forbidden: open one more
++         members.emplace_back();
++         ++num_colors;
++      }
++      color[vx] = best_color;
++      members[best_color].push_back(vx_index);
++   }
+ 
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));

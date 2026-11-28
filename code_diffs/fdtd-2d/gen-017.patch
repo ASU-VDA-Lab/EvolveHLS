@@ -1,0 +1,154 @@
+# fdtd-2d, generation 17
+# commit 32426bfefd48f313817c6e7a7a426c54ceb48130
+
+experiment: polybench-lane-c__nangate45__fdtd-2d
+
+itr-count: 17
+
+summary: tell the callers of a callee that many call points share one instance of it, without also telling the FSM builder to register that callee parameters
+
+hypothesis: under --enable-function-proxy, which this pair incumbent carries, this step publishes nothing at all for a callee that a single caller reaches from many call points. __float_sube8m23b_127nih is reached from 7 call points inside kernel_fdtd_2d, so it hits the "Skipped because called only by one other function" branch and stays an unconstrained WORK_LIBRARY unit, and module binding counts its instances from the schedule with no idea that the 7 call points share one piece of hardware. The only instance count stock bambu can publish is an entry in HLS_manager::global_resource_constraints, and buildFSM reads the mere presence of that entry as a second, independent statement: "this callee sits behind a deep input multiplexer, register its parameters". That second statement costs one control state of the callee on every call, which is the whole measured 74066 against 59582 cycle gap between function_proxy off and on, exactly 14484 cycles for the 14484 subtractor calls of tmax=12, nx=12, ny=16. The two statements are independent and only the first one is cheap. New mechanism PublishReuseInstanceCap takes the call point count this step already computes in num_instances, and at reuse_instance_cap_threshold of 2 or more writes a one-instance cap into each caller own HLS_constraints, the same place this step already repairs a count added too late for HLS_manager::create_HLS, and leaves the global map untouched. A template unit is skipped, and an explicit count already present is never overwritten. Should cut the interconnect area the clique covering spends on a callee it believes it may replicate, and leave cycles and control steps exactly where they are.
+
+suite fingerprint: d2429c20903fd1d29dd2ccc0b9c122ab01b4773088c26510b6e3ae0ed5531402
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: d474ad7ae5924d08e682230c9e72088e03ac0a55
+
+parent commit: cfead95cbfc86de68a423bfd964c683299e939b1
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.55,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":1000,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.606223736242; best 0.61168963134
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: the separation held and it paid. The attribution hls.log prints "Capping __float_sube8m23b_127nih at one instance in kernel_fdtd_2d: 7 call points share it", and the callee still reports 2 states with no "Parameters are registered" line, so the cap reached the scheduler and module binding while the parameter registration stayed off. Against the incumbent at the identical configuration the cycles and the control steps do not move at all, 59582 cycles and 47 steps either way, and the interconnect shrinks: 107 to 94 two-to-one equivalent multiplexers, 100 to 86 storage values, 296 to 237 performance conflicts, 39 to 38 registers. Area falls 21134.76 to 20828.33 and the achieved path 2.8616 to 2.8482 ns, so attribution is 0.606223736242 against the bar of 0.61168963134, about 0.9 percent, earned in both terms rather than traded between them. The tuned score 0.595159460865 came from proposal 3 in flags/t005, inline_max_cost=1000 at clock_scale 1.55, which inlines the subtractor into the kernel and reaches 40826 cycles and 38 control steps for 27906.33 of area; the patch is inert in that trial, because an inlined callee leaves a single-vertex call graph, so that gain is the flag and not the compiler. The reference trial scored 0.890743756420. Three further results are worth the next generations time. clock_scale has found its plateau: 1.65 costs 0.619784 and 1.8 costs 0.607164 against 0.606224 at 1.55, and both collapse when combined with full inlining, 0.688912 and 0.665603. constmultdiv_score=area and constmul_kcm_enable=false both score 0.606223736242 to the digit, so the coefficient 120 row stride expansion and its KCM form are settled no-ops on this design and deserve no more budget. enable_fsmx=true scored 0.595184256317, a dead heat with the inlining winner by a different mechanism, and is the strongest untouched lever left in this stage.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp, src/HLS/function_allocation/fun_dominator_allocation.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..82c1e2233 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,11 +112,55 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++const unsigned int fun_dominator_allocation::reuse_instance_cap_threshold = 2;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+ }
+ 
++void fun_dominator_allocation::PublishReuseInstanceCap(const std::string& fu_name,
++                                                       const CustomOrderedSet<unsigned int>& callers,
++                                                       unsigned int call_points) const
++{
++   if(call_points < reuse_instance_cap_threshold)
++   {
++      /// a single call point has nothing to share: module binding gives it one instance anyway
++      return;
++   }
++   const auto TechM = HLSMgr->get_HLS_device()->get_technology_manager();
++   const auto library_name = TechM->get_library(fu_name);
++   if(library_name.size())
++   {
++      const auto techNode_obj = TechM->get_library_manager(library_name)->get_fu(fu_name);
++      if(GetPointer<functional_unit_template>(techNode_obj))
++      {
++         /// a template unit is specialized per use by the technology flow: there is no one
++         /// instance of it to cap
++         return;
++      }
++   }
++   for(const auto caller_id : callers)
++   {
++      const auto caller_hls = HLSMgr->get_HLS(caller_id);
++      if(!caller_hls)
++      {
++         continue;
++      }
++      const auto HLS_C = caller_hls->HLS_C;
++      if(HLS_C->get_number_fu(fu_name, WORK_LIBRARY) != INFINITE_UINT)
++      {
++         /// somebody already counted this callee, and that count is not this step's to overwrite
++         continue;
++      }
++      HLS_C->set_number_fu(fu_name, WORK_LIBRARY, 1);
++      INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                     "Capping " + fu_name + " at one instance in " +
++                         HLSMgr->CGetFunctionBehavior(caller_id)->CGetBehavioralHelper()->GetFunctionName() + ": " +
++                         STR(call_points) + " call points share it");
++   }
++}
++
+ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ {
+    already_executed = true;
+@@ -519,6 +563,10 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+             {
+                INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
+                               "---Skipped because called only by one other function");
++               /// One caller needs no proxy, but its call points still share one piece of
++               /// hardware. Say that much, and only that much, to the caller.
++               PublishReuseInstanceCap(fu_name, where_used.at(fu_name),
++                                       num_instances.count(fu_name) ? num_instances.at(fu_name) : 0);
+                continue;
+             }
+             const auto fnode = HLSMgr->get_ir_manager()->GetFunction(fu_name);
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.hpp b/src/HLS/function_allocation/fun_dominator_allocation.hpp
+index 64759e7c0..1f0f34843 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.hpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.hpp
+@@ -31,6 +31,8 @@
+ 
+ #include "function_allocation.hpp"
+ 
++#include "custom_set.hpp"
++
+ class fun_dominator_allocation : public function_allocation
+ {
+  protected:
+@@ -40,6 +42,34 @@ class fun_dominator_allocation : public function_allocation
+    /// list of trivial function that does not require to be proxied
+    static const std::set<std::string> simple_functions;
+ 
++   /// How many call points must reach a callee before it is worth telling the callers that the
++   /// callee is one shared instance. A callee reached from a single call point has nothing to
++   /// share, and module binding already gives it exactly one instance.
++   static const unsigned int reuse_instance_cap_threshold;
++
++   /**
++    * Tell the callers of a reused callee that it is a single shared instance, without saying
++    * anything else about it.
++    *
++    * This step leaves a callee that only one function calls to module binding: it publishes no
++    * instance count for it, so the callee stays an unconstrained functional unit even when many
++    * call points of that one caller reach it through a wide input multiplexer. The only count the
++    * stock step can publish is an entry in HLS_manager::global_resource_constraints, and that
++    * entry carries a second, unrelated meaning: buildFSM reads its presence as "this callee is
++    * reached through a deep multiplexer, register its parameters", which spends one extra control
++    * state of the callee on every call. The instance count and the parameter registration are
++    * independent decisions, so this writes the count where only the instance count is read: the
++    * HLS_constraints of each caller, which is where this step already repairs a count that was
++    * added too late for HLS_manager::create_HLS to copy.
++    *
++    * @param fu_name is the functional unit name of the callee
++    * @param callers are the functions holding direct call points to the callee
++    * @param call_points is the number of call points reaching the callee, weighted by the number
++    *        of instances of each caller
++    */
++   void PublishReuseInstanceCap(const std::string& fu_name, const CustomOrderedSet<unsigned int>& callers,
++                                unsigned int call_points) const;
++
+  public:
+    fun_dominator_allocation(
+        const ParameterConstRef _parameters, const HLS_managerRef HLSMgr, const DesignFlowManager& design_flow_manager,

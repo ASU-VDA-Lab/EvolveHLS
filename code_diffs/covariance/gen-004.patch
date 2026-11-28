@@ -1,0 +1,85 @@
+# covariance, generation 4
+# commit f0cf7664cece3729c936a93c3bc630e26eb060cd
+
+experiment: polybench-lane-c__nangate45__covariance
+
+itr-count: 04
+
+summary: module binding admits an input mux only out of the slack an operation has above the function's tightest operation
+
+hypothesis: the module binding filter admits the input mux that sharing needs whenever the mux delay fits in the slack the operation has left inside its control step. A step is as long as the scheduled clock and this pair's incumbent schedules against 1.998 times the nominal period, so almost every operation looks able to absorb a mux, the slowest chain included. The clock the netlist closes is the longest chain over all states and the scored latency is the cycle count times that one period, so a mux on the longest chain is paid in every one of the 41033 cycles while a mux on a shorter chain is free until it catches up. The incumbent's measured critical path runs from the controller's state register through exactly such a mux into the float adder's first stage. The filter now reserves the slack of the function's tightest operation, floored at zero, and admits a mux only out of what a clique has above it; parameter-free, and the unchanged area test still refuses any merge whose mux costs more than the resource copies it saves. It should shorten the achieved period, 0.6 of the cost, and pay for it in extra unit instances, 0.4 of it.
+
+suite fingerprint: 4788c5c85abead32be066eefdf253cacc9a3029ab62c95face76788733db8808
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.9982309061330943,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.681606260404; best 0.681606260404
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.681606260404 against the incumbent's 0.681606260404, identical to twelve digits, and so is every figure under it: 19812.744 area, 41033 cycles, 3.777416 ns achieved period, 13019 instances, 129 modules, 53 muxes, 58 MUX2 gates, 15 registers, 54 storage values, 35 states. The criterion left the netlist untouched, so it cannot be strictly better. The tuned score is the same 0.681606260404 because the attribution trial won the search; none of the eight proposals beat it, and the reference trial's 1.034714875807 says the incumbent's low level values still earn their place. The filter did run and did refuse merges, since bambu's post-binding slack report moved from 0.951 to 0.309 ns, but no refusal reached the RTL: out of its ten binding iterations cdfc_module_binding keeps whichever has the smallest total_area_muxes plus total_resource_area, at cdfc_module_binding.cpp line 2284. That selection reads estimated area alone, so a criterion that spends area to shorten a chain loses it by construction and the area-best binding of the stock filter is kept. A delay-motivated binding criterion has to put a delay term into that selection, or change which compatibility edges exist at all, before it can reach the netlist.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..d2f80bfb4 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -536,6 +536,17 @@ struct slack_based_filtering : public filter_clique<gc_vertex_descriptor>
+          area_resource(_area_resource),
+          con_rel(_con_rel)
+    {
++      /// How much slack the tightest operation of this function has left in
++      /// its control step. The schedule is only as fast as that operation, so
++      /// this much of every other operation's slack is not room a mux may be
++      /// put in: filling it makes some other chain the longest one instead.
++      auto design_slack = std::numeric_limits<double>::max();
++      for(const auto& op_slack : slack_time)
++      {
++         design_slack = std::min(design_slack, op_slack.second);
++      }
++      critical_reserve =
++          (design_slack > 0.0 && design_slack != std::numeric_limits<double>::max()) ? design_slack : 0.0;
+    }
+ 
+    bool select_candidate_to_remove(const CustomOrderedSet<C_vertex>& candidate_clique, C_vertex& v,
+@@ -625,7 +636,17 @@ struct slack_based_filtering : public filter_clique<gc_vertex_descriptor>
+          return true;
+       }
+ 
+-      if(total_muxes > 0 && mux_time_estimation > min_slack)
++      /// The mux this sharing needs has to come out of the slack the clique
++      /// has *above* the tightest operation of the function, not out of the
++      /// whole slack the control step leaves it. The clock the netlist closes
++      /// is the longest chain over all states, and the latency scored is the
++      /// cycle count times that one period, so a mux put on a chain that is
++      /// already the longest is paid in every cycle the design runs, while a
++      /// mux on any shorter chain costs nothing until it catches up with that
++      /// one. Measured against a whole step -- a step a relaxed clock makes
++      /// much longer than the netlist needs -- almost every operation looks
++      /// like it can absorb a mux, the slowest chain included.
++      if(total_muxes > 0 && mux_time_estimation > min_slack - critical_reserve)
+       {
+          v = min_slack_vertex;
+          // std::cerr << "Removed " << GET_NAME(data, converter.find(v)->second) << " Slack " << min_slack << std::endl;
+@@ -674,6 +695,8 @@ struct slack_based_filtering : public filter_clique<gc_vertex_descriptor>
+    const HLS_managerRef HLSMgr;
+    const double area_resource;
+    const connection_relation& con_rel;
++   /// the slack of the function's tightest operation, floored at zero
++   double critical_reserve;
+ };
+ 
+ cdfc_module_binding::cdfc_module_binding(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,

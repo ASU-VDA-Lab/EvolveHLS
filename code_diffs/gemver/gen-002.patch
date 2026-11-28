@@ -1,0 +1,72 @@
+# gemver, generation 2
+# commit 183e6885ccf88b1c7bb2d833d316d4431b013e41
+
+experiment: polybench-lane-a__nangate45__gemver
+
+itr-count: 02
+
+summary: credit a proxied call with the clock budget minus half the called function's measured slack, instead of always charging a whole clock budget
+
+hypothesis: estimate_call_delay sets the execution time every bambu-synthesized sub-function is credited with in add_library, and the proxy wrappers inherit that time_m. When the function proxy is disabled it already uses the accurate estimate clock_budget minus minimumSlack, the called module's own longest last-state path as measured by the list scheduler. When the proxy is enabled it discards that and charges the full clock_budget. The incumbent runs function_proxy true with cprf 1.0 and mux_margins 0.0, so every soft-float call in gemver is credited exactly one whole clock period and CanBeChained, which does permit chaining after a bounded call, can never find room. Handing back half of the measured slack should let the address arithmetic and accumulate logic that consumes each float result share the call's last control step, cutting control steps and so cycles at no area cost. Half, not all, keeps margin for the shared module's interconnect that this estimate does not see.
+
+suite fingerprint: b89906b735fa86d57ed221f869ccabf2e43efb127dfc9d4b85d512de9facfe6c
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.4,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.733796264641; best 0.733796264641
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, flags/t001, the patch under the incumbent flags, scores 0.733796264641 against the incumbent's 0.733796264641 - identical to sixteen digits. Cycles 24385, area 23188.02, 49 control steps, 88 states, loops BB15 ii 3 iteration_latency 12 and BB16 ii 3 iteration_latency 9: every number reproduces the incumbent, so the patch is inert, not harmful. The cause is exact and is visible in t001's hls.log. The mechanism did fire: the HLS clock is 4.4439 ns and the three scheduled functions report minimum slacks of 0.9003, 0.0734 and 0.0367 ns, so the float-multiply helper was credited 0.4502 ns of chaining room. Nothing could use it. The consumers of a float multiply in gemver are float adds, each itself a call credited about 4.44 ns, two orders of magnitude more than the room offered; and the float-add helper, which sets the design's critical path, has only 0.0734 ns of its own slack to give, so it offers no room at all. The soft-float helper modules are themselves critical-path-bound, which is the generalizable finding: call-delay conservatism is not what costs this design cycles, and further work on this lever must first make the helpers finish earlier inside their own last state. The tuned score is 0.587762402016, from proposal 2, clock_scale 1.4, measured at flags/t004, and that number belongs to the flags, not to this patch: the patch is inert at the incumbent clock, and no unpatched control exists at clock_scale 1.4 with function_proxy true, so none of the tuned gain is claimed here. It is still the generation's most useful finding. The incumbent's clock_scale of 0.8888 schedules against 4.4439 ns when the nominal period is 5.0 ns, and it is far too tight: at 1.4, a 7.0 ns scheduling period, cycles fall to 17244, area to 17106.46, states to 52, control steps to 36, and both loops reach ii 2 with iteration_latency 6, so latency and area improve together, and the netlist still closes the nominal clock with an effective period of 3.4546 ns. clock_scale 1.6 scored 0.591353782149, slightly worse, so 1.4 is near the optimum. The reference trial, flags/t002, stock low-level values, scores 0.883577501934. Of the other knobs, registered_inputs no, flags/t006, reproduced the attribution score exactly, so auto already resolves to no here; registered_inputs yes cost 0.793551620634 and timing_model SIMPLE 0.771273311481, both losses.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..abdc32fc1 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2750,19 +2750,25 @@ double AllocationInformation::estimate_call_delay() const
+    double scheduling_mux_margins = parameters->getOption<double>(OPT_scheduling_mux_margins) * mux_time_unit(32);
+    auto dfp_P =
+        parameters->isOption(OPT_disable_function_proxy) && parameters->getOption<bool>(OPT_disable_function_proxy);
++   /// Slack measured by the scheduler inside the called function. clock_budget - measured_slack is the longest
++   /// path the called module can present at the end of its last control step, so it is what a caller would have
++   /// to pay to call it. Zero when the called function has not been scheduled yet.
++   const double measured_slack =
++       (minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max()) ? minimumSlack : 0.0;
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Minimum slack " + STR(measured_slack));
++   /// Fraction of that slack credited back to the caller as chaining room when the call goes through a function
++   /// proxy. The rest is kept as margin for the shared module's interconnect, which this estimate does not see.
++   /// 0.0 reproduces the previous behaviour of charging a whole clock budget for every proxied call; 1.0 is the
++   /// estimate already used when the proxy is disabled.
++   const double proxy_slack_credit_fraction = 0.5;
+    double call_delay;
+    if(!dfp_P)
+    {
+-      call_delay = clock_budget;
++      call_delay = clock_budget - proxy_slack_credit_fraction * measured_slack;
+    }
+    else
+    {
+-      call_delay = clock_budget;
+-      INDENT_DBG_MEX(
+-          DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+-          "---Minimum slack " +
+-              STR(minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0));
+-      call_delay -= minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0;
++      call_delay = clock_budget - measured_slack;
+    }
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Call delay without slack " + STR(call_delay));
+    if(call_delay < 0.0)

@@ -1,0 +1,144 @@
+# seidel-2d, generation 99
+# commit b2aa1038432382746443a736299046c768996c12
+
+experiment: polybench-lane-e__nangate45__seidel-2d
+
+itr-count: 99
+
+summary: a scalar definition is held within two control steps of the first operation that reads it, under the ASAP schedule length as a cap, so a value stops occupying a register over the dead interval the ASAP solution leaves before its first read
+
+hypothesis: solve_SDCNeg initialises every distance to zero and relaxes downward, so its solution is the componentwise minimum of the difference system: the ASAP schedule, every operation at the earliest step its constraints allow. Every constraint the stock scheduler writes is a lower bound, dependence at 0 or -1, timing at -w, resource at -cycles, so nothing in the system ever says that a value was produced too early. On this body the eight calls of __float_adde8m23b_127nih are one chain through the results of the called function, so the nine loads that feed it all land in the first steps while their readers are spread over the whole chain, and each loaded value then holds a register across that dead interval. The new mechanism measures, for every scalar data edge, the gap between a definition and its first read, and rebuilds the solution with the backward constraint step(definition) >= step(first read) - bound, which is the one shape of constraint a difference system can carry that pushes a producer later. The bound is paid in registers only, not in cycles, because the same rebuild adds a fresh variable pinned at step zero and caps every operation end at the ASAP end against it; when the bound and the cap cannot hold together the augmented graph has a negative cycle, solve_SDCNeg reports it, and the bound is loosened to 4, then to 8, then abandoned for the ASAP solution. It should move area through the registers and the multiplexers feeding them, at an unchanged cycle count and an unchanged control step count
+
+suite fingerprint: 364f892acbac615df15a3573e87481332829878a3c9f7e07e38c2c5342a7d72a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: d2f7b4381be57ee94b0642bd017d862d2498a25d
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.8,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.95,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.804895922141; best 0.741025708003
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism compiles and runs and leaves the schedule exactly where it found it, so this node is inert and the reject carries no information about lifetime bounding itself, only about the cap it was written with. The attribution trial flags/t001 costs 0.804895922141 against the bar 0.741025708003, 8.62 per cent over it, and that number is the parent gen-94 d2f7b4381 to the last digit. So is every field under it: 120759.0 cycles, area 16320.43, 53 control steps and 53 states, 24 registers on a lower bound of 24, 47 allocated multiplexers, 40546 of 107157 estimated multiplexer area, 53 storage values, effective period 1.4888992776777776, modelled fmax 272.36367225390757 and modelled slack 0.24343840103696834, 10295 instances and 11755 nets. The candidate netlist is the parent netlist, which the object file timestamp rules out explaining as a stale build: sdc_scheduling2.cpp.o is newer than the edited source. The refinement has exactly two exits that leave vals untouched. Either no definition sat more than two steps before its first read, or the augmented system had a negative cycle at 2 and at 4 and at 8 and the fallback took the ASAP solution. The structure of this body points hard at the second, and names what the next node must change. The nine loads and the one store share two memory channels, so they sit in one sorting window and the window writes step(later) >= step(front) + cycles between them. The store is the last memory operation of the body and it is what sets the ASAP end. Delaying a late load toward its reader therefore pushes the store through that window, the store end breaks the cap written against the pinned variable, and the cycle closes: on this design the lifetime bound and a cap of exactly the ASAP length cannot both hold, at any bound, because the loads cannot be moved without moving the operation the cap pins. The cap is the part to spend the next generation on, not the bound. Giving it one or two steps of headroom instead of zero, or excluding from the bound the definitions that share a sorting window with the last memory operation, turns a refinement that cannot fire into one that can, and the trade is then measurable rather than argued. The flag search says that the trade is worth measuring. Its winner is proposal 4, registered_inputs=auto with clock_scale=0.80 at flags/t006, 0.755790044249, 6.10 per cent under the attribution trial and still 1.99 per cent over the bar, and it wins by moving exactly the quantities the mechanism was aimed at: 45 storage values against 53, 38 multiplexers against 47, 27645 estimated multiplexer area against 40546, 52 states against 53, area 15803.858 against 16320.43 and 116870.0 cycles against 120759.0. That row is also bit-identical to gen-96 flags/t006, the same two knobs at cost 0.756 with the same 116870.0 cycles and the same area 15803.858, which is the second witness that this compiler and the parent compiler are one netlist under more than one configuration. The three clock_scale probes rank 0.80 first at 0.804 to 0.756, then 0.82, and cprf=1.00 did not win alone or with the clock, so the full period for chaining buys nothing here. The reference trial flags/t002 is 0.855303836605
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..628dbae75 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -640,6 +640,104 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+       }
+ 
+    } while(restart_sdc_solver);
++
++   /// Lifetime refinement.
++   /// The solution computed above is the ASAP one: every operation sits at the earliest step its constraints allow,
++   /// so a scalar value can be defined several control steps before the first operation that reads it and it holds a
++   /// register over that dead interval. Rebuild the solution with an upper bound on the distance between a definition
++   /// and its first read. The ASAP end of the schedule is kept as a cap, written against a fresh variable pinned at
++   /// step zero, so the bound is never paid in control steps: when the two cannot hold together the system has a
++   /// negative cycle, the solver reports it, and the bound is loosened and then abandoned.
++   if(!vals.empty())
++   {
++      const auto anchor_varindex = next_var_index;
++      int asap_last_end = 0;
++      for(const auto operation : loop_operations)
++      {
++         const auto op_varindex = operation_to_varindex.at(operation);
++         if(vals.count(op_varindex))
++         {
++            const auto op_cycles = static_cast<int>(allocation_information->GetCycleLatency(operation));
++            asap_last_end = std::max(asap_last_end, vals.at(op_varindex) + op_cycles - 1);
++         }
++      }
++      /// For every definition: the step of its first scalar read, and the variable of the operation reading it
++      std::map<unsigned, std::pair<int, unsigned>> first_read;
++      for(const auto operation : loop_operations)
++      {
++         const auto op_varindex = operation_to_varindex.at(operation);
++         if(vals.count(op_varindex) == 0)
++         {
++            continue;
++         }
++         const auto def_step = vals.at(op_varindex);
++         for(const auto& oe : filtered_dfg_graph.out_edges(operation))
++         {
++            /// only a scalar data edge carries a value that occupies a register
++            if((filtered_dfg_graph.GetSelector(oe) & DFG_SCA_SELECTOR) == 0)
++            {
++               continue;
++            }
++            const auto reader = filtered_dfg_graph.target(oe);
++            if(operation_to_varindex.count(reader) == 0)
++            {
++               continue;
++            }
++            const auto reader_varindex = operation_to_varindex.at(reader);
++            if(vals.count(reader_varindex) == 0 || vals.at(reader_varindex) <= def_step)
++            {
++               continue;
++            }
++            const auto read_step = vals.at(reader_varindex);
++            const auto known = first_read.find(op_varindex);
++            if(known == first_read.end() || read_step < known->second.first)
++            {
++               first_read[op_varindex] = std::make_pair(read_step, reader_varindex);
++            }
++         }
++      }
++      for(const auto lifetime_bound : {2, 4, 8})
++      {
++         std::vector<std::pair<unsigned, unsigned>> bounded_definitions;
++         for(const auto& definition : first_read)
++         {
++            if(definition.second.first - vals.at(definition.first) > lifetime_bound)
++            {
++               bounded_definitions.push_back(std::make_pair(definition.second.second, definition.first));
++            }
++         }
++         if(bounded_definitions.empty())
++         {
++            break;
++         }
++         auto bounded_solver = solver;
++         for(const auto& bounded_definition : bounded_definitions)
++         {
++            /// step(definition) >= step(first read) - lifetime_bound
++            bounded_solver.add_constraint(bounded_definition.first, bounded_definition.second, lifetime_bound);
++         }
++         for(const auto operation : loop_operations)
++         {
++            const auto op_varindex = operation_to_varindex.at(operation);
++            const auto op_cycles = static_cast<int>(allocation_information->GetCycleLatency(operation));
++            /// step(anchor) <= step(operation): the anchor stays at step zero
++            bounded_solver.add_constraint(anchor_varindex, op_varindex, 0);
++            /// step(operation) + cycles - 1 <= step(anchor) + asap_last_end
++            bounded_solver.add_constraint(op_varindex, anchor_varindex, asap_last_end - (op_cycles - 1));
++         }
++         std::map<unsigned, int> bounded_vals;
++         if(bounded_solver.solve_SDCNeg(bounded_vals))
++         {
++            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                           "---Lifetime refinement held " + STR(bounded_definitions.size()) +
++                               " definitions within " + STR(lifetime_bound) + " steps of their first read");
++            vals = bounded_vals;
++            break;
++         }
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---Lifetime refinement with bound " + STR(lifetime_bound) + " is infeasible");
++      }
++   }
+    for(const auto operation : loop_operations)
+    {
+       auto op_varindex = operation_to_varindex.at(operation);

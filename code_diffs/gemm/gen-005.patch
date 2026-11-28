@@ -1,0 +1,130 @@
+# gemm, generation 5
+# commit 4ec3e07547bc2af331500e88ff0c514ddea3b981
+
+experiment: polybench-lane-b__nangate45__gemm
+
+itr-count: 05
+
+summary: module_allocation: charge a bounded call its callee measured critical path instead of the whole clock budget
+
+hypothesis: gemm is MINI float32, so the inner j loop runs 20 times 30 times 25 equals 15000 times and the FSM walks four states per iteration: S_8 issues the two BRAM loads, S_9 runs the call to __float_mule8m23b_127nih, S_10 the inlined float add, S_11 the store. One state off that body is 15000 cycles, 23 percent of the 64562 scored, and it is the only move left on this design, because the achieved period is pinned near 3.3 ns by the combinational 24 by 24 array multiplier inside that call, 3667.874 um2 of the 13290 um2 netlist, and the area is pinned by it too. The four boundaries are not all physical: S_8 to S_9 is forced by the synchronous BRAM read and S_9 to S_10 would put the multiply and the add in one real path of about 5.8 ns against a 5 ns nominal clock, but S_10 to S_11 is only the float add feeding a memory write data port, about 3.6 ns of real path, and CanBeChained allows it. What blocks it is the budget, and S_9 is where the budget is wasted: add_library.cpp gives the call estimate_call_delay, which returns the whole clock budget of 8.25 ns, while the callee own scheduling reports a minimum slack of 1.9717 ns, so its critical path is 6.278 ns and a quarter of that state is charged to nothing. buildFSM.cpp already treats the callee minimumSlack as the headroom a call site may use, comparing it against the call-site multiplexer tree when it decides to register the primary inputs. New mechanism GetBoundedCallHeadroom returns that headroom, the measured slack less the call-site mux tree and controller delay when the primary inputs are not registered, and estimate_call_delay charges a bounded call clock_budget minus headroom; an unbounded call, or one whose callee measured no slack, keeps the whole budget. Unlike clock_scale this adds budget only where it is provably wasted, so the head of the float add chain should move up behind the multiply and leave room at the end of S_10 for the store, cutting cycles without spending period.
+
+suite fingerprint: 2a76a06cad7df436a6fa3213486fc9b0052c4a42c8a2411cafbcad58547e4a7a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 8626cabd57122e3048984a30c18b3e14a24819e2
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.75,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":150,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.693804484398; best 0.659818929098
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The re-priced call reached the compiler and changed no scheduling decision at all: the attribution trial in flags/t001 is bit identical to the parent, 19 control steps, scheduler slack 0.028754473555537174, 64562 cycles, 3.5459 ns, 13290.424 um2, 671 MUX2_X1, 472 DFF_X1, 8230 instances, attribution score 0.693804484398 against the bar 0.659819, the parent number to twelve digits. That is the finding and the code says why. add_library.cpp registers the callee with set_execution_time(exec_time, minCycles) at minCycles 1 and set_stage_period(0.0), so the call is a one cycle latency operation: GetCycleLatency is 1, the result is only available at the next state boundary, and the execution time is a feasibility check against the budget that 8.25 already passed and 6.278 passes no differently. A one cycle bounded call owns its control step whatever delay it is credited with, so there was never any chaining budget in S_9 to give back, and the 1.9717 ns is not mispriced time but the granularity of the call. The measurement also pins the callee path exactly: at clock_scale 1.65 the float multiply reports slack 1.9717 of 8.25 and at 1.75 it reports 2.4717 of 8.75, the same 6.2783 ns path, so the model of that multiply is right and only the caller cycle boundary is coarse. The flag search then paid for itself. The winner was proposal 4, clock_scale 1.75, tuned 0.685716 in flags/t006: 18 control steps instead of 19, 63962 cycles, 0.9 percent fewer, 3.4933 ns, 1.5 percent shorter, 13323.94 um2, 0.3 percent more, 30 registers and 475 flip flops against 31 and 512, and MUX2_X1 592 against 671. That is 1.2 percent better than the attribution and still 3.9 percent short of the bar, and it reverses the stock compiler reading where gen-03 measured 1.75 at rel 1.047. The curve is not monotone around the incumbent: 1.70 scored 0.696918, worse than 1.65, while 1.75 is the best, and below the incumbent there is a cliff, 1.60 at 0.833199 and 1.55 at 0.855878, so the schedule loses the four state body as soon as the budget drops. registered_inputs yes cost 7.5 percent at 0.745481 and 11 percent at 0.788031 paired with clock_scale 1.80, so registering the multiply inputs is not the way to break the period floor. inline_max_cost 400 was the second worst trial at 0.848280: inlining the float multiply deletes the call this patch re-prices and pays two multiplier instances for it, which settles that route. constmultdiv_score delay scored 0.691393, the same small repeatable gain the trace already carried. reference 0.916474. The next step in this component is the cycle boundary rather than the delay: give a bounded single state callee a zero cycle operation so the multiply becomes a chainable combinational unit and its 6.278 ns shares a step with what follows, which is the only way the measured headroom becomes schedulable room. add_library.cpp already has the adjacent notion, setting logical_type COMBINATIONAL when minCycles is at most 1 and no memory is allocated.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..c48bb70b0 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2743,6 +2743,39 @@ double AllocationInformation::get_correction_time(unsigned int fu, const std::st
+    return res_value;
+ }
+ 
++double AllocationInformation::GetBoundedCallHeadroom(bool is_bounded) const
++{
++   /// Only a bounded call has a known critical path: an unbounded one keeps the whole budget.
++   if(!is_bounded)
++   {
++      return 0.0;
++   }
++   /// The scheduling of this function measured how much of the clock budget its own
++   /// longest step leaves unused. Without a measurement there is nothing to give back.
++   if(!(minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max()))
++   {
++      return 0.0;
++   }
++   double headroom = minimumSlack;
++   if(!hls->registered_inputs)
++   {
++      /// With combinational primary inputs the call-site multiplexer tree sits in front of
++      /// the callee's own path, so it eats into the same slack. This is the estimate
++      /// buildFSM compares against getMinimumSlack() when it decides to register them.
++      auto n_call_sites = hls->call_sites_number;
++      unsigned int n_levels = 0;
++      for(; n_call_sites > (static_cast<size_t>(1) << n_levels); ++n_levels)
++      {
++         ;
++      }
++      headroom -= (n_levels * mux_time_unit(32)) + (n_levels > 0 ? EstimateControllerDelay() : 0.0);
++   }
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                  "---Bounded call headroom " + STR(headroom > 0.0 ? headroom : 0.0) + " of measured slack " +
++                      STR(minimumSlack));
++   return headroom > 0.0 ? headroom : 0.0;
++}
++
+ double AllocationInformation::estimate_call_delay() const
+ {
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Estimating call delay");
+@@ -2750,10 +2783,17 @@ double AllocationInformation::estimate_call_delay() const
+    double scheduling_mux_margins = parameters->getOption<double>(OPT_scheduling_mux_margins) * mux_time_unit(32);
+    auto dfp_P =
+        parameters->isOption(OPT_disable_function_proxy) && parameters->getOption<bool>(OPT_disable_function_proxy);
++   /// Check if the operation mapped on this fu is bounded
++   std::string function_name = behavioral_helper->GetFunctionName();
++   auto module_name = hls->top->get_circ()->get_typeRef()->id_type;
++   auto* fu = GetPointerS<functional_unit>(HLS_D->get_technology_manager()->get_fu(module_name, WORK_LIBRARY));
++   auto* op = GetPointerS<operation>(fu->get_operation(function_name));
+    double call_delay;
+    if(!dfp_P)
+    {
+-      call_delay = clock_budget;
++      /// A bounded call is charged its callee's measured critical path, not the whole clock
++      /// budget: the step that holds the call is otherwise padded with time no logic uses.
++      call_delay = clock_budget - GetBoundedCallHeadroom(op->bounded);
+    }
+    else
+    {
+@@ -2774,11 +2814,6 @@ double AllocationInformation::estimate_call_delay() const
+    {
+       call_delay = ctrl_delay;
+    }
+-   /// Check if the operation mapped on this fu is bounded
+-   std::string function_name = behavioral_helper->GetFunctionName();
+-   auto module_name = hls->top->get_circ()->get_typeRef()->id_type;
+-   auto* fu = GetPointerS<functional_unit>(HLS_D->get_technology_manager()->get_fu(module_name, WORK_LIBRARY));
+-   auto* op = GetPointerS<operation>(fu->get_operation(function_name));
+    if(not op->bounded)
+    {
+       /// Add delay due to multiplexer in front of the input; the multiplexer has as input the actual input used in
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..a5311e81b 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -765,6 +765,15 @@ class AllocationInformation
+     */
+    bool has_to_be_synthetized(const unsigned int fu_name) const;
+ 
++   /**
++    * Return the share of the clock budget a call site may use because the callee's own
++    * scheduling left it unused: its measured minimum slack, less the call-site
++    * multiplexer tree when the callee's primary inputs are not registered.
++    * @param is_bounded is true when the called operation has a known latency
++    * @return the headroom in time units, zero when there is nothing to give back
++    */
++   double GetBoundedCallHeadroom(bool is_bounded) const;
++
+    /**
+     *
+     * @return an estimation of the delay of a call_node

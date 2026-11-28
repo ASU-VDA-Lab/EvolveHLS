@@ -1,0 +1,217 @@
+# symm, generation 70
+# commit 2ed849bc172bb51fcb3834ca753a7152fe17d98f
+
+experiment: polybench-lane-b__nangate45__symm
+
+itr-count: 70
+
+summary: the one functional unit of a basic block whose instance count is not bounded and whose occupancy there is the largest may not have two of its operations chained inside one control step
+
+hypothesis: the list scheduler chains two operations of one functional unit inside a single control step whenever the delays fit, because an unbounded instance count is read as an instance of its own for every operation. gen-53 measured that this reading is false: the weighted clique binder shares one instance between the operations of such a unit, and the operations lying in one basic block are the evidence of that sharing, since only those can meet inside one control step while an operation in another block reaches its consumer through the register that holds the value. Two chained operations can never sit on one instance in one control step, so every such chain forces an instance the binder would otherwise merge. gen-43 supplies the shape that keeps the move narrow, and the gate: the exception goes to the single unit carrying the largest occupancy in the block, the one whose sharing is certain, and only to a pair of operations that are dependent, since a second instance is really for two operations that are independent in the data flow. One unit per block is also the answer to the risk gen-53 named, that a charge spread over many edges moves ii instead of area. It should move area down, by the instances and the output multiplexers of the busiest unbounded unit, and cost at most one control step on that unit chains; BB2 is held at ii 4 by its recurrence and its two memory channels, not by its iteration latency 6, so the cycle count should barely move
+
+suite fingerprint: c21da0913407fd8c7ef96af92e5c6f0e50598b06246ce4c0b3abce5919b8b08b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 44dec8e27a9f31ca51b81b8d819d50d688fe5152
+
+parent commit: 4ca8ddb88094987b70bbfc25edca5d3eb4d48922
+
+operator: e2 62374299e95c38b4b5ad48cf3f8a38a169bcc8fa
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.45,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.85,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 1.32084384246; best 0.621519313647
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the refusal is a two-sided loss and the premise behind it is wrong on this pair. The attribution trial scores 1.32084384246 against the bar 0.621519313647, 2.1 times the incumbent, and it loses on both terms at once: cycles 60950 against 21890, area 22605.479 against 15824.873. The patch did not merge one instance. Instances went 9632 to 13927, muxes 34 to 46, MUX2_X1 1087 to 1159 and DFF_X1 631 to 863, so the area the chain was supposed to be buying never existed; what the chain was buying was the schedule. Control steps went 23 to 52, states 25 to 61, storage values 47 to 108, and BB2 went from ii 4 with iteration latency 6 to ii 11 with iteration latency 16, its printed min_ii 3 to 6 and its max_ii 16. The cycle loss and the area loss are the same event: every control step the refusal spends has to be held in registers and encoded in the FSM. The reason is which unit the measurement names. On symm the units the instance count does not bound are the bit level integer units that carry the soft float datapath glue, ui_and_node_FU 98, ui_shr_node_FU 92, ui_shl_node_FU 86, ui_or_node_FU 64, UUdata_converter_FU 145 in this very netlist, and the most occupied of them is not a unit the binder is waiting to merge, it is a unit whose chains hold the iteration together. The capped soft float adder is where the area sits, and gen-15 accepted by letting more be chained after a capped module, not less. So the lever in this component points the other way: on this pair a chaining refusal is a two-sided loss whatever gate narrows it, because the unit that carries the most operations of a block is the unit the schedule depends on most, and no later generation should look for area by withholding a chain here. The flag search recovered 0.012 of it and no more. The winner is flags/t008, clock_scale 1.45 carrying the flip, tuned 1.30898300489 against the attribution 1.32084384246 and the reference 1.36216708855; under list2 the best step budget moves down from the adopted 1.58 to 1.45, lowering the effective period 3.405 to 3.117 ns while cycles rise 60950 to 65567, which is list2 trading the step for cycles on a schedule this patch had already ruined. The one clean datum of the flip is its pre-run measurement on the stock compiler, 0.962127362201 at relative 0.9621: scheduler=list2 is still worth 3.8 percent there and is still unmeasured on the incumbent compiler, since nothing in this generation isolates it. It is not adopted. A later flip generation should carry it on a patch that is inert under the old flags, and constmultdiv_score=area or inline_max_cost=120, both exactly inert here by gen-53, are the cheap way to give the flip a trial at the incumbent step budget
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp, src/HLS/scheduling/parametric_list_based.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..6564e2157 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -2322,6 +2322,14 @@ void parametric_list_based::compute_starting_ending_time_asap(
+                                         (check_LOAD_chaining(operations, v, cs, schedule) || is_load_store);
+    cannot_be_chained =
+        is_load_store && check_non_direct_operation_chaining(operations, v, fu_type, cs, schedule, res_binding);
++   if(!cannot_be_chained && check_shared_unbounded_chaining(operations, v, fu_type, cs, schedule, res_binding))
++   {
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---cannot_be_chained: " + op_info.vertex_name + " would be chained on the instance of " +
++                         HLS->allocation_information->get_fu_name(fu_type).first +
++                         " the binder shares the most in this basic block");
++      cannot_be_chained = true;
++   }
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level,
+                  "                  Initial value of cannot_be_chained=" +
+                      (cannot_be_chained ? std::string("T") : std::string("F")));
+@@ -2942,6 +2950,121 @@ bool parametric_list_based::store_in_chaining_with_load_out(
+    return false;
+ }
+ 
++unsigned int parametric_list_based::most_shared_unbounded_fu(
++    const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations) const
++{
++   CustomUnorderedMap<unsigned int, unsigned int> occupancy;
++   auto incOccupancy = [&](unsigned int fu) {
++      if(HLS->allocation_information->get_number_fu(fu) != INFINITE_UINT)
++      {
++         return;
++      }
++      if(occupancy.find(fu) == occupancy.end())
++      {
++         occupancy[fu] = 1;
++      }
++      else
++      {
++         ++occupancy.at(fu);
++      }
++   };
++   for(const auto operation : operations)
++   {
++      unsigned int fu_id;
++      if(HLS->allocation_information->is_vertex_bounded_with(operation, fu_id))
++      {
++         incOccupancy(fu_id);
++      }
++      else
++      {
++         for(const auto fu : HLS->allocation_information->can_implement_set(operation))
++         {
++            incOccupancy(fu);
++         }
++      }
++   }
++   /// Two is the least the measurement can report: with one operation of the unit in the block
++   /// there is nothing for the binder to put on one instance
++   unsigned int most_shared = INFINITE_UINT;
++   unsigned int largest = 1;
++   for(const auto& fu_occupancy : occupancy)
++   {
++      if(fu_occupancy.second > largest || (fu_occupancy.second == largest && fu_occupancy.first < most_shared))
++      {
++         most_shared = fu_occupancy.first;
++         largest = fu_occupancy.second;
++      }
++   }
++   return most_shared;
++}
++
++bool parametric_list_based::check_shared_unbounded_chaining(
++    const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor current_v,
++    unsigned int v_fu_type, const unsigned int cs, const Schedule& schedule, fu_bindingRef res_binding) const
++{
++   /// Nothing is at stake on a unit held at a finite number of instances: the resource count of
++   /// the control step already says how many of its operations may meet there
++   if(HLS->allocation_information->get_number_fu(v_fu_type) != INFINITE_UINT)
++   {
++      return false;
++   }
++
++   /// compute the set of operations on the control step frontier, and ask whether one of them is
++   /// an operation of this same unit. Only then is the chain a chain through one instance
++   CustomUnorderedSet<OpGraph::vertex_descriptor> already_analyzed_operations;
++   std::queue<OpGraph::vertex_descriptor> fifo;
++   for(const auto ie : flow_graph.in_edges(current_v))
++   {
++      const auto v = flow_graph.source(ie);
++      if(operations.find(v) != operations.end())
++      {
++         fifo.push(v);
++      }
++   }
++   bool chained_on_the_same_unit = false;
++   while(!fifo.empty())
++   {
++      const auto current_op = fifo.front();
++      fifo.pop();
++      if(!already_analyzed_operations.insert(current_op).second)
++      {
++         continue;
++      }
++      if(cs == schedule.get_cstep_end(current_op).second)
++      {
++         if(res_binding->get_assign(current_op) == v_fu_type)
++         {
++            chained_on_the_same_unit = true;
++            break;
++         }
++         for(const auto ie : flow_graph.in_edges(current_op))
++         {
++            const auto v = flow_graph.source(ie);
++            if(operations.find(v) != operations.end())
++            {
++               fifo.push(v);
++            }
++         }
++      }
++   }
++   if(!chained_on_the_same_unit)
++   {
++      return false;
++   }
++
++   /// The refusal goes to one unit of the block and no more: the one the instance count does not
++   /// bound that carries the largest occupancy here. The stock scheduler reads an unbounded
++   /// instance count as an instance of its own for every operation, which the weighted clique
++   /// binder does not give: it shares one instance between the operations of such a unit, and the
++   /// operations in a single basic block are the evidence of that sharing, since only those can
++   /// meet inside one control step. On the unit that carries the most of them the sharing is
++   /// certain, so two of its operations chained inside one control step is a chain the binder
++   /// cannot honour on one instance: it forces an instance that would otherwise be merged. On
++   /// every other unbounded unit the evidence is weaker than the cost of the control step the
++   /// refusal spends, so the measurement names one unit per block and the chain stands elsewhere
++   return v_fu_type == most_shared_unbounded_fu(operations);
++}
++
+ #define REMOVE_DIRECT_TO_INDIRECT 1
+ bool parametric_list_based::check_non_direct_operation_chaining(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor current_v,
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..30fcc7a33 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -203,6 +203,35 @@ class parametric_list_based : public SchedulingStep
+    bool store_in_chaining_with_load_out(const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations,
+                                         unsigned int current_vertex_cstep, OpGraph::vertex_descriptor v);
+ 
++   /**
++    * Return the functional unit type, among those whose instance count is not bounded, that
++    * carries the largest number of the given operations, which are the operations of one basic
++    * block. Those are the operations of the unit that can ever meet inside one control step, so
++    * they are the evidence that the binder shares one instance of the unit between them.
++    * @param operations is the set of operations of the basic block being scheduled
++    * @return the unbounded unit with the largest occupancy here, INFINITE_UINT when no unbounded
++    * unit carries two or more of these operations
++    */
++   unsigned int most_shared_unbounded_fu(const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations) const;
++
++   /**
++    * Check whether the operation would be chained, inside one control step, onto an operation of
++    * the same functional unit, where that unit is the unbounded one this basic block shares the
++    * most. One instance cannot carry both ends of such a chain in one control step, so the chain
++    * forces an instance the binder would otherwise merge.
++    * @param operations is the set of operations of the basic block being scheduled
++    * @param current_v is the operation being considered
++    * @param v_fu_type is the functional unit the operation would be mapped on
++    * @param cs is the control step being filled
++    * @param schedule is the schedule built so far
++    * @param res_binding is the binding built so far
++    * @return true when the chain goes through the instance the binder shares the most
++    */
++   bool check_shared_unbounded_chaining(const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations,
++                                        OpGraph::vertex_descriptor current_v, unsigned int v_fu_type,
++                                        const unsigned int cs, const Schedule& schedule,
++                                        fu_bindingRef res_binding) const;
++
+    bool check_non_direct_operation_chaining(const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations,
+                                             OpGraph::vertex_descriptor current_v, unsigned int v_fu_type,
+                                             const unsigned int cs, const Schedule& schedule,

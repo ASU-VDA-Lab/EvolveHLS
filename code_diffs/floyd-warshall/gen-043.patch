@@ -1,0 +1,65 @@
+# floyd-warshall, generation 43
+# commit c27b6f1122714526482c4ee6916c001f7786bd7e
+
+experiment: polybench-lane-b__nangate45__floyd-warshall
+
+itr-count: 43
+
+summary: grant two instances, not one, for every callee a bare function constraint caps
+
+hypothesis: this component owns exactly one number that reaches the netlist. The default flow sets a wildcard --constraints, and the bare arm of the constraint parser grants a match one instance, so every callee of every synthesized function is capped at a single module and every call site of a multi-cycle callee queues on it. floyd-warshall is float: the kernel calls __float_adde8m23b_127nih and __float_lte8m23b_127nih, and the origin log shows the adder capped at 1 resource by this arm and kept as a 3-cycle FSM module beside the kernel. Granting two lifts the cap, so the scheduler may keep two invocations of such a callee in flight and binding may instantiate a second module where the schedule concurrently needs one. Binding still instantiates only what it uses, so this is a cap, not a count. It should shorten latency where a callee is the serializing resource and cost area only where a second instance is really bound. The risk stated before measuring was that a cap only bites when a callee has more than one concurrent operation, which this kernel, one add per inner iteration, does not have.
+
+suite fingerprint: 9ddfca34be52c259dd3b8e697a568854536d20e18c8bf49638956a8504bbaf2b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: de7dd3738542202845c950c9bb1ee1fadce6072d
+
+parent commit: 919bd067325f7fd0fe664f3b66307c8818a60318
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":1000,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.507829079084; best 0.447575786975
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is live in the compiler and unreachable in this configuration, so the attribution trial is the parent netlist exactly. The incumbent flags carry inline_max_cost 1000, and at that cost bambu inlines both soft-float calls: the t001 log says "Function call to __float_adde8m23b_127nih inlined in kernel_floyd_warshall" and lists kernel_floyd_warshall alone under the functions to be synthesized, so the call graph is a single node, fun_dominator_allocation takes its empty-thread exit at fewer than two vertices, and the constraint arm never matches a non-top function and prints nothing. The attribution score is 0.507829079084 against the bar 0.447575786975, 13.5 percent above it, and its digest is the parent gen-38 run to the last digit: area 6875.834, 82862 cycles, 11 control steps, 9 states, 446 flip-flops, 22 registers, period 1.414901ns, slack 8.585099ns on the 10ns constraint. Proposal 6, function_proxy true, which makes bambu skip its wildcard --constraints default and so disables this whole block, scores 0.507829079084, bit-identical to the attribution: the block as a whole, not just the number inside it, is netlist-neutral here. Reject, with no compiler credit either way. The patch did fire where the callees survive. Proposal 8, inline_max_cost 10, keeps both soft-float functions as modules and its log reads "Constraining function __float_adde8m23b_127nih with 2 resources", the patched number, where the origin log read 1 resource; it scores 1.040826312064 at 136862 cycles, 13 control steps and area 7305.689, far above the bar because un-inlined 3-cycle soft-float modules cost this kernel 54000 cycles. Against it proposal 7, the same inline_max_cost 10 with function_proxy true and so with no cap at all, scores 1.223883532415 at 163862 cycles, 14 control steps and area 7607.6, with no proxy wrapper in either log. So where the callees do exist, a finite cap is worth 27000 cycles and 302 um2 over none: the cap is doing work, and this design simply inlines its way out of needing it. The tuned score 0.500839914988 beat the attribution by 1.4 percent and the winner is proposal 1, enable_fsmx false, which cuts area 6875.834 to 6740.706 and the period 1.414901ns to 1.409891ns on identical cycles, control steps and flip-flops: the same win, to the digit, that it took on the parent, so it is carried by the flags and not by this compiler. Every clock_scale proposal lost badly, 1.6 at 0.814573475414, 1.25 at 0.714426450928 and 1.0 at 0.703202055056, so the gen-38 chain law, which charges a chain 0.35 of the control step, wants the full 10ns step and degrades steeply as the step shrinks; the reference trial is 0.869614734148. 10 trials measured, 0 failed, 0 dropped, timing nowhere at risk at 8.585ns of slack. The finding to carry forward is the structural one: under the incumbent configuration this design has no call graph at all, so function_allocation can reach it only through a flag that stops inlining, and that flag costs twice what the whole component could give back. Future generations on this component and this pair should be read as inert unless the incumbent configuration moves inline_max_cost down.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..48c04dcbd 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,16 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/**
++ * Number of instances a bare function constraint grants, i.e. one written as a name or as `*`
++ * with no `=N` count. The default flow sets `--constraints=*`, so this number is the instance
++ * cap every callee of every synthesized function gets. One instance makes every call site of a
++ * multi-cycle callee queue on a single module; two lets the scheduler keep two of its
++ * invocations in flight, at the cost of a second module whenever binding needs one. Binding
++ * still instantiates only what the schedule concurrently uses, so this is a cap, not a count.
++ */
++static constexpr unsigned int bare_constraint_resources = 2;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -178,7 +188,7 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = 1;
++                  num_resources = bare_constraint_resources;
+                }
+                else if(splitted.size() == 2)
+                {

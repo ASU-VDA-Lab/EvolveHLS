@@ -1,0 +1,125 @@
+# deriche, generation 1
+# commit 0ccb900e2aa1d49b65d164ae3ce58889e4ffd4c8
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 01
+
+summary: function_allocation: a wildcard function constraint gives a cheap callee two instances instead of one
+
+hypothesis: the default BAMBU-BALANCED setup sets a wildcard function constraint, so fun_dominator_allocation pins every reached non-top function to exactly one instance and, with the function proxy disabled, the dominator sharing path never runs at all. A wildcard asks about every function at once, so it carries no judgement about any one of them, yet it costs the caller all the parallelism it had over that callee. The origin log shows the price: one __float_mule and one __float_adde instance force minII=13 in both main loops of kernel_deriche and make loop pipelining impossible (BB2, BB9). The patch measures how much a second instance really costs, the callee plus every function it calls, since with no proxy a second instance duplicates the whole subtree, and raises the allowance to two where that subtree is at most half the top-level functions own operations. The allowance is only an upper bound, so module binding still adds an instance only where the schedule runs two calls at once. This should cut cycles in the loops bound by a single soft-float operator, at an area cost paid only where the parallelism is real.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.3309245256422348,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.711696277723; best 0.711696277723
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution score is 0.711696277723 against a bar of 0.711696277723, equal to the incumbent and not strictly below it, so the candidate rejects. The mechanism is live but it did not reach the operators that matter. hls.log in the attribution trial shows the size test firing on exactly two names, __llvm_bitreverse_i32 and __int32_to_floate8m23b_127nih, each constrained with 2 resources, while __float_mule, __float_adde and __float_sube all stayed at 1. Neither loosened function has two concurrent calls in the schedule, so module binding built one instance of each anyway (fu_counts still reports llvm_bitreverse_i32_FU as 1) and the RTL came out identical to the incumbent, which is why the two scores agree to twelve digits. This calibrates the size divisor: the budget at divisor 2 falls between __int32_to_float (61 flip-flops, admitted) and __float_mule (101 flip-flops, refused), so divisor 1 should admit the float multiplier and adder while still refusing __float_divSRT4 (487), __ieee754_powf (1482), __ieee754_expf (1556) and the __internal_ wrappers, whose subtrees carry expf or powf. The flag search found a real win beside the patch: tuned 0.597984671889 on proposal 5, registered_inputs=no, which drops the registered input stage on the soft-float units and cuts cycles from 103668 to 62658 and control steps from 119 to 77 for 3 percent less area, at the cost of a longer effective period (2.93 ns to 3.66 ns, slack still positive at 3.00 ns). The reference trial is 0.825018495619, so the pre-runs clock_scale of 1.33 is still carrying most of the tuning. No other proposal beat the attribution trial.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..3ea5269bf 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -112,6 +112,18 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++/// A wildcard function constraint ("*", or a "*prefix" pattern) is a blanket default: it says
++/// nothing about any one function. The default setup sets "*", which pins every reached function
++/// to a single instance, so a caller that uses a small function many times is serialized on that
++/// one instance. These two values decide which functions that blanket is loosened for. A function
++/// is cheap to duplicate when its own operations, plus those of everything it calls, are at most
++/// 1/WILDCARD_SIZE_DIVISOR of the top-level functions' own operations; a cheap one is allowed
++/// WILDCARD_CHEAP_RESOURCES instances instead of one. The allowance is only an upper bound:
++/// module binding still builds an extra instance only where the schedule runs two calls at once,
++/// so an expensive function and a function with no concurrent calls both stay as they were.
++static constexpr unsigned int WILDCARD_SIZE_DIVISOR = 2;
++static constexpr unsigned int WILDCARD_CHEAP_RESOURCES = 2;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+@@ -147,6 +159,38 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       }
+    }
+ 
++   /// Operations in a function. It stands for the area one instance of that function costs.
++   const auto own_op_count = [&](unsigned int f_id) -> unsigned long long {
++      const auto function_behavior = HLSMgr->CGetFunctionBehavior(f_id);
++      if(!function_behavior->CGetBehavioralHelper()->has_implementation())
++      {
++         return 0;
++      }
++      return static_cast<unsigned long long>(function_behavior->GetOpGraphsCollection().CGetOperations().size());
++   };
++
++   /// Operations in a function and in everything it calls. With the function proxy disabled a
++   /// second instance of a function brings a second copy of its whole callee subtree, so the
++   /// subtree is what the second instance really costs.
++   const auto subtree_op_count = [&](unsigned int f_id) -> unsigned long long {
++      unsigned long long total = 0;
++      for(const auto reached_f_id : CGM.GetReachedFunctionsFrom(f_id, false))
++      {
++         total += own_op_count(reached_f_id);
++      }
++      return total;
++   };
++
++   /// The size the top-level functions set, which the cheap/expensive split is measured against.
++   const auto top_level_op_count = [&]() -> unsigned long long {
++      unsigned long long total = 0;
++      for(const auto f_id : root_functions)
++      {
++         total += own_op_count(f_id);
++      }
++      return total;
++   }();
++
+    // manage function constraints first
+    CustomOrderedSet<unsigned int> functions_constrained;
+    if(parameters->isOption(OPT_function_constraints))
+@@ -170,6 +214,8 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                continue;
+             }
+ 
++            const auto is_wildcard_pattern =
++                !splitted.empty() && !splitted.at(0).empty() && splitted.at(0).at(0) == '*';
+             if(!splitted.empty() && (fu_name == splitted.at(0) || splitted.at(0) == "*" ||
+                                      (splitted.at(0).size() > 1 && splitted.at(0).at(0) == '*' &&
+                                       fu_name.find(splitted.at(0).substr(1)) == 0)))
+@@ -195,6 +241,17 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                {
+                   THROW_ERROR("unexpected --constraints format");
+                }
++
++               /// A wildcard asked for every function at once, so it carries no judgement about
++               /// this one. Pinning a function to a single instance costs the caller every bit of
++               /// parallelism it had over that function, and for a small function that price buys
++               /// very little area back. Loosen the blanket where duplication is cheap.
++               if(is_wildcard_pattern && num_resources == 1 && top_level_op_count &&
++                  subtree_op_count(funid) * WILDCARD_SIZE_DIVISOR <= top_level_op_count)
++               {
++                  num_resources = WILDCARD_CHEAP_RESOURCES;
++               }
++
+                HLSMgr->global_resource_constraints[std::make_pair(fu_name, WORK_LIBRARY)] =
+                    std::make_pair(num_resources, 1);
+ 

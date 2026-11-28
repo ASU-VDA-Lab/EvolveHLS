@@ -1,0 +1,113 @@
+# jacobi-2d, generation 47
+# commit 9d8ec81f8238b10495861ea3aa3eca9d387586aa
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 47
+
+summary: credit a call the path the called module was measured to have, with one multiplexer level added where a proxy stands in the way, instead of the whole clock budget
+
+hypothesis: add_library reads estimate_call_delay once per synthesized function and writes it into the WORK_LIBRARY operation as the execution time of a combinational call and the stage period of a pipelined one, and every caller reads that number as the delay the called module puts into the control step the call occupies. Crediting the whole clock budget is a categorical statement -- a call fills its step and nothing may share it -- not a measurement, and it is blind by construction, since no schedule of the callee can move the number its callers see. The parent makes that blindness expensive: it gives a function-pipelined leaf one more stage than the period asks for, so the two float leaves of this kernel run at about 2 ns a stage inside a 5 ns period while the model still charges their callers the full 5. The callee has already measured the truth: parametric_list_based sets minimumSlack to the smallest clock period minus arrival minus setup over the control steps of that function, and prints clock period minus minimumSlack as the period the schedule achieved. The stock code computes exactly that credit, but only when the function proxy is disabled; with a proxy in the way it gives up on the measurement and falls back to the whole budget, where what the proxy really adds is one input multiplexer. This patch takes the measurement in both cases and charges that multiplexer where it exists, keeping the existing floors at the setup and hold time and at the controller delay so a pipelined call can never be given a stage period of zero. The symptom it aims at is visible in the incumbent, whose worst path is 2.14 ns of a 5.0 ns period: most of every step is empty because a rule, not a delay, holds work out of call steps. It should cut control steps and with them the pipeline registers, moving the 0.6 latency term through the cycle count and the 0.4 area term through the registers.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 335854b62b20ea2d4e2cfaf15bddf98ddb72a937
+
+parent commit: 27686afdb15ba45fefb0885e8e6b7700198038f2
+
+operator: e2 e1b4a798781ac6e3e1a23db10a9deb6aa1298e1f
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.368113867191; best 0.371561171582
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: the attribution trial, the candidate under the incumbent flags, costs 0.368113867191 against a bar of 0.371561171582, so the generation is an accept by 0.93 percent -- but the credit does not belong to this patch. The number is bit for bit the reference trial of the parent, flags/t002 of gen-41, which ran this identical configuration on the parent compiler and scored 0.3681138671913569; the five numbers the parent quoted for that trial all reappear here unchanged, 25302 cycles, iteration latency 17, 152 states, 17597.8 of area and an effective period of 2.1763, beside 44 control steps, 579 flip flops, 21 registers at a lower bound of 21, 63 multiplexers and 135 storage values. So this node is inert: it changed no RTL against its parent, and what moved is the bar. gen-45 took the incumbent configuration to clock_scale 1.0, and the parent re-measured at clock_scale 1.0 already clears it, which is exactly what the parent predicted when it called the 1.18 this pair had been carrying stale. The rtl.diff beside flags/t001 is against the incumbent, not the parent, so it shows the gen-45 multiplexer ordering rather than this patch. The flag search found nothing better than the attribution trial and it refutes the direction proposed here: a truthful call credit was argued to untie the budget from the credit and move the optimum below 1.0, and instead 1.0 is the optimum with a cliff just under it -- 0.95 costs 0.387925, 0.9 costs 0.386683, then 0.85 jumps to 0.460192 and 0.8 to 0.460841, while 1.1 costs 0.394860. registered_inputs=no reproduces the attribution trial to sixteen digits alone and reproduces clock_scale 0.9 to sixteen digits when paired with it, so it stays the no-op it was at gen-45; timing_model=SIMPLE is the worst probe at 0.406329. Why the patch did not fire is not settled by this run and must not be guessed: either the two float leaves reach add_library with minimumSlack still at the value Initialize resets it to, in which case the conservative fallback was taken and the node is a no-op by construction, or the credit did fall and the caller did not move because its schedule is bound by the memory rather than by the call credit, min_ii 4 on BB2 and BB10 over four channels with an iteration latency of 17 unchanged. The next node in this component should settle that with a pedantic run that prints the estimated call delay for the two leaves before another generation is spent on this lever.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..6076bc326 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2743,6 +2743,37 @@ double AllocationInformation::get_correction_time(unsigned int fu, const std::st
+    return res_value;
+ }
+ 
++/// Credit a call with the path the called module was measured to have.
++///
++/// add_library writes the number this function returns into the WORK_LIBRARY
++/// operation of the function just synthesized: it is the execution time of a
++/// combinational call and the stage period of a pipelined one, and every
++/// caller's scheduler reads it as the delay the called module puts into the
++/// control step the call occupies.
++///
++/// Crediting the whole clock budget is a categorical statement -- a call fills
++/// its step and nothing may share it -- rather than a measurement, and it is
++/// blind by construction: no schedule of the callee, however short its path,
++/// can move the number its callers see. The callee's own scheduling has
++/// already measured that path. parametric_list_based sets minimumSlack to the
++/// smallest (clock period - arrival - setup/hold) over the callee's control
++/// steps and prints (clock period - minimumSlack) as the period that schedule
++/// achieved; that difference is the real arrival of the called module, setup
++/// included, which is exactly what a caller's step has to hold.
++///
++/// The stock code already computes it, but only when the function proxy is
++/// disabled. With a proxy in the way it gives up on the measurement and falls
++/// back to the whole budget, where what the proxy really adds is the input
++/// multiplexer that selects between callers -- one multiplexer level, not the
++/// difference between a 2 ns module and a 6 ns budget. So take the
++/// measurement in both cases and charge that multiplexer where it exists.
++///
++/// This is a correction, never a licence: the floors below still hold the
++/// credit at or above the setup/hold time and the controller delay, so a
++/// pipelined call can never be given a stage period of zero, and the cap holds
++/// it inside the budget. A callee nothing has measured -- minimumSlack still
++/// at its reset value, as under a scheduler that does not set it -- keeps the
++/// conservative whole-budget credit.
+ double AllocationInformation::estimate_call_delay() const
+ {
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Estimating call delay");
+@@ -2750,19 +2781,27 @@ double AllocationInformation::estimate_call_delay() const
+    double scheduling_mux_margins = parameters->getOption<double>(OPT_scheduling_mux_margins) * mux_time_unit(32);
+    auto dfp_P =
+        parameters->isOption(OPT_disable_function_proxy) && parameters->getOption<bool>(OPT_disable_function_proxy);
++   const double measured_slack =
++       minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0.0;
+    double call_delay;
+-   if(!dfp_P)
++   if(measured_slack > 0.0)
+    {
+-      call_delay = clock_budget;
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Minimum slack " + STR(measured_slack));
++      call_delay = clock_budget - measured_slack;
++      if(!dfp_P)
++      {
++         /// reached through a proxy: its input multiplexer stands between the caller and the
++         /// module, and the callee's own schedule never saw it
++         call_delay += mux_time_unit(32);
++      }
++      if(call_delay < get_setup_hold_time())
++      {
++         call_delay = get_setup_hold_time();
++      }
+    }
+    else
+    {
+       call_delay = clock_budget;
+-      INDENT_DBG_MEX(
+-          DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+-          "---Minimum slack " +
+-              STR(minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0));
+-      call_delay -= minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0;
+    }
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Call delay without slack " + STR(call_delay));
+    if(call_delay < 0.0)

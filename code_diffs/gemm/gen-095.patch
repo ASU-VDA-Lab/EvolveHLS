@@ -1,0 +1,146 @@
+# gemm, generation 95
+# commit 53adffd478e3872f37eb6cc15fc4a7aff7687dca
+
+experiment: polybench-lane-b__nangate45__gemm
+
+itr-count: 95
+
+summary: module_allocation: charge a carry chain the latency of the chain serialized behind it through zero-delay logic, so a cascade that the first level of bit logic hides cannot stay in one control step
+
+hypothesis: latency here is cycles times the achieved period, 53562 x 2.608 ns, and the period carries the 60 percent weight; the inner loop is pipelined at II=3 behind a three-cycle memory read, so a control step added inside the body costs iteration latency and almost no cycles while a shorter period divides every cycle. The measured critical path crosses four carry-out groups separated by AOI21/OAI21/NOR trees, and the sibling gen-92 proved that a charge on adjacent carry operations never fires on it: the cascade hops are carry to bit logic to carry, and that bit logic has no time of its own in this model. The stock rule charges a carry chain one flat output_carry_connection_time, 0.086 ns, whether it hands its result to a register, to a timed unit, or to a free logic level that hands it straight to another chain, so four chains price at about 6.9 ns of the 8.55 ns step and stay together. A chain whose result reaches another chain through nothing but zero-delay logic is serialized with it, because it delivers its bits skewed and the logic passes the skew on, so the hop should cost the waiting chain its own latency. The far side is found with GetZeroDistanceOperations, the same closure the stock test already uses to decide the hop is chargeable, counting only the producer basic block and taking the deepest charge rather than their sum. This should split the cascade, shorten the achieved period and so the latency term, at a few extra steps and a little multiplexer area.
+
+suite fingerprint: 2a76a06cad7df436a6fa3213486fc9b0052c4a42c8a2411cafbcad58547e4a7a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: e8ef5422c60aa2e4ad424572ae86275982598f39
+
+parent commit: be233956691b205b37af80585ce30c2fcbc504b7
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":150,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.725480216711; best 0.562606943994
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution score 0.725480216711 is 28.9 percent worse than the bar 0.562606943994, so this rejects, and the patch is not inert: an rtl.diff was written at flags/t001. Under the incumbent flags the charge fires and overshoots. It does not merely add a step, it breaks the pipeline: II goes 3 to 5 with iteration latency 6 to 7, cycles 53562 to 84062, 57 percent more, control steps 25 to 28, states 26 to 31, area 13843.438 to 14489.021, and the period it was meant to shorten gets worse, 2.608 to 2.742 ns with the worst path 2.57 to 2.70 ns, now reg_0 bit 8 into reg_22 instead of reg_1 bit 26. At 1.92 the split therefore loses on both terms at once. The new information is the winner. clock_scale 2.0 on this same compiler, flags/t003, is 0.575982394340 and it is the best timing this pair has measured: period 2.3695 ns against the incumbent 2.6083, 9.2 percent shorter, worst path 2.34 against 2.57 ns, II back to 3 with iteration latency 9, 30 control steps, 40 states, registers 31 at a lower bound of 31. Its latency is 133788 ns against the incumbent 139707 ns, 4.2 percent better and the first latency in this tree to beat the incumbent at all. It rejects on area alone: 14789.335 against 13843.438, 6.8 percent, with multiplexers 27 to 32 and estimated multiplexer area 16587 to 20273, 22 percent. Against the origin 370166.868 ns and 16472.582 at weights 0.6 and 0.4 the latency gain is worth 0.0096 of score and the area costs 0.0229, net 0.0134, which is exactly the gap from 0.562607 to 0.575982. The mechanism is confirmed and mispriced, not wrong: it buys period, it needs the looser budget to absorb the charge without breaking II, and it pays for the period in multiplexer area. The next node in this component should get the same split for less charge, firing once at the head of a cascade or charging a fraction of the waiting chain rather than the whole of it, and must show it at 1.92, because a win latched to clock_scale 2.0 cannot be adopted from a rejected generation. On this compiler the clock is not the plateau it was: 1.85 is 0.637619, 1.92 is 0.725480, 1.95 is 0.729304 and only 2.0 absorbs the charge. Three knobs are newly refuted. rom_duplication true reproduces its baseline to all twelve digits both alone, 0.725480216711, and with the loose clock, 0.575982394340, so duplicating the read-only matrices is a measured no-effect here and not a way back to a lower II. distram_threshold 1024 likewise reproduces the attribution trial exactly: no array crosses into asynchronous memory at that value, and with MEM_ACC_NN:2 the writable array takes its threshold from the device max_distram_nn_size rather than the knob. fsm_encoding one-hot is 0.781952, 7.8 percent worse than the attribution trial, while binary was a no-effect on the incumbent, so the encoding is refuted in both directions. reference 0.826869.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..05f38104e 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -117,6 +117,20 @@ namespace
+       }
+       return levels;
+    }
++
++   /// The right-hand sides whose implementation is a ripple of carry-out bits: the adders and
++   /// subtracters with their ternary forms, the comparators, which subtract to compare, and the
++   /// address arithmetic of a gep. This is the family the carry connection charge in
++   /// GetConnectionTime is built for, kept in one place because the serialized-cascade charge
++   /// beside it has to recognise exactly the same operations at the far end of a cascade that the
++   /// flat charge recognises at the near end.
++   bool isCarryChainKind(const enum kind op_kind)
++   {
++      return op_kind == add_node_K || op_kind == sub_node_K || op_kind == ternary_add_node_K ||
++             op_kind == ternary_as_node_K || op_kind == ternary_sa_node_K || op_kind == ternary_ss_node_K ||
++             op_kind == eq_node_K || op_kind == ne_node_K || op_kind == gt_node_K || op_kind == ge_node_K ||
++             op_kind == lt_node_K || op_kind == le_node_K || op_kind == gep_node_K;
++   }
+ } // namespace
+ 
+ AllocationInformation::AllocationInformation(const HLS_managerRef _hls_manager, const unsigned int _function_index,
+@@ -3127,10 +3141,7 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+       {
+          const auto first_operation_tn = IRM->GetIRNode(first_operation);
+          const auto op1_kind = GetPointerS<const assign_stmt>(first_operation_tn)->op1->get_kind();
+-         if(op1_kind == add_node_K || op1_kind == sub_node_K || op1_kind == ternary_add_node_K ||
+-            op1_kind == ternary_as_node_K || op1_kind == ternary_sa_node_K || op1_kind == ternary_ss_node_K ||
+-            op1_kind == eq_node_K || op1_kind == ne_node_K || op1_kind == gt_node_K || op1_kind == ge_node_K ||
+-            op1_kind == lt_node_K || op1_kind == le_node_K || op1_kind == gep_node_K)
++         if(isCarryChainKind(op1_kind))
+          {
+             const bool adding_connection = [&]() -> bool {
+                const auto second_delay = GetTimeLatency(second_operation, fu_binding::UNKNOWN);
+@@ -3158,6 +3169,72 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+                connection_time += output_carry_connection_time;
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                               "---Connection time due to carry connection " + STR(output_carry_connection_time));
++               /// The charge above is flat: a carry chain pays the same for handing its result to a
++               /// register, to a timed unit, or to a level of bit logic that hands it straight on to
++               /// another carry chain. The last of those three is not like the other two. A carry
++               /// chain delivers its bits skewed, the top bit last, and bit logic that is free in
++               /// this model passes that skew on unchanged; the chain on the far side cannot settle
++               /// its own top bits until the skew has arrived, so the two chains run one after the
++               /// other and not beside each other. Charging the hop as if the consumer began on all
++               /// of its inputs at once lets a cascade of chains of any depth sit in one control
++               /// step: on this pair four of them price at about 6.9 ns of an 8.55 ns step and the
++               /// measured critical path runs through all four.
++               ///
++               /// So the hop that starts such a cascade is charged what the cascade actually costs
++               /// over the flat charge: the latency of the chain waiting on the far side. The
++               /// amount is the consumer's own timing, not a number chosen here, and it is the same
++               /// amount an adjacent consumer would be charged -- what is new is that it is now
++               /// reached through the zero-delay levels in between, which is where this datapath
++               /// keeps its cascades. Adjacent arithmetic is the exception in a soft-float
++               /// datapath; carry to bit logic to carry is the rule, and a rule that stops at the
++               /// first logic level never sees it.
++               ///
++               /// The closure used to find the far side is GetZeroDistanceOperations, the same one
++               /// the test above already uses to decide that this hop is worth charging at all: it
++               /// walks forward from the consumer through operations with no time of their own, so
++               /// it reaches precisely the chains that nothing in between can hold back. Only the
++               /// deepest charge of the cascade is taken, not their sum, because what is being
++               /// priced is one wait, and only chains in the producer's own basic block count,
++               /// since a chain beyond the block boundary is in another step already.
++               ///
++               /// This fires only where the consumer has no time of its own. A consumer that is
++               /// itself timed is charged for its own skew by its own hop, and pricing it here as
++               /// well would charge one wait twice.
++               const auto serialized_cascade = [&]() -> double {
++                  if(GetTimeLatency(second_operation, fu_binding::UNKNOWN).first > epsilon)
++                  {
++                     return 0.0;
++                  }
++                  const auto first_bb_index = GetPointerS<const assign_stmt>(first_operation_tn)->bb_index;
++                  double deepest = 0.0;
++                  for(const auto downstream_operation : GetZeroDistanceOperations(second_operation))
++                  {
++                     const auto downstream_tn = IRM->GetIRNode(downstream_operation);
++                     if(downstream_tn->get_kind() != assign_stmt_K)
++                     {
++                        continue;
++                     }
++                     const auto downstream_ga = GetPointerS<const assign_stmt>(downstream_tn);
++                     if(downstream_ga->bb_index != first_bb_index || !isCarryChainKind(downstream_ga->op1->get_kind()))
++                     {
++                        continue;
++                     }
++                     const auto downstream_delay = GetTimeLatency(downstream_operation, fu_binding::UNKNOWN).first;
++                     if(downstream_delay > deepest)
++                     {
++                        deepest = downstream_delay;
++                     }
++                  }
++                  return deepest;
++               }();
++               if(serialized_cascade > 0.0)
++               {
++                  connection_time += serialized_cascade;
++                  INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                 "---Connection time due to a carry chain serialized behind this one through "
++                                 "zero-delay logic " +
++                                     STR(serialized_cascade));
++               }
+             }
+          }
+       }

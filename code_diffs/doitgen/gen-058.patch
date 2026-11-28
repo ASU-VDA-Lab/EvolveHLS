@@ -1,0 +1,102 @@
+# doitgen, generation 58
+# commit 76d1b64c76e8b977d4e97b73742cc3ad5a353ba5
+
+experiment: polybench-lane-f__nangate45__doitgen
+
+itr-count: 58
+
+summary: a register that is read in the one state after the state that writes it is bound to a plain flip-flop, without the enable multiplexer in front of its D input
+
+hypothesis: the parent branch spends its cost on the multiplexer levels in front of a register D input -- gen-04 and gen-07 charge the crowding of a candidate register to the values that arrive with no room left in their control step, gen-13 hands the shallow positions of each tree to the paths that end latest -- and the enable is one more level of exactly that path. nangate45 has no enable flip-flop, so an enabled register is a DFF_X1 plus a feedback MUX2_X1 per bit, and the parent run carries 386 flip-flops with every one of its top ten critical paths ending at an enabled flip-flop cell. reg_binding already computes which registers never have to hold their value, written in one state and read in the single next state, and GetRegisterFUName already maps those to register_STD, a plain flip-flop; the call is commented out upstream as TO BE FIX for pipelined components that may produce multiple values. The mechanism is to enable it with the guard that warning asks for: a register holding any value of a nonzero pipeline stage keeps its enable, because one value per stage out of the same component means the state graph counts do not bound how long the flip-flop must keep it. Those registers should lose a MUX2 per bit, which is area, and lose a level from the same write path the parent prices, which is period.
+
+suite fingerprint: 1885dba8ecddb1abf15ae28ad9bbfc5cf9e1bc0879ae88b3d015d2f8d66532ea
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 37243dec84146c8e9f9af5e7541f1d496430dfed
+
+parent commit: db03875948d70fadc77e142d8d8eb339e068a140
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"UNIQUE","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.651068091684; best 0.616291166991
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: attribution 0.651068091684 against a bar of 0.616291166991, so this is a reject by 5.6 percent; tuned 0.620763509878 from proposal 2, clock_scale=2.0, trial flags/t004, and the reference trial 0.942664596599. What this generation measures is that the mechanism never fired: the patch is inert on this design. Every trial reports register_SE 14 and no register_STD among its functional units, so not one of the 14 registers passed the test, and all ten reported critical paths still end at an enabled flip-flop cell. The fingerprint is the proof. At clock_scale 2.0 this compiler writes rtl_fingerprint 9b166b223436e63f with area 12394.802 and a 3.7873663 ns period, the same fingerprint, area and period to every digit as the parent own trial flags/t005 at clock_scale 2.0, which is why the tuned score here equals the parent tuned score exactly. Nor is the attribution number a regression the edit caused: the parent was attributed at clock_scale 1.80 and this generation at the incumbent 1.85, so 0.651068 against the parent 0.634795 is the same compiler re-measured at a worse clock. Why nothing qualified is the part worth keeping. The test is per register and has to hold for every value the register holds, n_in 1 and n_out 1 for each, so a single long-lived tenant disqualifies all its co-tenants; with 24 storage values packed into 14 registers by the parent crowding cost every register ended up holding at least one value that outlives a clock edge, and the dummy states this flow spends an unbounded float call in disqualify whatever is live across them. The prize is still there and it is large: 275 MUX2_X1 and 5 MUX2_X2 cells against 340 DFF_X1 in an area of 12686.870, so the enable feedback muxes are a few percent of the design and they sit in series with the write trees this branch is already shortening. The successor that can collect it belongs in the register allocator, not here: have sharing_cost keep the one-edge values together and away from the loop-carried ones so that whole registers come out enable-free, instead of leaving eligibility to chance. On the flags, four new facts. The clock ladder on this compiler runs 1.7 at 0.631374857510, 1.75 at 0.631374855248, 1.85 at 0.651068091684, 1.9 at 0.633436084999, 1.95 at 0.633436082738 and 2.0 at 0.620763509878, so the incumbent own 1.85 is the worst point of the ladder, and 1.70 with 1.75 and 1.90 with 1.95 agree to nine digits, meaning each pair renders one schedule. fsm_encoding=binary costs 0.635869432138, 2.3 percent under the attribution and again the best non-clock move. enable_fsmx=false costs 0.642783775752, 1.3 percent under the attribution, and this is the first trial in the pair to move that knob. registered_inputs=no costs 0.651068091684, the attribution to every digit, so the knob is inert on this design and no successor should spend a trial on it.
+
+targeted files: src/HLS/binding/register/reg_binding.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/reg_binding.cpp b/src/HLS/binding/register/reg_binding.cpp
+index e243fdfe8..b592959a0 100644
+--- a/src/HLS/binding/register/reg_binding.cpp
++++ b/src/HLS/binding/register/reg_binding.cpp
+@@ -163,6 +163,34 @@ void reg_binding::specialise_reg(structural_objectRef& reg, unsigned int r)
+    }
+ }
+ 
++/// Which registers never have to hold their value, and so need no write enable.
++///
++/// A register with an enable is a flip-flop whose D input is a multiplexer between the value
++/// arriving and the value already there, and in this flow it also carries the reset. That
++/// multiplexer sits in series with the write multiplexer tree this branch already prices: the
++/// crowding penalty of the register binding charges the levels of that tree to the values that
++/// arrive with no room left in their control step, and the interconnection binding hands the
++/// shallow positions of the tree to the paths that end latest. The enable is one more level of
++/// exactly the same path, charged to every writer of every register, and it buys nothing at all
++/// for a register that is read in the one state after the state that writes it: it loads the
++/// value one clock edge before the only state that reads it, so a flip-flop that loads
++/// unconditionally holds the same value in that state. What it loads in every other state is a
++/// defined value nobody reads -- the write multiplexer's select comes from the controller's
++/// output table and is never undefined -- so dropping the enable cannot propagate an unknown.
++///
++/// The counts below are that test. n_in[sv] == 1 says the value is live-in at exactly one
++/// non-dummy state, n_out[sv] == 1 says it is live-out of exactly one non-dummy state and is not
++/// live-in there: one state produces it, one state consumes it, and the consuming state is a
++/// successor of the producing one. A state that has to be entered from two producers makes the
++/// value live-out of both and fails the test; a value crossing a dummy state, which is how this
++/// flow spends the cycles of an unbounded call, is counted twice by dummy_offset and fails it too.
++/// Every value a register holds has to pass, because the register is one flip-flop bank for all
++/// of them.
++///
++/// On top of that the pipeline guard the optimization was switched off for: a value that belongs
++/// to a pipeline stage is produced once per stage by the same component, so a single live-in and a
++/// single live-out of the state graph are not evidence that the flip-flop has to keep it for
++/// exactly one clock edge. Those registers keep their enable.
+ void reg_binding::compute_is_without_enable()
+ {
+    std::map<std::pair<unsigned int, unsigned int>, unsigned int> n_in;
+@@ -206,6 +234,12 @@ void reg_binding::compute_is_without_enable()
+          const auto& store_vars_set = get_vars(i);
+          for(const auto& sv : store_vars_set)
+          {
++            /// a value of a pipeline stage: the component writes one per stage, so the state
++            /// graph's counts do not bound how long this flip-flop has to keep it
++            if(sv.second != 0)
++            {
++               return false;
++            }
+             if(n_in.find(sv) == n_in.end() || n_in.find(sv)->second != 1 || n_out.find(sv) == n_out.end() ||
+                n_out.find(sv)->second != 1)
+             {
+@@ -253,9 +287,10 @@ void reg_binding::add_to_SM(structural_objectRef clock_port, structural_objectRe
+ 
+    PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug, "reg_binding::add_registers - Start");
+ 
+-   /// TO BE FIX
+-   /// this optimization when pipelined components are used since they may produce multiple values
+-   // compute_is_without_enable();
++   /// a register that is read in the one state after the state that writes it does not have to
++   /// hold anything, so it gets a plain flip-flop and loses the enable multiplexer in front of its
++   /// D input; the pipeline guard this was switched off for is inside compute_is_without_enable()
++   compute_is_without_enable();
+    compute_context_switch_registers();
+ 
+    /// define boolean type for command signals

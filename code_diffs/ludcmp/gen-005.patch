@@ -1,0 +1,63 @@
+# ludcmp, generation 5
+# commit f9fb38db13d6047d88eb92fe49b3a87c5e11cae3
+
+experiment: polybench-lane-a__nangate45__ludcmp
+
+itr-count: 05
+
+summary: floor the bounded callee hand-over charge at the callee own measured worst control step instead of a flat half budget
+
+hypothesis: the parent charges a bounded callee a flat half of clock_budget as its floor, and its comment says the floor is there so that a callee whose last state is nearly full keeps a margin. That margin is measured, not guessed: parametric_list_based records every module minimum scheduling slack in minimumSlack, so the longest control step the callee really has is clock_budget minus minimumSlack. Floor the charge at that measured step, keep the registered hand-over as the lower bound and the budget already computed as the upper bound, and keep the flat half budget only as the fallback for a callee scheduling recorded no slack for. On ludcmp the modules close at about 3 ns of an 8.1 ns budget, so the flat floor charges about 4.05 ns where the real worst step is about 3 ns; at 4.05 ns two chained calls need the whole budget and cannot share a step, at 3 ns two of them fit. This should cut control steps and so cycles at the incumbent clock, and move the clock_scale at which the 39-step schedule appears below 1.95.
+
+suite fingerprint: 32ed6bc127d8bc0235a81306b0ec940456e2865e26797def4a5b2cb09941a31d
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 093779123210c61901d1b0adb396a32b0de182c6
+
+parent commit: 6d752e82a80774e9877b1499d702dd36c8377b3f
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.738121008387; best 0.596666825935
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The mechanism fired and cost the generation the gain its parent had. The attribution trial, the patched compiler under the incumbent flags, costs 0.738121 against the incumbent bar of 0.596667 and against the 0.645659 of the parent, so this rejects and is a step backwards on the path. The measured floor is smaller than the flat one it replaced, as intended: the scheduler own slack falls to 0.074 ns, so it filled every step to the budget. It bought nothing. Cycles stay at 71707 and control steps at 45, exactly the schedule of the parent, and the four inner loops keep II 3 at iteration latency 5, because those loops are recurrence bound and not chaining bound. Synthesis pays for the extra chaining anyway: the effective period rises from 2.98 ns on the parent to 3.72 ns and latency from about 213.7k to 266.9k ns, which the small area gain, 22863.0 down to 22759.2 with storage values 97 down to 93, cannot offset at latency 0.6 and area 0.4. The result also lands on exactly the gen-03 attribution design, 22759.225 um2, 45 steps, 88 muxes, 1521 MUX2_X1, so a module_allocation charge and a scheduling change reached the same schedule. The flag search beat the compiler: proposal 1, clock_scale 2.0, tunes to 0.609190 with 39 control steps, 53466 cycles, II 2 at iteration latency 4, 21558.5 um2 and 6.19 ns of slack; proposal 8, registered_inputs auto at clock_scale 2.0, is the same design and the same score. The clock_scale sweep refutes the second half of the hypothesis outright: 1.0 costs 0.893403, 1.2 costs 0.778924, 1.4 costs 0.720899, 1.8 costs 0.758279 and only 2.0 reaches the 39-step schedule, so a smaller call charge did not move the cliff down at all. fsm_encoding binary stays behind one-hot, 0.620282 at clock_scale 2.0 and 0.688584 at 1.4. The reference trial at stock low-level values costs 0.902838. No trial failed and the attribution trial closed its nominal clock with 4.38 ns of slack. The lesson for the next step is that minimumSlack is the minimum over all operations of the callee, so it reports the tightest step of the callee rather than the path out of its output register that the caller actually sees; a charge keyed on it must be bounded above by the half budget of the parent, so that measurement can only make the charge more conservative, never less.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 695359657..d2bd2b02a 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2791,10 +2791,20 @@ double AllocationInformation::estimate_call_delay() const
+       /// consume the whole budget of the caller's last control step: only the path from those registers through the
+       /// caller's interconnect does. Charging the whole budget closes that step to chaining, so every consumer of a
+       /// call starts a fresh control step and a chain of calls costs one control step per call. Charge the registered
+-      /// hand-over instead, floored at half the budget so that a callee whose last state is nearly full keeps a
+-      /// margin, and never more than the budget already computed above.
++      /// hand-over instead, never more than the budget already computed above.
++      ///
++      /// The margin a callee whose last state is nearly full needs is not a guess. Scheduling records the callee's
++      /// own minimum slack, so the longest control step the callee really has is the budget less that slack. Floor
++      /// the charge at that measured step instead of at a flat half budget: a callee that closes with room gives the
++      /// room back to its caller's step, and a callee whose steps are nearly full still gets charged nearly the whole
++      /// budget. The flat half budget stays as the fallback for a callee scheduling has recorded no slack for.
+       const double handover_delay = get_setup_hold_time() + mux_time_unit(32) + EstimateControllerDelay();
+-      call_delay = std::min(call_delay, std::max(handover_delay, 0.5 * clock_budget));
++      const bool has_measured_slack = minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max();
++      const double callee_step_delay = has_measured_slack ? (clock_budget - minimumSlack) : (0.5 * clock_budget);
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Bounded callee step delay " + STR(callee_step_delay) + " (hand-over " + STR(handover_delay) +
++                         ")");
++      call_delay = std::min(call_delay, std::max(handover_delay, callee_step_delay));
+    }
+    if(call_delay >= clock_budget - scheduling_mux_margins)
+    {

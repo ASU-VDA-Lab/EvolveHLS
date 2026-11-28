@@ -1,0 +1,111 @@
+# cholesky, generation 13
+# commit e445b292d399cf10aa30ab1cf7c86924e812e437
+
+experiment: polybench-lane-c__nangate45__cholesky
+
+itr-count: 13
+
+summary: chordal register coloring leaves the leftmost feasible register only when its strongest bond reaches the weight-5 cliff that removes a multiplexer input
+
+hypothesis: the parent gave the left-edge coloring an objective -- take the feasible register whose strongest single bond to the value is largest -- and it reached the netlist, flip flops -6.0 percent and MUX2_X1 cells -2.7 percent, but the register count rose 35 to 38 against a lower bound of 29 and the worst path rose with it, so it rejected. The cause is that create_conflict_graph adds an edge for every pair of values of different size on top of the live-range edges: the conflict graph is not chordal, the already coloured neighbours of a value are not always a clique, and a value that takes a feasible register other than the leftmost can force open a register the left-edge rule would never have needed. That displacement is paid on every pick, while a saving comes back only from the picks above the cliff in get_compatibility_weight. Weight 5 and up name one concrete multiplexer input that is never built: the same functional-unit instance writes both values, or a phi reads the other, or, at 6 to 8, both drive the same port of the same multiplier or ternary adder. Weights 2 to 4 are the same unit type on a different instance, or merely a shared input, and remove no input at all -- and on an inlined soft-float datapath they are the overwhelming majority of the pairs, so under the parent rule nearly every pick was a displacement bought for nothing. The new mechanism is a cliff gate with a left-edge fallback: the strongest bond must reach weight 5, four over the floor of one, before it may move a value off the lowest-numbered feasible register, and below the cliff the pass is the left-edge rule byte for byte. The register count should come back towards the incumbent while the multiplexer saving of the strong bonds is kept, so area and the critical path should both fall at unchanged cycles
+
+suite fingerprint: 260acf2d92ac68bf3667aff87dc9c14d6d01b9cfc753a51ffbd2dc0a6ed9e964
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: a1ebe08ede8e1c8d7ff654421be66d5ed3bae4e8
+
+parent commit: bfc3519eebbcbdf02f94a78a0825598a7a309016
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.15,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":32,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.652657961042; best 0.640655460104
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the gate cut the multiplexers harder than the parent rule did and still did not stop the register count rising, so this rejects at 0.652658 against the incumbent 0.640655, 1.87 percent worse; the tuned score is 0.647443, 0.8 percent better than the attribution trial but still 1.06 percent above the incumbent, so nothing is adopted. Under the incumbent flags the schedule is untouched -- 51812 cycles, 27 control steps, 28 states -- and the whole change is in the datapath: MUX2_X1 cells 940 to 859, -8.6 percent, muxes 89 to 86, MUX2_GATE 93 to 90, against the -2.7 percent the parent got on the same cell. But flip flops went 711 to 723, registers 33 to 37 against a lower bound of 29, register_SE 40 to 44, area 24486.363 to 24832.963, plus 1.42 percent, and the worst path 2.48 to 2.54 ns, plus 2.4 percent, effective period 2.5130 to 2.5725, so both cost terms moved the wrong way. Part of that gap is not this patch: the path from the origin is gen-02 then gen-07, so this branch does not carry the accepted module-binding merge of gen-10, which is the incumbent it is measured against. The flag search is the informative part. shared_input_registers=true alone, proposal 1 in t003, lost at 0.654492; clock_scale 1.15 alone, proposal 3 in t005, scored 0.648351; and the winner was proposal 6, shared_input_registers=true with clock_scale 1.15 in t008, at 0.647443. The far side of that basin collapses, proposal 7 at 1.25 scoring 0.682906, with 1.10 at 0.653266 and 1.20 at 0.651269 between. The winner reproduces the winning trial of the parent exactly -- area 24892.811, flip flops 713, registers 35, MUX2_X1 867, worst path 2.48 ns, 51812 cycles, the same figures the parent recorded at the same flag point -- and proposal 5 at 1.10 with shared_input_registers=true reproduces the 1.10 trial of the parent to every digit, 0.650394. Two independent flag points with identical RTL say the cliff gate is inert whenever the strong weights exist: with shared_input_registers on, every move the ungated rule makes already clears the cliff, so the gate adds nothing where the rule already pays. Where the gate does bite, at the shared_input_registers=false of the incumbent, it still leaves four extra registers and a 2.4 percent longer path. The lesson for this component is the opposite of the one the parent drew: the register-count regression is not caused by weak bonds, it is caused by leaving the leftmost register at all, and no threshold on the bond buys it back. The next step is to spend the affinity without displacing anything -- order the values so that strongly bonded ones are coloured next to each other and keep the left-edge pick itself, or repair the register count after coloring -- and the clock_scale bracket for this subtree stays anchored at 1.15, with 1.20 and above refuted. The reference trial scored 0.859671
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index a51087485..12aaa93e2 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -199,6 +199,27 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    /// register the value is merely allowed to join therefore scores zero, and
+    /// among registers that score zero the lowest-numbered one still wins, exactly
+    /// as the left-edge rule picks today.
++   ///
++   /// The freedom is spent only where the bond is real. Measured on its own, the
++   /// objective above did narrow the interconnect -- flip flops -6.0%, MUX2_X1
++   /// cells -2.7% -- but the register count rose 35 to 38 against a lower bound
++   /// of 29 and the worst path with it, because create_conflict_graph adds an
++   /// edge for every pair of values of *different size* on top of the live-range
++   /// edges: the conflict graph is therefore not chordal, a value's already
++   /// coloured neighbours are not always a clique, and a value that takes a
++   /// feasible register other than the leftmost can force open a register the
++   /// left-edge rule would never have needed. That displacement is paid on every
++   /// pick, while a saving is returned only by the picks above the cliff in
++   /// get_compatibility_weight: weight 5 and up name one concrete multiplexer
++   /// input that is never built -- the same functional-unit instance writes both
++   /// values, or a phi reads the other, or (6 to 8) both drive the same port of
++   /// the same multiplier or ternary adder. Weights 2 to 4 are the same unit
++   /// *type* on a different instance, or merely a shared input, and remove no
++   /// input at all; they are also the overwhelming majority of the pairs on an
++   /// inlined soft-float datapath, so under the rule above nearly every pick was
++   /// a displacement bought for nothing. So the strongest bond has to clear the
++   /// cliff before it may move a value off the leftmost feasible register; below
++   /// the cliff this is the left-edge rule, byte for byte.
+    const auto UNCOLORED = static_cast<cg_vertices_size_type>(cg_num_vertices);
+    for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
+    {
+@@ -222,14 +243,26 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+             forbidden[adj_color] = true;
+          }
+       }
+-      auto best_color = num_colors;
+-      int best_affinity = -1;
++      /// the cliff: the weakest bond that removes a multiplexer input is a
++      /// compatibility weight of 5, which is 4 over the floor of one
++      const int AFFINITY_CLIFF = 4;
++      /// the register the left-edge rule would take: the lowest-numbered feasible
++      /// one, and the fallback whenever no bond clears the cliff
++      auto left_color = num_colors;
++      /// the feasible register with the strongest bond, counted only once that
++      /// bond is at the cliff
++      auto cliff_color = num_colors;
++      int best_affinity = AFFINITY_CLIFF - 1;
+       for(cg_vertices_size_type c = 0; c < num_colors; ++c)
+       {
+          if(forbidden[c])
+          {
+             continue;
+          }
++         if(left_color == num_colors)
++         {
++            left_color = c;
++         }
+          /// the strongest bond this register has to the value, over the floor of
+          /// one; a register of members with nothing in common scores zero
+          int affinity = 0;
+@@ -244,9 +277,12 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+          if(affinity > best_affinity)
+          {
+             best_affinity = affinity;
+-            best_color = c;
++            cliff_color = c;
+          }
+       }
++      /// a bond at the cliff earns the move; anything weaker leaves the value
++      /// where the left-edge rule puts it
++      const auto best_color = (cliff_color != num_colors) ? cliff_color : left_color;
+       if(best_color == num_colors)
+       {
+          /// every open register is forbidden: open one more

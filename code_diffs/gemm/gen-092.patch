@@ -1,0 +1,82 @@
+# gemm, generation 92
+# commit c1905085b7789906a9adf056098fbd10cc5f0a5f
+
+experiment: polybench-lane-b__nangate45__gemm
+
+itr-count: 92
+
+summary: module_allocation: charge a carry chain that drives another carry chain the consumer own carry delay as well, so cascaded arithmetic cannot stay in one control step
+
+hypothesis: latency here is cycles times the achieved period (53562 x 2.608 ns), and the measured critical path crosses four separate carry-out groups (HA/FA) packed into one control step at a 9.5 ns synthesis target. The inner loop is pipelined at II=3, pinned by the three-cycle external memory load in the accumulation recurrence, so an extra control step inside that body costs a longer iteration latency and almost no cycles, while a shorter achieved period divides every one of the 53562 cycles. The stock connection model charges a carry producer one flat output_carry_connection_ratio x setup-hold (0.086 ns) whether its consumer is plain logic or another carry chain, so four cascaded 32-bit adders price at about 6.9 ns of the 8.55 ns budget and stay together. A carry chain driving another carry chain is serialized with it: the consumer most significant bits cannot settle before the producer whole chain has propagated. Charging that hop the consumer own carry delay should split the cascade, cut the achieved period and so the latency term, at a few cycles cost.
+
+suite fingerprint: 2a76a06cad7df436a6fa3213486fc9b0052c4a42c8a2411cafbcad58547e4a7a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: e8ef5422c60aa2e4ad424572ae86275982598f39
+
+parent commit: be233956691b205b37af80585ce30c2fcbc504b7
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.92,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":150,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.562606943994; best 0.562606943994
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution score 0.562606943994 equals the incumbent 0.562606943994, so the change is not strictly better and rejects. It is inert, not harmful: the candidate digest reproduces the incumbent exactly -- 53562 cycles, 25 control steps, II=3 with iteration latency 6, a 2.57 ns critical path and 2.608 ns effective period, 13843.438 area, 315 modules, 27 multiplexers, 548 flip-flops -- and only the binder performance-conflict count moved, 48 against 49, which is evidence the new charge did fire but never moved a state boundary. The reason is visible in the timing report: the four carry-out groups on the critical path are separated by bit logic (AOI21/OAI21/NOR trees between them), so the path is carry to logic to carry and holds no direct carry-to-carry dataflow edge for the mechanism to price; in this soft-float datapath adjacent arithmetic is the exception. The tuned score 0.562606943994 is the attribution trial itself: none of the eight proposals beat it. clock_scale 1.85 tied at 0.562606947368, registered_inputs=no and inline_max_cost=100 reproduced the attribution result exactly, and clock_scale 2.0 (0.587839), clock_scale 1.75 (0.608571), timing_model=SIMPLE (0.622746), SIMPLE with clock_scale 2.0 (0.608762) and registered_inputs=no with clock_scale 2.0 (0.594274) were all worse, so the flag search added nothing. For the next generations in this component: timing_model=SIMPLE is clearly worse than EC on this pair, the clock budget is saturated between 1.65 and 1.92 (the schedule is identical across it), and a split has to be forced on carry-to-logic-to-carry chains, not on adjacent carry operations, to reach the achieved period that carries 60 percent of the cost.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..4ae4c3f03 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -3158,6 +3158,42 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+                connection_time += output_carry_connection_time;
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                               "---Connection time due to carry connection " + STR(output_carry_connection_time));
++               /// A carry chain driving another carry chain is serialized with it: the consumer's most
++               /// significant bits cannot settle before the producer's own chain has propagated through
++               /// its whole width, so the two chains do not overlap and the hop costs the consumer's
++               /// carry delay once more. The flat charge above prices a carry chain driving plain logic,
++               /// where the consumer starts on all of its inputs at once; charging the same amount for a
++               /// cascade lets an arbitrarily deep chain of adders, subtracters and comparators sit in
++               /// one control step.
++               const bool second_is_carry_chain = [&]() -> bool {
++                  if(second_operation == ENTRY_ID || second_operation == EXIT_ID)
++                  {
++                     return false;
++                  }
++                  const auto second_operation_tn = IRM->GetIRNode(second_operation);
++                  if(second_operation_tn->get_kind() != assign_stmt_K)
++                  {
++                     return false;
++                  }
++                  const auto second_op1_kind = GetPointerS<const assign_stmt>(second_operation_tn)->op1->get_kind();
++                  return second_op1_kind == add_node_K || second_op1_kind == sub_node_K ||
++                         second_op1_kind == ternary_add_node_K || second_op1_kind == ternary_as_node_K ||
++                         second_op1_kind == ternary_sa_node_K || second_op1_kind == ternary_ss_node_K ||
++                         second_op1_kind == eq_node_K || second_op1_kind == ne_node_K ||
++                         second_op1_kind == gt_node_K || second_op1_kind == ge_node_K ||
++                         second_op1_kind == lt_node_K || second_op1_kind == le_node_K ||
++                         second_op1_kind == gep_node_K;
++               }();
++               if(second_is_carry_chain)
++               {
++                  const auto serialized_carry = GetTimeLatency(second_operation, fu_binding::UNKNOWN).first;
++                  if(serialized_carry > 0.0)
++                  {
++                     connection_time += serialized_carry;
++                     INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                                    "---Connection time due to serialized carry chains " + STR(serialized_carry));
++                  }
++               }
+             }
+          }
+       }

@@ -1,0 +1,252 @@
+# heat-3d, generation 24
+# commit dbe7aa3775d8c4a5fc5b91e9c7f96db8e5c4943e
+
+experiment: polybench-lane-c__nangate45__heat-3d
+
+itr-count: 24
+
+summary: the calls queueing on a replicated leaf callee are partitioned over its copies at function allocation by the values they share, instead of being left to the clique covering in module binding
+
+hypothesis: the parent blanket budget decides how many copies of a leaf callee to buy and then stops. Which of the overlapping calls queues on which copy is left to module binding, which covers the compatibility graph with TS_WEIGHTED_CLIQUE_COVERING: it reads an edge as present or absent and never reads how much the pair it joins costs. The reference node measured what that costs in the register allocator and named the lever here. Mux connection binding adds one data transfer per distinct producing object into each input port of a shared module, so the calls put on one copy build an input multiplexer as wide as the number of distinct values they feed it, and gen-20 found that multiplexer is exactly where this design critical path runs: both of its runs start on a controller present_state bit and end inside a float core, so the stretch is controller decode and selector fanout into the cores. So fix the partition at function allocation, where the affinity is measurable, and fix it the way gen-20 chose a colour: give each call the copy whose calls already share the most values with it, counting the result a call writes among its values so that a chain of calls, which its own dependences serialize anyway and which can therefore never want a second copy, is pulled onto one copy and reads its operand off that copy output, while the independent calls are pushed apart. On heat-3d the six adds of each stencil body are three independent bracket adds and a chain of three, so the partition should separate them. The instance count is left where the budget put it, which is what keeps the schedule: inside one basic block no copy takes more than the ceiling of calls over copies of that block calls, so each copy issue demand stays three calls at initiation time two, the six steps that hold both loops at II=6 today, and the least loaded copy, then the smallest index, is the tie break. The metric to move is the effective period, the term worth 0.6, through the depth of the float core input multiplexers, with the area term moving the same way since 2814 of the 27797.8 square micrometres are MUX2_X1 cells; the cycle count should not move, because neither the copy count nor the demand per copy does.
+
+suite fingerprint: a620ab047ce83d55db7247ee97fffb166b92d1d40e969bca044d44b0fe286139
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 1388b92899e191e6e03445f31ef949b0e32ddbdf
+
+parent commit: 6ae282df8cb0a6cea0abdf6663ce4dc19ee4d00d
+
+operator: e2 e60443e4e5551fa08b896696759e2f42eda45a4f
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.14,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: FAIL
+
+verification: FAIL heat-3d, nangate45: bambu stops in the scheduling of kernel_heat_3d on the can_implement_set assertion of module allocation, reporting one unmapped call operation of __float_adde8m23b_127nih, on all ten trials. One adder call operation was left with no functional unit to map onto.
+
+decision: reject
+
+reason: the mechanism fired exactly as written and the generation still has no number, so this is a FAIL reject with nothing to score. hls.log reads Constraining function __float_adde8m23b_127nih with 2 resources and then Partitioning 12 calls of __float_adde8m23b_127nih over 2 instances by shared-value affinity, and module allocation for kernel_heat_3d completed and produced the two dedicated units, which the scheduling trace then names __float_adde8m23b_127nih_11 and __float_adde8m23b_127nih_19 instead of one shared id. Scheduling then asked can_implement_set for a thirteenth adder call and there was nothing left to answer with. The cause is a rule of the route, not of the affinity key, and it is the finding worth keeping. Module allocation carves one dedicated single-instance unit out of the function constraint per index it finds in the binding constraints and decrements that constraint once for each, and at zero it skips the generic unit as constrained away. A partition must therefore cover every call operation of that callee or it silently removes the unit its leftovers needed. The patch does guard for completeness, but over the wrong set: it requires every direct call point on the call graph edge to be placed, 12 of them here, and the set module allocation walks is the caller operation graph, which on this design holds at least one more call to __float_add than that edge lists. kernel_heat_3d reports 24 complex operations against 12 adds, 6 subs and 6 muls accounted for, so the two enumerations do not agree and the call graph list of direct call points is not a complete list of the operation graph call operations. All ten trials die at the same assertion, the attribution trial and the reference trial included, so the flag search returned no winner, best.json records 10 measured and 10 failed with winner null, the tuned config above is the incumbent configuration unchanged, and no proposal was priced. For the next node in this component: the dedicated-unit route is reachable from function allocation and it does reach the netlist, since module allocation built the two units before the stop, but it has to be driven off the caller operation graph, walking that graph call operations and matching the callee by the operation name module allocation itself uses, with the call graph edge used for nothing but finding which callee to partition; the completeness guard belongs on that same set, emitting no constraint at all unless every call operation of the callee is placed and every bought index is used.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index d5788588c..e53964f0c 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -57,6 +57,9 @@
+ #include "utility.hpp"
+ #include <boost/range/adaptor/reversed.hpp>
+ 
++#include <algorithm>
++#include <vector>
++
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+                                                    const HLSFlowStep_Type _hls_flow_step_type)
+@@ -220,6 +223,9 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ 
+    // manage function constraints first
+    CustomOrderedSet<unsigned int> functions_constrained;
++   /// how many copies of each constrained callee the budget bought, so that the calls queueing on
++   /// them can be partitioned below
++   CustomMap<unsigned int, unsigned int> granted_instances;
+    if(parameters->isOption(OPT_function_constraints))
+    {
+       auto tmp_string = parameters->getOption<std::string>(OPT_function_constraints);
+@@ -270,6 +276,7 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                }
+                HLSMgr->global_resource_constraints[std::make_pair(fu_name, WORK_LIBRARY)] =
+                    std::make_pair(num_resources, 1);
++               granted_instances[funid] = num_resources;
+ 
+                INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
+                               "Constraining function " + fu_name + " with " + STR(num_resources) + " resources");
+@@ -639,5 +646,183 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level, "<--");
+    }
+ 
++   /// Which calls share a copy, not just how many copies there are.
++   ///
++   /// The budget above decides how many copies of a leaf callee to buy and then stops. Which of
++   /// the overlapping calls queues on which copy is left to module binding, which covers the
++   /// compatibility graph with weighted cliques: it reads an edge as present or absent and never
++   /// reads how much the pair it joins costs. The cost is real and it is the same cost the
++   /// register allocator pays for a colour class. mux_connection_binding adds one data transfer
++   /// per distinct producing object into each input port of a shared module, so the calls put on
++   /// one copy build an input multiplexer as wide as the number of distinct values they feed it,
++   /// and that multiplexer sits between the controller's decode and the core's first register,
++   /// which is the stretch this design's critical path runs along.
++   ///
++   /// So fix the partition here, where the affinity is measurable: give each call the copy whose
++   /// calls already share the most values with it. A call's own result counts as one of its
++   /// values, so a chain of calls -- which its own dependences serialize anyway, and which can
++   /// therefore never want a second copy -- is pulled onto one copy and reads its operand off
++   /// that copy's own output, while the independent calls are pushed apart.
++   ///
++   /// The instance count is left exactly where the budget put it. Inside one basic block no copy
++   /// takes more than ceil(calls / copies) of that block's calls, so each copy's issue demand,
++   /// and with it the modulo schedule's resource bound, is what the budget already bought; the
++   /// least loaded copy, then the smallest index, is the tie break. A partial partition is never
++   /// emitted, because allocation carves one dedicated single-instance unit out of the function's
++   /// constraint per index it sees and leaves the rest of the constraint for the calls that carry
++   /// no index: a caller whose calls do not use every index would come out with more copies than
++   /// were bought, and one whose calls are not all placed with fewer. Such a caller keeps the
++   /// stock binding.
++   {
++      const auto stmt_manager = HLSMgr->get_ir_manager();
++      /// the values one call point reads, plus the value it writes
++      const auto call_values = [&](const ir_nodeRef& call_tn) {
++         CustomOrderedSet<unsigned int> values;
++         const auto collect = [&](const std::vector<ir_nodeRef>& args) {
++            for(const auto& arg : args)
++            {
++               if(arg)
++               {
++                  values.insert(arg->index);
++               }
++            }
++         };
++         if(const auto ga = GetPointer<const assign_stmt>(call_tn))
++         {
++            if(ga->op0)
++            {
++               values.insert(ga->op0->index);
++            }
++            if(const auto ce = GetPointer<const call_node>(ga->op1))
++            {
++               collect(ce->args);
++            }
++         }
++         else if(const auto cs = GetPointer<const call_stmt>(call_tn))
++         {
++            collect(cs->args);
++         }
++         return values;
++      };
++
++      for(const auto& granted : granted_instances)
++      {
++         const auto callee_id = granted.first;
++         const auto copies = granted.second;
++         if(copies < 2)
++         {
++            /// one copy is one partition
++            continue;
++         }
++         const auto callee_fu_name = functions::GetFUName(callee_id, HLSMgr);
++         const auto callee_vertex = CGM.GetVertex(callee_id);
++         for(const auto& ie : whole_call_graph.in_edges(callee_vertex))
++         {
++            const auto caller_id = CGM.get_function(whole_call_graph.source(ie));
++            const auto caller_hls = HLSMgr->get_HLS(caller_id);
++            if(!caller_hls || !reached_from_all.count(caller_id))
++            {
++               continue;
++            }
++            const auto& edge_info = whole_call_graph.CGetEdgeInfo(ie);
++            if(edge_info.indirect_call_points.size() || edge_info.function_addresses.size())
++            {
++               /// a call this step cannot see cannot be placed, so no index may be fixed here
++               continue;
++            }
++            /// the operation name and the basic block of every statement of the caller
++            CustomMap<unsigned int, std::string> vertex_name_of;
++            CustomMap<unsigned int, unsigned int> bb_of;
++            const auto caller_op_graph = HLSMgr->CGetFunctionBehavior(caller_id)->GetOpGraph(FunctionBehavior::CFG);
++            for(const auto op_vertex : caller_op_graph.vertices())
++            {
++               const auto& op_info = caller_op_graph.CGetNodeInfo(op_vertex);
++               vertex_name_of[op_info.GetNodeId()] = op_info.vertex_name;
++               bb_of[op_info.GetNodeId()] = op_info.bb_index;
++            }
++            CustomOrderedMap<unsigned int, std::vector<unsigned int>> calls_per_block;
++            size_t n_placeable = 0;
++            for(const auto call_id : edge_info.direct_call_points)
++            {
++               if(!vertex_name_of.count(call_id) || !bb_of.count(call_id))
++               {
++                  continue;
++               }
++               calls_per_block[bb_of.at(call_id)].push_back(call_id);
++               ++n_placeable;
++            }
++            if(n_placeable != edge_info.direct_call_points.size() || n_placeable < copies)
++            {
++               /// every call point must take an index and every index must be taken
++               continue;
++            }
++            std::vector<CustomOrderedSet<unsigned int>> members(copies);
++            std::vector<size_t> load(copies, 0);
++            std::vector<std::pair<std::string, unsigned int>> to_bind;
++            auto complete = true;
++            for(auto& block_calls : calls_per_block)
++            {
++               auto& calls = block_calls.second;
++               std::sort(calls.begin(), calls.end());
++               const size_t cap = (calls.size() + copies - 1) / copies;
++               std::vector<size_t> block_load(copies, 0);
++               for(const auto call_id : calls)
++               {
++                  const auto values = call_values(stmt_manager->GetIRNode(call_id));
++                  auto chosen = copies;
++                  size_t best_affinity = 0;
++                  for(unsigned int i = 0; i < copies; ++i)
++                  {
++                     if(block_load[i] >= cap)
++                     {
++                        continue;
++                     }
++                     size_t affinity = 0;
++                     for(const auto value : values)
++                     {
++                        affinity += members[i].count(value);
++                     }
++                     if(chosen == copies || affinity > best_affinity ||
++                        (affinity == best_affinity && load[i] < load[chosen]))
++                     {
++                        chosen = i;
++                        best_affinity = affinity;
++                     }
++                  }
++                  if(chosen == copies)
++                  {
++                     /// unreachable: copies * ceil(calls / copies) is never below calls
++                     complete = false;
++                     break;
++                  }
++                  to_bind.emplace_back(vertex_name_of.at(call_id), chosen);
++                  members[chosen].insert(values.begin(), values.end());
++                  ++block_load[chosen];
++                  ++load[chosen];
++               }
++               if(!complete)
++               {
++                  break;
++               }
++            }
++            for(unsigned int i = 0; complete && i < copies; ++i)
++            {
++               complete = load[i] > 0;
++            }
++            if(!complete)
++            {
++               continue;
++            }
++            for(const auto& binding : to_bind)
++            {
++               caller_hls->HLS_C->bind_vertex_to_fu(binding.first, callee_fu_name, WORK_LIBRARY, binding.second);
++            }
++            INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                           "Partitioning " + STR(to_bind.size()) + " calls of " + callee_fu_name + " over " +
++                               STR(copies) + " instances by shared-value affinity");
++         }
++      }
++   }
++
+    return DesignFlowStep_Status::SUCCESS;
+ }

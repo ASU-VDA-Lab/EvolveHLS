@@ -1,0 +1,95 @@
+# seidel-2d, generation 10
+# commit 135e52e70ed443527159d977a3b6869eadf6e6c1
+
+experiment: polybench-lane-e__nangate45__seidel-2d
+
+itr-count: 10
+
+summary: the affinity recoloring weighs a register occupancy above affinity, so it balances the values over the register budget instead of packing them
+
+hypothesis: the parent gen-04 added the recoloring and measured 13 per cent fewer MUX2 cells but a 10 per cent longer critical path, 1.31 to 1.44 ns, losing 5.9 per cent against the bar, because it concentrates the late arriving float adder nets into fewer registers. Its selection score has a packing bias: an empty color scores affinity 0 while any occupied color scores at least 1 for an unrelated value, so every register fills before a free one opens. This tunes that score with one parameter, an occupancy cost of max_weight for every value a color already holds, so one more value in a register costs as much as the strongest affinity can gain. The pass then balances the values over the same register budget and lets affinity decide only between equally loaded colors. A register drives the union of its values consumer operand ports, and the cycle count is fixed before register binding, so spreading should shorten the register to functional unit path, the only term this design can still pay down, at a small cost in multiplexer legs: gen-04 moved area by only 1.3 per cent for 148 MUX2 cells, so the cell count is a weak area lever here while the achieved period is a direct 0.6 weight multiplier on latency.
+
+suite fingerprint: 364f892acbac615df15a3573e87481332829878a3c9f7e07e38c2c5342a7d72a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 59c53e7efc6bf2d1d3991a37c4aebb30dec6f4c3
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.6991598354213517,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"yes","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.756528314524; best 0.756528314524
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the tune is inert and the generation measured the origin RTL. The attribution trial costs 0.756528314524 against the bar 0.756528314524 and carries the origin number in every column: 120759.0 cycles, 53 control steps, 53 storage values, 24 registers(LB:24), 47 multiplexers, MUX2 1127, 1.31 ns path, 1.3532 ns effective and 16077.57 area. The occupancy cost exhausts the register budget, so the all-or-nothing guard drops the pass in every function and the plain coloring stands. This is measured, not inferred: proposal 5 at flags/t008 is shared_input_registers on, which only enriches get_compatibility_weight with the 6, 7 and 8 scores, and it costs 0.756528314524, the attribution to the last digit, so nothing in this build reads the compatibility weights; and the branch carries the gen-04 pass, whose compiler measures MUX2 979 and 1.44 ns, so a binary missing this patch could not have produced the origin numbers. The drop follows from the arithmetic: 53 values in 24 colors, and preferring the least occupied feasible color sends the first 24 vertices to 24 distinct colors, after which a vertex whose already placed neighbours span all 24 colors has no feasible color at all. The lowest-color rule is what keeps the re-sweep feasible, which is why gen-07 was dropped by the same guard for the same reason. The concentration hypothesis is therefore untested, not refuted. The flag search added nothing on top: the clock ladder on this compiler is 0.72 0.805320, 0.74 0.772107, 0.78 0.758283 and 0.80 0.826941, all above the incumbent 0.699160 rung at 0.756528, shared_input_registers with 0.78 is 0.765528 and with 0.72 is 0.784255, and fsm_encoding one-hot costs 0.867141, so a one-hot state register is 15 per cent worse here and needs no second look. The reference trial is 0.918886, so the pre-run low-level values are worth 0.16 on the stock compiler. These rungs are also nothing like the same rungs on the gen-04 and gen-06 compilers, where 0.72 cost 0.772 and 0.78 cost 0.780, so a clock rung does not carry from one node to the next. The lesson for the next binding node is that no re-sweep may leave the lowest feasible color for a whole pass. The one move that cannot exhaust the budget is a swap: exchange the colors of two values only when both stay feasible, which holds the register count by construction and needs no guard.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index d47f2f649..b3eb1e56a 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -182,15 +182,26 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    /// that affinity (5 for the same functional unit instance, 4 for common inputs, 3 for a
+    /// producer consumer pair, 1 for unrelated values) and the weighted clique register binder
+    /// already optimizes it. Sweep the same vertices in the same chordal order again, but among
+-   /// the feasible colors take the one holding the most affine value. Ties keep the lowest color,
+-   /// so a graph with no affinity at all reproduces the coloring above exactly. The number of
++   /// the feasible colors take the one with the best score. Ties keep the lowest color, so a
++   /// graph with no affinity at all reproduces the coloring above exactly. The number of
+    /// colors can only stay the same or fall, and the pass is abandoned if the budget cannot hold
+    /// every value.
++   /// The score is the affinity minus an occupancy cost for every value the color already holds:
++   /// one more value in a register costs as much as the strongest affinity can gain. Affinity
++   /// alone packs blindly, because an empty color scores 0 while an occupied one scores at least
++   /// 1 for an unrelated value, so every register fills before a free one opens. A register holds
++   /// the union of its values' consumer operand ports, so each value it takes widens the cone its
++   /// output has to drive, and the register to functional unit path is what this design pays for:
++   /// its cycle count is fixed before register binding. Weighting occupancy above affinity
++   /// balances the values over the same register budget and lets affinity decide only between
++   /// colors that are equally loaded.
+    const auto color_budget = static_cast<unsigned int>(num_colors);
+    if(color_budget > 1 && cg_num_vertices > 1)
+    {
+       const unsigned int UNCOLORED = std::numeric_limits<unsigned int>::max();
+       const auto max_weight = HLS->storage_value_information->get_max_weight();
++      /// what one value already in a register costs: as much as the strongest affinity can gain
++      const auto occupancy_cost = max_weight;
+       std::vector<unsigned int> affinity_color(cg_num_vertices, UNCOLORED);
+       std::vector<std::vector<unsigned int>> color_members(color_budget);
+       bool within_budget = true;
+@@ -209,7 +220,7 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+             }
+          }
+          auto best_color = UNCOLORED;
+-         int best_affinity = 0;
++         int best_score = 0;
+          for(unsigned int c = 0; c < color_budget; ++c)
+          {
+             if(blocked[c])
+@@ -226,14 +237,11 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                   break;
+                }
+             }
+-            if(best_color == UNCOLORED || affinity > best_affinity)
++            const auto score = affinity - occupancy_cost * static_cast<int>(color_members[c].size());
++            if(best_color == UNCOLORED || score > best_score)
+             {
+                best_color = c;
+-               best_affinity = affinity;
+-            }
+-            if(best_affinity >= max_weight)
+-            {
+-               break;
++               best_score = score;
+             }
+          }
+          if(best_color == UNCOLORED)

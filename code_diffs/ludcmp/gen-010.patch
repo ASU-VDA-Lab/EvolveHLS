@@ -1,0 +1,101 @@
+# ludcmp, generation 10
+# commit 062729986ed63d5a2d309838b05298fd512f7e6e
+
+experiment: polybench-lane-a__nangate45__ludcmp
+
+itr-count: 10
+
+summary: binding: charge a register that does not already carry the value write source above every reachable source count, so a matching register always wins and the multiplexer width only breaks ties
+
+hypothesis: the parent recolours the chordal conflict graph by write source, but it charges opening a new source exactly 1, the same unit the existing sources are counted in. A register that already carries the value source but holds three of them then costs 3 and loses to a register that carries none of them but holds one, which costs 2, so the recolouring passes up a free join and the design gains a multiplexer input it did not need. The parent own comment claims a matching colour is always preferred, so code and intent disagree, and this is the tuning that reconciles them: the charge for a new source is raised from 1 to cg_num_vertices + 1, above every source count a colour can reach with one source per storage value, which makes the comparison lexicographic. A matching colour wins outright, and the width only breaks ties, the narrowest among matching colours and, with no match at all, the narrowest again. Nothing else moves: a new colour is still opened only when every existing colour is forbidden, the same-source threshold stays at weight 5, and the plain-coloring floor still discards a recolouring that costs a register. Fewer distinct write sources in total should cut multiplexer area and depth together, which is where the parent lost: at this flag point it paid 1.94 percent more area for 0.63 percent less period and fell behind the gen-02 compiler on the 0.6 latency / 0.4 area weighting.
+
+suite fingerprint: 32ed6bc127d8bc0235a81306b0ec940456e2865e26797def4a5b2cb09941a31d
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 7e09824bfe5273edc3848d2f033ae1e701a6ba12
+
+parent commit: 9966df8c4dba58b44ba031f147c68f158bcc8d12
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.4,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":true,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.571595729923; best 0.568632531131
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patched compiler under the incumbent flags, costs 0.571596 against the incumbent bar of 0.568633, so the generation rejects by 0.002963. The tuning is inert on this design. The attribution trial reproduces the parent gen-07 compiler exactly, not approximately: cost 0.5715957299228027 against the 0.571595729923 gen-07 reached under this same configuration, with area 23408.531, effective period 2.91750582790499 ns, 82 muxes, 59051 cycles over 55 control steps and 87 states, 20 registers against a lower bound of 20, and the four inner loops at II 2 and iteration latency 6. The raised charge therefore never changed a single colour choice, so the case it was built for, a matching colour that carries more sources than some non-matching colour, does not arise here. The reason is visible in the weight scale: weight 5 and above needs the same functional unit instance, the same phi tie or the shared input register port match, and with 111 storage values packed into 20 registers the first free colour that matches is already the cheapest one under the old charge, so the lexicographic order and the additive order agree on every vertex. The rejection itself is the parent gap, not this patch: gen-08 holds the incumbent with the gen-02 compiler, which buys 1.94 percent less area for 0.63 percent more period than gen-07 register recolouring and wins on the 0.6 / 0.4 weighting. The flag search did better than the compiler: the tuned score is 0.566870, from proposal 2, clock_scale 1.4 alone, which is below the incumbent bar of 0.568633, trading 59051 cycles for 59754 to take the period from 2.917506 to 2.868038 and the area from 23408.5 to 23127.6, at 2.83 ns with 4.13 ns of slack against the nominal 5 ns clock. So the gen-07 recolouring does beat the incumbent once the clock scale moves with it, but not at the frozen incumbent scale the decision is taken at. Of the rest, clock_scale 1.5 cost 0.568212 and 1.75 cost 0.620359, so 1.4 sits at the edge of the plateau, not in the middle of it. fsm_encoding binary alone cost 0.570189 and with clock_scale 1.4 cost 0.577037, so the two do not compose. registered_inputs=yes was the worst probe at 0.693774. constmultdiv_score=delay and constmul_kcm_enable=false both returned the attribution score to the last digit, so neither touches this kernel. The reference trial at stock low-level values scored 0.766812. All 10 trials passed, none failed and none were dropped. The next step in this component should not tune this cost further, since the ordering is already saturated on this design; it should change which joins are free, for instance by charging the source count on the port the value feeds rather than on the register as a whole, which is where the parent gained and where the area it spent still sits.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 175c9529d..ffd40ac89 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -186,9 +186,9 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    /// 6 to 8 for the shared input register port match, which saves a source
+    /// too. A lower weight, 4 for shared operands, 3 for a direct read, 2 for
+    /// the same unit type, saves no multiplexer source and counts as none
+-   /// here. The free color with the lowest resulting source count is taken,
+-   /// so a matching color is always preferred and, with no match, the
+-   /// narrowest multiplexer grows rather than the widest one. A new color is
++   /// here. The free color with the lowest resulting cost is taken, so a
++   /// matching color is preferred and, with no match, the narrowest
++   /// multiplexer grows rather than the widest one. A new color is
+    /// opened on exactly the plain greedy condition, that is only when a
+    /// conflicting value holds every color opened so far, and the whole
+    /// recoloring is discarded when it costs an extra register.
+@@ -198,6 +198,18 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    /// the lowest weight that means "this register already carries my source"
+    const int SAME_SOURCE_WEIGHT = 5;
+ 
++   /// What a color is charged for the one extra multiplexer source the value
++   /// brings when no member of it already carries that source. Charging one,
++   /// the same unit the existing sources are counted in, lets a register that
++   /// does carry the source but holds three of them lose to a register that
++   /// carries none of them but holds one, and the design then gains a
++   /// multiplexer input the free join would have avoided. The charge is
++   /// therefore set above every reachable source count, one per storage value,
++   /// so a register that already carries the source always wins and the width
++   /// only breaks ties: among matching colors the narrowest, and with no match
++   /// at all the narrowest again.
++   const unsigned int NEW_SOURCE_CHARGE = cg_num_vertices + 1;
++
+    std::vector<std::vector<unsigned int>> color_members;
+    std::vector<unsigned int> color_sources;
+    std::vector<bool> is_colored(cg_num_vertices, false);
+@@ -216,7 +228,7 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+          }
+       }
+       auto chosen = color_members.size();
+-      unsigned int best_sources = 0;
++      unsigned int best_cost = 0;
+       bool chosen_shares_source = false;
+       for(size_t c = 0; c < color_members.size(); ++c)
+       {
+@@ -233,14 +245,15 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                break;
+             }
+          }
+-         /// what this register would cost in multiplexer sources once the
+-         /// value is written into it
+-         const unsigned int sources_after = color_sources[c] + (shares_source ? 0u : 1u);
++         /// what this register would cost once the value is written into it:
++         /// its current multiplexer width, plus the charge for the one source
++         /// the value adds when the register does not already carry it
++         const unsigned int cost_after = color_sources[c] + (shares_source ? 0u : NEW_SOURCE_CHARGE);
+          /// the first free color is the plain greedy choice and stays the tie
+          /// break, so the coloring moves only on a strictly cheaper register
+-         if(chosen == color_members.size() || sources_after < best_sources)
++         if(chosen == color_members.size() || cost_after < best_cost)
+          {
+-            best_sources = sources_after;
++            best_cost = cost_after;
+             chosen = c;
+             chosen_shares_source = shares_source;
+          }

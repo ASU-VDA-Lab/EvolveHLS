@@ -1,0 +1,78 @@
+# correlation, generation 26
+# commit 67c3104a11bc9b625b5a8087e68a19a45f165fa8
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 26
+
+summary: width-class subsumption in the register conflict test: two storage values of the same kind may share a register while their register width classes stay within one power of two, instead of needing identical width for signed and floating point values and an identical ceil_pow2 class for everything else
+
+hypothesis: are_storage_value_compatible declares two storage values in conflict whenever their widths differ, exactly for signed and real values and by ceil_pow2 class for the rest, under a comment saying that variables of different size are in conflict. That is a packing rule and not a correctness one: reg_binding::compute_bitsize sizes a register at its widest bound value and determine_connection gives each consumer back only its own precision, so a narrow value already sits inside a wider register whenever the two share a class. The inlined soft-float operators of correlation produce storage values at many widths, and the width rule splits them into pools that the chordal colourer cannot interchange, so it must open a register per pool even where liveness would allow sharing. Admitting a merge across one power of two should collapse those pools and drop whole registers, and the bound keeps a merge from wasting more than half of the bits of the wider occupant. Register binding does not move the schedule, so cycles should hold and the gain should land on area, weighted 0.4; the price is wider register input multiplexers, which the slack the incumbent leaves on the 10 ns nominal clock was expected to absorb.
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+parent commit: 66632f2c16a51a02e4edd0d783930cc2804f8c4f
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.622721106226; best 0.59560305933
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the patched compiler under the incumbent flags, scores 0.622721 against the bar of 0.595603, so the relaxed width rule costs on its own. It bought none of what it was meant to buy: the attribution run still holds 18 registers against a lower bound of 17 over the same 66 storage values, so the colouring was already one register off optimal and the width edges were never what limited it, simultaneous liveness was. The extra compatibility edges only moved narrow values into wide registers, which left cycles at 29648, control steps at 36 and states at 53, exactly as register binding not touching the schedule predicts, cut area modestly to 32704.70, and charged for it in multiplexing: 1902 MUX2_X1 cells and 777 DFF_X1, with every one of the ten worst paths now ending at a reg_2 or reg_3 register input driven from the controller, at 4.65 ns and 5.31 ns of slack. The effective period of 4.686 ns, not area, is what loses the 0.6-weighted term. The flag search more than covered the loss but cannot change the verdict: proposal 3, shared_input_registers=False, wins with tuned 0.592915 at area 32088.11, path 4.31 ns and slack 5.65 ns, and it is the only proposal to beat the bar; inline_max_cost 60 and 120 both landed at 0.608464, clock_scale=1.8 at 0.604404, fsm_encoding=binary left the RTL identical to the attribution trial at 0.622721, and inline_max_cost=60 with clock_scale=1.8 at 0.622443. The reference trial, with stock low-level values, scores 0.925413. The lesson for this component is that register count here is liveness-bound, so a later move should cut simultaneous liveness or the register input multiplexers, not widen compatibility.
+
+targeted files: src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+index 9b5e76b16..e0f93ea4d 100644
+--- a/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
++++ b/src/HLS/binding/storage_value_insertion/storage_value_information.cpp
+@@ -40,6 +40,11 @@
+ 
+ #include "config_HAVE_ASSERTS.hpp"
+ 
++/// How far apart the register width classes of two storage values may be and still let them
++/// share a register. 1 is the stock rule, equal classes only; 2 admits one power of two of
++/// slack, so a merge never wastes more than half of the wider occupant's bits.
++static constexpr unsigned long long REGISTER_WIDTH_CLASS_SPREAD = 2;
++
+ StorageValueInformation::StorageValueInformation(const HLS_managerConstRef _HLS_mgr, const unsigned int _function_id)
+     : number_of_storage_values(0),
+       HLS_mgr(_HLS_mgr),
+@@ -373,9 +378,22 @@ bool StorageValueInformation::are_storage_value_compatible(unsigned int storage_
+    const auto isReal2 = varInfo2.isReal;
+    const auto size1 = varInfo1.size;
+    const auto size2 = varInfo2.size;
+-   const auto are_value_bitsize_compatible =
+-       isInt1 == isInt2 && isReal1 == isReal2 &&
+-       (((isInt1 && isInt2) || (isReal1 && isReal2)) ? size1 == size2 : ceil_pow2(size1) == ceil_pow2(size2));
++   /// Width-class subsumption. Stock bambu declares two storage values of different width in
++   /// conflict: exactly equal width for signed and floating point values, equal ceil_pow2
++   /// class for everything else. That is a packing rule and not a correctness one, because a
++   /// register is sized at its widest bound value (reg_binding::compute_bitsize) and every
++   /// consumer reads back only its own precision, so a narrow value already sits inside a
++   /// wider register whenever the two fall in the same class. Two values of the same kind may
++   /// therefore share a register while their width classes stay within
++   /// REGISTER_WIDTH_CLASS_SPREAD of each other, which merges the separate width pools the
++   /// inlined soft-float operators produce and lets the colouring drop whole registers of the
++   /// narrower class.
++   const auto class1 = ceil_pow2(size1);
++   const auto class2 = ceil_pow2(size2);
++   const auto wide_class = class1 > class2 ? class1 : class2;
++   const auto narrow_class = class1 > class2 ? class2 : class1;
++   const auto are_value_bitsize_compatible = isInt1 == isInt2 && isReal1 == isReal2 &&
++                                             wide_class <= narrow_class * REGISTER_WIDTH_CLASS_SPREAD;
+ 
+    if(!are_value_bitsize_compatible)
+    {

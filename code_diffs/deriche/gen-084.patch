@@ -1,0 +1,178 @@
+# deriche, generation 84
+# commit 1b17f93b024f545176cd6737054e3f8f0ce6b249
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 84
+
+summary: multiplexers asserted on the same state transitions share one selector port, instead of each multiplexer owning a decode of its own
+
+hypothesis: bind_selector_port keys a SELECTOR command port on the multiplexer object, so each of the 195 multiplexers deriche builds gets a controller output bit, a decode out of present_state, a datapath input port and a top level net of its own. The controller builds that bit from the activations of the port and nothing else: fsm_controller sets the present_state column when the source state of an activation is the state being encoded, and sets the transition column when the source state matches and the target state of the activation is either the target of the transition or the invalid state. The variable an activation carries is read only in a debug message, and the operation vertex of a multiplexer activation is always the null vertex. Two selector ports whose activations hold the same set of source and target state pairs therefore drive the same column of the FSM output table, bit for bit, and the parallel operand trees of a shared functional unit are the ordinary case, because both operands of the same operations move on the same state transitions. This is the confusion the reference node took out of the dominator allocation, in the other half of the tool: how many users reach a thing is not how many instances of it exist. ShareMuxSelectors groups the multiplexer selectors by that set of state pairs after mux_interconnection, keeps one port per group and points every other multiplexer of the group at it, so the duplicates vanish from the controller and from the datapath interface. No multiplexer is added or removed and no activation set is merged or widened; only the wire into a select pin is shared, the way the clock port already fans out. Write enables, functional unit selectors and the unbounded handshake ports are left alone, and a selector that is never asserted keeps its own port. Area should fall with the decodes and the nets that go, and the period should fall with the fan-out that present_state drives, which is the path every node in this neighbourhood reports as critical; cycles and control steps should not move at all.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f9298638d44c932576125046d040840707d11391
+
+parent commit: ad9fd268dbe2d628b88da3432690532c1b304995
+
+operator: e2 07b318ccebb628d0fab47920d9a1842de4ed5d0f
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.38,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.557032060517; best 0.539392698421
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The patch reaches the netlist and the mechanism fired at the size it was meant to. rtl.diff in the attribution trial flags/t001 carries 184 output selector_MUX declarations removed against 115 added, a net 69 of the 195 multiplexer selector outputs of the controller gone, about a third, and the same diff drops 552 selector_MUX port and wire declarations for 345 across the controller, the datapath and the top. Nothing structural moved, exactly as the hypothesis required: 195 muxes, 272 modules, 35 registers against a lower bound of 34, 222 storage values, 92 states, 78 control steps, 60880 cycles and zero performance conflicts. It still rejects. Attribution is 0.557032060517 against a bar of 0.539392698421, 3.27 percent short, and it loses on time while winning on area: 57446.957 area against 58330.609 for the incumbent, 1.51 percent less, but 3.874929 ns against 3.628038 ns at 60880 cycles against 60885, so execution time is 6.8 percent longer. The reason is legible in the timing report and it is the lesson of this node: all ten reported paths still start at Controller_i.present_state bit 3 and end at a datapath register input, at 3.81 to 3.84 ns. Merging identical decodes deletes duplicate copies of a signal, which is an area and a fan-out lever, but it cannot narrow the widest decode, and the widest decode is what sets the delay. Selector count and selector depth are different levers; gen-20 moved the second one by reordering which source sits on the silent F input, and this node moved only the first. The tuned score is 0.551288 from proposal 1, flags/t003, clock_scale 1.38 alone, 1.03 percent better than the attribution trial and still 2.21 percent above the bar, with area 57345.875, period 3.811829 and 36 performance conflicts. The clock ladder on this compiler rises monotonically above 1.48 and the optimum sits at the low end: 1.38 at 0.551288, 1.45 at 0.556628, 1.48 at 0.551825, 1.52 at 0.557032, 1.55 at 0.563135, 1.58 at 0.569269, so 1.52 is on the wrong side of the peak for this compiler and the useful window is 1.38 to 1.48. The one new knob result is fsm_encoding=one-hot, measured on this pair for the first time, and it is dead at every clock point: 0.596419 at 1.52 in flags/t008, 0.588392 at 1.48 in flags/t009 and 0.584190 at 1.38 in flags/t010, each about 6 to 7 percent worse than auto at the same clock. gen-62 had ruled out binary; one-hot is now ruled out too, so fsm_encoding is exhausted on this pair and no later node should spend a trial on it. The reference trial is 0.781798. For the tree: selector sharing is cheap, correct and worth keeping in any descendant that wants area, but on its own it does not buy period here, and the next step on this path is the depth of the surviving decodes rather than their number.
+
+targeted files: src/HLS/binding/interconnection/conn_binding.cpp, src/HLS/binding/interconnection/conn_binding.hpp, src/HLS/binding/interconnection/mux_connection_binding.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/interconnection/conn_binding.cpp b/src/HLS/binding/interconnection/conn_binding.cpp
+index dd317f8b0..4e35c17ea 100644
+--- a/src/HLS/binding/interconnection/conn_binding.cpp
++++ b/src/HLS/binding/interconnection/conn_binding.cpp
+@@ -61,6 +61,7 @@
+ #include "custom_set.hpp"
+ #include <algorithm>
+ #include <list>
++#include <set>
+ #include <tuple>
+ #include <utility>
+ #include <vector>
+@@ -226,6 +227,67 @@ generic_objRef conn_binding::bind_selector_port(conn_binding::direction_type dir
+    return selectors[dir][std::make_pair(port, 0)] = port;
+ }
+ 
++unsigned int conn_binding::ShareMuxSelectors()
++{
++   const auto dir_it = selectors.find(conn_binding::IN);
++   if(dir_it == selectors.end())
++   {
++      return 0;
++   }
++
++   /// The activations of a multiplexer selector, reduced to what the controller reads out of them: the set of
++   /// transitions the selector is asserted on. A target state equal to the invalid state means every
++   /// transition out of the source state, and is kept as it stands so that it only ever matches another
++   /// selector asserted the same way.
++   using activation_key = std::set<std::pair<FSMInfo::state_descriptor, FSMInfo::state_descriptor>>;
++
++   std::map<activation_key, generic_objRef> representative;
++   std::vector<std::pair<generic_objRef, unsigned int>> dropped;
++
++   for(const auto& s : dir_it->second)
++   {
++      const auto port = GetPointer<commandport_obj>(s.second);
++      if(!port || port->get_command_type() != commandport_obj::SELECTOR)
++      {
++         continue;
++      }
++      /// a SELECTOR port is bound either to a multiplexer or to a functional unit with several operations;
++      /// only the multiplexer ones are a pure function of the activations below
++      auto* const mux = GetPointer<mux_obj>(s.first.first);
++      if(!mux)
++      {
++         continue;
++      }
++      activation_key key;
++      for(const auto& a : port->get_activations())
++      {
++         key.insert(std::make_pair(std::get<0>(a), std::get<1>(a)));
++      }
++      if(key.empty())
++      {
++         /// a selector that is never asserted is left with its own port, so that nothing here depends on how
++         /// the controller treats a constant command
++         continue;
++      }
++      const auto rep = representative.find(key);
++      if(rep == representative.end())
++      {
++         representative.emplace(std::move(key), s.second);
++         continue;
++      }
++      /// the representative's port already computes this signal: wire this multiplexer to it and drop the
++      /// duplicate, which removes one controller output, one decode, one datapath port and one top level net
++      mux->set_selector(rep->second);
++      dropped.push_back(s.first);
++   }
++
++   for(const auto& d : dropped)
++   {
++      dir_it->second.erase(d);
++   }
++   return static_cast<unsigned int>(dropped.size());
++}
++
+ bool conn_binding::check_pv_allconnected(structural_objectRef port_i)
+ {
+    bool allconnected = true;
+diff --git a/src/HLS/binding/interconnection/conn_binding.hpp b/src/HLS/binding/interconnection/conn_binding.hpp
+index 9f7ea1577..e1890ddfd 100644
+--- a/src/HLS/binding/interconnection/conn_binding.hpp
++++ b/src/HLS/binding/interconnection/conn_binding.hpp
+@@ -258,6 +258,33 @@ class conn_binding
+ 
+    generic_objRef bind_selector_port(direction_type dir, unsigned int mode, const generic_objRef elem, unsigned int op);
+ 
++   /**
++    * Let one selector port drive every multiplexer that needs the same control signal.
++    *
++    * bind_selector_port above keys a SELECTOR command port on the multiplexer object, so each multiplexer of
++    * each multiplexer tree gets a port of its own: a controller output bit, a decode out of present_state, a
++    * datapath input port and a top level net, one set per multiplexer. The controller builds that bit from
++    * nothing but the port's activations: the output is one when an activation's source state is the state
++    * being encoded and the activation's target state is either the transition's target or the invalid state.
++    * The variable an activation carries is used only in a debug message, and the operation vertex of a
++    * multiplexer activation is always the null vertex. Two selector ports whose activations hold the same set
++    * of source and target state pairs therefore produce the same column of the FSM output table, bit for bit.
++    *
++    * How many multiplexers need a signal is not how many copies of that signal exist. The parallel operand
++    * trees of a shared functional unit are the ordinary case: both operands of the same operations move in the
++    * same state transitions, so the multiplexers at matching positions of the two trees are asserted and
++    * released together and the controller decodes the same condition once per tree.
++    *
++    * Group the multiplexer selectors by that set of state pairs, keep one port per group and point every other
++    * multiplexer of the group at it. The datapath is unchanged: no multiplexer is added or removed, only the
++    * wire into its select pin is shared, and a port that fans out to several sub-module ports is what the
++    * clock already is. Only ports of mode SELECTOR that belong to a multiplexer are considered, so write
++    * enables, functional unit selectors and the unbounded handshake ports are left alone.
++    *
++    * @return the number of selector ports dropped
++    */
++   unsigned int ShareMuxSelectors();
++
+    void bind_command_predicate(gc_vertex_descriptor ver, const generic_objRef& predicate_port)
+    {
+       command_predicates[ver] = predicate_port;
+diff --git a/src/HLS/binding/interconnection/mux_connection_binding.cpp b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+index bcaf78c71..577875c84 100644
+--- a/src/HLS/binding/interconnection/mux_connection_binding.cpp
++++ b/src/HLS/binding/interconnection/mux_connection_binding.cpp
+@@ -164,6 +164,10 @@ DesignFlowStep_Status mux_connection_binding::InternalExec()
+ 
+    create_connections();
+    auto mux = mux_interconnection();
++   /// Every multiplexer above was given a selector port of its own. The controller builds that port's value
++   /// from its activations alone, so multiplexers asserted on the same state transitions need one signal
++   /// between them, not one each; share it before the command ports are created.
++   const auto shared_selectors = HLS->Rconn->ShareMuxSelectors();
+ 
+    if(output_level >= OUTPUT_LEVEL_MINIMUM and output_level <= OUTPUT_LEVEL_PEDANTIC)
+    {
+@@ -180,6 +184,8 @@ DesignFlowStep_Status mux_connection_binding::InternalExec()
+                          HLSMgr->CGetFunctionBehavior(funId)->CGetBehavioralHelper()->GetFunctionName() + ":");
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                      "---Number of allocated multiplexers (2-to-1 equivalent): " + std::to_string(mux));
++      INDENT_OUT_MEX(OUTPUT_LEVEL_PEDANTIC, output_level,
++                     "---Number of multiplexer selectors shared: " + std::to_string(shared_selectors));
+       INDENT_OUT_MEX(OUTPUT_LEVEL_PEDANTIC, output_level,
+                      "---Total number of bit-level multiplexers: " + STR(HLS->Rconn->determine_bit_level_mux()));
+ 

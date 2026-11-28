@@ -1,0 +1,199 @@
+# jacobi-1d, generation 20
+# commit d5f14d3267d684706996f034983e7ca109e103fd
+
+experiment: polybench-lane-b__nangate45__jacobi-1d
+
+itr-count: 20
+
+summary: in chordal coloring break the affinity ties by the bits the register would gain, so a value joins the equally affine conflict free register that is already wide enough to hold it
+
+hypothesis: the three nodes on this path agree on where the room is. gen-04 earned its accept with the affinity gradient and a lowest conflict free index fallback, and gen-07 and gen-10 both replaced that fallback with a producer group count ranking, in opposite directions, and both lost 18 percent of cost at a distance of 0.00017 from each other: the count is worth nothing in either direction. What gen-04 left behind is register bits. It went 44 to 59 registers but 679 to 1184 flip flops, so the average bound value grew wide, and a register costs the width of the widest value bound to it. Width decides nothing in the heuristic today: get_compatibility_weight pays 5 only for two values written by the same bound functional unit instance or a phi reading the other and 1 once the producers differ, so it ties constantly and the tie falls to the lowest color index, which knows nothing about width, and a 32 bit value can widen an 8 bit register by 24 bits for no affinity at all. Width is not a proxy for anything here, it is the flip flop count itself, the register file costing the sum over the colors of the widest value each holds. So the affinity gradient stays the primary key and the equally affine conflict free colors are ranked by the bits that color would gain, max(0, width of this value minus the current width of the color), lowest first, lowest index among equals: a color already at least as wide wins outright, and when none is, the widest color gains the fewest bits. The first fit opening condition is untouched, so the register count stays where greedy puts it, and the schedule is fixed before register binding runs, so cycles cannot move. The flip flop count and the sequential area should fall.
+
+suite fingerprint: d35d6f0a0d73c586fb19dafb22ae792460e9c82759986a7cdfbe412dec6fbea3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: cdecc46dd4cbdbae0e7e480bd95e6f2a2097669f
+
+parent commit: 60394264d43cff5e7bfd6940b5c1567b27eb02b9
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.7,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.7,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":400,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.462432340212; best 0.464299042558
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: the patch earns the accept on its own, narrowly, and it does so for a reason the hypothesis did not name. The attribution trial flags/t001, the candidate under the incumbent flags, costs 0.462432 against the incumbent bar 0.464299, 0.4 percent below it, and the tuned score 0.454639 adds a further 1.7 percent on top. Like for like against the incumbent gen-04 under these same flags, the binding is the same size in every count: 204 storage values, 59 registers at a lower bound of 54, 130 muxes and an estimated mux area of 20273, all identical, and the schedule is untouched as predicted, 2562 cycles, 22 control steps, 54 states, both loops at II 2. So the tie break only changed which value sits in which register. The bits it was aimed at barely moved: flip flops 1184 to 1181 and the synthesized DFF_X1 count 920 to 916, sequential area 4165.56 to 4147.47 um2, three bits out of 1184, because the conflict graph leaves few equally affine colors that differ in width. The win is the path instead: the achieved period falls 2.7947 to 2.7412 ns, 1.9 percent, which at fixed cycles is 1.9 percent of latency and pays for 0.5 percent more area, 25617 to 25754 um2, where MUX2_X1 cells rise 1399 to 1478 at an unchanged mux count. Packing a value into a register that already covers it shortens that register input path even when it saves no flip flop. All 9 trials were measured and none failed. The winner is flags/t003, clock_scale=1.7, at tuned 0.454639, which trades 2562 cycles for 2602 and 59 registers for 69 at a lower bound of 68 but cuts the mux area 20273 to 16587, the muxes 130 to 120 and the path to 2.5250 ns, the same value that won for both nodes on this path. clock_scale=1.8 at 0.553195 is far worse, so 1.7 is a narrow basin and not a slope. shared_input_registers=True, which feeds the very weight this heuristic reads, costs 0.468462 alone and 0.456633 with clock_scale=1.7, above the attribution trial and above t003 in both cases, so it still does not pay. inline_max_cost=600 at t007 is a dead tie with t003, and constmultdiv_score=area at t008 and delay at t009 are dead ties with the attribution trial, all three inert. The reference trial at 1.016063 shows the pair still depends on its tuned configuration. What this node leaves open is that the width tie break is starved: the affinity gradient ranks first and almost always decides, so the next step here is to let the width enter the primary comparison, as a cost in bits traded against the affinity weight, rather than only after it.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 4762de572..322933bfa 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -37,6 +37,7 @@
+ #include "liveVariables.hpp"
+ #include "reg_binding.hpp"
+ #include "storage_value_information.hpp"
++#include "structural_objects.hpp"
+ #include "utility.hpp"
+ 
+ #include <algorithm>
+@@ -164,41 +165,52 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+       }
+    }
+ 
+-   /// Affinity driven sequential coloring over the maximum cardinality search order, with a
+-   /// bounded number of producer groups per register.
++   /// Affinity driven sequential coloring over the maximum cardinality search order, with the
++   /// equally affine registers ranked by the bits the register would gain.
+    /// A plain first fit greedy takes the lowest conflict free color, so it decides how many
+    /// registers are used but not which values share one: values produced by the same
+    /// functional unit get scattered, and every register input and output then needs a wider
+-   /// mux. Affinity alone is a thin signal, because get_compatibility_weight pays 5 only for
+-   /// two values written by the same bound functional unit instance (or a phi reading the
+-   /// other) and 1 once the producers differ: a value whose own producer has no conflict free
+-   /// register left falls into the lowest conflict free one whatever that register already
+-   /// holds, and that register input mux gains yet another source.
+-   /// Each color tracks its distinct producer groups, one representative value per group, and
+-   /// a value prefers, among the conflict free colors, one already holding its own producer
+-   /// group. Among the colors of one class the producer group count decides, and this tune
+-   /// turns that preference around: the most diverse color wins, not the least diverse one.
+-   /// A register costs its own width, the widest value bound to it, plus its input mux, and
+-   /// not its producer count. A color already serving many producer groups is already wide
+-   /// and its input mux is already wide, so one more value there costs one mux input, while
+-   /// the same value put in a lean color widens a second register and pays its bits in full.
+-   /// A group cap is left out: a ranking that already orders the colors by their group count
+-   /// cannot be changed by a cap on that same count, since the cap boundary and the count
+-   /// agree on which of two colors comes first.
++   /// mux. So a value joins the conflict free register holding the value it is most
++   /// compatible with, as scored by the storage value compatibility weight (same producing
++   /// unit instance, common inputs, producer/consumer pair). That affinity gradient is the
++   /// primary key and it stays untouched.
++   /// What it does not price is register bits. A register is as wide as the widest value
++   /// bound to it and costs that many flip flops, while get_compatibility_weight pays 5 only
++   /// for two values written by the same bound functional unit instance (or a phi reading the
++   /// other) and 1 once the producers differ, so the weight ties constantly and the tie falls
++   /// to the lowest color index, which knows nothing about width. A wide value then lands in
++   /// a narrow register and widens it by the whole difference, for no affinity at all.
++   /// Width is not a proxy for anything here, it is the flip flop count itself: the register
++   /// file costs the sum over the colors of the widest value each holds. So among the conflict
++   /// free colors of equal, maximal affinity the ranking is by the bits that color would gain,
++   /// max(0, width of this value - current width of the color), lowest first, and the lowest
++   /// color index among equals. A color already at least as wide as this value gains nothing
++   /// and wins outright; when none is, the widest color gains the fewest bits and wins. Over
++   /// the order this packs the wide values together and leaves the narrow colors narrow,
++   /// instead of paying each wide value twice.
+    /// A new color is still opened under exactly the first fit condition, when no existing
+-   /// color is conflict free, so the register count stays where greedy puts it.
++   /// color is conflict free, so the register count stays where greedy puts it, and the
++   /// schedule is already fixed when register binding runs, so cycles cannot move.
+    const auto& svi = HLS->storage_value_information;
+-   /// two values count as the same producer group from this compatibility weight up
+-   const int same_producer_weight = 5;
++   const auto BH = HLSMgr->CGetFunctionBehavior(funId)->CGetBehavioralHelper();
++   /// the width in bits of every storage value, the same size reg_binding charges a register
++   std::vector<unsigned long long> value_width(cg_num_vertices, 0);
++   for(unsigned int sv_index = 0; sv_index < cg_num_vertices; ++sv_index)
++   {
++      structural_type_descriptor value_type(svi->get_variable(sv_index).first, BH);
++      value_width[sv_index] = STD_GET_SIZE(&value_type);
++   }
+    cg_vertices_size_type num_colors = 0;
+-   /// one representative value per producer group of each color
+-   std::vector<std::vector<unsigned int>> color_groups;
++   std::vector<std::vector<unsigned int>> color_members;
++   /// the widest value bound to each color so far, what that register costs today
++   std::vector<unsigned long long> color_width;
+    std::vector<bool> is_colored(cg_num_vertices, false);
+    std::vector<bool> conflicting_color;
+    for(unsigned int order_index = 0; order_index < cg_num_vertices; ++order_index)
+    {
+       const auto vx = vertex_order[order_index];
+       const auto vx_index = static_cast<unsigned int>(get(boost::vertex_index, cg, vx));
++      const auto vx_width = value_width[vx_index];
+       /// the colors taken by a value this one conflicts with
+       conflicting_color.assign(num_colors, false);
+       for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
+@@ -209,58 +221,44 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+             conflicting_color[color_vec[adj_index]] = true;
+          }
+       }
+-      /// rank the colors left: this value's own producer group first, then any other color;
+-      /// within a class the most diverse color wins, lowest index among equals
++      /// among the colors left, the one holding the most compatible value; among those, the
++      /// one gaining the fewest bits, lowest index among equals
+       bool color_found = false;
+       cg_vertices_size_type chosen_color = 0;
+-      int best_class = -1;
+-      size_t best_groups = 0;
++      int best_affinity = 0;
++      unsigned long long best_added_bits = 0;
+       for(cg_vertices_size_type c = 0; c < num_colors; ++c)
+       {
+          if(conflicting_color[c])
+          {
+             continue;
+          }
+-         bool same_group = false;
+-         for(const auto rep : color_groups[c])
++         int affinity = 0;
++         for(const auto member : color_members[c])
+          {
+-            if(svi->get_compatibility_weight(vx_index, rep) >= same_producer_weight)
+-            {
+-               same_group = true;
+-               break;
+-            }
++            affinity = std::max(affinity, svi->get_compatibility_weight(vx_index, member));
+          }
+-         const auto groups = color_groups[c].size();
+-         const int color_class = same_group ? 1 : 0;
+-         if(!color_found || color_class > best_class || (color_class == best_class && groups > best_groups))
++         /// the bits this register would gain by holding this value too
++         const auto added_bits = vx_width > color_width[c] ? vx_width - color_width[c] : 0ull;
++         if(!color_found || affinity > best_affinity ||
++            (affinity == best_affinity && added_bits < best_added_bits))
+          {
+             color_found = true;
+             chosen_color = c;
+-            best_class = color_class;
+-            best_groups = groups;
++            best_affinity = affinity;
++            best_added_bits = added_bits;
+          }
+       }
+       if(!color_found)
+       {
+          chosen_color = num_colors;
+          ++num_colors;
+-         color_groups.resize(num_colors);
+-      }
+-      /// the value joins a producer group of the chosen color or starts a new one there
+-      bool joins_group = false;
+-      for(const auto rep : color_groups[chosen_color])
+-      {
+-         if(svi->get_compatibility_weight(vx_index, rep) >= same_producer_weight)
+-         {
+-            joins_group = true;
+-            break;
+-         }
+-      }
+-      if(!joins_group)
+-      {
+-         color_groups[chosen_color].push_back(vx_index);
++         color_members.resize(num_colors);
++         color_width.resize(num_colors, 0);
+       }
+       color[vx] = chosen_color;
++      color_members[chosen_color].push_back(vx_index);
++      color_width[chosen_color] = std::max(color_width[chosen_color], vx_width);
+       is_colored[vx_index] = true;
+    }
+ 

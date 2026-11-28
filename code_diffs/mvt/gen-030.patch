@@ -1,0 +1,120 @@
+# mvt, generation 30
+# commit 99f477321d9b37c50678f484461fbaf89314e4ec
+
+experiment: polybench-lane-e__nangate45__mvt
+
+itr-count: 30
+
+summary: a callee that one caller builds several copies of is shared inside that caller when its own body is large enough to pay for the collapse, instead of being skipped for having no second caller
+
+hypothesis: the parent reads a callee body size off its control flow graph to decide that sharing cannot pay, and spends that property on only one of the two rules in this pass. The second rule, in the allocation loop, skips a callee used by exactly one function when that function is where the single copy would go, reading no second caller as nothing to share, because the proxy loop below would have nobody to serve. That misses the other way a callee multiplies: num_instances counts one copy per direct call point, so a callee reached from several call points inside its one caller is built several times over, and mapping it shared collapses those copies into one module without adding a single proxy, since proxies go only to callers other than the allocation site and there are none. Whether the collapse pays is the same size question the simple-callee test answers on the admission side, so the new mechanism is the complement of it: an implementation above the eight-operation threshold is worth collapsing, while a handful of operations is cheaper replicated than reached through the input multiplexers one shared copy needs. The skip therefore stands as it stands today unless there is more than one copy to collapse and the body is large enough for the collapse to pay, and the callee ids are recorded beside fun_dom_map so the allocation loop can read the body the way the admission test reads it. The metric is area, which carries 0.4 of the cost: one body instead of several of the same callee. The risk is latency, because one instance serialises the call points. On mvt under the incumbent configuration this is expected to be inert, since inline_max_cost=200 inlines both soft-float helpers and leaves one vertex in the call subgraph, so the proposals go to the two knobs in this stage this pair has never moved and to the one configuration, function_proxy with inline_max_cost at or below 150, where gen-27 showed this component executes at all.
+
+suite fingerprint: bbf7feed0ac431bb5b2ec3ecb833a4dee872c72c0874bba82e715a16205d14a3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 808511e250f0bc0108e8e8ce990862b8f9e2d7e9
+
+parent commit: 3f4e3d35e0197a24f8a957cd43f5d9398b4c7469
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":200,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.489449383481; best 0.460863380111
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.489449383481 against a bar of 0.460863380111, so reject, and the tuned score is the same 0.489449383481 because no proposal beat the attribution trial, which is itself the winner t001. Under the incumbent configuration the patch cannot execute: inline_max_cost=200 inlines both soft-float helpers, kernel_mvt is the only vertex of the call subgraph, and Exec continues at its own num_vertices below 2 check. The attribution digest is accordingly the inert design gen-27 and gen-28 measured on this configuration, to the digit: 15865.836 of area, 2925 cycles, 10 control steps, 11 states, 25 registers, 596 flip-flops, 503 MUX2_X1, 35 muxes, 812 performance conflicts, II 2 on BB6, a 2.33 ns path and 7.63 ns of slack on the scheduled 10 ns clock. The rtl.diff is against the incumbent gen-26 rather than against the parent, and what it carries is gen-26 own register packing, which this branch does not have. What this generation adds is a measurement on the one configuration where this component is live, and it is a clean negative. gen-27 recorded 0.5554655047660233 with 13754.062 of area, 2962 cycles and a 4.57 ns path for function_proxy=True at inline_max_cost=100 and again at 150; the same two configurations here, t006 and t007, both give 0.7345529601127123 with 14926.59 of area and 5737 cycles, II 4 against a minimum of 2 on BB6, 17 states against 11, 16 registers, 512 flip-flops, and a critical path that now starts inside a single p_float_adde8m23b_127nih_instance. The collapse therefore does execute, and it loses on both metrics at once: one shared instance serialises the two call points, so the cycles nearly double, and the input multiplexers, the extra states and the handshake cost more area than the duplicate body saved. gen-21 module allocation patch is in this compiler and not in gen-27, so the 0.179 is not this patch alone, but the direction is not in doubt, and the finding is that sharing a soft-float core inside its one caller is worse than replicating it. That closes the one-caller skip gen-27 pointed a successor at, and with the admission test already closed by gen-24 and gen-27 this component now has no live lever left on mvt. Rescheduling that region tighter does not rescue it either: clock_scale=1.5 on top of it, t008, is 0.8475114131230339. Two knob findings stand on their own. constmul_enable is live and the incumbent value is the better one, since constmul_enable=False, t004, is 0.5015786229592941 against 0.489449383481, which makes it the only low-level knob besides enable_fsmx that changes this design at the incumbent point. constmul_kcm_enable is dead, t003 reproducing the attribution trial exactly, and dead in combination, t005 with constmultdiv_score=area reproducing it as well, so the last knob in this stage that had never been moved is now closed. The reference trial is 0.9588955722924843.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e1500369f..f4eb1cd67 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -152,6 +152,23 @@ bool has_simple_body(const HLS_managerRef& HLSMgr, unsigned int called_fu_id)
+    }
+    return true;
+ }
++
++/// True where the callee has an implementation and that implementation is above the size above: a body with
++/// enough hardware in it that replacing several copies of it with one is worth the multiplexers the one copy
++/// is reached through. This is the other side of the same measurement, and it is deliberately not the
++/// negation of the test above: a callee with no implementation to count answers false to both, because a
++/// declaration has no body to collapse.
++bool has_shareable_body(const HLS_managerRef& HLSMgr, unsigned int called_fu_id)
++{
++   return HLSMgr->CGetFunctionBehavior(called_fu_id)->CGetBehavioralHelper()->has_implementation() &&
++          !has_simple_body(HLSMgr, called_fu_id);
++}
++
++/// Smallest number of copies of a callee that one caller must hold before collapsing them into a single
++/// shared module can pay for itself. One copy is nothing to collapse: the shared module would be that same
++/// copy, reached through input multiplexers it does not need today. Two or more is a saving of at least one
++/// body against the multiplexers of one sharing point.
++constexpr unsigned int COLLAPSIBLE_COPIES_IN_ONE_CALLER = 2;
+ } // namespace
+ 
+ bool fun_dominator_allocation::HasToBeExecuted() const
+@@ -320,6 +337,10 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       CustomMap<std::string, CustomOrderedSet<CallGraph::vertex_descriptor>> fun_dom_map;
+       CustomMap<std::string, CustomOrderedSet<unsigned int>> where_used;
+       CustomMap<std::string, bool> indirectlyCalled;
++      /// The function id each admitted callee name stands for, so that the allocation loop below can read the
++      /// callee's own body the way the admission test above reads it. The name is what the maps of this pass
++      /// are keyed by; the id is what the behavior of the callee is reached through.
++      CustomMap<std::string, unsigned int> callee_ids;
+ 
+       std::list<CallGraph::vertex_descriptor> topology_sorted_vertex;
+       subgraph.TopologicalSort(topology_sorted_vertex);
+@@ -406,6 +427,7 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                    ))
+                {
+                   fun_dom_map[called_fu_name].insert(vert_dominator);
++                  callee_ids[called_fu_name] = called_fu_id;
+                   const auto& info = subgraph.CGetEdgeInfo(eo);
+ 
+                   if(info.direct_call_points.size())
+@@ -563,11 +585,35 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                                HLSMgr->CGetFunctionBehavior(funID)->CGetBehavioralHelper()->GetFunctionName());
+             THROW_ASSERT(where_used.at(fu_name).size() > 0 || indirectlyCalled.at(fu_name),
+                          fu_name + " not used anywhere");
++            /// One caller, and that caller is where the single copy would go. The stock rule skips here,
++            /// reading "no second caller" as "nothing to share", because the proxy loop below has nobody to
++            /// serve. What it misses is the other way a callee multiplies: num_instances counts one copy per
++            /// direct call point, so a callee reached from several call points inside its one caller is built
++            /// several times over, and mapping it shared collapses those copies into one module without adding
++            /// a single proxy, since the loop below adds them only to callers other than funID and there are
++            /// none. Whether that collapse pays is the size question the simple-callee test above already
++            /// answers on the admission side: a body of a handful of operations is cheaper replicated than
++            /// reached through the input multiplexers one shared copy needs, while a body above that threshold
++            /// -- a soft-float core, an arithmetic chain, anything with a loop or a memory access -- is worth
++            /// collapsing. So the skip stands, as it stands today, unless there is more than one copy to
++            /// collapse and the callee's own body is large enough for the collapse to pay.
+             if(where_used.at(fu_name).size() == 1 && funID == *where_used.at(fu_name).begin())
+             {
++               const auto copies_it = num_instances.find(fu_name);
++               const auto copies = copies_it != num_instances.end() ? copies_it->second : 1u;
++               const auto callee_id_it = callee_ids.find(fu_name);
++               const auto collapse_pays = copies >= COLLAPSIBLE_COPIES_IN_ONE_CALLER &&
++                                          callee_id_it != callee_ids.end() &&
++                                          has_shareable_body(HLSMgr, callee_id_it->second);
++               if(!collapse_pays)
++               {
++                  INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                                 "---Skipped because called only by one other function");
++                  continue;
++               }
+                INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
+-                              "---Skipped because called only by one other function");
+-               continue;
++                              "---Shared inside its only caller: " + STR(copies) +
++                                  " copies of a body worth collapsing");
+             }
+             const auto fnode = HLSMgr->get_ir_manager()->GetFunction(fu_name);
+             if(fnode && HLSMgr->hasToBeInterfaced(fnode->index))

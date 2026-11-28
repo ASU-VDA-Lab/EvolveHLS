@@ -1,0 +1,142 @@
+# deriche, generation 32
+# commit 3faaf29b12cdd500804cf824657eee3ce5004040
+
+experiment: polybench-lane-d__nangate45__deriche
+
+itr-count: 32
+
+summary: the list scheduler ranks the ready operations of equal priority by how many data transfers each one feeds, busiest first, instead of by operation name
+
+hypothesis: Under --parametric-list-based=1 the metric is STATIC_FIXED, which reads the priority of every operation out of the scheduling constraints map. No constraints file is given, so the lookup inserts zero for every operation and all priorities are equal, and PrioritySorter then settles the whole ready order on a vertex_name string compare, an order that knows nothing about the dependence structure or about how much traffic an operation carries. That is the complaint gen-20 made about to_allocate following the order of the srcs map, carried into the scheduler. With --channels-number=1 each memory unit admits one operation per control step, so that name order decides which load takes the single channel, and a load that many operations wait on can sit behind one that nothing waits on. Rank the ready list inside each priority group by the number of outgoing data flow edges, most first, so the operation that unblocks the most consumers takes the scarce slot and the larger fan-out cone starts earlier. The metric this should move is latency at weight 0.6, through both of its terms: a schedule that closes in fewer control steps is fewer FSM states, which is fewer cycles and also a narrower decode out of present_state, the path every node in this neighbourhood reports critical. The existing priority value stays the primary key, so the mobility metrics keep deciding what they already decide and only ties move, and vertex_name stays the last key so the order is still total.
+
+suite fingerprint: 068061fc4b161d2c9feef9a41651ccf9dfc4c6a292b58dc6191e2e1d5393c707
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: bd1890c34db05e9673d42de4e4ff4da8b16e5856
+
+parent commit: 892a97dfb257bdfd3fbc0f2ae308999dc363ecef
+
+operator: e2 45d772bd86d9a0f53da5ca74ec3420e6cd84a968
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_11:1","clock_scale":1.2,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":true,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.579923660626; best 0.539762466244
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.579923660626 against a bar of 0.539762466244 and rejects. The patch is inert. Every field of the attribution digest is the one the parent reported: modules 272, muxes 239, registers 35 against a lower bound of 35, states 120, control steps 80, cycles 57605, storage values 563, area 63811.801 and zero performance conflicts; and the attribution score, the tuned score 0.551886080660 and the reference 0.761158820438 reproduce the three numbers of gen-23 to every digit, down to the winning trial being clock_scale 1.20 at 59287 cycles and 61338.531 area. The ready order never reached the netlist, and the tie-break was certainly consulted: under list1 the metric is STATIC_FIXED, the constraints map holds no entry for any of the 334 operations, the lookup inserts zero for all of them, and the first key is therefore equal on every comparison. A netlist identical to the parent then says the second key was equal too and the comparator fell through to the stock vertex_name key on the pairs that decided the schedule. The probable reason is in the fu counts: ASSIGN_GATE 301 and UUdata_converter_FU 432, a region of single-use assignments and converters where the data flow out-degree is one almost everywhere, so counting outgoing DFG edges does not separate the ready operations. The direction is not dead, only this ranking key is. gen-09 is the proof: an accepted node that replaced the same all-zero STATIC_FIXED priority with a computed height, and it moved control steps 76 to 79, states 90 to 93, muxes 192 to 201 and the critical path down 1.36 percent, so a priority that varies across the region does reach this netlist. A later scheduling node should rank by a length through the dependence graph, not by a local degree. The flag search is the useful half of this generation. Four proposals walked clock_scale: 1.20 at 0.551886, 1.25 at 0.558200, 1.33 at 0.577895, 1.45 at 0.589445, against the incumbent 1.52 at 0.579924, so the minimum is 1.20 and the curve is not monotone between 1.33 and 1.52. Two knobs were measured on this pair for the first time and both lose. cprf 0.9 at flags/t007 scores 0.583831, 0.7 percent worse than leaving it at 1.0, and the digest says why it cannot help: 80 control steps and 57606 cycles against 57605, so the schedule does not move at all, while area rises 63811.801 to 64512.445, a 1.1 percent bill for nothing; paired with clock_scale 1.30 at flags/t008 it is 0.555305, still above the plain 1.20. mux_margins 0.2 at flags/t009 scores 0.777703, 34 percent worse, and with clock_scale 1.30 at flags/t010 it is 0.875256, 51 percent worse: charging EstimateControllerDelay to every operation stops chaining almost entirely, control steps go 80 to 138, states 120 to 214 and cycles 57605 to 121412, and the 2.95 ns period it buys nowhere near pays for twice the cycles. No later node on this pair should spend a trial on mux_margins. The winner is proposal 1, clock_scale 1.20 at flags/t003, 0.551886, which is 4.8 percent below the attribution trial but still 2.2 percent above the bar, so nothing is adopted.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp, src/HLS/scheduling/parametric_list_based.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..36cf4effe 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -67,10 +67,31 @@
+ 
+ #if !HAVE_UNORDERED
+ PrioritySorter::PrioritySorter(refcount<priority_data<int>> _priority, const OpGraph& _op_graph)
+-    : priority(std::move(_priority)), op_graph(_op_graph)
++    : priority(std::move(_priority)),
++      op_graph(_op_graph),
++      transfer_counts(new CustomUnorderedMap<OpGraph::vertex_descriptor, size_t>())
+ {
+ }
+ 
++size_t PrioritySorter::GetTransferCount(OpGraph::vertex_descriptor v) const
++{
++   const auto cached = transfer_counts->find(v);
++   if(cached != transfer_counts->end())
++   {
++      return cached->second;
++   }
++   size_t transfers = 0;
++   for(const auto& oe : op_graph.out_edges(v))
++   {
++      if(op_graph.GetSelector(oe) & DFG_SELECTOR)
++      {
++         ++transfers;
++      }
++   }
++   transfer_counts->operator[](v) = transfers;
++   return transfers;
++}
++
+ bool PrioritySorter::operator()(OpGraph::vertex_descriptor x, OpGraph::vertex_descriptor y) const
+ {
+    const auto x_priority = priority->operator()(x);
+@@ -79,6 +100,28 @@ bool PrioritySorter::operator()(OpGraph::vertex_descriptor x, OpGraph::vertex_de
+    {
+       return x_priority > y_priority;
+    }
++   /// Order the ready operations of equal priority by how many data transfers each one feeds, busiest first.
++   ///
++   /// This set is the ready list of one functional unit type, and its first element is the operation the
++   /// scheduler takes for the next free instance of that unit. The primary key above is left alone, so the
++   /// mobility metrics keep deciding what they already decide and only their ties move here. What the tie
++   /// used to be decided by is the vertex name: with the fixed metric the constraints map holds no entry for
++   /// any operation, every priority is the zero that lookup inserts, and the whole ready order is then a
++   /// string compare on names, which knows nothing about the dependence structure or about how much traffic
++   /// an operation carries.
++   ///
++   /// The number of outgoing data flow edges is that traffic: it is how many later operations read this
++   /// result, so it is how many of them this one operation blocks while it waits. When the unit has few
++   /// instances, one operation enters the step and the rest are held, so taking the busiest first starts the
++   /// larger fan-out cone earlier and the schedule closes in fewer control steps. Fewer control steps are
++   /// fewer FSM states, which is fewer cycles and a narrower decode out of present_state into the datapath.
++   /// The name compare stays as the last key, so the order is still total and still deterministic.
++   const auto x_transfers = GetTransferCount(x);
++   const auto y_transfers = GetTransferCount(y);
++   if(x_transfers != y_transfers)
++   {
++      return x_transfers > y_transfers;
++   }
+    return op_graph.CGetNodeInfo(x).vertex_name < op_graph.CGetNodeInfo(y).vertex_name;
+ }
+ #endif
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..cd8fb7244 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -32,7 +32,9 @@
+ #ifndef PARAMETRIC_LIST_BASED_HPP
+ #define PARAMETRIC_LIST_BASED_HPP
+ 
++#include <cstddef>
+ #include <iosfwd>
++#include <memory>
+ #include <set>
+ #include <vector>
+ 
+@@ -62,6 +64,10 @@ struct PrioritySorter
+    /// The operation graph
+    const OpGraph& op_graph;
+ 
++   /// Number of data transfers each operation feeds, computed on demand and shared by every copy of this
++   /// sorter, since one prototype is copied into the queue of every functional unit type.
++   std::shared_ptr<CustomUnorderedMap<OpGraph::vertex_descriptor, size_t>> transfer_counts;
++
+    /**
+     * Constructor
+     * @param priority is the priority associated with each vertex
+@@ -69,6 +75,14 @@ struct PrioritySorter
+     */
+    PrioritySorter(const refcount<priority_data<int>> priority, const OpGraph& op_graph);
+ 
++   /**
++    * Return how many data transfers the result of a vertex feeds, i.e. the number of its outgoing data flow
++    * edges. The value is cached on first use.
++    * @param v is the vertex
++    * @return the number of outgoing data flow edges of v
++    */
++   size_t GetTransferCount(OpGraph::vertex_descriptor v) const;
++
+    /**
+     * Compare position of two vertices
+     * @param x is the first vertex

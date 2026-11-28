@@ -1,0 +1,64 @@
+# ludcmp, generation 6
+# commit 6d4b09eada069c9dfca58dd87ed19dc9e2d68bdc
+
+experiment: polybench-lane-a__nangate45__ludcmp
+
+itr-count: 06
+
+summary: raise the references-per-channel threshold that refuses chaining of a load from a shared one-cycle memory, from 1 to 8
+
+hypothesis: asyncCond in CheckSchedulabilityConditions refuses to chain a load from a one-cycle direct access memory whenever the loaded variable has more references than the unit has channels. Every array of a real kernel has more references than channels: ludcmp holds about twelve references to A on the two channels of MEM_ACC_NN:2, so the refusal is unconditional in practice and the address arithmetic of a load can never share the control step of the load it feeds. The arbiter path that justifies the refusal is already charged on that same edge, as the fsm_correction of compute_starting_ending_time_asap, so the margin survives a larger threshold. The attribution design closes 3.62 ns against an 8.10 ns scheduled period, 4.48 ns of slack, and its critical path runs from the controller state register into __float_sube8m23b, not through the memory, so the address path has room. Raising the threshold to eight references per channel should drop control steps in the blocks that are not pipelined, which carry about a seventh of the 54169 cycles, and shorten the iteration latency of BB15, BB16, BB18 and BB19. II cannot move: it is set by __float_sube8m23b at two cycles and by the two memory channels, and the float leaf functions hold no memory operation at all, so the schedules that fix both the period and minIIBC are out of reach of this threshold.
+
+suite fingerprint: 32ed6bc127d8bc0235a81306b0ec940456e2865e26797def4a5b2cb09941a31d
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 093779123210c61901d1b0adb396a32b0de182c6
+
+parent commit: 6d752e82a80774e9877b1499d702dd36c8377b3f
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.6208712345198513,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":true,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.599114041208; best 0.596666825935
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The threshold is inert on this design and the flag search refuted the direction behind it. The attribution trial, the patched compiler under the incumbent flags, costs 0.599114 against the incumbent bar of 0.596667, so this rejects; the number is the parent trial flags/t008 of gen-02 to sixteen digits, and so are 54169 cycles, 21930.637 um2, 41 control steps, 49 states, 81 storage values, 17 registers, 82 muxes and II 2 at iteration latency 4, so the schedule did not move at all. Either A carries more than the sixteen references the new threshold allows on two channels, or a load never starts later than its step start because its address arithmetic is gep and assign work the model charges nothing for, and asyncCond was never the condition that blocked the chaining. The search then measured the opposite of the hypothesis and it won: proposal 4, no_chain_memories, tunes to 0.583078 with the memory chaining switched off altogether, 59051 cycles and iteration latency 6 against 4, but an effective period of 3.034 ns against 3.619 and estimated mux area 35017 against 53447, for 179.2k ns of latency against 196.0k at 23302.1 um2 against 21930.6. Its critical path starts at a datapath register, not at the controller state register, so unchaining the memory took the state decode out of the path that reaches __float_sube8m23b. Three more trials beat the bar on flags alone: clock_scale 1.4 at 0.592393, cprf 0.9 at 0.595232 and nothing else. clock_scale 2.0 and 1.85 both reach the same 0.609190 design, fsm_encoding binary at 2.0 costs 0.620282, constmultdiv_score area is a no-op at 0.599114, and mux_margins 0.25 costs 0.928517, which says again that charging the controller delay on every chained edge is far too conservative here. The reference trial at stock low-level values costs 0.751609. No trial failed and the attribution trial closed its nominal clock with 4.48 ns of slack. The lesson for the next step in scheduling is that this design wants less chaining around the memory, not more: the latency it buys through the shorter period outweighs the nine percent of cycles it costs, and the area it costs is the one thing a scheduling change would have to claw back.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..c0a9dd047 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -364,6 +364,15 @@ static bool has_element_in_common(const std::set<std::string>& set1, const std::
+    return false;
+ }
+ 
++/// References per channel a shared one-cycle direct access memory may carry before a load from it is refused chaining
++/// altogether. The address of such a load reaches the memory through the channel arbiter, and the stock threshold is
++/// one reference per channel: every array of a real kernel has more references than the memory has channels, so the
++/// refusal is unconditional in practice and the address arithmetic of a load never shares the load's control step.
++/// The arbiter path that justifies the refusal is already charged on the very same edge, as the fsm_correction of
++/// compute_starting_ending_time_asap, so the margin survives a larger threshold while the control step does not have
++/// to be spent.
++#define MEM_REFS_PER_CHANNEL_CHAINING_LIMIT 8u
++
+ void parametric_list_based::CheckSchedulabilityConditions(
+     const CustomUnorderedSet<OpGraph::vertex_descriptor>& operations, OpGraph::vertex_descriptor& current_vertex,
+     unsigned int current_cycle, double& current_starting_time, double& current_ending_time,
+@@ -427,7 +436,7 @@ void parametric_list_based::CheckSchedulabilityConditions(
+                ((HLSMgr->Rmem->get_maximum_references(HLS->allocation_information->is_memory_unit(fu_type) ?
+                                                           HLS->allocation_information->get_memory_var(fu_type) :
+                                                           HLS->allocation_information->get_proxy_memory_var(fu_type))) >
+-                HLS->allocation_information->get_number_channels(fu_type));
++                MEM_REFS_PER_CHANNEL_CHAINING_LIMIT * HLS->allocation_information->get_number_channels(fu_type));
+    if(asyncCond)
+    {
+       return;

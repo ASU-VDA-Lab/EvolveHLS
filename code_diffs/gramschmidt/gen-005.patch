@@ -1,0 +1,138 @@
+# gramschmidt, generation 5
+# commit b6c2e8bbb39b4508138af44411c6fdc6c2d97c97
+
+experiment: polybench-lane-b__nangate45__gramschmidt
+
+itr-count: 05
+
+summary: module_allocation: cap a select operation at what the same library credits its own multiplexer gate of the same width, instead of its own select characterization
+
+hypothesis: nangate45.xml credits ui_select_node_FU_32_32_32_32 0.661 ns and MUX2_GATE_1_32_32_32 0.464 ns, yet the two units are the same hardware: a width 32 two-to-one multiplexer. The select series 0.606, 0.661, 0.779 ns at 16, 32 and 64 bits runs 1.4 to 1.6 times the mux gate series 0.477, 0.464, 0.576 ns for that identical structure, and the select family contradicts itself once more: at 64 bits the variants with a constant data input are credited 0.873 and 0.904 ns, more than the 0.779 ns general mux they are a folding of, which no synthesis of a folded mux can do. Bambu itself already prices a select as a mux gate in two places -- GetTimeLatency hands an unallocated select_node exactly mux_time_unit_raw(prec), the MUX2_GATE number, and estimate_muxNto1_delay reads the same reference to price every mux the binding inserts -- so only the allocated select reads the inflated figure and one operation is priced two ways inside one compiler. Bound it by the reference the tool already trusts. Both units are characterized register to register at the same width, so the bound needs no setup and hold arithmetic, and it only ever lowers a time. A single precision soft float add chains selects through operand swap, special case handling and rounding, so freeing about 0.2 ns per select should let the list scheduler pack that recurrence into fewer control steps -- the loop gen-02 left at ii=2 against min_ii=1 -- cutting cycles at latency weight 0.6 while the measured path stays inside the 5 ns nominal clock.
+
+suite fingerprint: 3ed2b2c7388755f46811ae7006b2fceb36381514623ef2c66807ca2284937b37
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 80e8e6b44eba2bc6102970e6aa7a0ca7e6e1b912
+
+parent commit: 80e8e6b44eba2bc6102970e6aa7a0ca7e6e1b912
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.84807182414547,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: FAIL
+
+verification: FAIL gramschmidt, nangate45: the attribution trial misses the nominal clock. Its netlist closes at a measured period of 5.715748106864409 ns against the design 5.0 ns nominal, a nominal slack of -0.716 ns, so the search left no result.json and no index.json for the generation.
+
+decision: reject
+
+reason: the mechanism did everything the hypothesis predicted and then overshot the clock, so there is no score. The bound fired and the schedule shortened: the attribution trial (flags/t001, the candidate under the incumbent flags) simulated correctly, return_value 0, and ran 19451 cycles against the incumbent 22700 (-14.3 per cent) with area 23208.23 against 23772.42 (-2.4 per cent), and the loop report shows BB16 still at ii=1 and BB6 still at ii=2 against min_ii=1, so the gain came from packing the steps and not from the loop bounds. But the measured critical path grew 4.213 to 5.715 ns and the nominal clock is 5.0 ns, so the result is a FAIL and not a score: freeing 0.2 ns per select on top of the carry chains gen-02 already freed let the list scheduler chain past what the netlist can deliver. Every trial scheduled at the long HLS period went the same way -- 9 of 10 failed, t007 fsm_encoding=one-hot at 5.867 ns, t003 registered_inputs=no reproducing t001 exactly at 5.715 ns, which also says that knob changed no RTL here -- and the only trial that closed was the reference (flags/t002), whose stock low-level values include clock_scale=1.0: at the nominal 5 ns HLS period the scheduler cannot over-pack, and it closed at 2.790 ns for a score of 0.853937015086, well above the incumbent 0.697778426487. So the reference confirms the diagnosis rather than offering a win, and no proposal beat the attribution trial because none of them produced a result. The lesson for this component is that the select characterization really is inflated, by the tool own mux reference, but that gen-02 had already spent the timing headroom this pair had: with clock_scale at 1.848 the measured path sat at 4.213 ns against a 5.0 ns nominal, and a second 0.2 ns per select is more than the remaining 0.787 ns can absorb. The bound is worth retrying only together with a shorter HLS period, where the scheduler cannot convert it straight into chaining -- the two have to move in one generation, because the patch alone is judged under the incumbent flags and fails there.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index b2a74aefb..7ae684b16 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -1093,7 +1093,10 @@ double AllocationInformation::get_execution_time_dsp_modified(const unsigned int
+    {
+       return raw_time;
+    }
+-   return carry_chain_calibrated_time(unit_names->second.first, node_op->get_name(), prec->second, raw_time);
++   const auto chain_time =
++       carry_chain_calibrated_time(unit_names->second.first, node_op->get_name(), prec->second, raw_time);
++   /// The same cross-check on the other structure this library prices twice: a multiplexer.
++   return multiplexing_calibrated_time(unit_names->second.first, node_op->get_name(), prec->second, chain_time);
+ }
+ 
+ double AllocationInformation::get_stage_period_dsp_modified(const unsigned int fu_name,
+@@ -1785,6 +1788,53 @@ double AllocationInformation::carry_chain_calibrated_time(const std::string& uni
+    return bound;
+ }
+ 
++/// Operations whose hardware is a width-W two-to-one multiplexer and nothing else, which is exactly what the
++/// library's own MUX2_GATE of the same width measures.
++static const CustomUnorderedSet<std::string> multiplexing_operations = {"select_node", "fp_select_node"};
++
++double AllocationInformation::multiplexing_calibrated_time(const std::string& unit_name,
++                                                           const std::string& operation_name,
++                                                           unsigned long long fu_prec, double raw_time) const
++{
++   /// As with the carry chain, a characterized delay is only ever lowered here, so an operation that is not a bare
++   /// multiplexer, or a unit whose name does not name its own operation, is left exactly as the library describes it.
++   if(multiplexing_operations.find(operation_name) == multiplexing_operations.end() || raw_time <= 0.0 ||
++      fu_prec == 0 || unit_name.find(operation_name) == std::string::npos)
++   {
++      return raw_time;
++   }
++   /// MUX2_GATE is characterized at the same widths a select unit is specialized to, and it is the reference the
++   /// rest of this class already uses: mux_time_unit_raw reads it to price every mux the binding inserts, and
++   /// GetTimeLatency gives an unallocated select_node that same number instead of the one below.
++   const auto prec = resize_1_8_pow2(fu_prec);
++   const auto reference_name =
++       std::string(MUX2_GATE_STD) + "_1_" + STR(prec) + "_" + STR(prec) + "_" + STR(prec);
++   const auto reference_unit = HLS_D->get_technology_manager()->get_fu(reference_name, LIBRARY_STD_FU);
++   if(!reference_unit)
++   {
++      return raw_time;
++   }
++   const auto reference_op = GetPointerS<functional_unit>(reference_unit)->get_operation(MUX2_GATE_STD);
++   if(!reference_op)
++   {
++      return raw_time;
++   }
++   /// Both units are characterized register to register over the same width, so the mux gate's number is already of
++   /// the same kind as raw_time and no setup and hold arithmetic is needed. Anything above it is the signature of a
++   /// select characterization that measured more than the mux it describes -- in this library a 32 bit select is
++   /// credited 0.66 ns against 0.46 ns for the 32 bit mux gate that is the same hardware, and a 64 bit select with a
++   /// constant data input 0.87 ns against 0.78 ns for the general one it is a folding of, which no synthesis can do.
++   const auto bound = time_m_execution_time(GetPointerS<operation>(reference_op));
++   if(bound <= 0.0 || bound >= raw_time)
++   {
++      return raw_time;
++   }
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                  "---Multiplexing calibration of " + unit_name + ":" + operation_name + " from " + STR(raw_time) +
++                      " to " + STR(bound) + " against " + reference_name);
++   return bound;
++}
++
+ void AllocationInformation::print(std::ostream& os) const
+ {
+    auto fu_end = list_of_FU.end();
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 66789bba5..8a8f2a398 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -324,6 +324,27 @@ class AllocationInformation
+    double carry_chain_calibrated_time(const std::string& unit_name, const std::string& operation_name,
+                                       unsigned long long fu_prec, double raw_time) const;
+ 
++   /**
++    * Lower a characterized execution time to what the same library says a multiplexer of that width costs.
++    *
++    * A select is a width-W two-to-one multiplexer, and so is the library's own MUX2_GATE of width W: the two
++    * units describe the same hardware. When a library credits the select more than the mux gate it characterized
++    * the select around something the synthesis backend does not build, and the schedule reserves that time on
++    * every chain a select sits on. The mux gate is also the reference the rest of this class already trusts --
++    * mux_time_unit_raw reads it to price the muxes the binding inserts, and GetTimeLatency gives an unallocated
++    * select_node exactly that number -- so only an allocated select reads the inflated one. This returns the
++    * smaller of the two; it never raises a time, and it leaves a library whose selects already agree with its
++    * mux gates untouched.
++    *
++    * @param unit_name is the name of the functional unit, which has to name the operation being credited
++    * @param operation_name is the operation being credited
++    * @param fu_prec is the precision of the unit
++    * @param raw_time is the characterized execution time, setup and hold included
++    * @return the calibrated execution time, setup and hold included
++    */
++   double multiplexing_calibrated_time(const std::string& unit_name, const std::string& operation_name,
++                                       unsigned long long fu_prec, double raw_time) const;
++
+  public:
+    /**
+     * Constructor

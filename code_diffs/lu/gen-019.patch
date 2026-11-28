@@ -1,0 +1,106 @@
+# lu, generation 19
+# commit 5cf739830a74a1c08aa871611359c4b14908c12e
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 19
+
+summary: an operation whose own delay is at most one setup+hold time is chained into the control step it lands in, and its recorded ending time is clamped to the step boundary so the admission never makes it live into the next step
+
+hypothesis: gen-06 relaxed the last term of cannotBeChained0 from ten times the floating point epsilon, a numerical guard, to one setup+hold time, the threshold the same function already uses to decide that an operation carries real logic. The relaxation alone cost 20 percent of the cycles, and gen-06 own measurement named the mechanism: an admitted operation whose modelled ending time lands past the step boundary is recorded past the boundary, so it enters live_vertices and raises seeMulticycle, and MultiCond0 then refuses every unbounded operation from that step - on kernel_lu every soft float call. This generation brings that idea into the parent heuristic, which never touched this component, together with the mechanism that pays for it: an operation admitted by the tolerance has its ending time clamped to the end of the step, exactly as the unbounded branch 450 lines later already clamps its own, because the admission test says its own delay is below what the register boundary can resolve. One predicate, is_negligible_chain_op, drives both the admission and the clamp, so the two cannot drift. The metric to move is latency through the control step count: glue logic - a cast, a bit select, a constant offset - stops opening a step of its own, and the soft float calls keep theirs. Area should be near neutral, since no unit is added or removed. The risk is the achieved critical path: the clamp hides from later steps a real combinational overrun, bounded by one setup+hold time, and kernel_lu closes nangate45 with 5.54 ns of slack on the incumbent, so there is room for it.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: 7d5fddc21c261cb746d7858f8802d0c935bc93d0
+
+operator: e2 dc9fed6d93617d40f8fe7c59fd21fee9bead3b93
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.62,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":160,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.557337549486; best 0.547438634581
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, flags/t001, scores 0.557337549486 against a bar of 0.547438634581, so the compiler change loses by 1.81 percent, and the tuned score 0.530709203208 does not change that because the decision rests on the patch under the incumbent flags. The patch is live: score reports RTL changed, with the diff in flags/t001. The first result is that the clamp does exactly what it was built for. gen-06, the reference, ran the same tolerance without it and paid 89186 cycles in 26 control steps and 25 states; this candidate runs 74906 cycles in 23 control steps and 23 states, which is the incumbent schedule to the cycle. So an admitted glue operation no longer becomes live, no longer raises seeMulticycle, and no longer costs a soft float call its own step. The second result is that the tolerance then buys nothing on kernel_lu. The state count here is set by the unbounded soft float calls, and MultiCond1 still refuses any bounded operation that overruns the boundary while an unbounded one holds the step, so the only place the tolerance reached is inside the soft float subtract itself: the whole rtl.diff is in float_sube8m23b_127nih, where the 8 bit exponent compare ui_eq_node_FU_8_0_8_56 now reads the converter output directly instead of a register, and the module pays one extra 1 bit register, reg_14. That trade is 10173 instances against 10381 and 16178.120 of area against 16454.229, 1.68 percent less, bought with 2.86 ns of critical path against the incumbent effective period of 2.7514, so the effective period is 2.9030460130, 5.5 percent more, on identical cycles. Weighted 0.6 latency and 0.4 area, 5.5 percent of period against 1.7 percent of area is the 1.81 percent loss. Slack is 5.392153987050 ns and co-simulation passes, so the design closes its nominal clock and the admitted overrun stayed inside the margin, as the hypothesis said it would. The flag search found a configuration far below the bar but could not change the verdict: the winner is flags/t008, inline_max_cost=160 with clock_scale=1.62, at 0.530709203208, holding 74276 cycles in 24 control steps and 23 states with 15936.857 of area and an effective period of 2.6925156089. The other seven all lost: clock_scale alone gives 0.568331 at 1.62, 0.581622 at 1.75, 0.617421 at 1.5 and 0.577528 at 1.9, where 1.9 reaches 22 control steps, the fewest measured, and still loses on period; inline_max_cost=160 alone is 0.565244, with clock_scale=1.75 it is 0.565617, and one-hot on top of the winner costs 0.024, 0.554799 against 0.530709. Ten trials were measured, none dropped and none failed, and the reference trial is 0.768496212948. The lesson for this component is that the tolerance is now safe but aimed at the wrong cost: it admits an operation that really runs past the boundary and pays for it in period. A later generation should admit the operation only when its own delay fits the room left in the step without the setup+hold allowance, so the chaining is free of period, or move the target to the done_port wait cycles that set this design latency.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..9665663f6 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -252,6 +252,26 @@ class edge_integer_order_by_map
+    }
+ };
+ 
++/// True when the operation carries no more logic than the register boundary itself can resolve, and so may be chained
++/// into the control step it lands in even though its modelled ending time does not leave room for the setup and hold
++/// of that boundary.
++///
++/// The stock tolerance on that fit test is ten times the floating point epsilon, a numerical guard and not a timing
++/// threshold: every operation with any delay at all fails it and opens a control step of its own, glue logic - a cast,
++/// a bit select, a constant offset - included. One setup+hold time is the threshold the scheduler already uses to
++/// decide that an operation carries real logic, and it bounds the combinational path such an operation adds past the
++/// boundary by that same setup+hold time.
++///
++/// The predicate is deliberately narrow. Only a bounded single cycle operation qualifies: a multi cycle or unbounded
++/// operation is governed by its own conditions and by the clamp the recording code already applies to it. The caller
++/// that admits the operation and the caller that records its ending time ask this one question, so the two cannot
++/// disagree about which operations the tolerance let in.
++static bool is_negligible_chain_op(bool is_bounded, unsigned int n_cycles, double starting_time, double ending_time,
++                                   double setup_hold_time)
++{
++   return is_bounded && n_cycles == 0 && (ending_time - starting_time) <= setup_hold_time;
++}
++
+ static bool
+ check_if_is_live_in_next_cycle(const std::set<OpGraph::vertex_descriptor, cs_ordering_functor>& live_vertices,
+                                const unsigned int current_cycle, const vertex2float<>& starting_time,
+@@ -406,7 +426,12 @@ void parametric_list_based::CheckSchedulabilityConditions(
+        ((!is_pipelined && !(curr_vertex_type & TYPE_RET) && n_cycles == 0 && (current_starting_time > ccst)) &&
+         (current_ending_time + setup_hold_time + phi_extra_time + (complex_op ? scheduling_mux_margins : 0) >
+          current_cycle_ending_time) &&
+-        (current_ending_time - current_starting_time) > (10 * EPSILON));
++        (current_ending_time - current_starting_time) > (10 * EPSILON) &&
++        /// An operation below one setup+hold time of its own delay is admitted into the step it is chained into even
++        /// though the fit test above says it overruns the boundary. The recording code clamps its ending time to that
++        /// boundary in exchange, so admitting it here never makes it live into the next step.
++        !is_negligible_chain_op(is_current_vertex_bounded, n_cycles, current_starting_time, current_ending_time,
++                                setup_hold_time));
+    if(cannotBeChained0)
+    {
+       return;
+@@ -1857,9 +1882,21 @@ bool parametric_list_based::exec(
+                               "---" + current_info.vertex_name + " scheduled at " + STR(current_cycle_starting_time));
+                schedule.set_execution(current_vertex, current_cycle);
+                starting_time[current_vertex] = current_starting_time;
+-               if(!is_current_vertex_bounded &&
+-                  (current_ending_time + setup_hold_time + phi_extra_time + scheduling_mux_margins >
+-                   current_cycle_ending_time))
++               /// An unbounded operation does not hand its result to the register boundary at all: it finishes on
++               /// done_port, so its ending time is clamped to the end of the step rather than carried into the next
++               /// one. An operation the chaining tolerance admitted is clamped for the same reason. It was let into
++               /// this step precisely because its own delay is below what the boundary can resolve, so carrying its
++               /// ending time past the boundary would put it in live_vertices, raise seeMulticycle, and have
++               /// MultiCond0 refuse every unbounded operation from the step - the step of its own that the tolerance
++               /// was meant to save, charged to the soft float calls instead of to the glue. Clamping keeps the
++               /// admission local to the step, and bounds the path that really runs past the boundary by the one
++               /// setup+hold time the tolerance allows.
++               if((!is_current_vertex_bounded &&
++                   (current_ending_time + setup_hold_time + phi_extra_time + scheduling_mux_margins >
++                    current_cycle_ending_time)) ||
++                  (is_negligible_chain_op(is_current_vertex_bounded, n_cycles, current_starting_time,
++                                          current_ending_time, setup_hold_time) &&
++                   current_ending_time > current_cycle_ending_time))
+                {
+                   ending_time[current_vertex] =
+                       std::max(current_cycle_ending_time - setup_hold_time, starting_time[current_vertex]);

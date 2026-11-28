@@ -1,0 +1,89 @@
+# lu, generation 3
+# commit f95219d8d9020702e0f09ca3677cc47989b804d8
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 03
+
+summary: parametric_list_based lets a load chain behind its own address arithmetic when it is the only access to that memory unit in the control step
+
+hypothesis: asyncCond in CheckSchedulabilityConditions refuses outright to chain any load whose address arrives after the control step starts, whenever the array has more static references than channels. On lu that predicate is permanently true: A is referenced far more than the four channels of MEM_ACC_NN:4, so every inner-loop load must open a fresh control step behind its gep and shift nodes. The refusal is categorical, not a timing test, and it is redundant as a timing test because a one-cycle direct access memory unit has n_cycles 1, so MultiCond0 already checks the chained path against the clock. The physical reason behind it is that the control step drives the port select, and that select is constant for the whole state when the load is the only access to the unit in the step, which used_resources.getRefResource(fu_type) == 0 reports exactly. Allow the chain in that case, with EstimateControllerDelay charged on top of the load for the select, and keep the refusal as soon as the step already holds another access. The metric to move is latency: lu runs 20540 inner iterations, so folding the address step into the load step is worth roughly one cycle per iteration. Area should be close to neutral, since nothing is replicated and the register lifetimes shorten rather than lengthen.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.659048430921938,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":160,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.611232007769; best 0.611232007769
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.611232007769 against an incumbent of 0.611232007769, equal to the last digit, so the compiler change is inert on this pair: same 89816 cycles, same 25 states, same 124 modules, same 13 registers and 33 muxes, and the same 16173.864 area to the milligram. The relaxation never fired, and the reason is the margin it carries. kernel_lu is scheduled with a minimum slack of 5e-10 against the 8.295 ns period that clock_scale 1.659 asks for, so every control step in this design is already full; requiring the chained load to fit with setup, the phi connection time and EstimateControllerDelay on top left no step where the condition could hold. The lesson for a later generation in this component is that lu admits no slack-gated relaxation at all: a scheduling change here has to remove or replace a categorical rule, not ask for the room that is already spent. The room itself is not the schedulers to give, because the model charges __float_sube8m23b two full cycles at 0.074 ns of slack while silicon closes the whole design at 2.85 ns with 5.41 ns to spare, and that pessimism lives in module_allocation. The flag search did find a win on top. The tuned score is 0.602100547112 from the proposal inline_max_cost=160, flags/t004, which trims 89816 cycles to 89186 and area 16173.864 to 15984.206 at the same 25 states, against a reference trial of 0.957323232353. That win rides on the flags, not on this patch, and acceptance rests on the attribution trial, which did not beat the bar.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp src/HLS/scheduling/parametric_list_based.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..eebdc27b9 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -375,7 +375,7 @@ void parametric_list_based::CheckSchedulabilityConditions(
+     bool& cannotBeChained0, bool& chainingRetCond, bool& cannotBeChained1, bool& asyncCond, bool& cannotBeChained2,
+     bool& cannotBeChained3, bool& MultiCond0, bool& MultiCond1, bool& LoadStoreFunctionConflict,
+     bool& FunctionLoadStoreConflict, bool& proxyFunCond, bool unbounded_RW, bool seeMulticycle,
+-    bool is_current_vertex_bounded)
++    bool is_current_vertex_bounded, unsigned int fu_type_cstep_uses)
+ {
+    predecessorsCond = current_ASAP.find(current_vertex) != current_ASAP.end() &&
+                       current_ASAP.find(current_vertex)->second > current_cycle;
+@@ -420,7 +420,17 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    {
+       return;
+    }
+-   asyncCond = (current_starting_time > ccst) && (curr_vertex_type & TYPE_LOAD) &&
++   /// A load on a multiplexed one-cycle direct access memory is refused the chain because the
++   /// control step drives the port select. That select is constant for the whole state when the
++   /// load is the only access to that unit in the step, so only the address path has to close.
++   /// Allow the chain in that case, with the controller delay of the select charged on top of the
++   /// load, and keep the refusal as soon as the step already holds another access to the unit.
++   const auto sole_access_in_cstep =
++       fu_type_cstep_uses == 0 &&
++       (current_ending_time + setup_hold_time + phi_extra_time +
++            HLS->allocation_information->EstimateControllerDelay() + (complex_op ? scheduling_mux_margins : 0) <=
++        current_cycle_ending_time);
++   asyncCond = (current_starting_time > ccst) && (curr_vertex_type & TYPE_LOAD) && !sole_access_in_cstep &&
+                HLS->allocation_information->is_one_cycle_direct_access_memory_unit(fu_type) &&
+                (!HLS->allocation_information->is_readonly_memory_unit(fu_type) ||
+                 (!HLS->Param->isOption(OPT_rom_duplication) || !parameters->getOption<bool>(OPT_rom_duplication))) &&
+@@ -1537,7 +1547,7 @@ bool parametric_list_based::exec(
+                    schedule, predecessorsCond, pipeliningCond, cannotBeChained0, chainingRetCond, cannotBeChained1,
+                    asyncCond, cannotBeChained2, cannotBeChained3, MultiCond0, MultiCond1, LoadStoreFunctionConflict,
+                    FunctionLoadStoreConflict, proxyFunCond, local_unbounded_RW, seeMulticycle,
+-                   is_current_vertex_bounded);
++                   is_current_vertex_bounded, used_resources.getRefResource(fu_type));
+ 
+                /// checking if predecessors have finished
+                if(predecessorsCond)
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..6fb8775a9 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -227,7 +227,7 @@ class parametric_list_based : public SchedulingStep
+        bool& predecessorsCond, bool& pipeliningCond, bool& cannotBeChained0, bool& chainingRetCond,
+        bool& cannotBeChained1, bool& asyncCond, bool& cannotBeChained2, bool& cannotBeChained3, bool& MultiCond0,
+        bool& MultiCond1, bool& LoadStoreFunctionConflict, bool& FunctionLoadStoreConflict, bool& proxyFunCond,
+-       bool unbounded_RW, bool seeMulticycle, bool is_current_vertex_bounded);
++       bool unbounded_RW, bool seeMulticycle, bool is_current_vertex_bounded, unsigned int fu_type_cstep_uses);
+ 
+    HLSRelationships ComputeHLSRelationships(const DesignFlowStep::RelationshipType relationship_type) const override;
+ 

@@ -1,0 +1,172 @@
+# gemm, generation 2
+# commit 89dfec269de9a4192fd1316590301e9fdd097f6b
+
+experiment: polybench-lane-b__nangate45__gemm
+
+itr-count: 02
+
+summary: module_allocation: credit back the delay overlap of two cascaded bit-parallel operators
+
+hypothesis: GetConnectionTime only ever adds to the producer delay, so a cascade of bit-parallel operators costs the sum of their standalone characterized delays. Real carry-propagate logic is sub-additive: the consumer logic on the low order bits runs while the producer high order carries are still settling, so two cascaded adders cost about one and a half of them, not two. The evidence that the model is pessimistic is in the run itself: hls.log reports minimum slack 0.0296 ns against the 9.14 ns model clock at 18 control steps, while OpenROAD closes that RTL with a 3.41 ns critical path, and timing.rpt shows one control step crossing the multiplier full adder tree and two further half adder carry chains for 3.41 ns where the model charges over 5 ns for the same operators. GetChainingOverlap credits back 0.4 of the cheaper of a producer and consumer delay when both are single cycle combinational bit-parallel units, looking through the zero delay bit operations between them with GetZeroDistanceOperations, and nothing when either side is memory, a call, a lut, a DSP or multi cycle, since those capture their output. A share of the cheaper of the two keeps the pair above the cost of its slower member and keeps the producer contribution to a dependence strictly positive. It should cut latency by letting the scheduler fit the same work into fewer control steps.
+
+suite fingerprint: 2a76a06cad7df436a6fa3213486fc9b0052c4a42c8a2411cafbcad58547e4a7a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.65,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":150,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.747400639507; best 0.697821174617
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The premise was wrong in one step and right in the next. The patch reaches the netlist, RTL fingerprint 636f7bd6ad7f86bd to a3e0a6a6b1d4a0f1 per rtl.diff in flags/t001, but at the incumbent clock_scale 1.83 it bought no control steps at all: 18 steps and 63962 cycles both unchanged, so gemm control step count is set by its dependence recurrence and its multi cycle units, not by the combinational budget of a step, and the model slack of 0.0296 ns was the scheduler filling a step it did not need to shorten. The credit therefore only let the scheduler pack more real logic into the same 18 steps: the achieved period went 3.8184 to 4.0802 ns and the area 12434.70 to 13358.79, with flip flops 424 to 463 and registers 21 to 22. Since the scored latency is cycles times achieved period, 244231 to 260976 ns, the attribution score is 0.747401 against best 0.697821, a 7.1 percent loss, and the generation rejects. The flag search then found the useful half of the same mechanism. Proposal 3, clock_scale 1.65, won with tuned 0.670359, 3.9 percent better than the incumbent: a tighter model clock spends the credit on keeping the achieved period short instead of on more chaining, giving 19 steps and 64562 cycles, 0.9 percent more, for a 3.4646 ns period, 9.3 percent shorter, so latency 223682 ns, 8.4 percent lower, at 12675.43 area, 1.9 percent more. The direction is monotone and the opposite of the stock compiler, where the pre-run picked 1.83 and gen-01 measured 1.5 at rel 1.099: here 1.9 scored 0.730129 and 2.0 scored 0.732249, both worse than 1.83. Proposal 4, timing_model SIMPLE, was the worst trial at 0.767163, so dropping the connection estimate wholesale is worse than making it sub-additive and the estimate is worth keeping. reference 0.952788. The next step in this component is to spend the overlap on the period rather than on chaining, for instance by crediting it only where it shortens a path that already fits its step.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..b4e5c88f5 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -104,6 +104,13 @@ AllocationInformation::InitializeDSPDB(const AllocationInformation* allocation_i
+ 
+ static const double epsilon = 0.000000001;
+ 
++/// Share of the cheaper of two cascaded bit-parallel operators whose delays overlap. The
++/// consumer's carry and mask logic starts from the producer's least significant bits, which
++/// settle well before its most significant ones, so the cascade costs less than the sum of the
++/// two standalone delays. Two cascaded carry-propagate adders overlap by about half of one of
++/// them; this stays below that, so the model keeps a margin over the netlist.
++static const double chaining_overlap_ratio = 0.4;
++
+ namespace
+ {
+    unsigned int computeMuxTreeLevels(unsigned int mux_ins)
+@@ -2897,6 +2904,85 @@ double AllocationInformation::GetClockPeriodMargin() const
+    return clock_period - ((clock_period * clock_period_resource_fraction) - scheduling_mux_margins - setup_hold_time);
+ }
+ 
++double AllocationInformation::GetChainingOverlap(const unsigned int first_operation,
++                                                 const unsigned int second_operation) const
++{
++   /// The delay of an operation whose unit is a single cycle combinational bit-parallel
++   /// operator, that is one whose output bits settle from the least significant one upwards.
++   /// Everything else (memory, calls, luts, DSPs, multi cycle units) returns zero: its output
++   /// is captured, so none of it overlaps with what it feeds.
++   const auto bit_parallel_delay = [&](const unsigned int operation_index) -> double {
++      if(operation_index == ENTRY_ID || operation_index == EXIT_ID)
++      {
++         return 0.0;
++      }
++      const auto tn = IRM->GetIRNode(operation_index);
++      if(tn->get_kind() != assign_stmt_K)
++      {
++         return 0.0;
++      }
++      if(behavioral_helper->IsLoad(operation_index) || behavioral_helper->IsStore(operation_index) ||
++         behavioral_helper->IsLut(operation_index))
++      {
++         return 0.0;
++      }
++      const auto op1_kind = GetPointerS<const assign_stmt>(tn)->op1->get_kind();
++      const auto is_bit_parallel =
++          op1_kind == add_node_K || op1_kind == sub_node_K || op1_kind == ternary_add_node_K ||
++          op1_kind == ternary_as_node_K || op1_kind == ternary_sa_node_K || op1_kind == ternary_ss_node_K ||
++          op1_kind == mul_node_K || op1_kind == widen_mul_node_K || op1_kind == eq_node_K || op1_kind == ne_node_K ||
++          op1_kind == lt_node_K || op1_kind == le_node_K || op1_kind == gt_node_K || op1_kind == ge_node_K ||
++          op1_kind == shl_node_K || op1_kind == shr_node_K;
++      if(!is_bit_parallel)
++      {
++         return 0.0;
++      }
++      if(GetCycleLatency(operation_index) != 1)
++      {
++         return 0.0;
++      }
++      const auto fu_type = CanImplementSetNotEmpty(operation_index) ? GetFuType(operation_index) : fu_binding::UNKNOWN;
++      if(fu_type != fu_binding::UNKNOWN && get_DSPs(fu_type) != 0.0)
++      {
++         return 0.0;
++      }
++      return GetTimeLatency(operation_index, fu_type, 0).first;
++   };
++
++   const auto producer_delay = bit_parallel_delay(first_operation);
++   if(producer_delay <= epsilon)
++   {
++      return 0.0;
++   }
++   const auto first_bb_index = GetPointerS<const node_stmt>(IRM->GetIRNode(first_operation))->bb_index;
++   if(second_operation == ENTRY_ID || second_operation == EXIT_ID ||
++      GetPointerS<const node_stmt>(IRM->GetIRNode(second_operation))->bb_index != first_bb_index)
++   {
++      return 0.0;
++   }
++   /// The operator the producer really cascades into can sit behind zero delay bit operations,
++   /// which hand their operand's bits on in place instead of recombining them.
++   auto consumer_delay = bit_parallel_delay(second_operation);
++   for(const auto zero_distance_operation : GetZeroDistanceOperations(second_operation))
++   {
++      if(GetPointerS<const node_stmt>(IRM->GetIRNode(zero_distance_operation))->bb_index != first_bb_index)
++      {
++         continue;
++      }
++      consumer_delay = std::max(consumer_delay, bit_parallel_delay(zero_distance_operation));
++   }
++   if(consumer_delay <= epsilon)
++   {
++      return 0.0;
++   }
++   /// Crediting a share of the cheaper of the two keeps the pair above the cost of its slower
++   /// member, and keeps the producer's own contribution to a dependence strictly positive.
++   const auto overlap = chaining_overlap_ratio * std::min(producer_delay, consumer_delay);
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                  "---Chaining overlap " + STR(first_operation) + "-->" + STR(second_operation) + ": " + STR(overlap));
++   return overlap;
++}
++
+ double AllocationInformation::GetConnectionTime(OpGraph::vertex_descriptor first_operation,
+                                                 OpGraph::vertex_descriptor second_operation, bool readP) const
+ {
+@@ -3165,6 +3251,9 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+       {
+          connection_time = std::max(connection_time, connection_offset);
+       }
++      /// Last, so that the clamp above keeps the added terms non-negative and this credit is
++      /// not clamped away: cascaded bit-parallel operators overlap instead of adding up.
++      connection_time -= GetChainingOverlap(first_operation, second_operation);
+ 
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "<--Computed overall connection time " + STR(first_operation) + "-->" + STR(second_operation) +
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..fb164c10b 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -282,6 +282,18 @@ class AllocationInformation
+     */
+    bool CanBeMerged(const unsigned int first_operation, const unsigned int second_operation) const;
+ 
++   /**
++    * Return how much the delay of two cascaded bit-parallel operators overlaps. The consumer's
++    * logic on the producer's least significant bits runs while its most significant ones are
++    * still settling, so the cascade is cheaper than the sum of the two standalone delays. The
++    * credit is a share of the cheaper of the two, which leaves the pair above the cost of its
++    * slower member, and is zero unless both sides are combinational bit-parallel operators.
++    * @param first_operation is the index of the producer
++    * @param second_operation is the index of the consumer
++    * @return the delay to credit back to the dependence
++    */
++   double GetChainingOverlap(const unsigned int first_operation, const unsigned int second_operation) const;
++
+    /**
+     * Compute the values for the initialization of the DSP characteristics database
+     * @param allocation_information is a reference to an instance of this class

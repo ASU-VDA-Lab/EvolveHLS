@@ -1,0 +1,94 @@
+# lu, generation 14
+# commit 7d5fddc21c261cb746d7858f8802d0c935bc93d0
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 14
+
+summary: a wildcard function constraint budgets a non-contending callee two instances instead of leaving it unconstrained, so the call multiplexer goes while the cap on module binding stays
+
+hypothesis: the parent leaves a callee whose call points never share a basic block entirely unconstrained, and gen-11 measured what infinity costs: module binding built a second float subtract, FA_X1 1076 against 571, and area rose 28.5 percent for a multiplexer saving of two. The budget is a number, not a switch, so tune it instead of removing it. AllocationInformation::get_connection_time charges the caller estimate_muxNto1_delay(prec, max_number_of_operations(fu) / get_number_fu(fu)), and estimate_muxNto1_delay returns 0 as soon as that ratio drops below two. lu calls the subtract and the multiply from two points each, so the stock pin of one gives 2/1 = 2 and a full 2-to-1 multiplexer on the float result path, while a budget of two gives 2/2 = 1 and nothing. The cap stays finite, so module binding still has a bounded number of cliques to cover the call points with, which is what gen-08 measured at a finite two: the binder never built the spare copy there, and it bought a 3.3 percent shorter path for 2.2 percent more area. gen-08 lost only because it sat on gen-02, two steps behind the incumbent; this is the first time a finite budget of two is measured on top of gen-05's call-delay model. The metric to move is latency through the critical path, 2.70 ns in the incumbent and ending in the subtract's reg_8; the risk is that the scheduler reads the same number for resource availability and spends the second instance on a longer schedule, as it appeared to in gen-08.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: 2d9d50b352d6d2447d10856cfb133be5b57d1348
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.62,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":160,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.547438634581; best 0.547438634581
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.547438634581 against an incumbent of 0.547438634581, equal to the last digit, so the compiler change neither gains nor loses under the incumbent flags and acceptance, which needs strictly below, fails. The tuned score is 0.530709203208, the best number this pair has recorded, but it rides on flags. The patch is live and the mechanism worked exactly as written: hls.log reads Constraining function __float_mule8m23b_127nih with 2 resources, the same for __float_sube8m23b_127nih and __float_divSRT4e8m23b_127nih, and Upgraded function constraints for kernel_lu with 2 resources of each, before was INF. The cap did its job. Module binding still built one copy of each helper, FA_X1 571 and HA_X1 618, the incumbent's own counts, against the 1076 and 812 gen-11 paid when the same callees were left at INF. So a budget of two cancels the call multiplexer for free, which is what gen-11 could not do. What it does not do is change this schedule. Area is 16454.229, cycles 74906, control steps 23, states 23, path 2.70 ns, muxes 32, modules 124, instances 10381, estimated multiplexer area 16587: the incumbent to every digit. score reports RTL changed, and the whole diff is two start-port net names trading indices, s_float_mule8m23b_127nih_67_i01 for _i00 and s_float_sube8m23b_127nih_68_i00 for _i01, so the netlist is the same one. The multiplexer the patch removes was not on the step that sets the period at clock_scale 1.66, where the scheduler already had 0.264 ns of slack. It is on the step that sets the period once the schedule is tightened, and the flag search shows that clearly: the winner is flags/t010, inline_max_cost=160 with clock_scale=1.62, at 0.530709203208, where the same configuration on gen-12's compiler scored 0.561 with the same 74276 cycles but a 2.94 ns path, 16122.525 area and 51 muxes, against this candidate's 2.65 ns, 15936.857 and 48. The rest of the search is flat: function_proxy=True alone, flags/t003, reproduces the attribution to every digit at 0.547438634581, where in gen-11 it was the big winner at rel 0.837, because the budget of two already holds the single instance the proxy path was holding; function_proxy with clock 1.62 is 0.568331320142 and with 1.75 is 0.610788199246; function_proxy with inline 160, flags/t006, is 0.560330758973, exactly what plain inline 160 gives in flags/t009; clock 1.62 alone is 0.568331320142 and clock 1.9 is 0.577528312780. The reference trial is 0.768496212948. Slack is 5.41 ns on the winning run and co-simulation passes, so the design closes its 5.0 ns nominal clock. The lesson for this component is that the instance budget has a free setting: two cancels the caller's call multiplexer and costs no area, because a finite cap still lets the binder share, and only an infinite one lets it replicate. On lu that saving sits off the critical step at the incumbent's loose clock, so a later generation should either carry the finite budget into a tighter clock, where it is worth 0.03 of cost, or leave the path alone and attack the 74906 cycles.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index 3e91efc56..16ec3ff2f 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -118,6 +118,14 @@ namespace
+    /// the callee. Below it the schedule already serializes them, because a control step never spans two basic
+    /// blocks, so a shared instance costs the caller nothing it does not already pay.
+    constexpr size_t CONTENDING_CALL_POINTS = 2U;
++
++   /// Instance budget a wildcard constraint hands a callee whose call points never contend. The budget is only a
++   /// cap, so it is read in two places at once: the caller's connection time is charged
++   /// estimate_muxNto1_delay(prec, operations / budget), which is zero as soon as the budget reaches the number of
++   /// call points, and module binding is left a finite number of cliques to cover those call points with. Two is
++   /// the number that cancels the operand multiplexer of the common two-call-point callee while keeping the cap
++   /// finite; an unbounded budget cancels the same multiplexer but lets the binder replicate the callee outright.
++   constexpr unsigned NON_CONTENDING_BUDGET = 2U;
+ } // namespace
+ 
+ bool fun_dominator_allocation::HasToBeExecuted() const
+@@ -241,25 +249,26 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                /// basic block at a time. For such a callee the pin buys no area the schedule was not already going
+                /// to give, and costs a multiplexer level on the caller's critical path that the hardware never
+                /// builds a need for. Leave it unconstrained: unconstrained is INFINITE_UINT, so get_connection_time
+-               /// skips the multiplexer branch outright rather than charging a smaller multiplexer, and the
+-               /// scheduler leaves the unit out of its resource table rather than reading a different finite bound
+-               /// from it. Anything that is not a plain direct call, and any callee with two call points in one
+-               /// basic block, keeps the pin. A named constraint keeps its documented meaning untouched.
++               /// skips the multiplexer branch outright rather than charging a smaller multiplexer. That is one
++               /// number doing two jobs, and leaving it unbounded gives up both at once: the multiplexer goes, but
++               /// so does every cap module binding had, and the binder then builds a second copy of the callee.
++               /// The budget is a cap and not an order, so raise it instead of removing it. At
++               /// NON_CONTENDING_BUDGET the ratio operations / budget reaches one for a two-call-point callee and
++               /// estimate_muxNto1_delay returns zero, which is the whole multiplexer the pin was charging, while
++               /// the cap stays finite and the binder still covers the call points with the cliques it thinks pay.
++               /// Anything that is not a plain direct call, and any callee with two call points in one basic
++               /// block, keeps the pin of one. A named constraint keeps its documented meaning untouched.
+                const auto wildcard = splitted.at(0) == "*" || (splitted.at(0).size() > 1 && splitted.at(0).at(0) == '*');
+                const auto calls_in_one_bb =
+                    max_calls_in_one_bb.count(funid) ? max_calls_in_one_bb.at(funid) : CONTENDING_CALL_POINTS;
+-               if(wildcard && splitted.size() == 1 && !not_only_directly_called.count(funid) &&
+-                  calls_in_one_bb < CONTENDING_CALL_POINTS)
+-               {
+-                  INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
+-                                 "---Not pinning " + fu_name + ": no basic block holds two of its call points");
+-                  continue;
+-               }
++               const auto non_contending = wildcard && splitted.size() == 1 &&
++                                           !not_only_directly_called.count(funid) &&
++                                           calls_in_one_bb < CONTENDING_CALL_POINTS;
+                functions_constrained.insert(funid);
+                unsigned num_resources = 0;
+                if(splitted.size() == 1)
+                {
+-                  num_resources = 1;
++                  num_resources = non_contending ? NON_CONTENDING_BUDGET : 1U;
+                }
+                else if(splitted.size() == 2)
+                {

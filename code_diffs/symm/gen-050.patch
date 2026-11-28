@@ -1,0 +1,156 @@
+# symm, generation 50
+# commit 4a87b640935606b73d2b1e95d17966eb3c23c920
+
+experiment: polybench-lane-b__nangate45__symm
+
+itr-count: 50
+
+summary: a data edge is charged the input multiplexer of the unit it goes into, sized from that unit own sharing, and not only the one sized from the unit the value comes out of
+
+hypothesis: a data edge crosses exactly one multiplexer, the one on the consumer unit input port. GetConnectionTime sizes that multiplexer from the producer: the only charge is max_number_of_operations over get_number_fu of the first operation unit, and it is skipped outright when that unit is unbounded. On symm the shared float adder proxy is capped at one instance while the kernel address and conversion decode feeding it runs on unbounded units, so the model charges zero for the proxy input multiplexer that is on the critical path. gen-04 found it, crediting consumer-side register merges put 11.9 percent on the period and all ten worst paths ran present_state bit 2, FSM decode, proxy input mux, adder first stage, reg_5; gen-05 broke the chain after the call instead and its reason named what was left, kernel decode plus the proxy input mux plus the adder first stage. This patch adds GetFanInMuxDelay, the same mux estimate taken on the consumer unit own sharing, and charges the wider of the two estimates, never their sum, because there is one multiplexer on the edge and not two. Memory and proxy memory units are skipped, they already pay for their reference multiplexer in the load and store branches, as are artificial units and any operation without a single definite unit. It should cut the period at flat cycles: the scheduler now refuses to chain kernel decode in front of the adder call, which is the one piece of that path gen-05 left open, and the floor the charge can reach is one 2-input level since the adder proxy has one instance and two call operations. The risk is an extra control step in the loop body and II=6.
+
+suite fingerprint: c21da0913407fd8c7ef96af92e5c6f0e50598b06246ce4c0b3abce5919b8b08b
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 44dec8e27a9f31ca51b81b8d819d50d688fe5152
+
+parent commit: 902b371cb079bacb833dd65de36b37f98c069ba4
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.55,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.85,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.692883628533; best 0.621519315197
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired, it moved the path it was aimed at, and the schedule this branch inherits is still too long. The RTL changed and the attribution trial scores 0.692883628533 against the bar 0.621519315197, a reject. What the patch was built to do is in the netlist: all ten worst paths of gen-04 and gen-05 ended inside the shared float adder at p_float_adde8m23b_127nih_72_i0.Datapath_i.reg_5, and all ten of this candidate end at the caller own PBI_kernel_symm_i0.Datapath_i.reg_17.reg_out1, 3.39 to 3.42 ns from Controller_i.present_state bit 3, so the proxy input multiplexer the charge was aimed at is no longer the worst path. It cost nothing in schedule: BB2 still runs at II=5 with iteration_latency 6, min_ii 3 and max_ii 6, 24 control steps, 27 states and 26048 cycles, so the extra connection time never bought a control step and the II risk never materialised. It changed the binding instead: 36 multiplexer instances where the nearest same-flag digest, gen-49 attribution at the identical 26048 cycles and 24 steps, has 38, with MUX2_X1 cells 1036 against 978, area 15948.562 against 15872.222, plus 0.5 percent, and the path 3.42 against 3.53 ns, minus 3.1 percent. Under weights 0.6 latency and 0.4 area, with origin latency 141085 ns and origin area 20632, the effective period 3.4636783588327518 ns over 26048 cycles is 90222 ns, worth 0.38368, and the area term is 0.30920, total 0.692884. The reject is not the mechanism but the cycle count: the incumbent gen-15 own tuned run reaches 21890 cycles at 3.5765862950291205 ns, 78271 ns of latency at area 15959.468, so this candidate matches the incumbent on area to 0.07 percent and still carries 19.0 percent more cycles, and trading 0.11 ns of period for 76 units of area closes none of that. The flag search added nothing on top: the attribution trial won, so tuned 0.692883628533 equals it, against reference 0.948268316016. Four facts for the next step. First, clock_scale has a flat floor here and not a point: 1.5 scores 0.6928836316071065 against 1.55 at 0.6928836285331657, the same RTL to seven digits, while 1.45 costs 0.712421508764 and 1.65 costs 0.706451419636, so no later generation on this compiler should spend more than one trial inside 1.5 to 1.55. Second, timing_model=EC at the incumbent clock costs 0.747818706789, so the detailed interconnect model is not the route on this compiler and the gen-47 EC row at clock_scale 1.75 was not what lost it. Third, fsm_encoding=one-hot does not pay even though every worst path starts at present_state, 0.715304052257 at clock_scale 1.55 and 0.744563399572 at 1.45, so the FSM decode in front of the multiplexer select is not where the 3.42 ns sits. Fourth, the charge is capped by construction at one multiplexer level per edge here, so this lever is spent on symm; what is left on this branch is the 26048 cycles, since the period is now within 0.11 ns of the incumbent at 4158 more cycles, and the quantity the path now ends on is the caller own reg_17 fan-in rather than anything inside the adder module.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..25db4bc3b 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2897,6 +2897,51 @@ double AllocationInformation::GetClockPeriodMargin() const
+    return clock_period - ((clock_period * clock_period_resource_fraction) - scheduling_mux_margins - setup_hold_time);
+ }
+ 
++double AllocationInformation::GetFanInMuxDelay(const unsigned int statement_index) const
++{
++   if(statement_index == ENTRY_ID || statement_index == EXIT_ID || statement_index == 0)
++   {
++      return 0.0;
++   }
++   /// the unit implementing this operation, but only when it is a single definite one: an
++   /// operation whose candidate set still holds several units has no input port to speak of yet
++   const auto fu_type = [&]() -> unsigned int {
++      unsigned int bounded_fu = 0;
++      if(is_vertex_bounded_with(statement_index, bounded_fu))
++      {
++         return bounded_fu;
++      }
++      if(!CanImplementSetNotEmpty(statement_index))
++      {
++         return fu_binding::UNKNOWN;
++      }
++      const auto& fu_set = can_implement_set(statement_index);
++      return fu_set.size() == 1 ? *fu_set.begin() : fu_binding::UNKNOWN;
++   }();
++   if(fu_type == fu_binding::UNKNOWN || fu_type >= get_number_fu_types())
++   {
++      return 0.0;
++   }
++   /// a memory and its proxy already pay for their reference multiplexer in the load and store
++   /// branches above, and an artificial unit is no silicon at all
++   if(is_memory_unit(fu_type) || is_proxy_memory_unit(fu_type) || is_artificial_fu(fu_type))
++   {
++      return 0.0;
++   }
++   const auto n_resources = get_number_fu(fu_type);
++   if(n_resources == INFINITE_UINT || n_resources == 0)
++   {
++      return 0.0;
++   }
++   const auto operations = fus_to_node_id.find(fu_type);
++   if(operations == fus_to_node_id.end())
++   {
++      return 0.0;
++   }
++   const auto mux_ins = static_cast<unsigned int>(operations->second.size()) / n_resources;
++   return estimate_muxNto1_delay(get_prec(fu_type), mux_ins);
++}
++
+ double AllocationInformation::GetConnectionTime(OpGraph::vertex_descriptor first_operation,
+                                                 OpGraph::vertex_descriptor second_operation, bool readP) const
+ {
+@@ -3022,6 +3067,10 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+                         "<--Computed connection time for load and store " + STR(first_operation) + "-->" +
+                             STR(second_operation) + ": 0.0");
+       }
++      /// the widest estimate of the single input multiplexer this data edge has to cross; the
++      /// producer side fills it in below from the sharing of the unit the value comes out of, the
++      /// consumer side afterwards from the sharing of the unit it goes into
++      double shared_unit_mux_delay = 0.0;
+       if(first_operation != ENTRY_ID)
+       {
+          const auto first_operation_tn = IRM->GetIRNode(first_operation);
+@@ -3072,12 +3121,28 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+                   auto ret = estimate_muxNto1_delay(get_prec(fu_type), max_number_of_operations(fu_type) / n_resources);
+                   if(ret != 0.0)
+                   {
+-                     connection_time += ret;
++                     shared_unit_mux_delay = ret;
+                   }
+                }
+             }
+          }
+       }
++      /// The consumer side of that same multiplexer. The estimate above sizes the input
++      /// multiplexer of the consumer unit from the sharing of the *producer's* unit, so it sees
++      /// nothing at all when the value comes out of an unbounded unit and goes into a unit capped
++      /// at a few instances: the kernel's own decode feeding a separately synthesized module is
++      /// exactly that case, and the module's input multiplexer is then free in the model. Size it
++      /// from the consumer unit's own sharing as well and charge the wider of the two, never their
++      /// sum, because the edge crosses one multiplexer and not two.
++      if(!is_load_store && second_operation != ENTRY_ID && second_operation != EXIT_ID)
++      {
++         const auto fan_in_mux_delay = GetFanInMuxDelay(second_operation);
++         if(fan_in_mux_delay > shared_unit_mux_delay)
++         {
++            shared_unit_mux_delay = fan_in_mux_delay;
++         }
++      }
++      connection_time += shared_unit_mux_delay;
+       if(first_operation != ENTRY_ID && IRM->GetIRNode(first_operation)->get_kind() == assign_stmt_K)
+       {
+          const auto first_operation_tn = IRM->GetIRNode(first_operation);
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..7b12b4f31 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -303,6 +303,18 @@ class AllocationInformation
+     */
+    CustomSet<unsigned int> GetZeroDistanceOperations(const unsigned int statement_index) const;
+ 
++   /**
++    * Estimate the delay of the input multiplexer an operand has to cross to reach the functional
++    * unit instance that implements the given operation. A data edge crosses exactly one
++    * multiplexer, the one sitting on the consumer unit's input port, and its width follows how
++    * many operations that unit has to serve with the instances it is allowed. Returns 0 when the
++    * unit is unbounded, is a memory or memory proxy, whose own reference multiplexer is accounted
++    * for elsewhere, or when the operation has no single definite unit.
++    * @param statement_index is the consuming operation
++    * @return the delay of the consumer unit's input multiplexer
++    */
++   double GetFanInMuxDelay(const unsigned int statement_index) const;
++
+  public:
+    /**
+     * Constructor

@@ -1,0 +1,107 @@
+# nussinov, generation 2
+# commit 08abf74b88c5c4c9253d8f9e1dd8503c7416091e
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 02
+
+summary: credit a shift by a constant amount its real zero delay once it is bound to a functional unit
+
+hypothesis: bambu already returns 0.0 delay for a shift whose amount is a compile time constant, but only on the branch of GetTimeLatency that builds a time model for an operation with no allocated functional unit; GetStatementArea credits the same shift zero area on the same branch. Once the shift is bound to a shl_node_FU or a shr_node_FU the model instead charges it a variable barrel shifter delay. In the netlist that shift is bit renaming plus a constant fill, so the delay is never paid, and reserving it cuts the data path into more control steps than the logic needs. nussinov instantiates 53 ui_shl_node_FU and 51 ui_shr_node_FU inside the soft-float adder __float_adde8m23b_127nih, whose schedule fills every control step to the budget (minimum slack 0.00067) while the synthesized path uses only 2.09 ns of the 5.0 ns clock, and whose 4 cycles set the inner loop II=4. Crediting the constant shifts their real cost should let each control step hold more logic that is really there. The score takes latency as cycles times the achieved period, so this should move latency: fewer cycles at a nearly unchanged period.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.7253384539244017,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.788916784081; best 0.788916784081
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The mechanism is confirmed but the candidate does not clear the bar. Against the incumbent compiler under these same incumbent flags, measured as the gen-01 attribution trial flags/t001, the attribution score falls from 0.851618 to 0.788917: cycles 152912 to 138765 (-9.3 percent), achieved period 1.4354 to 1.3949 ns (-2.8 percent) and area 14069.272 to 13926.696 (-1.0 percent), all three moving the right way, which is what a schedule that stops reserving delay for wire permutations should do. The flag search added nothing on top: the attribution trial won outright, so the tuned score is also 0.788917 and no proposal beat it. inline_max_cost 150 came within 0.003 at 0.791654 and 250 lost ground at 0.872591; every clock_scale probe was worse (0.65 gives 1.120244, 0.60 gives 1.219792, 0.80 gives 0.908123), so the incumbent 0.725 is already right for the new delay credit; timing_model SIMPLE cost 0.942753 and constmul_kcm_enable false was inert at 0.788917. The reference trial was 0.857562. The reject rests on the comparison the driver asked for: the incumbent run scores 0.788916784081, equal to this candidate to twelve digits, so the candidate is not strictly below it and acceptance is strict. That tie is the finding worth carrying forward. The incumbent run is the gen-01 tuned run, the stock compiler at inline_max_cost 150, and this patch reaches the identical cycles, area and achieved period at the incumbent own inline_max_cost of 60: the delay credit buys what gen-01 could only buy with a larger inline budget, so the gain now sits in the compiler rather than in a flag. A following generation should look for a second operation whose credited delay the netlist never pays, since the constant shift is unlikely to be the only one.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..7897abc78 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -569,6 +569,26 @@ double AllocationInformation::get_area(const unsigned int fu_name) const
+    return area_estimation::get_lut_equivalent_area(HLS_D, a_m);
+ }
+ 
++bool AllocationInformation::IsConstantShift(const unsigned int statement_index) const
++{
++   if(statement_index == ENTRY_ID || statement_index == EXIT_ID)
++   {
++      return false;
++   }
++   const auto stmt = IRM->GetIRNode(statement_index);
++   if(stmt->get_kind() != assign_stmt_K)
++   {
++      return false;
++   }
++   const auto ga = GetPointerS<const assign_stmt>(stmt);
++   const auto op1_kind = ga->op1->get_kind();
++   if(op1_kind != shr_node_K && op1_kind != shl_node_K)
++   {
++      return false;
++   }
++   return GetPointerS<const binary_node>(ga->op1)->op1->get_kind() == constant_int_val_node_K;
++}
++
+ double AllocationInformation::GetStatementArea(const unsigned int statement_index) const
+ {
+    if(CanImplementSetNotEmpty(statement_index))
+@@ -1900,6 +1920,20 @@ std::pair<double, double> AllocationInformation::GetTimeLatency(const unsigned i
+       return std::pair<double, double>(ret_value, ret_value);
+    }
+ 
++   /// A shift by a compile time constant amount is a wire permutation: the bits are renamed and
++   /// the vacated positions are tied to a constant, so the backend leaves no logic on that path.
++   /// The branch below that builds a time model for a not yet allocated operation already credits
++   /// such a shift zero time; once the shift is bound to a functional unit the model instead
++   /// charges it a variable barrel shifter's delay, a delay the netlist never pays. Reserving it
++   /// cuts the data path into more control steps than the logic needs, and every extra step is
++   /// paid on every execution of the operation. Credit the constant shift its real cost on both
++   /// paths, so the scheduler fills a control step with logic that is really there.
++   if(num_cycles <= 1 && IsConstantShift(time_operation_index))
++   {
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Time is 0.0,0.0 (shift by a constant amount)");
++      return std::pair<double, double>(0.0, 0.0);
++   }
++
+    if(CanImplementSetNotEmpty(time_operation_index))
+    {
+       unsigned int fu_type;
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..c6f6ef24c 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -474,6 +474,15 @@ class AllocationInformation
+     */
+    double GetStatementArea(const unsigned int statement_index) const;
+ 
++   /**
++    * Return true when the statement is a shift whose shift amount is a compile time constant.
++    * Such a shift is a wire permutation in the netlist: the bits are renamed and the vacated
++    * positions are tied to a constant, so the backend leaves no logic for it.
++    * @param statement_index is the index of the statement
++    * @return true if the statement shifts by a constant amount
++    */
++   bool IsConstantShift(const unsigned int statement_index) const;
++
+    /**
+     * return the precision of the given functional unit
+     * @param fu_name is the id of the functional unit.

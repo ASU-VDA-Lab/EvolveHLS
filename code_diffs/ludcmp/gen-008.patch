@@ -1,0 +1,66 @@
+# ludcmp, generation 8
+# commit 7e09824bfe5273edc3848d2f033ae1e701a6ba12
+
+experiment: polybench-lane-a__nangate45__ludcmp
+
+itr-count: 08
+
+summary: share a callee only when not sharing it would really cost several instances, so a cheap callee is not put behind one module its callers have to queue for
+
+hypothesis: the path from the origin to the parent was rewarded for stopping a call from consuming a whole control step of its caller: gen-02 charged a bounded callee the registered hand-over instead of the whole clock budget and cut cycles from 73075 to 71707. fun_dominator_allocation makes the same kind of decision one level up. As soon as a callee has two distinct callers it is given exactly one shared instance and every other caller reaches it through a proxy, so all those calls queue behind one module and each pays the proxy hand-over on the way in and out. Stock applies that rule with no regard for what replication would have cost. The pass already computes num_instances, the number of instances the call graph creates when a callee is not shared, so the new rule shares only when that number reaches three; below it the sharing saves at most one module and serialises every call. A callee reached indirectly, through a function pointer or because its address is taken, must stay a single instance and is never unshared. Leaving a callee unshared is what the default no-function-proxy mode already does for every callee, so the choice is always legal. This should cut control steps on a call graph whose hot leaf callees have few instances, at the cost of one extra module instance each.
+
+suite fingerprint: 32ed6bc127d8bc0235a81306b0ec940456e2865e26797def4a5b2cb09941a31d
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9966df8c4dba58b44ba031f147c68f158bcc8d12
+
+parent commit: 6d752e82a80774e9877b1499d702dd36c8377b3f
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.6208712345198513,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":true,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.568632531131; best 0.571595729923
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: The attribution trial, the patched compiler under the incumbent flags, costs 0.568633 against the incumbent bar of 0.571596, so the generation accepts by 0.002963. The credit does not belong to this patch. The new rule never ran on this design: the generated RTL holds no proxy module at all, and all three soft-float callees, float_mul, float_sub and float_divSRT4, are instantiated once each directly inside datapath_kernel_ludcmp, so kernel_ludcmp is their only caller and the stock skip for a callee called by one other function fires before the new instance-count test, leaving map_shared_function unreached. The accepted number therefore measures the parent compiler, gen-02, under the current flag configuration. It wins because the parent beats the incumbent at this flag point: cycles are identical at 59051 over 55 control steps and 87 states, with II 2 at iteration latency 6 on all four inner loops and registers at 20 against a lower bound of 20, while area is 22954.2 against 23408.5, down 1.94 percent, against an effective period of 2.935901 ns against 2.917506, up 0.63 percent. The 0.4 weighted area win beats the 0.6 weighted latency loss, so gen-07 register recoloring, which bought a shorter path for more area, loses here. The tuned score equals the attribution score, 0.568633: no proposal beat the attribution trial. Proposal 1, function_proxy=true, is the direct check on the new rule and reproduced the attribution metrics exactly, area 22954.203, cycles 59051 and period 2.9359013, with only the RTL fingerprint differing, which confirms nothing is shared on this kernel with proxies either off or on. fsm_encoding binary and auto both cost 0.570157, auto resolving to binary; clock_scale 1.3 costs 0.571437 and 1.45 costs 0.579496, so the plateau the clock scale sits on has no better point nearby; function_proxy with clock_scale 1.4 costs 0.577833 and enable_fsmx costs 0.584038, the worst of the set. The reference trial at stock low-level values scored 0.751609. All 10 trials passed, none failed and none were dropped, and the critical path held at 2.89 ns with 5.17 ns of slack against the nominal 5 ns clock. This component is inert on a single-caller kernel, so the new rule needs a design whose callee has two or more callers before it can be judged; on ludcmp the open question stays in the components that set the recurrence through float_sub.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..573e061b7 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -543,6 +543,26 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+                }
+             }
+ 
++            /// A shared instance makes every caller queue behind one module and pay the proxy hand-over on each
++            /// call, which is what fills a caller's last control step. That only pays for itself when replication
++            /// would really have cost several instances. num_instances already holds how many instances of this
++            /// callee the call graph creates when it is not shared, so share only when that number reaches a small
++            /// threshold; below it the sharing saves at most one module and serialises every call. Leaving a callee
++            /// unshared is what the default no-function-proxy mode does for every callee, so it is always a legal
++            /// choice. A callee reached indirectly, through a function pointer or because its address is taken,
++            /// must stay a single instance and is never unshared here.
++            const unsigned int min_instances_to_share = 3;
++            const auto indirect_it = indirectlyCalled.find(fu_name);
++            const auto instances_it = num_instances.find(fu_name);
++            if(indirect_it != indirectlyCalled.end() && !indirect_it->second &&
++               instances_it != num_instances.end() && instances_it->second < min_instances_to_share)
++            {
++               INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
++                              "---Skipped because not sharing it costs only " + STR(instances_it->second) +
++                                  " instances");
++               continue;
++            }
++
+             HLSMgr->Rfuns->map_shared_function(funID, fu_name);
+ 
+             const auto cur_function_behavior = HLSMgr->CGetFunctionBehavior(funID);

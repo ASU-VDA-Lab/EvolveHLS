@@ -1,0 +1,97 @@
+# adi, generation 6
+# commit fe08f9e385e73432d920631aee45dce4fad5f458
+
+experiment: polybench-lane-b__nangate45__adi
+
+itr-count: 06
+
+summary: scheduling: offer an operation several units can implement to the cheapest unit first and keep the fastest one as the same-step fallback, instead of always the fastest
+
+hypothesis: add_to_priority_queues() queues an operation that is not bound to a single unit on every unit of its can_implement_set(), and the unit that implements it is simply whichever fu type exec() pops first out of ready_resources -- a std::set ordered by resource_ordering_functor. That functor is therefore the list scheduler unit-selection heuristic, and after the memory controllers it prefers the smallest worst execution time, with area only breaking a tie, so every unbound operation gets the fastest library variant whether the control step needs the speed or not. Here it does not: bambu schedules against 0.8 x 4.233 = 3.386 ns while the incumbent closes at 2.178 ns with 2.05 ns of slack, so about half of every step is unused, and latency is charged as cycles times the achieved period, not the constraint. Exchanging the two performance criteria -- smallest area first, execution time as the tie-break -- spends that unused half on cheaper units. The fallback costs no control step because the black list is per fu type: an operation the cheap unit cannot close in this step stays in the fast unit priority queue and is scheduled there in the same step. The soft-float proxies are bound to a single unit by is_vertex_bounded_with(), so the recurrence that sets II in BB12 and BB14 is untouched and only the integer and address arithmetic moves. Expect area down at weight 0.4 with cycles unchanged, the risk being the achieved period, which is charged in full.
+
+suite fingerprint: ecfebf112a6d6d694b7c5493d468eda41e2d0ff22ebcd686d734ff5cbb12220a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: e03ca18a5d366ead157cb764544842613702d1aa
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.8,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"BIPARTITE_MATCHING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.729253574978; best 0.729672220137
+
+verification: PASS 1/1
+
+decision: accept
+
+reason: Accepted on the attribution trial alone, by 0.00042. Attribution 0.729254 against the incumbent bar 0.729672; the tuned score is the same 0.729254 because no proposal beat the attribution trial, and the reference trial (stock low-level values at clock_scale 1.0) sat at 0.792690. The win did not come from where the hypothesis aimed. Against the parent gen-04 attribution trial, cycles are flat at 123180 against 123178 and area went slightly the wrong way, 40276 to 40435, but the achieved period fell 2.21 to 2.11 ns (effective 2.152, slack 1.848), and since latency is cycles times the achieved period that 4.5 percent is the whole 0.747 to 0.729 move. So the cheaper units did not shrink the netlist, they shortened it: MUX2_X1 cells 3160 to 2711, a 14 percent cut, mux objects 179 to 177, while instances and DFFs rose (1698 to 1754 DFF_X1) and control steps went 127 to 129, states 191 to 193. The top paths are all register to register inside the soft-float adder and multiplier cores this patch never touches, the same shape as the incumbent, so OpenROAD simply closed better under a narrower register-input mux tree -- which also says the gen-04 register chooser and this unit chooser are complements: gen-04 cut mux fan-in and lost 3.1 percent of period to extra nets, and this one gives the period back. Four findings for the next node. First, the II structure is exactly unchanged -- BB8 10, BB11 10, BB12 17, BB14 17, min_ii 10 and max_ii 28 in both big loops -- which confirms the hypothesis claim that single-unit-bound soft-float proxies keep the recurrence out of reach of unit selection, and so that II cannot be moved from this functor. Second, II is still the prize and still far above its bound: BB12 and BB14 sit at 17 against min_ii 10 with an iteration latency of 28, so the greedy modulo schedule wastes 7 slots per iteration, and the reason is that the priority (asap minus alap on the acyclic DFG) gives the loop-carried operations no standing at all -- the feedback edges are removed before ASLAP sees them, so the operation on the recurrence is scheduled late and the post-hoc feedback test cs_first + II >= cs_last + n_cycles is what then forces II up. A recurrence-aware priority is the open move in this component. Third, the period, not the area, is this design cheapest lever: 0.1 ns of achieved period is worth about 0.013 of score, where 160 units of area is worth 0.0016, so the next node should chase the soft-float register-to-register paths. Fourth, the flag side is now mapped and flat: every one of the eight proposals scored at or above the attribution trial, constmultdiv_score=area and constmul_kcm_enable=false produced bit-identical results to the incumbent configuration (0.729254 on t003 and t008, so neither knob reaches this design), and clock_scale 0.82 cost 0.0107, fsm_encoding one-hot 0.0248, registered_inputs=yes 0.0358. The incumbent configuration is a local optimum for this stage.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..7b57bd81f 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -117,6 +117,22 @@ struct cs_ordering_functor
+    }
+ };
+ 
++/// Which of the two performance criteria of resource_ordering_functor decides first, and so
++/// which functional unit claims an operation that several units can implement.
++///
++/// false is the stock order: after the memory controllers, the unit with the smallest worst
++/// execution time wins, and its area only breaks a tie. Every unbound operation is then
++/// implemented by the fastest variant the library offers, whether the control step needs the
++/// speed or not -- and here it does not: bambu schedules against 0.8 x 4.233 ns while the
++/// implemented path closes at 2.178 ns, so about half of every step is unused.
++///
++/// true prices the step's spare time instead: the cheapest unit that can do the operation is
++/// offered it first, and its execution time only breaks a tie. The fallback is intact and
++/// costs no control step, because exec()'s black list is per fu type: an operation the cheap
++/// unit cannot close in this step stays in the fast unit's priority queue and is scheduled
++/// there in the same step, when that fu type comes up later in this same order.
++static const bool AREA_BEFORE_EXECUTION_TIME = true;
++
+ /**
+  * Functor used to compare which of two resources has to be considered first in the scheduling
+  */
+@@ -135,7 +151,16 @@ struct resource_ordering_functor
+     * functor function used to compare two resources with respect to their performances
+     * @param a is the first resource
+     * @param b is the second resource
+-    * @return true when a is faster than b
++    * @return true when a has to be considered before b
++    *
++    * This order is not only cosmetic: add_to_priority_queues() queues an operation that is
++    * not bound to a single unit on *every* unit of its can_implement_set(), and the unit
++    * that implements it is whichever fu type exec() pops first out of ready_resources --
++    * this set. So this comparison is the unit-selection heuristic of the list scheduler.
++    *
++    * The two performance criteria below are ordered by AREA_BEFORE_EXECUTION_TIME. Memory
++    * controllers keep their place at the front either way, and the unit name stays the
++    * final tie-break so the order is still strict and reproducible.
+     */
+    bool operator()(const unsigned int& a, const unsigned int& b) const
+    {
+@@ -157,8 +182,13 @@ struct resource_ordering_functor
+       double we_b = all->get_worst_execution_time(b);
+       double wa_a = all->get_area(a);
+       double wa_b = all->get_area(b);
+-      return ((wm_a > wm_b) || (wm_a == wm_b && we_a < we_b) || (wm_a == wm_b && we_a == we_b && wa_a < wa_b) ||
+-              (wm_a == wm_b && we_a == we_b && wa_a == wa_b && aFunName < bFunName));
++      /// first performance criterion, then the second one
++      const double w1_a = AREA_BEFORE_EXECUTION_TIME ? wa_a : we_a;
++      const double w1_b = AREA_BEFORE_EXECUTION_TIME ? wa_b : we_b;
++      const double w2_a = AREA_BEFORE_EXECUTION_TIME ? we_a : wa_a;
++      const double w2_b = AREA_BEFORE_EXECUTION_TIME ? we_b : wa_b;
++      return ((wm_a > wm_b) || (wm_a == wm_b && w1_a < w1_b) || (wm_a == wm_b && w1_a == w1_b && w2_a < w2_b) ||
++              (wm_a == wm_b && w1_a == w1_b && w2_a == w2_b && aFunName < bFunName));
+    }
+ };
+ 

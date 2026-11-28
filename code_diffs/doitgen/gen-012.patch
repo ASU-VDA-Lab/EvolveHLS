@@ -1,0 +1,101 @@
+# doitgen, generation 12
+# commit 949094f2e7cea8868eb954ce0d0088ae7ba7a057
+
+experiment: polybench-lane-f__nangate45__doitgen
+
+itr-count: 12
+
+summary: a call is charged the delay the callee's own schedule measured, capped at a quarter of the control step, instead of the whole control step
+
+hypothesis: the direction this pair's scores reward is control steps in the loop body, not the period: clock_scale 1.5 to 1.75 moved 17 steps, 10352 cycles and 13438 area to 16 steps, 9722 cycles and 12644 area, score 0.685 to 0.649, while the real critical path grew only 3.69 to 3.76 ns against a 5.0 ns nominal, and gen-09 was accepted while raising the period. Each step out of the body is worth about 630 cycles. clock_scale bought those steps by telling the scheduler the period is 1.75 times what it is, and it has run out: 1.9 and 2.0 gave the same 16 steps and 9722 cycles on gen-10 and gen-11, and the knob stops at 2.0. The pessimism it was cancelling is generated in this component. add_library publishes every finished function to WORK_LIBRARY with its call charged estimate_call_delay, and with the function proxy on, which is the default, that returns the entire control step budget and throws away minimumSlack, the measurement the callee's own scheduler made of how much of the step its logic really uses. On this design that measurement is not small: the log reports 2.4717 ns of slack for the float multiplier leaf and 5e-10 for the float adder leaf, so the multiplier module is credited 8.75 ns where its own schedule says 6.28, and a call credited a whole step cannot share the step with anything, so the address arithmetic, the converters and the compare glue around each of the kernel's 5 complex operations each take a step of their own. The change credits the measured slack back whatever the proxy setting, capped at CALL_SLACK_CREDIT_CAP 0.25 of the budget so that a call's step can absorb at most a quarter of a step of modeled work, and charges the proxy's shared input port one explicit multiplexer level instead of rounding a whole step up for it. It should cut control steps and so cycles, at a real period that stays inside the 1.24 ns the design has left to the nominal clock.
+
+suite fingerprint: 1885dba8ecddb1abf15ae28ad9bbfc5cf9e1bc0879ae88b3d015d2f8d66532ea
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 1a86352aa00e2e42659d19bb4766b4bcc4fd2afd
+
+parent commit: ce76e6ca1bac896f3c3a25dc868f0970c5c86236
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.75,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"UNIQUE","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.774670027271; best 0.638867095485
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: attribution 0.774670 against a bar of 0.638867, so the compiler change is 21.3 percent short of the incumbent and this is a reject; tuned is the same 0.774670 because the winner was the attribution trial itself and no proposal beat it, with the reference trial at 1.070950. On its own axis the mechanism did what it was added for: against the incumbent the real critical path fell from 3.76 to 3.13 ns, 17 percent, which is direct evidence that the whole-step charge was model pessimism and not logic, and the path now ends inside the called module rather than in the kernel's own registers. It lost on the axis the score is made of. The scheduler spent the freed room re-packing rather than merging: control steps went 16 to 17 and the pipelined loop BB12 went from II=1 at an iteration latency of 3 to II=2 at a latency of 4, so cycles rose 9722 to 16022, 65 percent, and latency 36555 to 50183 ns, 37 percent, which the shorter period cannot pay for at a latency weight of 0.6. Area barely moved, 12644.044 to 12900.468, at 15 registers, 418 flip-flops and 17 multiplexers against 15. The flag rows show the patch is not a substitute for clock_scale but a different schedule: walking clock_scale down, the point of proposals 1 to 3, lost at every step, 1.6 0.842637, 1.5 0.897727, 1.35 0.825936, while the two rows above the incumbent recovered part of the loss, 1.9 0.794459 and 2.0 0.794459. timing_model=SIMPLE was 0.807801 and inline_max_cost=250 with clock_scale 1.5 was 0.786176. rom_duplication=true scored exactly the attribution number, 0.774670, so the read-only chaining rule in CanBeChained never fires on this design and that door is shut. The next step from this node should keep the period gain and protect the initiation interval: credit the measured slack only where it cannot reopen a pipelined loop II, or cap it far below a quarter of the step.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..0ab77a1b7 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -104,6 +104,20 @@ AllocationInformation::InitializeDSPDB(const AllocationInformation* allocation_i
+ 
+ static const double epsilon = 0.000000001;
+ 
++/// How much of a called module's own measured slack is credited back to its caller, as a
++/// fraction of the control step budget. A finished function is published to the caller's
++/// library with its call charged a whole control step, which is a model number, not a
++/// measurement: the callee's own scheduler already measured how much of the step its logic
++/// really uses. Crediting that measurement back lets a call share its step with the address
++/// arithmetic, the converters and the compare glue around it, and the step count is what the
++/// cycle count is made of. The credit is capped because the measurement is itself an estimate:
++/// the operations that move into a call's step may be characterized more tightly than the
++/// callee's long soft-float chain is, and then the real critical path grows faster than the
++/// model expects. At this cap a call's step can take on at most a quarter of a step's worth of
++/// modeled work, so even work whose estimate is exact cannot push the real path past the
++/// period.
++static constexpr double CALL_SLACK_CREDIT_CAP = 0.25;
++
+ namespace
+ {
+    unsigned int computeMuxTreeLevels(unsigned int mux_ins)
+@@ -2750,21 +2764,28 @@ double AllocationInformation::estimate_call_delay() const
+    double scheduling_mux_margins = parameters->getOption<double>(OPT_scheduling_mux_margins) * mux_time_unit(32);
+    auto dfp_P =
+        parameters->isOption(OPT_disable_function_proxy) && parameters->getOption<bool>(OPT_disable_function_proxy);
+-   double call_delay;
++   /// Charge a call the delay the callee's own scheduler measured, not the whole control
++   /// step. That measurement is minimumSlack, how much of the step the worst operation of
++   /// the callee leaves unused, and the proxy path threw it away: a call credited the whole
++   /// step cannot share the step with anything, so the address arithmetic, the converters
++   /// and the compare glue around every call each take a step of their own, and every step
++   /// in a loop body costs one cycle per iteration of that loop. The proxy only adds a
++   /// multiplexer on the shared input port of the module, so charge that one level
++   /// explicitly rather than round a whole control step up for it; the caller-side
++   /// multiplexer of a module that registers its inputs is already charged separately, by
++   /// GetConnectionTime. The credit is capped at CALL_SLACK_CREDIT_CAP of the budget so
++   /// that one call's step can absorb at most a quarter of a step's modeled work.
++   const auto measured_slack =
++       minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0.0;
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Minimum slack " + STR(measured_slack));
++   double call_delay = clock_budget - std::min(measured_slack, CALL_SLACK_CREDIT_CAP * clock_budget);
+    if(!dfp_P)
+    {
+-      call_delay = clock_budget;
+-   }
+-   else
+-   {
+-      call_delay = clock_budget;
+-      INDENT_DBG_MEX(
+-          DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+-          "---Minimum slack " +
+-              STR(minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0));
+-      call_delay -= minimumSlack > 0.0 && minimumSlack != std::numeric_limits<double>::max() ? minimumSlack : 0;
++      call_delay += mux_time_unit(32);
+    }
+-   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Call delay without slack " + STR(call_delay));
++   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Call delay with the measured slack credited " +
++                                                              STR(call_delay) + " out of a budget of " +
++                                                              STR(clock_budget));
+    if(call_delay < 0.0)
+    {
+       call_delay = get_setup_hold_time();

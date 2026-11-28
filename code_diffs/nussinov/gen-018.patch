@@ -1,0 +1,56 @@
+# nussinov, generation 18
+# commit 939ec05e3a5c2324089e8173c6e9b3cb95ab0691
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 18
+
+summary: charge a shared unit a multiplexer on both of its operand ports when the module binder decides the unit is too small to be worth sharing
+
+hypothesis: compute_normalized_area in allocation_information.cpp is the only number module_allocation hands the module binder to say whether sharing a unit of that type pays. It is get_area(fu) divided by estimate_mux_area(fu), and cdfc_module_binding compares it against small_normalized_resource_area, 2.0: below that cond2 is true and weight_computation zeroes the compatibility edge unless the share needs no multiplexer at all. The denominator charges one 2-to-1 multiplexer, estimate_muxNto1_area(fu_prec, 2), but estimate_muxes, the function that bills the share, charges a multiplexer on every input port, so a two-way share of a binary unit really costs two. The ratio is quoted in one-port multiplexers while the bill is paid in two, so the too-small-to-share test fires at half the width it should and shares whose multiplexers cost more than the unit they save are still admitted. The incumbent log shows the consequence: kernel_nussinov carries 25802 of estimated MUX21 area against 73110 of resource area for 16 shares out of 168 operations, about 1600 of multiplexer per share against an average module of 481. Charging both operand ports, estimate_muxNto1_area(fu_prec, 3), should refuse the shares that do not pay. Binding runs after scheduling, so cycles and control steps should not move; area and the achieved period should fall, which is the one axis the clock_scale sweep cannot reach, since every clock_scale step trades cycles against the path and the whole pair is stuck on that trade.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 48f093e3e0e2a43733af7b9ec2edd3f8c684a45c
+
+parent commit: 5965deab0c38197edaa84763bcfd688921ad8524
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.75,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.788916771308; best 0.758468896477
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The lever does not reach the binder on this pair. The attribution trial flags/t001 scores 0.788916771308 against best 0.758468896477, so the candidate is well above the bar, and the tuned score is the same 0.788916771308 because the attribution trial won outright and no proposal beat it. The patch doubled the multiplexer area a share is normalized against and so halved compute_normalized_area, yet the binder spent exactly what it spent before: modules 152, muxes 36, estimated resource area 73110, estimated MUX21 area 25802, estimated total 98912, every one of them identical to the parent gen-06 and to gen-02. The only movement is performance conflicts 34 to 32 and a reordering of the multiplexer tree on the reg_1 inputs, which adds MUX_74_reg_1_0_0_5 rather than removing a multiplexer. The reason is in compute_condition1: cond1 requires local_mux_time to be positive, and local_mux_time is minus infinity whenever disabling_slack_based_binding holds, which covers units with one or more channels, units in WORK_LIBRARY or PROXY_LIBRARY and units with a finite count. On nussinov those are exactly the shareable units, the BMEMORY_CTRLN controller and the two soft-float calls, so cond1 is false for them, cond2 is never evaluated and compute_normalized_area is never consulted. The area economics of module binding are unreachable here whatever number module_allocation puts in them. The second finding is about the parent. This candidate lands on gen-02 exactly: area 13926.696, MUX2_X1 1011, effective period 1.394935, cycles 138765, 35 control steps, all equal to gen-02 to the last digit, while gen-06 reported area 14044.534 and MUX2_X1 1007 from a netlist gen-06 itself described as differing from gen-02 only by swapping the suffixes i00 and i01. So the gen-06 advantage of 0.000408 over gen-02 was synthesis variance on net naming, not an effect, and the same caution applies to the bar: the incumbent run scores 0.758468896477 with cycles 125521, area 13935.74 and effective period 1.4350, while the gen-17 attribution trial of the same RTL scored 0.788403 at area 13647.928 and a 1.52 ns path, a 5.6 percent swing in the achieved period between two synthesis runs of one design. The flag search mapped the stage and found it flat. clock_scale 0.73 reproduced the attribution trial at 0.788916774824, inline_max_cost 30, rom_duplication true and constmultdiv_score area each reproduced it to the last digit and are therefore inert on this pair, inline_max_cost 150 cost 0.791653795253, clock_scale 0.78 cost 0.810687884237 and clock_scale 0.70 cost 0.896943157141. The reference trial was 0.857562091840. For a later module_allocation generation: a change that is to move the module binder must act on a unit that is neither a memory unit, nor a WORK or PROXY library unit, nor count-constrained, because every other path into the binder area test is cut before compute_normalized_area is read.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7897abc78..53f4a5d91 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2280,7 +2280,15 @@ double AllocationInformation::estimate_mux_area(unsigned int fu_name) const
+ {
+    auto fu_prec = get_prec(fu_name);
+    fu_prec = resize_1_8_pow2(fu_prec);
+-   return estimate_muxNto1_area(fu_prec, 2);
++   /// This is the mux area a share of this unit is normalized against: compute_normalized_area divides the unit's
++   /// own area by it, and the module binder calls a unit too small to be worth sharing when that ratio falls under
++   /// small_normalized_resource_area. The bill a share actually pays is the one estimate_muxes computes, and that
++   /// one charges a multiplexer on every input port of the unit, not on one of them: sharing a binary operator
++   /// between two operations puts a 2-to-1 multiplexer in front of each of its two operand ports. Quoting the ratio
++   /// in one-port muxes while the share is billed two makes the test fire at half the width it should, so shares
++   /// whose muxes cost more than the unit they save are still admitted. Charge both operand ports, which is what
++   /// estimate_muxNto1_area(fu_prec, 3) is: two 2-to-1 multiplexers of the unit's precision.
++   return estimate_muxNto1_area(fu_prec, 3);
+ }
+ 
+ double AllocationInformation::estimate_controller_delay_fb() const

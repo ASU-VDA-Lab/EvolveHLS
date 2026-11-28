@@ -1,0 +1,265 @@
+# seidel-2d, generation 7
+# commit 61f9551ca72a3b29600edc0877b16d4a3e5daed8
+
+experiment: polybench-lane-e__nangate45__seidel-2d
+
+itr-count: 07
+
+summary: the chordal register allocator recolors inside the same register budget by the consumer operand ports a register already feeds, instead of taking the lowest feasible color
+
+hypothesis: the reference node gen-04 showed that the lowest-feasible-color rule of the chordal coloring is free to replace inside the register count the coloring reached, and that scoring the choice by producer affinity buys 13 per cent of the MUX2 cells but pays 10 per cent of the critical path, because it concentrates several late arriving float adder nets into one register. The parent gen-03 showed from the scheduling side that on this design the cycle count is pinned and 97 per cent of a regression is the achieved period. This crossover keeps gen-04 mechanism -- a second sweep in the same chordal order, inside the same color budget, ties to the lowest color, abandoned if the budget cannot hold every value -- and moves the objective to the consumer side. For each storage value it collects the operand ports that read it, keyed by functional unit instance and operand index, which is how conn_binding keys a multiplexer leg. Putting a value into a register adds one leg at every consumer port of that value the register does not already feed, and widens that register output cone by the same ports. So it takes the feasible color that adds the fewest new legs, then the one whose output cone is smallest, then -- only on a tie, so it can act just when it is free -- the one holding the most affine value, then the lowest color. It should cut multiplexer cells like gen-04 did without loading the register to functional unit path with an unrelated consumer, so area down at an unchanged register count and an unchanged or shorter period.
+
+suite fingerprint: 364f892acbac615df15a3573e87481332829878a3c9f7e07e38c2c5342a7d72a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: 59778e1e75f6ef2015a2781e528fa7b52bcc6668
+
+operator: e2 59c53e7efc6bf2d1d3991a37c4aebb30dec6f4c3
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.78,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"yes","rom_duplication":false,"scheduler":"sdc","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.800093386296; best 0.756528314524
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert on this parent, so the generation measured the parent RTL. The pass ran in all three functions -- the log line is in hls.log for both soft-float leaves and for kernel_seidel_2d -- and was dropped in every one of them: "the register budget of 15 cannot hold every value", the same at 20 and at 28. The all-or-nothing guard is what dropped it, and the reason it fires here while it never fired for gen-04 is that the chordal coloring is no longer optimal on this parent schedule: 28 registers against a lower bound of 24 in kernel_seidel_2d, 15 against 14 and 20 against 15 in the two leaves, where gen-04 had 24 against 24. When the coloring needs more colors than the clique number the vertex order is not a perfect elimination order, so a re-sweep that takes any color but the lowest can need one color beyond the budget; and this objective makes that certain, because after "fewest new consumer-port legs" it prefers the smallest output cone, which takes an empty color over a used one sharing no port. The attribution trial therefore reproduces gen-03 to the last digit, 0.800093386296 against the bar 0.756528314524, with the same 120759.0 cycles, 53 control steps and states, 64 storage values, 28 registers(LB:24), 55 multiplexers, 1.44 ns path, 1.4791 ns effective and 16237.704 area. The flag search reached tuned 0.773283927691 at flags/t008, proposal 6, shared_input_registers with clock_scale 0.78, which cuts cycles to 118815.0 at 1.36 ns and 16474.178 area: still above the bar, so nothing is adopted. Three proposals returned the attribution score to the last digit and so changed no RTL -- shared_input_registers alone (t007), inline_max_cost 150 (t009) and constmul_kcm_enable off (t010); the first is expected now that the pass is dropped, since the stock chordal coloring never reads get_compatibility_weight, and the other two say the soft-float leaves are still not inlined at 150 and that this kernel has no KCM constant multiplier. The clock ladder on this compiler is 0.72 0.780291, 0.75 0.812694, 0.78 0.812693, 0.80 0.816764, so 0.72 is the only rung under the incumbent clock. The next node in this component should keep the consumer-port objective and give it packing pressure -- prefer a non-empty color on an equal leg count, and keep a value plain color instead of abandoning the whole pass -- or run the re-sweep only where the coloring is already optimal.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..aeeaad4ce 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -30,17 +30,24 @@
+ #include "Parameter.hpp"
+ #include "behavioral_helper.hpp"
+ #include "cpu_time.hpp"
++#include "custom_map.hpp"
+ #include "dbgPrintHelper.hpp"
++#include "fu_binding.hpp"
+ #include "function_behavior.hpp"
+ #include "hls.hpp"
+ #include "hls_manager.hpp"
+ #include "liveVariables.hpp"
++#include "op_graph.hpp"
+ #include "reg_binding.hpp"
+ #include "storage_value_information.hpp"
+ #include "utility.hpp"
+ 
+ #include <boost/graph/sequential_vertex_coloring.hpp>
+ 
++#include <algorithm>
++#include <limits>
++#include <set>
++#include <tuple>
+ #include <vector>
+ 
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+@@ -172,6 +179,200 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                                          boost::graph_traits<conflict_graph>::null_vertex()),
+        color);
+ 
++   /// Consumer aware recoloring inside the register budget the chordal order just achieved.
++   /// The coloring above fixes how many registers are needed; which values share one is left to
++   /// an arbitrary rule, the lowest feasible color. That choice is not free. conn_binding keys a
++   /// multiplexer leg on (source, destination, operand, port), so putting a value into a
++   /// register adds one leg at every operand port that reads the value and that the register
++   /// does not already feed, and widens that register's output cone by the same ports: every
++   /// path out of the register then drives one more multiplexer input.
++   /// Scoring the choice by producer affinity, which is what StorageValueInformation measures,
++   /// removes legs on the register *input* side but packs values that arrive late through the
++   /// same unit into one register, and so lengthens the register to functional unit path. On
++   /// this kind of datapath register binding cannot touch the cycle count, so a longer path is
++   /// a straight loss. Score the choice on the consumer side instead: among the feasible colors
++   /// take the one that adds the fewest new consumer-port legs, then the one whose resulting
++   /// output cone is the smallest, then -- only when those tie, so that it can act just when it
++   /// is free -- the one holding the most affine value, then the lowest color. A value is
++   /// therefore merged into a register that already feeds one of its readers, and otherwise
++   /// takes a register of its own inside the budget. Ties keep the lowest color, so a function
++   /// whose values have no reader in common reproduces the coloring above exactly. The number
++   /// of colors can only stay the same or fall, and the pass is abandoned if the budget cannot
++   /// hold every value.
++   const auto color_budget = static_cast<unsigned int>(num_colors);
++   if(color_budget > 1 && cg_num_vertices > 1)
++   {
++      const unsigned int UNCOLORED = std::numeric_limits<unsigned int>::max();
++      /// one operand port of one consumer: the functional unit, the instance of that unit, the
++      /// operation itself when it has no instance of its own, and the operand index of the port
++      using consumer_port = std::tuple<unsigned int, unsigned int, unsigned int, unsigned int>;
++      const auto& sv_info = HLS->storage_value_information;
++      const auto fu = HLS->Rfu;
++
++      /// the storage values that carry a given variable
++      CustomUnorderedMap<unsigned int, std::vector<unsigned int>> var2sv;
++      for(unsigned int sv = 0; sv < cg_num_vertices; ++sv)
++      {
++         var2sv[sv_info->get_variable(sv).first].push_back(sv);
++      }
++
++      /// the operand ports that read each storage value
++      std::vector<std::set<consumer_port>> sv_ports(cg_num_vertices);
++      const auto data = HLSMgr->CGetFunctionBehavior(funId)->GetOpGraph(FunctionBehavior::DFG);
++      for(const auto op : data.vertices())
++      {
++         const auto required = HLSMgr->get_required_values(funId, op);
++         if(required.empty())
++         {
++            continue;
++         }
++         auto fu_unit = INFINITE_UINT;
++         auto fu_instance = INFINITE_UINT;
++         if(fu && fu->is_assigned(op))
++         {
++            fu_unit = fu->get_assign(op);
++            fu_instance = fu->get_index(op);
++         }
++         /// operations bound to the same unit instance read through the same input ports, and so
++         /// share every multiplexer leg; one with no instance of its own keeps its own ports
++         const auto port_owner = fu_instance == INFINITE_UINT ? data.CGetNodeInfo(op).GetNodeId() : 0u;
++         for(unsigned int operand = 0; operand < required.size(); ++operand)
++         {
++            const auto var = std::get<0>(required[operand]);
++            const auto var_it = var == 0 ? var2sv.end() : var2sv.find(var);
++            if(var_it == var2sv.end())
++            {
++               /// a constant operand, or a variable no register holds
++               continue;
++            }
++            for(const auto sv : var_it->second)
++            {
++               sv_ports[sv].emplace(fu_unit, fu_instance, port_owner, operand);
++            }
++         }
++      }
++
++      /// the consumer-side multiplexer legs an assignment needs: one for every pair of a
++      /// register and an operand port reading one of the values that register holds
++      const auto count_legs = [&](const std::vector<unsigned int>& assignment) {
++         std::vector<std::set<consumer_port>> ports(color_budget);
++         for(unsigned int sv = 0; sv < cg_num_vertices; ++sv)
++         {
++            if(assignment[sv] != UNCOLORED)
++            {
++               ports[assignment[sv]].insert(sv_ports[sv].begin(), sv_ports[sv].end());
++            }
++         }
++         size_t legs = 0;
++         for(const auto& color_cone : ports)
++         {
++            legs += color_cone.size();
++         }
++         return legs;
++      };
++
++      std::vector<unsigned int> plain_color(cg_num_vertices, UNCOLORED);
++      for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
++      {
++         plain_color[vindex] = static_cast<unsigned int>(color[boost::vertex(vindex, cg)]);
++      }
++
++      std::vector<unsigned int> consumer_color(cg_num_vertices, UNCOLORED);
++      std::vector<std::set<consumer_port>> color_ports(color_budget);
++      std::vector<std::vector<unsigned int>> color_members(color_budget);
++      bool within_budget = true;
++      for(unsigned int i = 0; i < cg_num_vertices; ++i)
++      {
++         const auto vx = vertex_order[i];
++         const auto vx_index = static_cast<unsigned int>(get(boost::vertex_index, cg, vx));
++         /// the colors a neighbour placed by this pass already took
++         std::vector<bool> blocked(color_budget, false);
++         for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++         {
++            const auto adj_index = static_cast<unsigned int>(get(boost::vertex_index, cg, adj));
++            if(consumer_color[adj_index] != UNCOLORED)
++            {
++               blocked[consumer_color[adj_index]] = true;
++            }
++         }
++         auto best_color = UNCOLORED;
++         size_t best_added = 0;
++         size_t best_cone = 0;
++         int best_affinity = 0;
++         for(unsigned int c = 0; c < color_budget; ++c)
++         {
++            if(blocked[c])
++            {
++               continue;
++            }
++            size_t added = 0;
++            for(const auto& port : sv_ports[vx_index])
++            {
++               if(color_ports[c].find(port) == color_ports[c].end())
++               {
++                  ++added;
++               }
++            }
++            const auto cone = color_ports[c].size() + added;
++            int affinity = 0;
++            for(const auto member : color_members[c])
++            {
++               affinity = std::max(affinity, sv_info->get_compatibility_weight(vx_index, member));
++            }
++            if(best_color == UNCOLORED || std::make_tuple(added, cone, -affinity) <
++                                              std::make_tuple(best_added, best_cone, -best_affinity))
++            {
++               best_color = c;
++               best_added = added;
++               best_cone = cone;
++               best_affinity = affinity;
++            }
++         }
++         if(best_color == UNCOLORED)
++         {
++            /// the budget cannot absorb this value: keep the plain coloring
++            within_budget = false;
++            break;
++         }
++         consumer_color[vx_index] = best_color;
++         color_ports[best_color].insert(sv_ports[vx_index].begin(), sv_ports[vx_index].end());
++         color_members[best_color].push_back(vx_index);
++      }
++      if(within_budget)
++      {
++         /// compact the colors so that the register indexes stay dense
++         std::vector<unsigned int> compacted(color_budget, UNCOLORED);
++         unsigned int used_colors = 0;
++         for(unsigned int c = 0; c < color_budget; ++c)
++         {
++            if(!color_members[c].empty())
++            {
++               compacted[c] = used_colors;
++               ++used_colors;
++            }
++         }
++         THROW_ASSERT(used_colors > 0 && used_colors <= color_budget, "the consumer pass may not add registers");
++         const auto plain_legs = count_legs(plain_color);
++         const auto consumer_legs = count_legs(consumer_color);
++         for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
++         {
++            THROW_ASSERT(consumer_color[vindex] != UNCOLORED, "every storage value has to be colored");
++            color[boost::vertex(vindex, cg)] = compacted[consumer_color[vindex]];
++         }
++         num_colors = used_colors;
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                        "---  Consumer aware register coloring: " + STR(consumer_legs) +
++                            " register to operand port pairs instead of " + STR(plain_legs) + ", " + STR(used_colors) +
++                            " registers of the " + STR(color_budget) + " the chordal coloring needed");
++      }
++      else
++      {
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                        "---  Consumer aware register coloring dropped: the register budget of " + STR(color_budget) +
++                            " cannot hold every value");
++      }
++   }
++
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));
+    const auto states = HLS->fsm_info->vertices();

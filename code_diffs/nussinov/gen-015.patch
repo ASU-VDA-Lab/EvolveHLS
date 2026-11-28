@@ -1,0 +1,91 @@
+# nussinov, generation 15
+# commit 4058514f803a91dfebde9abea83affc200c7e4ad
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 15
+
+summary: charge the carry output connection delay in proportion to the width of the operands the producer adds or compares instead of one flat margin for every carry producer
+
+hypothesis: GetConnectionTime adds a flat output_carry_connection_time, 0.6 of the setup hold time, to every edge whose producer is an add, a sub, a ternary add or sub, a comparison or a gep, as soon as any operation at zero distance from the consumer in the producer's basic block has delay. The term stands for the carry out of the most significant bit arriving later than the unit's own characterized delay, so what the consumer waits for is the producer's carry chain, and that chain is as long as the operands, not as long as the result: a comparison of two full words returns one bit and still owns a full word of borrow chain, while an increment of a narrowed loop counter owns no more chain than its own width. This is gen-10's finding carried from the binder into the allocator, that a flat safety margin laid on an already conservative model refuses combinations that cost nothing, measured here against the parent's rule that only the delay a path actually owes should be charged. nussinov's integer side is narrow index arithmetic, 22 ui_eq, 11 ui_gep, 9 ui_ne, 8 ui_add and the lt and gt nodes, and the scheduler sits at 0.0845 ns of slack, so that margin is what keeps those operations out of a shared control step. The realized critical path runs from a top register into the float adder's own first stage, not through index arithmetic, so steps merged on the integer side should cost little real delay: fewer control steps, so fewer cycles, at a nearly unchanged period.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: dff6ad5734d6c2cc62741a2cc8852694e36f5670
+
+operator: e2 2b54343bc79c6f46e2d5e1a258a643232f4a8aa5
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.73,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.907325928799; best 0.788508690645
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The patch did exactly what it was meant to do and the design paid for it. The attribution trial flags/t001 cuts control steps from 35 to 33, states from 34 to 32 and cycles from 138765 to 124618, 10.2 percent, and area from 14044.534 to 13731.187, 2.2 percent, on a 646 line rtl.diff that is structural, not a tie-break. It loses anyway, 0.907325928799 against best 0.788508690645, because the realized period went from 1.3844 ns to 1.9868 ns, 43.5 percent, so latency, which is cycles times the realized period, went from 192101 ns to 247591 ns, 28.9 percent. The scheduler's own slack fell to 5e-10 of a 3.75 ns budget against 0.0500 in the incumbent, so the freed margin was spent in full and ORFS then measured the result: the critical path is the same one as before, top register reg_2 into the float adder's first stage, but it now ends at the adder's reg_9 instead of reg_3, which is the deeper stage the merged step reaches. That fixes the exchange rate for this pair: a control step on nussinov is worth about 7000 cycles, 5 percent of latency, and costs about 0.30 ns of realized path, 22 percent of the period, so trading path for steps loses by a factor of about four, and it loses by that factor whether the budget is moved globally with clock_scale or locally with one delay term. The patch is also calibrated: the flag search's winner was clock_scale 0.73, flags/t007, which takes the budget back by the same amount the carry margin gave and returns the incumbent's netlist exactly, 35 steps, 34 states, 138765 cycles, 14044.534 area, 36 muxes and 24 registers, differing only in performance_conflicts, 34 against 32. Its tuned score 0.788508694160 is still above the incumbent's 0.788508690645 at the ninth digit, so no proposal beat the bar either, and the generation rejects on both counts. The flag search settled three knobs: timing_model=SIMPLE, never measured on this pair before, is 0.903390 at flags/t004 against the attribution's 0.907326 and 0.872161 at flags/t009 with clock_scale 0.78, so SIMPLE is slightly kinder than EC to a tightly packed schedule but is still a loss; inline_max_cost=40 at flags/t010 reproduces the attribution score to twelve digits and is inert, which closes that knob in both directions; and enable_fsmx=False at flags/t003, 0.908123, now costs where it used to save, so its gain was never independent of the schedule. clock_scale 0.78 at flags/t006 is 0.907325987, within 6e-8 of 0.75, and the reference trial was 0.930910. Carry forward for this pair: do not spend a generation on any heuristic whose effect is to free scheduling budget, in any component, because the budget is already the binding constraint and the design converts it to path faster than to cycles; what is left is area at an unchanged schedule, or a step removed without lengthening the state, which on this kernel means attacking the float adder's own latency or the 32 ui_select and 930 mux cells, not the chaining rules.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..5ee037d50 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -104,6 +104,12 @@ AllocationInformation::InitializeDSPDB(const AllocationInformation* allocation_i
+ 
+ static const double epsilon = 0.000000001;
+ 
++/// The operand width the carry output connection delay is characterized on. output_carry_connection_time is one
++/// number for every carry producer, and it stands for the carry out of the most significant bit arriving later
++/// than the unit's own characterized delay. That wait is as long as the carry chain, so it is proportional to the
++/// width of the operands the producer adds or compares, and this is the width at which the full charge is owed.
++static const double carry_connection_reference_width = 32.0;
++
+ namespace
+ {
+    unsigned int computeMuxTreeLevels(unsigned int mux_ins)
+@@ -3155,9 +3161,36 @@ double AllocationInformation::GetConnectionTime(const unsigned int first_operati
+             }();
+             if(adding_connection)
+             {
+-               connection_time += output_carry_connection_time;
++               /// The consumer waits on the carry out of the producer's most significant bit, so what it waits for
++               /// is the producer's carry chain, and that chain is as long as the operands the producer adds or
++               /// compares. It is not as long as the result: a comparison of two full words returns one bit and
++               /// still owns a full word of borrow chain, while an increment of a narrowed loop counter returns a
++               /// narrow result and owns no more chain than that. Charging one flat number for both asks a narrow
++               /// index operation to reserve a margin no carry of its own can ever use, and that reserved margin is
++               /// what keeps it out of the control step it would otherwise share.
++               const auto carry_width = [&]() -> unsigned long long {
++                  const auto carry_expr = GetPointerS<const assign_stmt>(first_operation_tn)->op1;
++                  const auto ternary_carry = GetPointer<const ternary_node>(carry_expr);
++                  if(ternary_carry)
++                  {
++                     return std::max(ir_helper::Size(ternary_carry->op0),
++                                     std::max(ir_helper::Size(ternary_carry->op1),
++                                              ir_helper::Size(ternary_carry->op2)));
++                  }
++                  const auto binary_carry = GetPointer<const binary_node>(carry_expr);
++                  if(binary_carry)
++                  {
++                     return std::max(ir_helper::Size(binary_carry->op0), ir_helper::Size(binary_carry->op1));
++                  }
++                  return ir_helper::Size(GetPointerS<const assign_stmt>(first_operation_tn)->op0);
++               }();
++               const auto carry_connection =
++                   output_carry_connection_time *
++                   std::min(1.0, static_cast<double>(carry_width) / carry_connection_reference_width);
++               connection_time += carry_connection;
+                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+-                              "---Connection time due to carry connection " + STR(output_carry_connection_time));
++                              "---Connection time due to carry connection " + STR(carry_connection) + " (carry width " +
++                                  STR(carry_width) + ")");
+             }
+          }
+       }

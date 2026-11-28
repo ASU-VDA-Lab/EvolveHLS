@@ -1,0 +1,86 @@
+# correlation, generation 19
+# commit 5cb5aa8ccf24c6198b8f435adfd46b52e78437a1
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 19
+
+summary: let a contended asynchronous memory read be chained when the control step still holds its fully priced ending time, one whole controller decode and the setup-and-hold window, instead of banning the chaining outright
+
+hypothesis: asyncCond refuses, with no timing test at all, to let a LOAD on a one-cycle direct access (distributed RAM) unit referenced more times than it has channels start later than the beginning of its control step, so every one of these reads pays a step boundary after the arithmetic that computes its address. The cost that ban stands for, the address multiplexer and the controller decode that selects it, is already priced into the time the scheduler compares: GetConnectionTime charges estimate_muxNto1_delay for that multiplexer whenever the references exceed twice the channels, and compute_starting_ending_time_asap adds a whole EstimateControllerDelay as fsm_correction when the predecessor sits on one of these units. This is the double count gen-06 removed at the step boundary, carried into the place where the refusal is absolute rather than a margin. This design holds mean and stddev in three ARRAY_1D_STD_DISTRAM_NN_SDS units read in every loop nest, and the longest control step uses 9.5 ns of the 20 ns window clock_scale 2.0 gives it, so there is room for the chains the ban forbids. Keeping the refusal but letting the step budget overrule it, with one more whole controller decode charged on top of what cannotBeChained0 asks of every other operation, should pack each read back into the step that computes its address: fewer control steps, so fewer of the 29648 cycles and fewer of the 53 FSM states, and a narrower present-state decode in front of the register input multiplexers that every one of the ten reported critical paths ends at. Latency carries the 0.6 weight, so both terms pay.
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+parent commit: 5226d2a3394090e670d4907361ea4fcd578d0436
+
+operator: e2 9e61baa93711fbc0b85a6584d944365ca4bd9911
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":120,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.61590984357; best 0.604991743106
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, scores 0.615910 against the bar of 0.604992, and the tuned score is 0.611517, so the generation rejects. The patch is inert against its own parent: cycles 29648, area 32669.59, control steps 36, states 53, registers 18, muxes 80, effective period 4.5980 ns, scheduler slack 0.46593213625013163 and the cost to all eleven digits, 0.6159098435704518, are gen-10 numbers exactly, so the relaxed condition did not move one placement. Two measurements explain that and they agree. First, mux_margins 0.1 (t006) scores 0.630857064418797, which is enable_fsmx=True alone (t003) to every digit: a non-zero mux margin adds a whole EstimateControllerDelay to every same-step dependence edge, and tightening every chain by that much leaves the schedule identical. Second, gen-06 halved the step boundary reserve and was equally inert. A priced timing term in the list scheduler therefore decides nothing on this design in either direction, because the 20 ns step window clock_scale 2.0 gives dwarfs every delay inside it, the longest step using 9.5 ns; and turning asyncCond into such a term could only have mattered if the ban had been firing. The run cannot say which way it failed to fire, since the schedule is unchanged, but the reachable explanation is cannotBeChained1: check_non_direct_operation_chaining refuses any load or store whose in-step frontier holds a LOAD on a contended asynchronous unit or on an indirect one, it is tested and returns before asyncCond, and with three contended DISTRAM units and one BMEMORY_CTRLN almost every memory chaining on this design is caught there, leaving the relaxation nothing to allow but a read chained after pure address arithmetic. Of the proposals, inline_max_cost 120 with enable_fsmx (t010) won at 0.611517, cutting MUX2 cells 1888 to 1722 and the period 4.5980 to 4.5676 ns at the same 29648 cycles, which is still 1.1 percent above the bar. one-hot with enable_fsmx (t009) was next at 0.613053 against one-hot alone (t008) at 0.623472, so the binary present-state decode the ten critical paths all start from is worth about one percent once FSMX is on. enable_fsmx=True alone cost 2.4 percent here, 0.630857, the opposite sign it carried on the gen-02 and gen-07 branches, so that trace row does not transfer across this node. clock_scale 1.5 was the clear loss, 0.848700 alone and 0.857454 with enable_fsmx: a 15 ns window splits steps and buys cycles. The reference trial scores 0.920780. The next step in this component should attack the structural memory-chaining refusal, check_non_direct_operation_chaining, and not any timing term.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..0ea15a164 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -420,14 +420,38 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    {
+       return;
+    }
+-   asyncCond = (current_starting_time > ccst) && (curr_vertex_type & TYPE_LOAD) &&
+-               HLS->allocation_information->is_one_cycle_direct_access_memory_unit(fu_type) &&
+-               (!HLS->allocation_information->is_readonly_memory_unit(fu_type) ||
+-                (!HLS->Param->isOption(OPT_rom_duplication) || !parameters->getOption<bool>(OPT_rom_duplication))) &&
+-               ((HLSMgr->Rmem->get_maximum_references(HLS->allocation_information->is_memory_unit(fu_type) ?
+-                                                          HLS->allocation_information->get_memory_var(fu_type) :
+-                                                          HLS->allocation_information->get_proxy_memory_var(fu_type))) >
+-                HLS->allocation_information->get_number_channels(fu_type));
++   /// A read of an asynchronous memory unit (distributed RAM) referenced more times than it has
++   /// channels carries an address multiplexer, and the controller decode is what selects it. That
++   /// is what this condition stands for, and it stood for it as an absolute ban: such a LOAD could
++   /// never start later than the beginning of its control step, whatever time the step had left, so
++   /// every one of these reads paid a step boundary after the arithmetic that computes its address.
++   /// The cost is already priced into the very time the test below compares. GetConnectionTime
++   /// charges estimate_muxNto1_delay for that address multiplexer whenever the references exceed
++   /// twice the channels, and compute_starting_ending_time_asap adds a whole EstimateControllerDelay
++   /// as fsm_correction when the predecessor sits on one of these units, so the ban reserves a
++   /// second time what the ending time already carries.
++   ///
++   /// Keep the refusal, but let the control step's own budget overrule it: the read may be chained
++   /// when its priced ending time, plus one more whole controller decode for the select, plus the
++   /// setup-and-hold window its capture needs, still ends inside the step. That extra decode is
++   /// charged on top of everything cannotBeChained0 already asks of every other operation, so a
++   /// chained asynchronous read is held to a stricter timing test than the chain it joins, and it is
++   /// refused exactly when the step has no room for it. Packing these reads back into the step that
++   /// computes their address removes a control step from each body that holds one, which is fewer
++   /// cycles, fewer FSM states, and a narrower present-state decode in front of that multiplexer.
++   const auto async_contended =
++       (curr_vertex_type & TYPE_LOAD) &&
++       HLS->allocation_information->is_one_cycle_direct_access_memory_unit(fu_type) &&
++       (!HLS->allocation_information->is_readonly_memory_unit(fu_type) ||
++        (!HLS->Param->isOption(OPT_rom_duplication) || !parameters->getOption<bool>(OPT_rom_duplication))) &&
++       ((HLSMgr->Rmem->get_maximum_references(HLS->allocation_information->is_memory_unit(fu_type) ?
++                                                  HLS->allocation_information->get_memory_var(fu_type) :
++                                                  HLS->allocation_information->get_proxy_memory_var(fu_type))) >
++        HLS->allocation_information->get_number_channels(fu_type));
++   const auto async_chaining_fits = (current_ending_time + setup_hold_time + phi_extra_time +
++                                     HLS->allocation_information->EstimateControllerDelay() +
++                                     (complex_op ? scheduling_mux_margins : 0)) <= current_cycle_ending_time;
++   asyncCond = (current_starting_time > ccst) && async_contended && !async_chaining_fits;
+    if(asyncCond)
+    {
+       return;

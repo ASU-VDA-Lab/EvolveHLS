@@ -1,0 +1,209 @@
+# gemm, generation 3
+# commit cd2d2ee4ab6cf3a063a8a46743910c90d4da278d
+
+experiment: polybench-lane-b__nangate45__gemm
+
+itr-count: 03
+
+summary: scheduling: bisect each loop chaining budget down to the tightest one that costs no control step
+
+hypothesis: The scored latency is cycles times the achieved period, and the SDC scheduler sets only the first. Its timing constraint, w = ceil(path/clock_period) - 1, bounds every chained path inside one control step by the whole clock period, so a step is a budget to spend: the scheduler packs each one to the brim and the fullest step alone sets the achieved period, measured at 3.32 ns against a model clock of 8.25 ns, with its critical path running from Controller_i.present_state into a datapath register. The global clock_scale knob cannot separate the two, because a tighter model clock also buys control steps in the innermost loop, which this design prices at 15000 cycles each: that is why the search stalled at 1.65 and why 1.5 cost 9.9 percent. A scheduler can. sdc_schedule now takes the share of the clock period a step may fill, and InternalExec, which already schedules one loop per call and gives each loop its own range of control steps, solves each loop at the full budget, then bisects the share down to the tightest one whose schedule is no longer than that, seven steps between 0.25 and 1.0, keeping the tightest solution that holds. An infeasible solve reports itself instead of failing, so the loop falls back to the looser budget. Per loop the control step count is unchanged by construction, so the cycle count is unchanged and the bound on the logic of the worst step falls: it should cut the achieved period, and with it the latency, for nothing.
+
+suite fingerprint: 2a76a06cad7df436a6fa3213486fc9b0052c4a42c8a2411cafbcad58547e4a7a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.65,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":150,"memory_policy":"ALL_BRAM","module_binding":"COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.659818929098; best 0.659818929098
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The mechanism is sound and there was nothing for it to win. The attribution trial scores 0.659818929098 against the bar of 0.659818929098, equal to fifteen digits: 64562 cycles, 3.3213019663 ns achieved period, 12858.972 area, 19 control steps and 17 states, all the incumbent numbers, and no rtl.diff beside the result, so the patched compiler emitted the incumbent netlist. The reason is in the same digest: scheduler_slack_ns is 0.0288 ns of the 8.25 ns model clock, so the stock schedule already fills its worst control step to 99.65 percent of the budget. The tightest length preserving share is that fill fraction, and a budget 0.35 percent tighter crosses no ceiling of any dependence path, so the bisection could accept only shares that reschedule nothing. The premise that the stock scheduler packs each step to the brim was right; the premise that it packs them unevenly, leaving a nearly empty last step to spread work into, was wrong. At constant cycles there is no redistribution left in this design: every control step is at the model budget, so the achieved period cannot be cut by moving work between steps, only by making the per step estimate less pessimistic, and the gap to go after is the 8.22 ns the model charges for the 3.32 ns the netlist takes. No proposal beat the attribution trial, and the five of them fill in the clock_scale curve above the incumbent, all monotonically worse: 1.75 scored 0.690882, 1.83 0.697821, 1.9 0.727221, 2.0 0.763902. With gen-01 measuring 1.5 at rel 1.099, the incumbent 1.65 is a real optimum of that knob and no longer worth proposing against an unchanged schedule. mux_margins 0.1 at 2.0 was the worst trial at 0.922930: charging EstimateControllerDelay against every operation tightens the budget enough to buy control steps, which costs far more than modelling the FSM decode on the critical path gains. reference 0.915472.
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp, src/HLS/scheduling/sdc_scheduling2.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..df345ea04 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -56,10 +56,21 @@
+ #include "string_manipulation.hpp"
+ 
+ #include <boost/range/adaptor/reversed.hpp>
++#include <algorithm>
+ #include <list>
+ 
+ CONSTREF_FORWARD_DECL(Schedule);
+ 
++/// Tightest share of the clock period a control step is asked to fill with chained logic while
++/// looking for a schedule of the same length. Below this the search would trade a lot of solver
++/// work for a bound no netlist path comes close to.
++static const double min_chaining_budget_ratio = 0.25;
++
++/// Bisection steps between the tightest and the stock budget. Seven leaves the budget known to
++/// better than one percent of the clock period, and an SDC solve is a Bellman-Ford over one
++/// loop, so this is cheap against the rest of high level synthesis.
++static const unsigned int chaining_budget_refinements = 7;
++
+ SDCScheduling2::SDCScheduling2(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                unsigned int _function_id, const DesignFlowManager& _design_flow_manager,
+                                const HLSFlowStepSpecializationConstRef _hls_flow_step_specialization)
+@@ -127,14 +138,19 @@ bool SDCScheduling2::HasToBeExecuted() const
+    return bb_version == 0 && SchedulingStep::HasToBeExecuted();
+ }
+ 
+-void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& vals_vertex, const hlsRef HLS,
++bool SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& vals_vertex, const hlsRef HLS,
+                                   const HLS_managerRef HLSMgr, unsigned function_id, const OpVertexSet& loop_operations,
+                                   const std::set<BBGraph::vertex_descriptor, bb_vertex_order_by_map>& loop_bbs,
+                                   const BBGraph& basic_block_graph, const OpGraph& filtered_op_graph,
+                                   const AllocationInformationConstRef allocation_information,
+-                                  const ParameterConstRef parameters, int debug_level)
++                                  const ParameterConstRef parameters, double chaining_budget_ratio, int debug_level)
+ {
+    auto clock_period = HLS->HLS_C->get_clock_period() * HLS->HLS_C->get_clock_period_resource_fraction();
++   /// How much chained logic a single control step is allowed to hold. The clock period is what
++   /// a step has; this is what it is asked to use. The difference is the whole point of the
++   /// budget search in InternalExec, so everything that measures real elapsed time, such as the
++   /// stages of a multi cycle unit, keeps using clock_period below.
++   const auto chaining_budget = clock_period * chaining_budget_ratio;
+    auto FB = HLSMgr->CGetFunctionBehavior(function_id);
+    auto behavioral_helper = FB->CGetBehavioralHelper();
+    const auto filtered_dfg_graph =
+@@ -317,7 +333,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+          if(del > 0.0)
+          {
+             auto localDelay = del + op_timing.at(val_index) + setupDelay;
+-            int w = static_cast<int>(std::ceil((localDelay) / clock_period)) - 1;
++            int w = static_cast<int>(std::ceil((localDelay) / chaining_budget)) - 1;
+             max_delay = std::max(max_delay, localDelay);
+             solver.add_constraint(op_varindex, val_index, -w);
+             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+@@ -337,7 +353,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+             int w = 0;
+             if(max_delay != 0.0)
+             {
+-               w = static_cast<int>(std::ceil((max_delay) / clock_period)) - 1;
++               w = static_cast<int>(std::ceil((max_delay) / chaining_budget)) - 1;
+             }
+             if(operation_to_varindex.count(laststmt) == 0)
+             {
+@@ -498,7 +514,12 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Solved SDC ");
+       if(!sdc_result)
+       {
+-         THROW_ERROR("Error in finding SDC solution");
++         /// A tighter chaining budget can only push operations later, but the dependences of a
++         /// loop can still close a cycle the tighter weights make infeasible. Report it instead
++         /// of failing: the caller holds a schedule built with a looser budget.
++         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                        "---No SDC solution with a chaining budget of " + STR(chaining_budget));
++         return false;
+       }
+ 
+       /// refine the scheduling by adding some further constraints.
+@@ -645,6 +666,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+       auto op_varindex = operation_to_varindex.at(operation);
+       vals_vertex[operation] = vals.find(op_varindex) != vals.end() ? vals.at(op_varindex) : 0;
+    }
++   return true;
+ }
+ 
+ DesignFlowStep_Status SDCScheduling2::InternalExec()
+@@ -684,8 +706,56 @@ DesignFlowStep_Status SDCScheduling2::InternalExec()
+           FunctionBehavior::FLSAODG,
+           CustomUnorderedSet<OpGraph::vertex_descriptor>(loop_operations.begin(), loop_operations.end()));
+       std::map<OpGraph::vertex_descriptor, int> vals;
+-      sdc_schedule(vals, HLS, HLSMgr, funId, loop_operations, loop_bbs, basic_block_graph, filtered_op_graph,
+-                   allocation_information, parameters, debug_level);
++      if(!sdc_schedule(vals, HLS, HLSMgr, funId, loop_operations, loop_bbs, basic_block_graph, filtered_op_graph,
++                       allocation_information, parameters, 1.0, debug_level))
++      {
++         THROW_ERROR("Error in finding SDC solution");
++      }
++      /// The length of a schedule is what the loop costs in cycles; the longest chained path
++      /// inside one of its control steps is what the clock period has to cover, and the latency
++      /// of the design is the product of the two. The budget above buys the first and ignores
++      /// the second: it lets every control step fill up with the whole clock period of logic,
++      /// so the fullest step alone sets the achieved period. Bisect the budget down to the
++      /// tightest one that still schedules this loop in as many control steps as the full
++      /// budget did. Each accepted budget bounds the logic of every control step of the loop
++      /// more tightly at no cost in cycles; a budget that costs a control step is rejected and
++      /// the search goes back up, so the loop keeps the length the stock scheduler found.
++      const auto schedule_length = [&](const std::map<OpGraph::vertex_descriptor, int>& candidate_vals) -> int {
++         auto length = 0;
++         for(const auto& candidate_val : candidate_vals)
++         {
++            length = std::max(length, candidate_val.second +
++                                          static_cast<int>(allocation_information->GetCycleLatency(candidate_val.first)));
++         }
++         return length;
++      };
++      const auto reference_length = schedule_length(vals);
++      auto too_tight_ratio = min_chaining_budget_ratio;
++      auto feasible_ratio = 1.0;
++      for(auto refinement = 0u; refinement < chaining_budget_refinements; ++refinement)
++      {
++         const auto candidate_ratio = (too_tight_ratio + feasible_ratio) / 2;
++         std::map<OpGraph::vertex_descriptor, int> candidate_vals;
++         if(sdc_schedule(candidate_vals, HLS, HLSMgr, funId, loop_operations, loop_bbs, basic_block_graph,
++                         filtered_op_graph, allocation_information, parameters, candidate_ratio, debug_level) &&
++            schedule_length(candidate_vals) <= reference_length)
++         {
++            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                           "---Chaining budget " + STR(candidate_ratio) + " keeps the loop at " +
++                               STR(reference_length) + " control steps");
++            vals = candidate_vals;
++            feasible_ratio = candidate_ratio;
++         }
++         else
++         {
++            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                           "---Chaining budget " + STR(candidate_ratio) + " costs the loop a control step");
++            too_tight_ratio = candidate_ratio;
++         }
++      }
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Scheduling loop " + STR(loop->getLoopId()) + " with a chaining budget of " +
++                         STR(feasible_ratio) + " of the clock period");
+ 
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Solution:");
+       auto last_relative_step = 0u;
+diff --git a/src/HLS/scheduling/sdc_scheduling2.hpp b/src/HLS/scheduling/sdc_scheduling2.hpp
+index 7e5e67db1..aaeef8039 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.hpp
++++ b/src/HLS/scheduling/sdc_scheduling2.hpp
+@@ -62,11 +62,20 @@ class SDCScheduling2 : public SDCScheduling_base
+ 
+    DesignFlowStep_Status InternalExec() override;
+ 
+-   static void sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& vals_vertex, const hlsRef HLS,
++   /**
++    * Schedule one loop with SDC.
++    * @param chaining_budget_ratio is the share of the clock period a single control step may
++    * fill with chained combinational logic. The stock budget is the whole period, 1.0; a
++    * smaller share bounds the logic of the worst control step more tightly, which costs
++    * control steps only when a chain no longer fits.
++    * @return false when the constraint system is infeasible, in which case the schedule is
++    * not usable and a looser budget has to be tried.
++    */
++   static bool sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& vals_vertex, const hlsRef HLS,
+                             const HLS_managerRef HLSMgr, unsigned function_id, const OpVertexSet& loop_operations,
+                             const std::set<BBGraph::vertex_descriptor, bb_vertex_order_by_map>& loop_bbs,
+                             const BBGraph& basic_block_graph, const OpGraph& filtered_op_graph,
+                             const AllocationInformationConstRef allocation_information,
+-                            const ParameterConstRef parameters, int debug_level);
++                            const ParameterConstRef parameters, double chaining_budget_ratio, int debug_level);
+ };
+ #endif

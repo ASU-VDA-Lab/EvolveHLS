@@ -1,0 +1,218 @@
+# correlation, generation 11
+# commit 0e4eff09e0a75d8824fc8c62999f718693f72522
+
+experiment: polybench-lane-f__nangate45__correlation
+
+itr-count: 11
+
+summary: scale a called function step budget by how hot it is on the call graph, giving a cold called function half the clock period to schedule against so its internal chains stop setting the design critical path
+
+hypothesis: latency is cycles times the period the netlist closes at, and in the incumbent every one of the ten worst paths, 4.33 to 4.35 ns of the 4.3873 ns effective period, lies inside a called function module rather than in kernel_correlation: nine inside internal_sqrtf, where one control step chains two 32 bit integer multipliers of ieee754_sqrtf, and one inside float_divSRT4e8m23b_127nih. Those modules are scheduled against the same 10 ns step budget as the hot loops even though ieee754_sqrtf is entered about 29 times in 29648 cycles, so one cold module that chains two expensive operations into a single step sets the period paid on every cycle the hot loops spend. Taking that chain apart costs one control step per call of a cold function and gives the period cut back on every cycle. So carry the reference node idea, that the budget a control step gets is a tunable rather than a fixed reservation, into this component and make it a per function decision taken on the call graph this step already owns: accumulate the loop nest depth of the call site along the call path from the top, call a function reached only outside the inner nests cold, and hand it half its clock period. Two guards in the parent node style keep it from costing what it cannot pay back: a call point that cannot be placed in the caller loop forest counts as hot, so nothing is retimed on a guess, and only a function that no root function calls directly is retimed, because add_library prices a function module with that function own budget, so a retimed callee hands its callers a shorter call delay than the design clock justifies and that optimism has to stay inside the cold part of the call graph. It should cut latency through the period for under half a percent of extra cycles, and leave area untouched.
+
+suite fingerprint: 612d032f07135da2cae6f0f67cedd39576c8d20d54b557c7ae6cbc47ef4c3dde
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+parent commit: 08270e9ea4a4f65bfc9d83d7535e88615de8b37e
+
+operator: e2 9e61baa93711fbc0b85a6584d944365ca4bd9911
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":20,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list2","shared_input_registers":false,"timing_model":"SIMPLE"}
+
+nangate45: score 0.604991743106; best 0.604991743106
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial, the candidate under the incumbent flags, scores 0.604992 against the bar of 0.604992, so the patch is refused for not being strictly better, and it is inert rather than merely even: cycles 29648, area 33224.996, effective period 4.387333 ns, 36 control steps, 53 states, 18 registers, 78 muxes, 761 DFF and 1576 MUX2 are every one of them the incumbent numbers, the run left no rtl.diff, and every per function schedule in hls.log is unchanged, ieee754_sqrtf at 5 steps and 3.2765 ns of slack, internal_sqrtf at 4 steps and 3.4197 ns, kernel_correlation at 36 steps and 0.4659 ns. The retiming never fired: the log carries no Scheduling cold function line, so nothing passed both guards, and two causes remain open. Either the loop forest is not yet built for kernel_correlation when function allocation runs, which leaves the statement to nest map empty and makes every call point count as unplaced and therefore hot, or the second sqrtf call site, the loop invariant SQRT_FUN of float_n in the third loop, is not hoisted and sits at nest depth 2, which pushes internal_sqrtf and with it ieee754_sqrtf past the cold threshold. One diagnostic line per called function, naming its tier and its nest, separates the two and is the cheap next step. The tuned score is the same 0.604992 because both proposals failed to produce a result at all, inline_max_cost 1000 in t003 and 400 in t004, which is itself new: 10 and 150 were measured inert on this pair, so above 150 the inliner breaks this design rather than doing nothing. The reference trial scores 0.932605. What the generation did measure is where the period comes from, and it also bounds the idea: the ten worst paths are 4.35, 4.35, seven at 4.34 and 4.33 ns, the first nine inside internal_sqrtf and the tenth inside float_divSRT4e8m23b_127nih, so splitting the sqrt chain alone can buy only about half a percent of period, and the division module, entered about 896 times at nest depth 2, has to be retimed with it before the move is worth its cycles.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..e19615ff9 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -30,6 +30,7 @@
+ #include "Parameter.hpp"
+ #include "SemiNCADominance.hpp"
+ #include "application_frontend_flow_step.hpp"
++#include "basic_block.hpp"
+ #include "behavioral_helper.hpp"
+ #include "call_graph.hpp"
+ #include "call_graph_manager.hpp"
+@@ -44,10 +45,13 @@
+ #include "hls_constraints.hpp"
+ #include "hls_device.hpp"
+ #include "hls_manager.hpp"
++#include "ir_basic_block.hpp"
+ #include "ir_helper.hpp"
+ #include "ir_manager.hpp"
+ #include "ir_node.hpp"
+ #include "library_manager.hpp"
++#include "loop.hpp"
++#include "loops.hpp"
+ #include "op_graph.hpp"
+ #include "string_manipulation.hpp"
+ #include "technology_flow_step.hpp"
+@@ -57,6 +61,28 @@
+ #include "utility.hpp"
+ #include <boost/range/adaptor/reversed.hpp>
+ 
++#include <algorithm>
++
++/// Deepest accumulated loop nest a call may sit in for the callee to still count as cold. The
++/// nest depth is summed along the call path from the top function, so 1 means "reached only from
++/// the body of a top-level loop or from straight-line code", and a function reached from any
++/// inner loop keeps the full clock period.
++static const unsigned int COLD_CALL_NEST_DEPTH = 1;
++
++/// Only a function this far from a root function in the call graph is retimed: tier 1 is a
++/// function a root calls itself, tier 2 one reached through another function.
++static const unsigned int RETIMED_CALL_TIER = 2;
++
++/// The share of its own clock period a cold called function is scheduled against. Half a period
++/// still holds any single characterized operation of these designs, so the budget only costs
++/// chaining: two expensive operations can no longer share one control step.
++static const double COLD_FUNCTION_CLOCK_FRACTION = 0.5;
++
++/// Nest depth standing for a call point this analysis could not place in its caller's loop
++/// forest. It compares greater than any real nest depth, so an unplaced call makes its callee hot
++/// and nothing is retimed on a guess.
++static const unsigned int UNPLACED_CALL_NEST = 1000;
++
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+                                                    const HLSFlowStep_Type _hls_flow_step_type)
+@@ -252,6 +278,10 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level, "");
+    }
+ 
++   /// the cold functions already given a tighter clock, so a function reachable from two roots is
++   /// retimed once
++   CustomOrderedSet<unsigned int> retimed_functions;
++
+    for(const auto& top_fid : root_functions)
+    {
+       INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level,
+@@ -422,6 +452,115 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ 
+       THROW_ASSERT(num_instances.at(functions::GetFUName(top_fid, HLSMgr)) == 1,
+                    "top function cannot be called from some other function");
++
++      /// Hot and cold scheduling budgets for the called functions.
++      ///
++      /// Every function is scheduled against the same clock period, so a function entered a
++      /// handful of times in a whole run is given exactly as much combinational depth per control
++      /// step as the innermost loop of the top function, which is entered millions of times. That
++      /// is the wrong way round for both metrics. A design's latency is its cycle count times the
++      /// period the netlist actually closes at, and that period is a maximum over every control
++      /// step of every module: one cold module that chains two expensive operations into a single
++      /// step sets the period paid on every cycle the hot loops spend. Taking such a chain apart
++      /// costs one control step per call of a function that is called a handful of times, and
++      /// gives the period cut back on every cycle of the design.
++      ///
++      /// So scale a called function's step budget by how hot it is, measured on the call graph
++      /// this step already owns: accumulate along the call path from the top the loop nest depth
++      /// of the call site, and treat a function reached only outside the inner nests as cold.
++      /// Two guards keep the move from costing more than it can pay back. A call point that
++      /// cannot be placed in its caller's loop forest counts as hot, so no function is retimed on
++      /// a guess. And only a function no root calls directly is retimed: add_library prices a
++      /// function module with that function's own budget, so a retimed callee hands its callers a
++      /// shorter call delay than the design clock justifies, and that optimism has to stay inside
++      /// the cold part of the call graph rather than reach a root function, whose control steps
++      /// carry the design's cycles.
++      CustomMap<unsigned int, unsigned int> call_tier;
++      CustomMap<unsigned int, unsigned int> call_nest;
++      call_tier[top_fid] = 0;
++      call_nest[top_fid] = 0;
++      for(const auto& cur : topology_sorted_vertex)
++      {
++         const auto cur_id = CGM.get_function(cur);
++         if(!call_nest.count(cur_id) || !subgraph.out_degree(cur))
++         {
++            continue;
++         }
++         const auto caller_tier = call_tier.at(cur_id);
++         const auto caller_nest = call_nest.at(cur_id);
++         /// the loop nest depth of every statement of this caller that may hold a call point
++         CustomMap<unsigned int, unsigned int> stmt_nest;
++         const auto caller_FB = HLSMgr->CGetFunctionBehavior(cur_id);
++         const auto caller_loops = caller_FB->getConstLoops();
++         if(caller_FB->CGetBehavioralHelper()->has_implementation() && caller_loops)
++         {
++            auto caller_bbs = caller_FB->GetBBGraph(FunctionBehavior::BB);
++            for(const auto& bb : caller_bbs.vertices())
++            {
++               const auto& bb_info = caller_bbs.CGetNodeInfo(bb);
++               if(!bb_info.block)
++               {
++                  continue;
++               }
++               const auto bb_nest =
++                   bb_info.loop_id ? caller_loops->getConstLoop(bb_info.loop_id)->getLoopDepth() : 0u;
++               for(const auto& stmt : bb_info.block->CGetStmtList())
++               {
++                  stmt_nest[stmt->index] = bb_nest;
++               }
++            }
++         }
++         for(const auto& eo : subgraph.out_edges(cur))
++         {
++            const auto called_id = CGM.get_function(subgraph.target(eo));
++            const auto& call_info = subgraph.CGetEdgeInfo(eo);
++            auto called_nest = caller_nest;
++            if(call_info.indirect_call_points.size() || call_info.function_addresses.size())
++            {
++               called_nest = UNPLACED_CALL_NEST;
++            }
++            for(const auto call_point : call_info.direct_call_points)
++            {
++               const auto stmt_it = stmt_nest.find(call_point);
++               called_nest = std::max(called_nest, stmt_it == stmt_nest.end() ?
++                                                      UNPLACED_CALL_NEST :
++                                                      caller_nest + stmt_it->second);
++            }
++            called_nest = std::min(called_nest, UNPLACED_CALL_NEST);
++            const auto tier_it = call_tier.find(called_id);
++            call_tier[called_id] =
++                tier_it == call_tier.end() ? caller_tier + 1 : std::min(tier_it->second, caller_tier + 1);
++            const auto nest_it = call_nest.find(called_id);
++            call_nest[called_id] =
++                nest_it == call_nest.end() ? called_nest : std::max(nest_it->second, called_nest);
++         }
++      }
++      for(const auto& funID : reached_from_top)
++      {
++         if(funID == top_fid || retimed_functions.count(funID) || !call_nest.count(funID))
++         {
++            continue;
++         }
++         if(call_nest.at(funID) > COLD_CALL_NEST_DEPTH || call_tier.at(funID) < RETIMED_CALL_TIER)
++         {
++            continue;
++         }
++         const auto cold_BH = HLSMgr->CGetFunctionBehavior(funID)->CGetBehavioralHelper();
++         if(!cold_BH->has_implementation())
++         {
++            continue;
++         }
++         const auto cold_HLS =
++             HLSMgr->get_HLS(funID) ? HLSMgr->get_HLS(funID) : HLS_manager::create_HLS(HLSMgr, funID);
++         const auto cold_period = COLD_FUNCTION_CLOCK_FRACTION * cold_HLS->HLS_C->get_clock_period();
++         cold_HLS->HLS_C->set_clock_period(cold_period);
++         retimed_functions.insert(funID);
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
++                        "Scheduling cold function " + cold_BH->GetFunctionName() + " against " + STR(cold_period) +
++                            " ns: reached at loop nest depth " + STR(call_nest.at(funID)) + ", call graph tier " +
++                            STR(call_tier.at(funID)));
++      }
++
+       /// find the common dominator and decide where to allocate
+       for(const auto& dom_map : fun_dom_map)
+       {

@@ -1,0 +1,111 @@
+# syrk, generation 33
+# commit 343d35b8504b125c682cc4b63800b8c7f924fd90
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 33
+
+summary: a constrained function gets one instance per call point that a single basic block holds of it, capped at two, instead of one instance for every function whatever the caller does with it
+
+hypothesis: the default experimental setup sets the function constraint pattern to the star wildcard, and this pass turns that into exactly one instance of every called function, whatever the caller does with it. One instance is the right answer when a function call points lie in different basic blocks: they are never live at the same time, the module binder finds them compatible and shares them anyway, and the bound costs nothing. It is the wrong answer when one basic block holds several call points, because the bound then forbids the list scheduler from ever issuing two of those calls in one control step, and the block is charged one state per call it could have issued together. New mechanism: count the most call points one basic block of one caller holds of each constrained function, and raise that function instance count to that number, capped at two -- two is the only count a loop body that was not unrolled can use, and every instance past the first duplicates the whole callee datapath. The count stays an upper bound and never a request, so the binder allocates a second instance only where the scheduler really issued two calls together and a state was saved for it. Cycles down on a kernel whose inner block offers concurrent calls, at the area of one extra callee; on syrk the two soft-float leaves are reached from six call points and the measurement answers whether any single block holds two of them.
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 173c1594def084164bdd878477242d49779432d4
+
+parent commit: 945c9a678d2fdb14ef065474e66a5bcd4023c1d9
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.551839999176; best 0.551839999176
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism never fires on this kernel and the patch is exactly inert. No basic block of kernel_syrk holds two call points to the same soft-float function, so the new count never exceeds the blanket one, the log keeps its one-resource line for __float_mule8m23b_127nih and never prints the upgrade line, and the attribution trial at flags/t001 reproduces the incumbent bit for bit: rtl fingerprint 67fcf32eafd15350, area 12382.034, 23410 cycles, 15 control steps, 13 states, path 3.35 ns, effective period 3.3811 ns, latency 79150.57, 18 muxes, 551 MUX2_X1, 18 registers. Attribution 0.551839999176 equals the bar 0.551839999176. The six complex operations of kernel_syrk are spread one per block, so the loop-invariant multiply by alpha does not sit in the inner j block together with the multiply by the second A element; had they shared a block the dependence between them would have forbidden issuing them together anyway. Put beside gen-30 flags/t006, which dropped the bound altogether and still produced the same 23410 cycles and 12382.034 of area, this closes the resource axis of this component on this pair from both ends: the bound is an upper limit the scheduler never reaches and the binder never wants, so neither raising it nor removing it can move this netlist, and what is left of fun_dominator_allocation here is the called-leaf delay budget that gen-11, gen-14, gen-24, gen-27 and gen-30 have already measured as inert. The tuned score is the attribution trial itself at flags/t001 and no proposal beat it; reference 0.764997. What the search bought is a map of three axes. clock_scale, which no generation had ever moved, is flat and then falls off a cliff: 1.7 at t003 and 1.4 at t004 are bit identical to t001, same fingerprint and the same 3.381058 ns effective period, so the synthesis target does nothing anywhere between 7.0 and 10.0 ns and the 6.62 ns of slack this design carries is not worth claiming, while 1.2 at t005 cuts the scheduler budget to 6.0 ns and splits the schedule into 37214 cycles at 3.6005 ns for 0.726809. registered_inputs=auto at t008 and fsm_encoding=binary at t007 are bit identical to their clock_scale twins, so both knobs are free on this compiler; fsm_encoding=one-hot at t006 buys 0.65 percent of area, 12302.5, for 4.3 percent of effective period, 3.5255, and scores 0.560774. inline_max_cost=120 at t009 is the first nominal-clock miss on this pair: it closed 5.0867 ns at area 12845.938, 0.087 ns past the 5.0 ns the design must close, so the inline knee sits between 60 and 120 and the 200 of gen-01 was already far past it. The row that moved a long way is function_proxy=True at t010: 38096 cycles, 12521.685 of area, 3.7131 ns, 0.755093, where the same flag on the gen-30 compiler was bit identical at 0.551840. The patch is switched off in that trial, because bambu sets the star pattern only when function proxies are disabled and the constrained set is then empty, so the difference belongs to the branch and not to the patch: estimate_call_delay charges a call the whole clock_budget when proxies are enabled, which on this branch is the full 10 ns, while gen-30 had apportioned that budget down per leaf and was shielded from it. That is the fragility gen-31 found under timing_model=SIMPLE, seen from the other side.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..73fbfc11e 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -204,6 +204,71 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+          }
+       }
+    }
++
++   /// A constrained function is given one instance per call point that a single basic block holds of it.
++   ///
++   /// The constraint above is a blanket one: the default `*` pattern names every function and every function is then
++   /// given exactly one instance, whatever the code does with it. One instance is the right answer when the call
++   /// points of a function lie in different basic blocks: they are never live at the same time, the module binder
++   /// finds them compatible and shares them anyway, and the bound costs nothing. It is the wrong answer when one
++   /// basic block holds several call points, because the bound then forbids the list scheduler from ever putting two
++   /// of those calls in one control step, and the block is charged one state per call it could have issued together.
++   ///
++   /// So count, for every constrained function, the largest number of its call points inside one basic block of one
++   /// caller, and raise its instance count to that number, capped at two. Two is the only count a loop body that was
++   /// not unrolled can use, and every instance past the first duplicates the whole callee datapath. The count stays
++   /// an upper bound and never a request: the binder allocates a second instance only if the scheduler really issued
++   /// two of the calls together, so the extra area is spent only where a state was saved for it.
++   if(!functions_constrained.empty())
++   {
++      /// operation name -> the most call points to it that one basic block of one caller holds
++      CustomMap<std::string, unsigned int> block_call_points;
++      for(const auto caller_id : reached_from_all)
++      {
++         const auto caller_behavior = HLSMgr->CGetFunctionBehavior(caller_id);
++         if(!caller_behavior->CGetBehavioralHelper()->has_implementation())
++         {
++            continue;
++         }
++         const auto caller_op_graph = caller_behavior->GetOpGraph(FunctionBehavior::CFG);
++         /// operation name -> basic block -> call points of that operation in that block
++         CustomMap<std::string, CustomMap<unsigned int, unsigned int>> per_block;
++         for(const auto op : caller_op_graph.vertices())
++         {
++            const auto& op_info = caller_op_graph.CGetNodeInfo(op);
++            ++per_block[ir_helper::NormalizeTypename(op_info.GetOperation())][op_info.bb_index];
++         }
++         for(const auto& [op_name, blocks] : per_block)
++         {
++            for(const auto& [bb_index, call_points] : blocks)
++            {
++               auto& most = block_call_points[op_name];
++               most = std::max(most, call_points);
++            }
++         }
++      }
++      for(const auto funid : functions_constrained)
++      {
++         const auto fu_name = functions::GetFUName(funid, HLSMgr);
++         const auto constrained_fu = std::make_pair(fu_name, std::string(WORK_LIBRARY));
++         const auto constraint = HLSMgr->global_resource_constraints.find(constrained_fu);
++         if(constraint == HLSMgr->global_resource_constraints.end() || !block_call_points.count(fu_name))
++         {
++            continue;
++         }
++         const auto offered = block_call_points.at(fu_name);
++         const auto concurrent = std::min(2U, offered);
++         if(concurrent > constraint->second.first)
++         {
++            INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                           "Function " + fu_name + " gets " + STR(concurrent) + " resources instead of " +
++                               STR(constraint->second.first) + ": one basic block holds " + STR(offered) +
++                               " of its call points");
++            constraint->second.first = concurrent;
++         }
++      }
++   }
++
+    if(!parameters->isOption(OPT_top_functions_names))
+    {
+       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,

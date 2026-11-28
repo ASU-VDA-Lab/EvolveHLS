@@ -1,0 +1,191 @@
+# fdtd-2d, generation 33
+# commit d6a64b04165d6340a96f0b254d98accd3bd4a94d
+
+experiment: polybench-lane-c__nangate45__fdtd-2d
+
+itr-count: 33
+
+summary: function allocation now also decides how many copies of each expensive arithmetic unit a function may build, by capping multiply, divide and remainder operations at half the concurrency their own dataflow offers
+
+hypothesis: this component makes no decision at all on this pair as configured. Under the incumbent flags inline_max_cost 1000 inlines every soft-float helper, the call graph is the single function kernel_fdtd_2d, and Exec takes the subgraph.num_vertices() < 2 early exit, so the sharing machinery never runs; gen-11 measured exactly that and reproduced its parent RTL bit for bit. There is one decision this pass owns that survives a single-function call graph: the resource constraints it writes into each function HLS_C. It already does that for the user --constraints and in the propagation inside the thread loop, and module allocation reads a constraint keyed by an operation name in WORK_LIBRARY and applies it as the instance limit of whatever functional unit implements that operation; the limit becomes the allocation information tech_constraints, which the list scheduler honours when it starts operations and which caps the clique cover in module binding through max_resources. So this pass can say how many copies of a unit a function builds, for every function it synthesizes, lone top function included. What it should say depends on what a copy costs against what sharing it costs. A cheap combinational unit -- an and, a shift, a select -- is chained with its neighbours into one control step, so each of them has to be a separate instance for the chain to exist at all, and constraining one would break the chaining and serialise logic that is free today; the incumbent netlist carries 338 ui_and_node_FU and 323 ui_shl_node_FU on exactly that basis. A multiplier, a divider or a remainder unit is the opposite case: its area dwarfs the multiplexer level that sharing it adds, the same asymmetry gen-02 read from the other side when it credited a multiplexer with only the width-dependent part of its characterized area. So constrain mul_node, widen_mul_node, widen_mult_hi_node, widen_mult_lo_node, idiv_node and irem_node and nothing else, at half the concurrency their own dataflow offers, measured as the largest number of operations of that name inside any one basic block -- a function-level limit, because a unit is reused across blocks anyway. An operation that already carries a constraint is left exactly as it is, so memory channels, proxies and user constraints are untouched, and the limit is never below one. The incumbent netlist shows 3 ui_mul_node_FU instances, so it should cut combinational area and cost cycles only where two multiplies were really concurrent; the fdtd-2d inner-loop address arithmetic is strength-reduced to shifts, so the multiplies that remain should sit outside the hot loops.
+
+suite fingerprint: d2429c20903fd1d29dd2ccc0b9c122ab01b4773088c26510b6e3ae0ed5531402
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 32426bfefd48f313817c6e7a7a426c54ceb48130
+
+parent commit: 400329d6879d7f461f32d57f866c58c8ede46c8b
+
+operator: e2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.55,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":1000,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.716586703102; best 0.595159460865
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism is live and correct, and it had nothing to take under the flags the patch is judged under. Attribution 0.716586703102 against the bar of 0.595159460865, the incumbent compiler under the same flags, 20.4 percent worse, and none of that gap is this patch: the new log line is absent from the attribution trial, so no constraint was written, so this compiler behaved identically to the parent and the number is the parent gen-07 register-binding patch measured under the incumbent flags clock_scale 1.55 and inline_max_cost 1000, where the own measurement of gen-07 at clock_scale 1.3 was 0.661532959519. Why the cap never fired is the useful finding, and it is not the guard being too timid. The three ui_mul_node_FU instances of the incumbent netlist are not three copies of one shareable multiplier: the verilog instantiates two of them at BITSIZE_in1 1, in2 23, out1 23 -- degenerate 1-bit by 23-bit products, a mask -- and one at 24 by 24 into 48, the mantissa multiply of the inlined __float_mule8m23b_127nih. Each width is its own specialized unit type with one instance, no basic block holds more than one mul_node, so the concurrency this patch measures is 1, the cap equals it and the guard correctly skips. An operation-name constraint caps each width-specialized type separately and can never merge units of different widths; merging them is the precision and specialization decision of module allocation, not a resource constraint. The lever itself is proven to reach the netlist by two of the proposals. In flags/t008 and flags/t009, both carrying constmul_enable=false, the log reads "Constraining mul_node in kernel_fdtd_2d to 2 instances: 14 operations, at most 3 of them in one basic block", and both netlists carry exactly 2 ui_mul_node_FU: stopping the shift-add expansion of constant multiplies leaves 14 real mul_node operations with genuine per-block concurrency, and the cap bound them. Their cost cannot settle the sign of the cap, because constmul_enable=false is itself a loss on this pair -- gen-29 measured it at 1.089 relative on its own compiler -- and no uncapped trial of it exists on this compiler. What they do say is the scale: t008 at 0.755864146536, 42938 cycles, 40 control steps, area 29451.787, path 4.39 ns; t009, the same knob with clock_scale 1.35, at 0.721276491052, 51170 cycles, 44 control steps, area 28896.379, path 3.41 ns, 0.7 percent off the attribution trial and the cheapest pairing of that knob measured on this pair so far. The tuned score is the attribution score, 0.716586703102 from flags/t001: no proposal beat the candidate under the incumbent flags. Three of the eight are inert to every digit, which is new and worth keeping: fsm_encoding=binary in flags/t005, registered_inputs=no in flags/t006 and constmultdiv_score=atp in flags/t007 all score 0.716586703102, so auto already resolves to binary on this design, there is no proxied function whose inputs could be registered, and the constant expansion metric joins area and delay as inert. clock_scale is sharply asymmetric around the incumbent 1.55: 1.62 in flags/t003 costs 0.7 percent at 0.721748823693 while 1.48 in flags/t004 costs 5.5 percent at 0.755875999659, so the schedule sits right at the edge where tightening the period splits a chain. The reference trial scored 0.909866559537. The lesson for this component on this pair is now specific rather than general: the sharing decision is dead while one function survives inlining, and the resource-constraint lever is alive but finds nothing, because every expensive unit this design builds is already singular at its own width.
+
+targeted files: src/HLS/function_allocation/fun_dominator_allocation.cpp, src/HLS/function_allocation/fun_dominator_allocation.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.cpp b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+index e45ddb0cf..f65cc57dc 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.cpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.cpp
+@@ -57,6 +57,8 @@
+ #include "utility.hpp"
+ #include <boost/range/adaptor/reversed.hpp>
+ 
++#include <algorithm>
++
+ fun_dominator_allocation::fun_dominator_allocation(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                                    const DesignFlowManager& _design_flow_manager,
+                                                    const HLSFlowStep_Type _hls_flow_step_type)
+@@ -112,11 +114,74 @@ void fun_dominator_allocation::ComputeRelationships(DesignFlowStepSet& relations
+ const std::set<std::string> fun_dominator_allocation::simple_functions = {"__builtin_select32", "llabs",
+                                                                           "__builtin_llabs", "labs", "__builtin_labs"};
+ 
++const std::set<std::string> fun_dominator_allocation::expensive_operations = {
++    "mul_node", "widen_mul_node", "widen_mult_hi_node", "widen_mult_lo_node", "idiv_node", "irem_node"};
++
++const unsigned int fun_dominator_allocation::expensive_unit_sharing_divisor = 2;
++
+ bool fun_dominator_allocation::HasToBeExecuted() const
+ {
+    return !already_executed;
+ }
+ 
++void fun_dominator_allocation::ConstrainExpensiveUnits(const CustomOrderedSet<unsigned int>& functions) const
++{
++   for(const auto funID : functions)
++   {
++      const auto function_behavior = HLSMgr->CGetFunctionBehavior(funID);
++      if(!function_behavior->CGetBehavioralHelper()->has_implementation())
++      {
++         continue;
++      }
++      const auto function_hls = HLSMgr->get_HLS(funID);
++      if(!function_hls)
++      {
++         continue;
++      }
++      const auto& HLS_C = function_hls->HLS_C;
++      /// how many operations of each expensive name sit in each basic block of this function
++      CustomMap<std::string, CustomMap<unsigned int, unsigned int>> per_basic_block;
++      const auto cfg = function_behavior->GetOpGraph(FunctionBehavior::CFG);
++      for(const auto v : cfg.vertices())
++      {
++         const auto& op_info = cfg.CGetNodeInfo(v);
++         const auto op_name = ir_helper::NormalizeTypename(op_info.GetOperation());
++         if(expensive_operations.count(op_name))
++         {
++            ++per_basic_block[op_name][op_info.bb_index];
++         }
++      }
++      for(const auto& [op_name, blocks] : per_basic_block)
++      {
++         if(HLS_C->get_number_fu(op_name, WORK_LIBRARY) != INFINITE_UINT)
++         {
++            /// already constrained, by the user or by an earlier step: this pass does not overrule that
++            continue;
++         }
++         unsigned int concurrency = 0;
++         unsigned int total = 0;
++         for(const auto& [bb_index, count] : blocks)
++         {
++            concurrency = std::max(concurrency, count);
++            total += count;
++         }
++         const auto cap =
++             std::max(1U, (concurrency + expensive_unit_sharing_divisor - 1) / expensive_unit_sharing_divisor);
++         if(cap >= concurrency)
++         {
++            /// the dataflow offers no concurrency worth halving: nothing to share
++            continue;
++         }
++         HLS_C->set_number_fu(op_name, WORK_LIBRARY, cap);
++         INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, parameters->getOption<int>(OPT_output_level),
++                        "---Constraining " + op_name + " in " +
++                            function_behavior->CGetBehavioralHelper()->GetFunctionName() + " to " + STR(cap) +
++                            " instances: " + STR(total) + " operations, at most " + STR(concurrency) +
++                            " of them in one basic block");
++      }
++   }
++}
++
+ DesignFlowStep_Status fun_dominator_allocation::Exec()
+ {
+    already_executed = true;
+@@ -566,5 +631,26 @@ DesignFlowStep_Status fun_dominator_allocation::Exec()
+       INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level, "<--");
+    }
+ 
++   /// How many copies of an expensive unit a function may build.
++   ///
++   /// Everything above decides which callees become one shared module and which are replicated, and it needs a call
++   /// graph with at least two vertices to decide anything at all. The other decision this pass owns survives a single
++   /// function: the resource constraints it writes into each function's HLS_C. That is already done for the user's
++   /// --constraints, above and in the propagation inside the thread loop, and allocation reads a constraint keyed by
++   /// an *operation* name in WORK_LIBRARY and applies it as the instance limit of whatever functional unit implements
++   /// that operation; the limit becomes allocation_information's tech_constraints, which the list scheduler honours
++   /// when it starts operations and which caps the clique cover in module binding. So this pass can say how many
++   /// copies of a unit a function builds, for every function it synthesizes, lone top function included.
++   ///
++   /// What it should say depends on what a copy costs against what sharing it costs. A cheap combinational unit --
++   /// an and, a shift, a select -- is chained with its neighbours into one control step, so each of them has to be a
++   /// separate instance for the chain to exist at all, and constraining one would break the chaining and serialise
++   /// logic that is free today. A multiplier, a divider or a remainder unit is the opposite case: its area dwarfs the
++   /// multiplexer level that sharing it adds, the same asymmetry read from the other side when a multiplexer is
++   /// credited with only the width-dependent part of its characterized area. So constrain those operations and only
++   /// those, at half the concurrency their own dataflow offers, measured as the largest number of operations of that
++   /// name inside any one basic block -- a function-level limit, because a unit is reused across blocks anyway.
++   ConstrainExpensiveUnits(reached_from_all);
++
+    return DesignFlowStep_Status::SUCCESS;
+ }
+diff --git a/src/HLS/function_allocation/fun_dominator_allocation.hpp b/src/HLS/function_allocation/fun_dominator_allocation.hpp
+index 64759e7c0..cd78e42e6 100644
+--- a/src/HLS/function_allocation/fun_dominator_allocation.hpp
++++ b/src/HLS/function_allocation/fun_dominator_allocation.hpp
+@@ -31,6 +31,10 @@
+ 
+ #include "function_allocation.hpp"
+ 
++#include "custom_set.hpp"
++
++#include <string>
++
+ class fun_dominator_allocation : public function_allocation
+ {
+  protected:
+@@ -40,6 +44,25 @@ class fun_dominator_allocation : public function_allocation
+    /// list of trivial function that does not require to be proxied
+    static const std::set<std::string> simple_functions;
+ 
++   /// Operations whose functional unit costs much more than the multiplexer that sharing it adds, so that building
++   /// one copy per concurrent operation is a pure area loss. Multipliers, dividers and remainder units only: a cheap
++   /// combinational unit is chained with its neighbours into a single control step, and constraining one of those
++   /// would break the chaining instead of saving area.
++   static const std::set<std::string> expensive_operations;
++
++   /// By how much the concurrency its own dataflow offers is divided to get the instance limit of an expensive
++   /// operation. One leaves the dataflow's concurrency untouched, so nothing is shared; two asks every expensive unit
++   /// to serve at most half of the operations that are ever ready together inside one basic block.
++   static const unsigned int expensive_unit_sharing_divisor;
++
++   /**
++    * Write into each function's constraints the number of instances of each expensive operation it may build.
++    * An operation already carrying a constraint -- from the user, from a memory channel or from an earlier step -- is
++    * left exactly as it is, and the limit is never below one.
++    * @param functions are the function ids to be synthesized
++    */
++   void ConstrainExpensiveUnits(const CustomOrderedSet<unsigned int>& functions) const;
++
+  public:
+    fun_dominator_allocation(
+        const ParameterConstRef _parameters, const HLS_managerRef HLSMgr, const DesignFlowManager& design_flow_manager,

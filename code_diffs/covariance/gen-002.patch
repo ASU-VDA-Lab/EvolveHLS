@@ -1,0 +1,127 @@
+# covariance, generation 2
+# commit 17c4fce76cf043927643240c5f4c47ffe4081f54
+
+experiment: polybench-lane-c__nangate45__covariance
+
+itr-count: 02
+
+summary: module_allocation charges a purely combinational unit 0.90 of its characterised delay when the scheduler chains it inside a control step
+
+hypothesis: every unit in the library is characterised on its own, between registers and over worst-case inputs, so the list scheduler, which adds those numbers up along a chain, sees a control step the backend never builds. On covariance the gap is a factor of 2.4: the worst step holds 9.04 ns of its 9.99 ns budget and then closes at 3.74 ns. The scheduler therefore opens steps to pay for delay that is not there, and the pre-run pushing clock_scale to 1.998 of a 0.5..2.0 domain says the design wants more step budget than any flag can ask for. A credit below one is the one way module allocation can hand it that budget. The value is bounded from below rather than chosen freely: the soft-float adder needs four steps at a 5 ns budget and two at 9.99 ns, so its whole path is above 15 ns and no step could swallow it until the credit fell under 0.666, where the result would not close the 5 ns the design is scored under. At 0.90 the effective step budget is 11.1 ns, which should leave the adder at two steps and II=2 while collapsing the SRT4 divider from three steps to two (its fullest step holds 7.12 ns) and packing the thirty-five top-level steps tighter. Fewer cycles at a slightly longer achieved path, so latency, which is cycles times the achieved path, should fall.
+
+suite fingerprint: 4788c5c85abead32be066eefdf253cacc9a3029ab62c95face76788733db8808
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.9,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr2","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 1.1409728588; best 0.681606260404
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the credit moved the netlist hard and in the wrong direction: the attribution trial scores 1.1409728588 against a bar of 0.681606260404, a 67 percent regression, with 82265 cycles against 41033, an achieved path of 3.9755 ns against 3.7774 and 20133.541 area against 19812.744. It did do what it was built to do -- the scheduler slack falls from 0.6041 ns to 0.0843 ns, so the worst step now holds 9.91 ns of the 9.99 ns budget, 11.0 ns undiscounted, against 9.39 before, and the estimated area drops from 109933 to 104404, the estimated mux area from 35017 to 29488 and the flip-flops from 387 to 355. The cycles came from somewhere the hypothesis did not look. Filling the steps did not leave the soft-float adder at two control steps: min_ii on both pipelined loops rises from 2 to 3, so the adder came out of its own scheduling three steps deep, and the modulo scheduler then settled at II=5 rather than its minimum, with iteration latency 6 against 4, 47 states against 35 and 37 control steps against 31. The lower bound I derived from the four-steps-at-5-ns and two-steps-at-9.99-ns observations bounds when one step can absorb the whole adder; it says nothing about the adder splitting the other way, which is what happened. The reading for this pair is that the delay credit is the wrong handle and the direction is closed from both sides: below 1.0 it reshapes the soft-float helpers own schedules and pushes the recurrence-bound II up, and above 1.0 it is inert, because at 9.04 ns of 9.99 nothing currently exceeds the budget and nothing would be forced to split. Since latency is cycles times the achieved path, covariance sits on a sharp local optimum that gen-01s trials already bracketed: inline_max_cost 150 and 400 lost going for fewer cycles at a longer path, registered_inputs yes lost going for a shorter path at more cycles. What has to change is the adder two-cycle latency itself or its place in the accumulation recurrence, not what the model charges for chained logic. The flag search added everything the compiler gave away and nothing more: the tuned score is 0.681606258612 at clock_scale 1.9, which reproduces the incumbent netlist field for field -- 41033 cycles, 19812.744 area, 3.7774 ns path, II 2, 35 states, estimated area 109933 -- so the credit widening and the lower clock exactly cancel and the 2e-9 gap to the incumbent is clock-period float noise, not an improvement. Of the eight proposals that walked clock_scale from 1.9 down to 0.9, none found anything the incumbent configuration did not already have, and the reference trial with stock low-level values is far behind at 1.0214381365. The result still closes its clock with 6.02 ns slack and a 3.9755 ns path against the 5 ns nominal, so this is a scored reject, not a timing failure.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp, src/HLS/module_allocation/allocation_information.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 7ac9144b4..6155ad136 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -1969,6 +1969,12 @@ std::pair<double, double> AllocationInformation::GetTimeLatency(const unsigned i
+       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                      "---Initial corrected execution time " + STR(initial_execution_time));
+       double op_execution_time = initial_execution_time;
++      /// Charge a combinational unit only the share of its characterized delay that survives being chained; the stage
++      /// period below is left alone, because a pipelined unit's stage is its own RTL and not a chain.
++      op_execution_time =
++          op_execution_time * GetChainedLogicCredit(fu_type, time_operation_index);
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Execution time after the chained logic credit " + STR(op_execution_time));
+       if(op_execution_time <= 0.0)
+       {
+          op_execution_time = epsilon;
+@@ -2322,6 +2328,50 @@ std::string AllocationInformation::get_latency_string(const std::string& lat) co
+    return "";
+ }
+ 
++/// Share of a purely combinational unit's characterized delay that is still charged to it when the scheduler chains it
++/// inside a control step. Every unit in the library is characterized on its own, between registers and over worst-case
++/// inputs, so adding those numbers up along a chain describes a control step the backend never builds: on nangate45
++/// covariance schedules its worst control step at 9.04 ns of its 9.99 ns budget and then closes that same step at 3.74
++/// ns. The list scheduler reads the overstated sum as a full step and opens a new one, so the design pays control steps
++/// for delay that is not there. That is also why the clock-constraint knob saturates at the top of its domain rather
++/// than settling inside it: the only budget the model understands is the clock, and the design wants more of it than
++/// the knob can ask for. The credit is the one way module allocation can hand the scheduler that budget.
++///
++/// The value is bounded from below, not chosen freely. A credit of d widens the effective step budget to 9.99/d. The
++/// soft-float adder needs four steps at a 5 ns budget and two at 9.99 ns, so its whole path is above 15 ns; a single
++/// step could swallow it only once 9.99/d passed 15, that is below d = 0.666, and the two steps it is split over
++/// already close at 3.74 ns each, so one step holding all of it would not close the 5 ns the design is scored under.
++/// Staying well above that bound keeps the adder at two steps and the pipelined loops at II=2, and leaves the credit
++/// working where there is slack to win: the SRT4 divider, whose three steps hold 7.12 ns at their fullest and fit two
++/// steps of a 11.1 ns budget, and the thirty-five top-level steps.
++#define CHAINED_LOGIC_CREDIT 0.90
++
++double AllocationInformation::GetChainedLogicCredit(const unsigned int fu, const unsigned int operation_index) const
++{
++   if(operation_index == ENTRY_ID || operation_index == EXIT_ID)
++   {
++      return 1.0;
++   }
++   if(!parameters->getOption<bool>(OPT_estimate_logic_and_connections))
++   {
++      return 1.0;
++   }
++   /// A memory keeps its characterized delay: the access time of the macro is not logic the backend can flatten into
++   /// its neighbours.
++   if(is_memory_unit(fu) || is_proxy_memory_unit(fu) || is_direct_access_memory_unit(fu) ||
++      is_indirect_access_memory_unit(fu))
++   {
++      return 1.0;
++   }
++   /// Neither does anything whose own RTL fixes its timing rather than the logic chained around it.
++   if(get_DSPs(fu) != 0.0 || get_cycles(fu, operation_index) > 0 ||
++      get_initiation_time(fu, operation_index) > 0 || !is_operation_bounded(operation_index, fu))
++   {
++      return 1.0;
++   }
++   return CHAINED_LOGIC_CREDIT;
++}
++
+ #define ARRAY_CORRECTION 0
+ double AllocationInformation::get_correction_time(unsigned int fu, const std::string& operation_name,
+                                                   unsigned int n_ins) const
+diff --git a/src/HLS/module_allocation/allocation_information.hpp b/src/HLS/module_allocation/allocation_information.hpp
+index 2a4fa42af..77c0ca973 100644
+--- a/src/HLS/module_allocation/allocation_information.hpp
++++ b/src/HLS/module_allocation/allocation_information.hpp
+@@ -665,6 +665,18 @@ class AllocationInformation
+     */
+    double get_correction_time(unsigned int fu, const std::string& operation_name, unsigned int n_ins) const;
+ 
++   /**
++    * return the share of an operation's characterized combinational delay that is still charged when the operation is
++    * chained inside a control step. The library characterizes every unit on its own, between registers and with
++    * worst-case inputs, so the sum along a chain overstates the logic the backend then builds out of it. The share is
++    * 1.0 - the characterization is all there is to go on - for every unit whose own RTL fixes its timing: memories,
++    * DSP blocks, pipelined units, multi-cycle units and unbounded operations.
++    * @param fu is the functional unit the operation is mapped on
++    * @param operation_index is the operation
++    * @return the share of the characterized delay to charge, in (0.0, 1.0]
++    */
++   double GetChainedLogicCredit(const unsigned int fu, const unsigned int operation_index) const;
++
+    /**
+     * estimate the delay of a mux that can be uses to mux the input of the given functional unit
+     * @param fu_name is the functional unit id

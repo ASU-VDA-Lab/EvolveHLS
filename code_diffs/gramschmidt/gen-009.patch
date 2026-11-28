@@ -1,0 +1,184 @@
+# gramschmidt, generation 9
+# commit a682b6b5ecef097ca1fb26937d828e61b0252a46
+
+experiment: polybench-lane-b__nangate45__gramschmidt
+
+itr-count: 09
+
+summary: scheduling: each basic block keeps the narrowest chaining window that still closes it in the same number of control steps
+
+hypothesis: the list scheduler stops chaining into a control step only when the next operation would not end inside the whole clock period, so every step chains as deep as the period allows. At clock_scale 1.848 that period is 9.24 ns and the model reports 0.257 ns of minimum slack, while the netlist closes at 4.105 ns: the model step is full and the hardware step is less than half used, and the deepest chain is what sets the measured period that multiplies all 22034 cycles. If a block needs N control steps, any chaining deeper than those N steps require is slack spent on the critical path instead of on the cycle count. The new mechanism asks each block for its own schedule again under a narrowing chaining window -- 0.9, 0.8, 0.7, 0.6, 0.5 of the period, applied only to an operation whose inputs arrive inside the step and only when that operation would still fit the window started at a step boundary, so postponing always makes progress -- and keeps the narrowest window that closes the block in no more control steps than the stock schedule did, restoring the stock one otherwise. A pipelined loop is re-run at the very initiation interval it already found, so no loop can lose its pipelining. Cycles are therefore unchanged by construction and latency at weight 0.6 should fall with the measured period, against the registers the split chains need at weight 0.4.
+
+suite fingerprint: 3ed2b2c7388755f46811ae7006b2fceb36381514623ef2c66807ca2284937b37
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: b19b4d1b98ff6ce9f9e739b5fa43c7fa74b1891d
+
+parent commit: b19b4d1b98ff6ce9f9e739b5fa43c7fa74b1891d
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.84807182414547,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"area","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"none","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.64635406521; best 0.64635406521
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert on this design, and why it is inert is the useful finding. The attribution trial (flags/t001, the candidate under the incumbent flags) scores 0.64635406521 against the same 0.64635406521, and its RTL hash 4c92d52ea42214e7 is the one gen-08 flags/on-incumbent wrote, the incumbent compiler under exactly this configuration: 22034 cycles, 21342.244 area, a 4.105 ns measured path, 29 control steps, 39 states, 16 registers, 365 flip-flops, 69 muxes, 51 storage values, and a scheduler minimum slack of 0.25707720550678914 equal bit for bit. No block kept a narrower window: cutting it to 0.9 of the period already cost a control step everywhere, so the first attempt was refused and the stock schedule restored, and no step ends earlier than before. Three proposals say the same thing from the other side -- clock_scale 1.9, 1.95 and 2.0 (flags/t005, t003, t004) all reproduce 22034 cycles and 21342.244 area, so a longer period buys nothing either. The schedule sits exactly at the edge of the delay model: no step can be made to end earlier without paying a step, and no step can take more. The pre-run cprf 0.85 row is the same lesson at the scale of the whole design, 25.7 per cent more cycles (22700 to 28532) for 10 per cent of the path. The tuned score is 0.629520310816, from flags/t009, fsm_encoding one-hot, the only proposal that beat the attribution trial together with its clock_scale 1.95 twin: it holds the cycles at 22034 and still cuts the measured path 4.105 to 3.956 ns and the area 21342.24 to 21119.34, and in that netlist nine of the ten reported paths start at a datapath register instead of the controller present_state, so the FSM decode left the critical path. inline_max_cost 30 (t008) 0.632646490249 and inline_max_cost 120 (t006) 0.645200371441 also beat the bar, while inline_max_cost 120 with clock_scale 1.95 (t007) was the one failure of the ten, a 6.99 ns measured path against the 5.0 ns nominal clock. The reference trial (flags/t002, stock low-level values with clock_scale 1.0) scores 0.770132709743. Equal is not strictly better, so the decision is reject. What this rules out for scheduling is any attempt to shorten the measured path at a constant cycle count from inside the scheduler: no block has slack left to spend. What is left is to make the model prices match the netlist, which is module_allocation, or the FSM half of the path, which one-hot encoding shows is worth 2.6 per cent by itself.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp, src/HLS/scheduling/parametric_list_based.hpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..372b1a23c 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -401,11 +401,30 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    }
+    const auto& curr_node = flow_graph.CGetNodeInfo(current_vertex);
+    const auto curr_vertex_type = curr_node.node_type;
++   /// The deadline a chained operation has to meet. It is the end of the control step, as for any
++   /// other operation, unless the chaining window has been tightened for this basic block and this
++   /// operation would still meet the tightened deadline on its own, started at the step boundary:
++   /// an operation that no single step could hold inside the window keeps the whole period, so that
++   /// postponing it always makes progress and the schedule still terminates.
++   const auto chaining_ending_time = [&]() -> double {
++      if(chaining_fraction >= 1.0)
++      {
++         return current_cycle_ending_time;
++      }
++      const auto window = chaining_fraction * (current_cycle_ending_time - current_cycle_starting_time);
++      const auto alone = (current_ending_time - current_starting_time) + setup_hold_time + phi_extra_time +
++                         (complex_op ? scheduling_mux_margins : 0) + (10 * EPSILON);
++      if(alone > window)
++      {
++         return current_cycle_ending_time;
++      }
++      return current_cycle_starting_time + window;
++   }();
+    cannotBeChained0 =
+        (current_starting_time >= current_cycle_ending_time) ||
+        ((!is_pipelined && !(curr_vertex_type & TYPE_RET) && n_cycles == 0 && (current_starting_time > ccst)) &&
+         (current_ending_time + setup_hold_time + phi_extra_time + (complex_op ? scheduling_mux_margins : 0) >
+-         current_cycle_ending_time) &&
++         chaining_ending_time) &&
+         (current_ending_time - current_starting_time) > (10 * EPSILON));
+    if(cannotBeChained0)
+    {
+@@ -2697,10 +2716,15 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+       PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "performing scheduling of basic block " + STR(BBI.block->number));
+       PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level,
+                     "  .operations: " + STR(operations.size()) + " LPBB=" + (isLPBB ? "T" : "F"));
++      /// How this basic block ended up being scheduled, so that the chain tightening below can ask
++      /// for the very same schedule again under a narrower chaining window.
++      std::vector<std::pair<OpGraph::vertex_descriptor, OpGraph::vertex_descriptor>> toBeScheduled;
++      auto sched_pipelined = false;
++      unsigned sched_II = 0;
++      unsigned sched_maxII = 0;
+       if(isLPBB)
+       {
+          unsigned minII = minIIBC, maxII;
+-         std::vector<std::pair<OpGraph::vertex_descriptor, OpGraph::vertex_descriptor>> toBeScheduled;
+          auto doLP = false;
+          doLP = compute_minmaxII(bb_operations, operations, ctrl_steps, BBI.block->number, minII, maxII, toBeScheduled);
+          if(FB->is_function_pipelined())
+@@ -2744,6 +2768,9 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+                if(res_sched)
+                {
+                   doLP = true;
++                  sched_pipelined = true;
++                  sched_II = II;
++                  sched_maxII = maxII;
+                   INDENT_OUT_MEX(
+                       OUTPUT_LEVEL_MINIMUM, output_level,
+                       "---  II=" + STR(II) + " solution found" +
+@@ -2779,6 +2806,66 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
+          exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
+       }
+ 
++      /// Chain tightening. The schedule just built says how many control steps this basic block
++      /// needs; chaining deeper than those steps require is slack spent on the critical path of the
++      /// netlist instead of on the cycle count, because the list scheduler keeps chaining into a
++      /// step until the next operation would not fit the whole period. Ask for the same schedule
++      /// again under a narrower chaining window and keep the narrowest one that still closes the
++      /// block in no more control steps than before, so the block's contribution to the cycle count
++      /// cannot grow. A block of a single control step has nowhere to move a chain to and is left
++      /// alone, and a block whose schedule does not come back is restored to the one kept last.
++      const auto block_steps = HLS->Rsch->get_csteps();
++      if(block_steps > ctrl_steps + 1)
++      {
++         const auto drop_sched = [&]() {
++            for(const auto& op : operations)
++            {
++               HLS->Rsch->remove_sched(op);
++            }
++         };
++         const auto reschedule = [&]() -> bool {
++            drop_sched();
++            if(sched_pipelined)
++            {
++               CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> tabu_table;
++               auto res_sched = false;
++               do
++               {
++                  res_sched = exec<true>(operations, ctrl_steps, sched_II, toBeScheduled, sched_maxII, tabu_table);
++                  if(!res_sched && !tabu_table.empty())
++                  {
++                     drop_sched();
++                  }
++               } while(!res_sched && !tabu_table.empty());
++               return res_sched && HLS->Rsch->get_csteps() <= block_steps;
++            }
++            return exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy) &&
++                   HLS->Rsch->get_csteps() <= block_steps;
++         };
++         auto kept_fraction = 1.0;
++         for(auto fraction = 0.9; fraction > 0.45; fraction -= 0.1)
++         {
++            chaining_fraction = fraction;
++            if(!reschedule())
++            {
++               break;
++            }
++            kept_fraction = fraction;
++            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                           "---Chaining window of BB" + STR(BBI.block->number) + " tightened to " + STR(fraction) +
++                               " of the clock period");
++         }
++         if(kept_fraction != chaining_fraction)
++         {
++            chaining_fraction = kept_fraction;
++            if(!reschedule())
++            {
++               THROW_ERROR("the schedule of BB" + STR(BBI.block->number) + " was not reproduced");
++            }
++         }
++         chaining_fraction = 1.0;
++      }
++
+       ctrl_steps = HLS->Rsch->get_csteps();
+       if(parameters->getOption<bool>(OPT_print_dot))
+       {
+diff --git a/src/HLS/scheduling/parametric_list_based.hpp b/src/HLS/scheduling/parametric_list_based.hpp
+index d984bf041..b69707d30 100644
+--- a/src/HLS/scheduling/parametric_list_based.hpp
++++ b/src/HLS/scheduling/parametric_list_based.hpp
+@@ -144,6 +144,13 @@ class parametric_list_based : public SchedulingStep
+    /// The clock cycle
+    double clock_cycle;
+ 
++   /// The fraction of the clock cycle a chained operation -- one whose inputs arrive inside the
++   /// control step instead of at its boundary -- has to end within. At 1.0 chaining sees the whole
++   /// period, which is the stock behaviour, and what a single operation starting at the step
++   /// boundary may take is never reduced. exec_scheduling lowers it per basic block, as far as that
++   /// block's own number of control steps allows, so that a shorter chain never costs a cycle.
++   double chaining_fraction{1.0};
++
+    /// memoization table used for connection estimation
+    CustomUnorderedMapUnstable<std::pair<OpGraph::vertex_descriptor, unsigned int>, bool> is_complex;
+ 

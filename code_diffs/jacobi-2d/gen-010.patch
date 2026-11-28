@@ -1,0 +1,79 @@
+# jacobi-2d, generation 10
+# commit e19e5358abe53e2b2b11fb6a343f219d237691d0
+
+experiment: polybench-lane-d__nangate45__jacobi-2d
+
+itr-count: 10
+
+summary: a pair of cheap single-cycle units shares when it already reads a common value on one input port, not only when its operands match on every port
+
+hypothesis: weight_computation scores a sharing candidate as _w = 1 + two times n_inputs - total_muxes, plus n_shared, and vetoes it when _w stays at or below threshold1, which is two times n_inputs. Those two expressions meet exactly at total_muxes = 0, so for the cond2 class, a single-cycle unconstrained unit of at most 8 bits or under 2.0 normalized area, sharing is granted only between two operations whose operands are identical on every port. total_muxes counts one multiplexer input per port the pair does not already agree on, so the stock bar is the bar n_inputs + min_shared_ports with min_shared_ports pinned to n_inputs: every port must match. Move that one parameter to 1 and a pair that matches on a single port shares, paying one multiplexer on the port that differs and saving a whole functional unit. The jacobi-2d address and index arithmetic is full of such pairs, sharing the base pointer or the loop index and differing in the offset. gen-05 measured 2.23 ns of slack on the nominal clock and put area at 0.304 of the 0.500 cost, so the multiplexer delay is affordable and the unit count is the term worth cutting. Module binding runs after scheduling, so cycles, states and the register count should be untouched and the whole movement should land on area and the critical path.
+
+suite fingerprint: d340d5dbd21ef4fac883bb615d6bd345888e1d6b18495619f8dfb4e7c4289067
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 0fc32913b823678c93112f42b66a65d2a2fdbfd4
+
+parent commit: 4fcc3bfe5edd2a90ecbf923682dc5ffbac9c4b34
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.25,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.498575912455; best 0.471418935208
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired hard, exactly where it was aimed, and the area it buys is a wash. The attribution trial, the candidate under the incumbent flags, costs 0.498576 against a bar of 0.471419, so the candidate rejects; it improves on the parent 0.500120 by only 0.3 percent. Against the parent measured under the same flags the relaxed bar removes 21 functional units, 143 modules down to 122: four ui_add_node_FU, three ui_gep_node_FU, two ui_eq_node_FU and twelve shifters, six shl and six shr. The attribution is clean, as predicted: cycles are identical at 24982, states at 104, control steps at 40 and registers at 23 against a lower bound of 23, so nothing but binding moved. The trade itself does not pay. The bambu estimate shows why: unit area falls 129088 to 123604 while estimated multiplexer area rises 38703 to 49761, more than twice the saving, and the multiplexer count rises 76 to 78. Synthesis is kinder than that estimate, MUX2_X1 cells actually fall 2012 to 1887, but the shared units are wider and the glue around them grows, HA_X1 745 to 774 with instances 14363 to 14429 and nets 16158 to 16259, so area ends 119 um2 worse at 22370.6 against 22251.4. The whole 0.3 percent gain comes from the path, 3.34 down to 3.30 ns at 2.29 ns of slack. The real result is what the change did to the flag landscape, and the winner says it: flags/t008, shared_input_registers=true with clock_scale=1.25, tuned 0.481001, beating clock_scale=1.25 alone at 0.491964 by 2.2 percent, while that same knob cost 7 percent on the gen-07 branch and had never been measured on this one. That is the predicted interaction: shared_input_registers makes cdfc_module_binding run a preliminary register binding, so estimate_muxes counts register sources instead of raw variables and the relaxed bar is compared against the true multiplexer cost, sharing only where it pays, 133 modules at 21114.8 um2 and 71 multiplexers. The rest of the search collapsed relative to the parent: fsm_encoding=binary with clock_scale=1.4 was the parent branch best at 0.480 and costs 0.553 here, binary with 1.25 is 0.487, one-hot 0.504, registered_inputs=yes 0.566, and clock_scale=1.32 is a non-monotone pocket at 0.510 between 1.25 at 0.491964 and 1.4 at 0.490594. The reference trial sits at 0.704347, so none of this is a flag-baseline artifact. The lesson for the next node in this component: relaxing which edges exist pays only once the multiplexer cost on those edges is counted against registers rather than variables, so min_shared_ports should be spent after that register information, not before it.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..dc91dbe4f 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -89,6 +89,19 @@ struct spec_hierarchical_clustering : public hierarchical_clustering<>
+ #define DSP_MARGIN 1.0
+ #define CLOCK_MARGIN 0.97
+ #define OP_THRESHOLD 1000
++/// How many of a pair's input ports have to carry the same value already
++/// before the pair of operations is worth binding to one functional unit.
++///
++/// The sharing benefit in weight_computation is
++/// _w = 1 + 2 * n_inputs - total_muxes (+ n_shared), and the pair survives the
++/// veto only when _w rises above threshold1. Writing that bar as
++/// n_inputs + MODULE_BINDING_MIN_SHARED_PORTS makes it say exactly
++/// "total_muxes <= n_inputs - MODULE_BINDING_MIN_SHARED_PORTS": every port the
++/// pair does not already agree on costs one multiplexer input, so the constant
++/// is the number of ports that must match. The stock bar, 2 * n_inputs, is this
++/// same bar with the constant pinned to n_inputs -- every port must match, so a
++/// cheap unit is shared only between two operations reading identical operands.
++#define MODULE_BINDING_MIN_SHARED_PORTS 1
+ 
+ template <typename OutputIterator>
+ struct topological_based_sorting_visitor : public boost::dfs_visitor<>
+@@ -2501,7 +2514,17 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
+    {
+       // std::cerr << "same number of operand" << std::endl;
+       size_t n_inputs = in1;
+-      threshold1 = 2 * n_inputs;
++      /// Ask the pair to agree on MODULE_BINDING_MIN_SHARED_PORTS of its input
++      /// ports, not on all of them. Each port the two operations do not already
++      /// drive with the same value adds one multiplexer input, so this bar is
++      /// "total_muxes <= n_inputs - min_shared_ports"; the stock bar,
++      /// 2 * n_inputs, is the same expression with min_shared_ports = n_inputs,
++      /// which leaves total_muxes <= 0 and shares a cheap unit only between two
++      /// operations whose operands are identical on every port. A pair that
++      /// matches on one port costs one multiplexer and saves a whole unit,
++      /// which is the trade worth making while the schedule has slack.
++      const auto min_shared_ports = std::min(static_cast<size_t>(MODULE_BINDING_MIN_SHARED_PORTS), n_inputs);
++      threshold1 = n_inputs + min_shared_ports;
+       CustomUnorderedMap<gc_vertex_descriptor, gc_vertex_descriptor> converter;
+       std::vector<gc_vertex_descriptor> cluster(2);
+       converter[v1] = v1;

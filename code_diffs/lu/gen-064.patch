@@ -1,0 +1,100 @@
+# lu, generation 64
+# commit 0ecb9bd646ddd134b73156121c179be71bc7edfb
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 64
+
+summary: a one-cycle direct access read is charged to the control step only for the path that produces its address, not for the access the cycle it owns already pays for
+
+hypothesis: the path from the origin rewards one idea twice. gen-02 and gen-05 stopped charging a bounded callee for stages it already pays for with its own cycles, and the second of them bought a control step, 26 to 24, and 16.7 percent of the cycles. gen-31 and gen-63 then showed that a delay term which buys no step is inert. The same double charge sits in this component for a memory read. parametric_list_based charges the step that issues a one-cycle direct access read both the chained path that produced its address and the whole access time, and asyncCond refuses the chain outright whenever the array carries more static references than the unit has channels. A BRAM takes the address at the step boundary and presents the data to the next step, so the step has to hold the address path, the port select and the setup time, and not the access stacked on top of them. On lu the predicate is permanently true, A is referenced far more than the four channels of MEM_ACC_NN:4, so every inner-loop load opens a fresh control step behind its address arithmetic, and that step is one of the four the body spends. gen-03 tried to relax the refusal with a slack test and measured why that can never fire: the list scheduler fills each step before the test is asked, so kernel_lu is scheduled at 0.069 ns of slack in 8.1 ns and there is no room left to ask for. Its lesson was that this design admits no slack-gated relaxation, only the removal or replacement of a categorical rule. So replace the rule rather than gate it: clamp the access to what is left of the cycle it owns, never lengthening it, so that it absorbs the chained address path the way a multi-cycle unit absorbs what is chained in front of its first stage, and make asyncCond test the address path and the port select against the step instead of refusing the chain by reference count. The metric to move is latency through the cycle count: folding the address step into the load step is worth one cycle of four in roughly 19000 inner iterations. The price is a longer achieved path, which at 2.69 ns against the 5.0 ns nominal clock has 2.3 ns of headroom.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: ceb97149349e2a3b187645ebf6f59fe850991936
+
+operator: s1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.62,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":160,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: FAIL
+
+verification: FAIL lu, nangate45: bambu aborts in scheduling with error -> functional unit id not meaningful (proxy_memory_units.find(fu_name) != proxy_memory_units.end()), exit 1, while scheduling __float_mule8m23b_127nih, before any result is written
+
+decision: reject
+
+reason: there is no score. All ten trials of the search failed with the same abort, the attribution trial flags/t001 under the incumbent configuration, the reference trial flags/t002, and all eight proposals, so the generation has no index.json and no result.json anywhere and the FAIL route applies on the single PDK. The cause is in the patch and not in the design. The reference count the old asyncCond used ends in get_proxy_memory_var(fu_type), and that call asserts the unit is a proxy memory unit; in the original expression it was reached only after is_one_cycle_direct_access_memory_unit(fu_type) had held, by short-circuit, so it never ran on anything else. This patch hoists the same count into a shared_memory_port constant computed before those guards and before the TYPE_LOAD test, so it runs on the functional unit of every operation CheckSchedulabilityConditions is asked about, and the first operation of __float_mule8m23b_127nih that is neither a memory unit nor a proxy memory unit aborts the compiler. The two mechanisms themselves were never exercised: bambu dies in the first function it schedules, before kernel_lu is reached, so this run says nothing about whether the clamp in compute_exec_stage_time or the rewritten asyncCond folds the address step into the load step. The lesson for this component is narrow and practical: the predicates in CheckSchedulabilityConditions are ordered guards, not independent tests, and the memory accessors behind them are only defined once the unit has been identified, so a condition rewritten there has to keep its own guards in front of its own lookups. The idea is untested and remains open for a later generation in scheduling, where it should be written with the reference count evaluated lazily inside the one-cycle direct access branch.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..4cb96e1d7 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -420,14 +420,28 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    {
+       return;
+    }
++   /// A load on a one-cycle direct access memory used to be refused the control step outright as soon as its
++   /// address arrived later than the step boundary, for every array carrying more static references than the
++   /// unit has channels. The refusal stands for a real cost -- the address multiplexer in front of a shared
++   /// port and the controller output that selects it -- but it charges that cost against the wrong quantity.
++   /// The memory owns the cycle the load is placed in: it takes the address at the step boundary and presents
++   /// the data to the next step, so what this step has to hold is the path that produced the address, the port
++   /// select and the setup time, and not the access itself stacked on top of them. Test exactly that, for every
++   /// one-cycle direct access read, and charge the controller select only where a shared port really needs one.
++   /// The test is not a relaxation asking for the room the step has left over: an unchained load starts at the
++   /// step boundary and passes it with the whole cycle in hand, whatever the access time is.
++   const auto shared_memory_port =
++       (!HLS->allocation_information->is_readonly_memory_unit(fu_type) ||
++        (!HLS->Param->isOption(OPT_rom_duplication) || !parameters->getOption<bool>(OPT_rom_duplication))) &&
++       ((HLSMgr->Rmem->get_maximum_references(HLS->allocation_information->is_memory_unit(fu_type) ?
++                                                  HLS->allocation_information->get_memory_var(fu_type) :
++                                                  HLS->allocation_information->get_proxy_memory_var(fu_type))) >
++        HLS->allocation_information->get_number_channels(fu_type));
+    asyncCond = (current_starting_time > ccst) && (curr_vertex_type & TYPE_LOAD) &&
+                HLS->allocation_information->is_one_cycle_direct_access_memory_unit(fu_type) &&
+-               (!HLS->allocation_information->is_readonly_memory_unit(fu_type) ||
+-                (!HLS->Param->isOption(OPT_rom_duplication) || !parameters->getOption<bool>(OPT_rom_duplication))) &&
+-               ((HLSMgr->Rmem->get_maximum_references(HLS->allocation_information->is_memory_unit(fu_type) ?
+-                                                          HLS->allocation_information->get_memory_var(fu_type) :
+-                                                          HLS->allocation_information->get_proxy_memory_var(fu_type))) >
+-                HLS->allocation_information->get_number_channels(fu_type));
++               (current_starting_time + setup_hold_time + phi_extra_time +
++                    (shared_memory_port ? HLS->allocation_information->EstimateControllerDelay() : 0.0) >
++                current_cycle_ending_time);
+    if(asyncCond)
+    {
+       return;
+@@ -2487,6 +2501,24 @@ void parametric_list_based::compute_exec_stage_time(const unsigned int fu_type,
+          THROW_ERROR("unexpected case");
+       }
+    }
++   /// The other half of the same rule. A one-cycle direct access read is already paid for by the cycle it owns:
++   /// the memory takes the address at the step boundary and presents the data to the next step. The step that
++   /// issues the read therefore has to hold the path that produced the address, not that path plus the access
++   /// time. Charging both counts the access twice, once in the step that issues it and once in the cycle the
++   /// operation already spends, and it makes every chained load overrun its step whatever room is left, which is
++   /// why no address arithmetic can share a step with the load it feeds. Clamp the access to what is left of the
++   /// cycle it owns, so that it absorbs the chained address path the way a multi-cycle unit absorbs what is
++   /// chained in front of its first stage. The clamp never lengthens an access, so a read that already fits with
++   /// its address path keeps its own number, and the address path stays bounded by the step because asyncCond
++   /// tests it with the port select of a shared memory charged on top.
++   if(stage_period == 0.0 && n_cycles == 1 &&
++      HLS->allocation_information->is_one_cycle_direct_access_memory_unit(fu_type))
++   {
++      const auto chained_address_path = current_starting_time - double(cs) * clock_cycle;
++      const auto cycle_left = clock_cycle - setup_hold_time - phi_extra_time - scheduling_mux_margins - EPSILON -
++                              chained_address_path;
++      op_execution_time = std::min(op_execution_time, std::max(0.0, cycle_left));
++   }
+    /// Stage period has already been used for computing ending time of operation
+    /// If the operation has registered inputs, the stage period of first stage is 0 (mux delay is described by
+    /// connection time)

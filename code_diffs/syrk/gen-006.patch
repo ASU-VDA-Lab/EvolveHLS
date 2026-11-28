@@ -1,0 +1,79 @@
+# syrk, generation 6
+# commit aa77b3a5a8b6d1a7c4293017a2d3eda025887088
+
+experiment: polybench-lane-c__nangate45__syrk
+
+itr-count: 06
+
+summary: parametric_list_based credits the pre-binding interconnect estimate it adds on top of each unit delay -- the output PHI mux tree and every intra-state chained edge -- half its value, because synthesis flattens the state that interconnect sits in
+
+hypothesis: kernel_syrk is model-tight and nothing else is. Its schedule closes with 0.3377 ns of minimum slack out of the 9.75 ns scheduling period, a believed 9.41 ns path where the netlist closes at 3.607 ns: 2.61x pessimism, and clock_scale is already pinned at its 2.0 ceiling, so no flag can buy the rest. On top of each unit characterized delay this scheduler charges two GetConnectionTime terms -- phi_extra_time, the mux tree of the PHIs on an operation output, and the connection time of every chained edge inside a control step -- and both are computed before binding, register allocation and mux insertion have run, so they price muxes the netlist need not contain, while synthesis flattens and re-optimizes the whole state and absorbs part of that interconnect into the surrounding cone. gen-02 proved both halves of this on this design: the delay model is about 2.6x pessimistic, and merging two states into one wins here (adde: cycles down 18.5 percent for a path up 11.3 percent). gen-02 excluded the root function by construction, so kernel_syrk 16 control steps are still fully pessimistic. Credit the two interconnect terms the share that survives flattening and kernel_syrk should chain more work per control step and drop control steps, with the real path still inside the 1.39 ns of headroom it holds against the 5.0 ns nominal clock. Cycles down, area down with the state boundaries that come out, at a longer critical path.
+
+suite fingerprint: 6dc8eee937c403d3ae7ec8c340a18c6b6245f641e5c8af5f4ec1fe1148b09b90
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: fa8084003c96af2cd25ac4678a1edb6f67b7c72c
+
+parent commit: fa8084003c96af2cd25ac4678a1edb6f67b7c72c
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":2.0,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.670292707864; best 0.670292707864
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism fired and bought no decision. The patch is live, not a stale build: it freed model time in every function -- __float_mule minimum slack 7.0358 to 7.5476, __float_adde 5.0439 to 5.8202, both scheduled at an unchanged period, and kernel_syrk 0.3377 to 1.6404 of which only 0.25 is the larger clock_scale -- so about 1.05 ns of kernel_syrk budget came free. Not one state boundary moved on it. The attribution trial is bit-identical to the incumbent down to the digest: 0.670292707864 against the bar 0.670292707864, cycles 30312, area 13279.253, 16 control steps, 14 states, period 3.6072. A 10 ns budget cannot spend 1 ns of freed slack on this design, because the next thing that wants into a state is a 3 ns float call; the lever is the budget granularity, not its pessimism. Reject. The flag search then found what the budget granularity is worth. Tuned 0.572491 at flags/t003, cprf 0.9, is the best configuration this pair has seen: cycles 30312 to 23410, down 22.8 percent, period 3.6072 to 3.3894, down 6.0 percent, so latency 109342 to 79343, down 27.4 percent, and area 13279.3 to 13214.3 as well; 15 control steps, 13 states, 27 storage values to 26, 19 muxes to 18, and BB8 maxII 4 to 3. Credit it honestly: cprf is a low-level knob, so there is no flip, nothing is adopted, and cprf 0.9 was never measured on the incumbent compiler -- and since the attribution trial proves this patch changes nothing at cprf 1.0, that win is most likely available on the incumbent compiler too. It is the lesson for later nodes, not an achievement of this one. The rest of the eight trials bound the knob. cprf 0.8 is the FAIL boundary: it schedules an 8 ns state that comes out at 6.940 ns real, above the 5.0 ns nominal clock, so trimming the budget is non-monotone and 0.9 is near the edge. mux_margins is worthless here: 0.1 and 0.3 both cost 0.983382 and are the same RTL, because any non-zero value switches on a fixed per-edge EstimateControllerDelay rather than scaling with the margin, and stacked on cprf 0.9 it destroys the win at 1.018433. no_chain_memories 0.815832, fsm_encoding one-hot 0.673061 as before, reference 0.850666.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..5e4724c58 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -520,6 +520,18 @@ void parametric_list_based::CheckSchedulabilityConditions(
+ 
+ const double parametric_list_based::EPSILON = 0.000000001;
+ 
++/// Share of the pre-binding interconnect estimate that the list scheduler charges against the clock budget.
++///
++/// On top of each unit's characterized delay this scheduler adds two GetConnectionTime terms: phi_extra_time, the mux
++/// tree of the PHIs attached to an operation's output, and the per-edge connection time of every chained edge inside a
++/// control step. Both are computed before binding, register allocation and mux insertion have run, so they price muxes
++/// and fanout that the final netlist need not contain; and both are charged at full value in every chaining
++/// feasibility test, where they decide whether one more operation fits in the current control step. Synthesis then
++/// flattens and re-optimizes the whole state, absorbing part of that interconnect into the surrounding logic cone.
++/// This is the share of the estimate that survives, and it applies to the operation delays themselves nowhere: a unit
++/// keeps its characterized delay.
++static const double interconnect_estimate_share = 0.5;
++
+ #define CTRL_STEP_MULTIPLIER 1000
+ 
+ enum ResourceAttribute
+@@ -2371,7 +2383,8 @@ void parametric_list_based::compute_starting_ending_time_asap(
+       auto from_statement = from_info.GetNodeId();
+       auto v_statement = op_info.GetNodeId();
+       double connection_time = (isDfgEdge && schedule.get_cstep_end(from_vertex).second == cs) ?
+-                                   HLS->allocation_information->GetConnectionTime(from_statement, v_statement, false) :
++                                   interconnect_estimate_share * HLS->allocation_information->GetConnectionTime(
++                                                                     from_statement, v_statement, false) :
+                                    0.0;
+       /// ending time is equal to the connection time plus the controller time and
+       /// the operation ending time
+@@ -2423,7 +2436,8 @@ void parametric_list_based::compute_exec_stage_time(const unsigned int fu_type,
+    std::tie(op_execution_time, stage_period) = HLS->allocation_information->GetTimeLatency(v, fu_type);
+ 
+    /// check for PHIs attached to the output. They may require one or more muxes.
+-   phi_extra_time = HLS->allocation_information->GetConnectionTime(op_info.GetNodeId(), 0, false);
++   phi_extra_time =
++       interconnect_estimate_share * HLS->allocation_information->GetConnectionTime(op_info.GetNodeId(), 0, false);
+ 
+    double scheduling_mux_margins =
+        parameters->getOption<double>(OPT_scheduling_mux_margins) * HLS->allocation_information->mux_time_unit(32);

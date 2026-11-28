@@ -1,0 +1,67 @@
+# lu, generation 10
+# commit d23d527a15024ecd04a217973ff19c26c57dd613
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 10
+
+summary: the module binding refinement loop ranks the bindings it produced with multiplexer area charged at twice functional unit area
+
+hypothesis: the CDFC refinement loop runs up to ten iterations and keeps whichever binding minimises total_area_muxes + total_resource_area, multiplexer area and functional unit area weighted equally. That 1:1 weight does not match the scored cost. The score is 0.6 latency plus 0.4 area and latency is cycles times the achieved critical path, and module binding cannot change the cycle count scheduling has already fixed, so a multiplexer is charged twice by the score, once in area and again in the path it sits in series with, while the functional unit a share would have removed sits in parallel and is charged once. The flag trace shows the pull on this design: the MUX21 cell count ranges from 521 to 958 across trials, the lowest of them, gen-09 flags/t006 at 521 cells with a 2.79 ns path, is the best relative result in the whole trace at 0.964, and the highest, gen-07 flags/t008 at 708 cells, carries the worst area at 17437. Charging the multiplexer term at two makes the loop keep the binding that reaches the same functional unit area with less multiplexing, and it re-ranks only close calls: the float proxies carry resource areas far above their input multiplexers, so the large shares behind UNIQUE binding costing 13.1 percent in the pre-run survive untouched, and what moves is the integer address and index arithmetic where one 32-bit multiplexer is comparable to the adder it feeds. The metric to move is area directly and latency through a shorter path. The stated risk was that every iteration ties on this kernel and the patch is inert.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.659048430921938,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":120,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.547438634581; best 0.547438634581
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the risk named in the hypothesis is what happened: the patch is inert on this pair, and the reject is an equality, not a loss. The attribution trial scores 0.547438634581 against an incumbent of 0.547438634581, equal to full precision, and acceptance is strictly below. The RTL proves it rather than the score alone: trial flags/t003, the candidate at inline_max_cost=160, has rtl.sha 6eaa490d5a16c326, byte identical to the incumbent gen-05 run at the same configuration, and its score 0.560330758973 reproduces gen-05 exactly. The weight at line 2261 never changed hands because the loop only ever produces one distinct binding here. Iterations after the first re-run register binding and then break at the guard above when the resource area, DSP and multiplexer totals repeat, and this pair runs register_allocation=CHORDAL_COLORING, a deterministic chordal coloring of an unchanged conflict graph, so every iteration reproduces the first and there is nothing for any ranking weight to choose between. The reading for the tree is that the iteration selection objective in cdfc_module_binding is dead code under a deterministic register allocator, and that moving module binding on this pair has to change which compatibility edges exist, in compute_condition2 or weight_computation, not how the resulting bindings are ranked. The flag search added nothing on top: the winner is flags/t001, the attribution trial itself, so the tuned score equals the attribution score at 0.547438634581 and no proposal beat it. The search also reversed a trace reading worth recording, that inline_max_cost=160 is no longer the better value now that the incumbent sits at 120: 160 scores 0.560330758973 and 140 reproduces 120 exactly, while 200 and 260 both fall to 0.633258821626, and clock_scale=1.55 costs more at either inlining, 0.612592456730 with 160 and 0.625206464728 with 120. fsm_encoding=binary, unprobed until now, had no effect at all, scoring 0.560330758973 at 160, the same as 160 alone. The reference trial, the incumbent high-level values with stock low-level values, is 0.768496212948. The design closes its clock with 5.54 ns of slack against the 8.295 ns constraint and co-simulation passes, so the reject is inertness, not a verification failure.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..3978195fc 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -89,6 +89,13 @@ struct spec_hierarchical_clustering : public hierarchical_clustering<>
+ #define DSP_MARGIN 1.0
+ #define CLOCK_MARGIN 0.97
+ #define OP_THRESHOLD 1000
++/// Rate at which multiplexer area is charged against functional unit area when the refinement loop below ranks the
++/// bindings it produced and keeps one. A multiplexer and a functional unit of the same area are not worth the same to
++/// the design: the multiplexer is inserted in series with the datapath and lengthens the critical path as well as the
++/// area, while the functional unit a share would have removed sits in parallel and costs area alone. Charging the
++/// multiplexer term above par makes the loop keep the binding that reaches the same functional unit area with less
++/// multiplexing. At 1.0 this is the original unweighted sum.
++#define MODULE_BINDING_MUX_AREA_WEIGHT 2.0
+ 
+ template <typename OutputIterator>
+ struct topological_based_sorting_visitor : public boost::dfs_visitor<>
+@@ -2258,10 +2265,11 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
+                                FB->CGetBehavioralHelper()->GetFunctionName() + "_" + res_id_string + " with " +
+                                STR(partition.second.size()) + " vertices");
+          }
+-         if(iteration == 0 || total_area_best > total_area_muxes + total_resource_area)
++         const auto iteration_cost = MODULE_BINDING_MUX_AREA_WEIGHT * total_area_muxes + total_resource_area;
++         if(iteration == 0 || total_area_best > iteration_cost)
+          {
+             fu_best = fu;
+-            total_area_best = total_area_muxes + total_resource_area;
++            total_area_best = iteration_cost;
+             total_modules_allocated_best = total_modules_allocated;
+             total_resource_area_best = total_resource_area;
+             total_area_muxes_best = total_area_muxes;

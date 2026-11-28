@@ -1,0 +1,72 @@
+# fdtd-2d, generation 6
+# commit 4d27d69fb8b031577ae19da26c26d4834b52f823
+
+experiment: polybench-lane-c__nangate45__fdtd-2d
+
+itr-count: 06
+
+summary: serve the slowest and largest functional-unit types first when the list scheduler fills a control step
+
+hypothesis: the list scheduler fills a control step by draining ready_resources, a std::set ordered by resource_ordering_functor, whose keys after the indirect-memory flag are the fastest worst-case execution time first and then the smallest area first. Operations that become ready are re-inserted into their queue inside the same step, so whoever is served first was expected to spend the step on its own chains and leave the slow multi-cycle units -- here the soft-float add and sub cores that carry the stencil recurrence, the units the netlist critical path ends in -- for the next step. Inverting the two performance keys should start the slow unit at the step boundary, where a long operation fits, and let the short operations chain behind it in what is left. The indirect-memory key is unchanged, because it serves the cstep_vuses compatibility rule rather than performance, and the unit name stays the last tie break so the order is still total and the schedule reproducible. The metric this should move is latency through the control step count: 59582 cycles over about 6444 inner-loop iterations is 9.2 cycles an iteration, and the three stencil loops are not pipelined. Area should follow, because which operations share a step decides what module binding may share.
+
+suite fingerprint: d2429c20903fd1d29dd2ccc0b9c122ab01b4773088c26510b6e3ae0ed5531402
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 815da6f3ce7cacafea85afa9bdaca25fb08533fc
+
+parent commit: 815da6f3ce7cacafea85afa9bdaca25fb08533fc
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.3,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":true,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":400,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.668783660255; best 0.668783660255
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the patch is inert, not worse. The attribution trial scored 0.668783660255 against a bar of 0.668783660255, equal to every digit, and its rtl.sha is b3bad0c91ba1d4e7, byte for byte the hash of the incumbent run itself: the same netlist, cycles 59582, control steps 47, states 48, area 20377.727, period 3.4113 ns, 697 flip-flops, 116 multiplexers, 40 registers. The mechanism the hypothesis rests on does not exist in this scheduler. A control step has no shared time budget to spend: compute_starting_ending_time_asap derives each operation starting time from its own predecessors ending times, not from what other unit types have already placed, and the per-step capacities that do bind are per unit type (get_number_fu) or about memory-controller compatibility (the cstep_vuses rule), never contended between two different unit types. On top of that ready_resources is drained to exhaustion every step and whatever a unit type cannot place goes to black_list or postponed_resources and is retried by the do_again loop until no further progress is made, so the step outcome is a fixed point in the visiting order. Which unit type is served first therefore cannot change which operations the step accepts. This closes the resource-ordering axis of this component, as the pre-run already closed the vertex-priority axis: list0, list1 and list2 all give the same RTL. The flag search did find what the compiler did not: the tuned score 0.636289848658 came from flags/t003, clock_scale 1.3, which holds cycles at 59582 and control steps at 47 and trades area 20377.73 to 21649.74 for a period of 3.4113 to 3.0114 ns, 11.7 percent shorter, which the 0.6 latency weight more than pays for; slack stays positive at 3.49 ns and the multiplexers fall 116 to 103. The other direction lost: clock_scale 1.7 scored 0.685505091038 and 1.7 with cprf 0.8 scored 0.681825571789, so a longer scheduling period is not what this design wants. cprf 0.85 alone scored 0.661018847619 and inline_max_cost 1000 with clock_scale 1.3 scored 0.673123215423. constmultdiv_score delay scored 0.668783660255, the attribution number exactly, so that knob is inert here too. The reference trial scored 0.898009987258. What is left in scheduling are the levers that change what a step may hold, not the order it is filled in: loop pipelining, which hls.log shows failing at every II from 3 to 7 for BB12 and BB15 and at every II from 3 to 11 for BB18, and the per-step memory compatibility rules.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..20503ea8b 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -135,7 +135,7 @@ struct resource_ordering_functor
+     * functor function used to compare two resources with respect to their performances
+     * @param a is the first resource
+     * @param b is the second resource
+-    * @return true when a is faster than b
++    * @return true when a has to be served before b, that is when a is slower than b
+     */
+    bool operator()(const unsigned int& a, const unsigned int& b) const
+    {
+@@ -157,7 +157,22 @@ struct resource_ordering_functor
+       double we_b = all->get_worst_execution_time(b);
+       double wa_a = all->get_area(a);
+       double wa_b = all->get_area(b);
+-      return ((wm_a > wm_b) || (wm_a == wm_b && we_a < we_b) || (wm_a == wm_b && we_a == we_b && wa_a < wa_b) ||
++      /// Serve the slowest and largest unit types first.
++      /// This set decides the order in which the unit types are drained inside one control step,
++      /// and a unit type served early spends the chaining budget of that step: the operations
++      /// that become ready behind it are re-inserted and chained in the same step, until an
++      /// operation no longer ends before the step does and is pushed to the next one. Serving the
++      /// fast cheap unit types first therefore spends the budget on the short operations and
++      /// leaves the slow multi-cycle ones, which carry the recurrence, for the following step.
++      /// The two performance keys are inverted so that the slowest unit type starts at the step
++      /// boundary, where a long operation fits, and the short ones chain behind it in what is
++      /// left, where they still fit. The area key follows the same sense: on a tie in execution
++      /// time the larger unit type is the scarcer one, so it claims the step first.
++      /// The indirect-memory key is unchanged: it is not a performance key but the order the
++      /// cstep_vuses rule below needs, an indirect access before any direct one.
++      /// The unit name stays the last tie break, so the order is still total and the schedule
++      /// still reproducible.
++      return ((wm_a > wm_b) || (wm_a == wm_b && we_a > we_b) || (wm_a == wm_b && we_a == we_b && wa_a > wa_b) ||
+               (wm_a == wm_b && we_a == we_b && wa_a == wa_b && aFunName < bFunName));
+    }
+ };

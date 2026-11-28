@@ -1,0 +1,149 @@
+# seidel-2d, generation 4
+# commit 59c53e7efc6bf2d1d3991a37c4aebb30dec6f4c3
+
+experiment: polybench-lane-e__nangate45__seidel-2d
+
+itr-count: 04
+
+summary: the chordal register allocator takes, among the feasible colors, the one holding the most affine value instead of the lowest one
+
+hypothesis: boost::sequential_vertex_coloring fixes the register count well (24, equal to the lower bound) but is blind to which values share a register, because it always takes the lowest feasible color. Each pairing inside a register adds one leg to that register input multiplexer per distinct driver and one leg to each distinct consumer operand port, since conn_binding keys conn_implementation on (source, destination, operand, port). StorageValueInformation::get_compatibility_weight already scores that affinity (5 same functional unit instance, 4 common inputs, 3 producer consumer, 1 unrelated) and the weighted clique register binder optimizes it, while chordal coloring ignores it. This sweeps the same vertices in the same chordal order again but prefers the feasible color holding the most affine value, capped by the color count the plain coloring reached, abandoned if that cap cannot hold every value, and compacted so register indexes stay dense. Ties keep the lowest color, so a graph with no affinity reproduces the stock coloring exactly. It should cut multiplexer cells, and with them area and the register to functional unit path delay, at an unchanged cycle count.
+
+suite fingerprint: 364f892acbac615df15a3573e87481332829878a3c9f7e07e38c2c5342a7d72a
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.78,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING_FAST","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"yes","rom_duplication":false,"scheduler":"sdc","shared_input_registers":true,"timing_model":"EC"}
+
+nangate45: score 0.801391918972; best 0.756528314524
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism moved the metric it aimed at and lost on the one that is scored. The attribution trial costs 0.801392 against the bar of 0.756528, so the compiler change is 5.9 percent worse than the incumbent. Multiplexer cells fell as intended, MUX2 1127 to 979, about 13 percent, at an unchanged register count of 24 and an unchanged multiplexer count of 47, and the color budget cap was never hit. But the critical path rose from 1.31 to 1.44 ns, 10 percent, and area rose from 16077.6 to 16292.0. Register binding runs after scheduling, so cycles are pinned at 120759 and latency here is cycles times path: a 10 percent longer path is a direct 6 percent on the 0.6 weighted latency term, which is the whole gap. Packing values by producer affinity concentrates the late arriving float adder nets into fewer registers and lengthens the path out of fu_kernel_seidel_2d in_port_a_REG, so trading multiplexer cells for path depth is a losing trade on this design. The flag search on top reached tuned 0.763644, still above the bar: proposal 6, shared_input_registers on with clock_scale 0.78, won at trial flags/t008, and it is the one knob that enriches the weight function this patch now reads, worth 0.801392 to 0.787371 on its own at the incumbent clock (flags/t003). clock_scale 0.72 alone gave 0.772442 (flags/t006) and the reference trial 0.887317. No proposal beat the incumbent, so nothing is adopted. The lesson for the next binding node is that a binding change on seidel-2d has to shorten the critical path, since it cannot touch the cycle count and the multiplexer count is already down to 47.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..d47f2f649 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -41,6 +41,8 @@
+ 
+ #include <boost/graph/sequential_vertex_coloring.hpp>
+ 
++#include <algorithm>
++#include <limits>
+ #include <vector>
+ 
+ chordal_coloring_register::chordal_coloring_register(const ParameterConstRef _Param, const HLS_managerRef _HLSMgr,
+@@ -172,6 +174,100 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+                                          boost::graph_traits<conflict_graph>::null_vertex()),
+        color);
+ 
++   /// Affinity aware recoloring inside the register budget the chordal order just achieved.
++   /// The coloring above fixes how many registers are needed, but it is blind to which values
++   /// share one: it always takes the lowest feasible color. Two values in the same register add
++   /// one leg to that register's input multiplexer for every distinct driver, and one leg to the
++   /// operand multiplexer of every distinct consumer port. StorageValueInformation scores exactly
++   /// that affinity (5 for the same functional unit instance, 4 for common inputs, 3 for a
++   /// producer consumer pair, 1 for unrelated values) and the weighted clique register binder
++   /// already optimizes it. Sweep the same vertices in the same chordal order again, but among
++   /// the feasible colors take the one holding the most affine value. Ties keep the lowest color,
++   /// so a graph with no affinity at all reproduces the coloring above exactly. The number of
++   /// colors can only stay the same or fall, and the pass is abandoned if the budget cannot hold
++   /// every value.
++   const auto color_budget = static_cast<unsigned int>(num_colors);
++   if(color_budget > 1 && cg_num_vertices > 1)
++   {
++      const unsigned int UNCOLORED = std::numeric_limits<unsigned int>::max();
++      const auto max_weight = HLS->storage_value_information->get_max_weight();
++      std::vector<unsigned int> affinity_color(cg_num_vertices, UNCOLORED);
++      std::vector<std::vector<unsigned int>> color_members(color_budget);
++      bool within_budget = true;
++      for(unsigned int i = 0; i < cg_num_vertices; ++i)
++      {
++         const auto vx = vertex_order[i];
++         const auto vx_index = static_cast<unsigned int>(get(boost::vertex_index, cg, vx));
++         /// colors already taken by a neighbour placed by this pass
++         std::vector<bool> blocked(color_budget, false);
++         for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++         {
++            const auto adj_index = static_cast<unsigned int>(get(boost::vertex_index, cg, adj));
++            if(affinity_color[adj_index] != UNCOLORED)
++            {
++               blocked[affinity_color[adj_index]] = true;
++            }
++         }
++         auto best_color = UNCOLORED;
++         int best_affinity = 0;
++         for(unsigned int c = 0; c < color_budget; ++c)
++         {
++            if(blocked[c])
++            {
++               continue;
++            }
++            int affinity = 0;
++            for(const auto member : color_members[c])
++            {
++               affinity = std::max(
++                   affinity, HLS->storage_value_information->get_compatibility_weight(vx_index, member));
++               if(affinity >= max_weight)
++               {
++                  break;
++               }
++            }
++            if(best_color == UNCOLORED || affinity > best_affinity)
++            {
++               best_color = c;
++               best_affinity = affinity;
++            }
++            if(best_affinity >= max_weight)
++            {
++               break;
++            }
++         }
++         if(best_color == UNCOLORED)
++         {
++            /// the budget cannot absorb this value: keep the plain coloring
++            within_budget = false;
++            break;
++         }
++         affinity_color[vx_index] = best_color;
++         color_members[best_color].push_back(vx_index);
++      }
++      if(within_budget)
++      {
++         /// compact the colors so that the register indexes stay dense
++         std::vector<unsigned int> compacted(color_budget, UNCOLORED);
++         unsigned int used_colors = 0;
++         for(unsigned int c = 0; c < color_budget; ++c)
++         {
++            if(!color_members[c].empty())
++            {
++               compacted[c] = used_colors;
++               ++used_colors;
++            }
++         }
++         THROW_ASSERT(used_colors > 0 && used_colors <= color_budget, "the affinity pass may not add registers");
++         for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
++         {
++            THROW_ASSERT(affinity_color[vindex] != UNCOLORED, "every storage value has to be colored");
++            color[boost::vertex(vindex, cg)] = compacted[affinity_color[vindex]];
++         }
++         num_colors = used_colors;
++      }
++   }
++
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));
+    const auto states = HLS->fsm_info->vertices();

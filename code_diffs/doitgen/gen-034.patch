@@ -1,0 +1,69 @@
+# doitgen, generation 34
+# commit 1a90f611bc05ebbe5901af5c9be16fab46d08b59
+
+experiment: polybench-lane-f__nangate45__doitgen
+
+itr-count: 34
+
+summary: the share of a clock budget that a called function module is credited in the control step its call finishes in is tuned down from half to 0.15
+
+hypothesis: the parent made the last-step charge of a call a parameter, CALL_LAST_STEP_BUDGET_SHARE, and set it to 0.5, which took one control step out of BB12 and 630 cycles out of the run. This generation tunes that one constant down to 0.15 and changes nothing else. The arithmetic the patch comment records is that every call-like charge is the same fraction of the same budget, so the share decides in whole steps how many call-like operations of one basic block share a control step: a one-cycle call is charged share times budget, a memory access that reports two cycles is charged budget plus share times budget, and a block of one two-cycle load followed by a chain of three one-cycle calls fits in two steps only when 1 plus 4 times share is at most 2. Half puts that block at three steps, and a quarter sits exactly on the boundary with nothing left for the connection delays the chain also pays, which is why gen-28 at a quarter measured the same schedule as half. 0.15 clears the boundary to 1.6 budgets, 3.6 ns of margin at a nine nanosecond budget, far more than any connection or correction term in the chain. It should therefore place the whole multiply-add-store chain in the step the load finishes in, cutting cycles in the hot blocks for a little more combinational depth and area, and it is the lowest share that could still change the schedule, since the parent lineage has already shown there is no further operation in that block to chain.
+
+suite fingerprint: 1885dba8ecddb1abf15ae28ad9bbfc5cf9e1bc0879ae88b3d015d2f8d66532ea
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: e7eb2067df48127e9232efdf0a2786fa6dc3e529
+
+parent commit: e7eb2067df48127e9232efdf0a2786fa6dc3e529
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.8,"constdiv_lowering_mode":"linarch","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"one-hot","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"UNIQUE","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"BIPARTITE_MATCHING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.619784434043; best 0.619784434043
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: attribution 0.619784434043 against a bar of 0.619784434043, equal to it and not strictly below, so this is a reject; tuned 0.619784434043 is the attribution trial itself, trial flags/t001, and no proposal beat it; the reference trial is 0.919075138180. The patch is inert. Every digest column of the attribution trial reproduces the incumbent run exactly: 9092 cycles, 15 control steps, 18 states, area 12710.543, effective period 3.6778229, netlist slack 5.322 ns, 14 registers, 15 muxes, 386 flip flops, 333 MUX2_X1 and 340 DFF_X1, and a cost of 0.6197844340430029 to the last digit. Lowering CALL_LAST_STEP_BUDGET_SHARE from 0.5 to 0.15 therefore produced the same RTL as 0.5, and the roughly 3.3 further modelled nanoseconds it frees in a call last step buy no chaining at all. That is the verdict gen-28 reached at a quarter, and it now holds over the whole range from 0.5 down to 0.15, so the finding is a range and not a point: estimate_call_delay has stopped being the constraint on this design, and the margin arithmetic in the patch comment was answering a boundary the scheduler is not standing at. What remains, BB8 at iteration latency 3 with II of 1 and BB12 at 2, is held by something other than what a call is charged in its last step, so a successor should not spend another m2 on this constant; the open questions are the delay the two-cycle memory access is itself credited and the connection and correction terms, not the share. The flag search added nothing on top: timing_model=SIMPLE, trial flags/t003, and distram_threshold=1024, trial flags/t009, both returned the identical 0.619784434043, so neither of those knobs reaches this netlist either, while clock_scale 1.9 cost 0.624961743176, clock_scale 1.7 cost 0.635078183635, inline_max_cost=120 cost 0.655328836616, inline_max_cost=120 with clock_scale 1.9 cost 0.643440399071, and bram_high_latency=3 cost 0.673088284627, which keeps clock_scale 1.8 the optimum of this lineage.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 1fc6aec27..d77a82206 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -115,10 +115,24 @@ static const double epsilon = 0.000000001;
+ /// that overstates what the netlist delivers two to three times over, so charging the whole budget
+ /// spends control steps -- paid in full every time the call is entered -- to protect combinational
+ /// depth that is paid once, by the physical period, and only on the deepest path of the device.
+-/// Half the budget is the share: it leaves the modelled room for one address computation or one
+-/// store behind a call, and still reserves more of the step for the callee than the whole design
+-/// measures end to end.
+-static constexpr double CALL_LAST_STEP_BUDGET_SHARE = 0.5;
++/// The share is what decides how many call-like operations of one basic block share a control
++/// step, and it decides it in whole steps, because every charge is the same fraction of the same
++/// budget. A one-cycle call is charged share * budget; a memory access whose unit reports two
++/// cycles is charged budget + share * budget, so it spans two steps and leaves
++/// (1 - share) * budget of the second one. A block of one two-cycle load followed by a chain of
++/// three one-cycle calls -- a soft-float multiply, a soft-float add and a store -- therefore fits
++/// in two steps only when 1 + 4 * share <= 2, that is share <= 0.25, and in three steps for any
++/// larger share. Half the budget puts that block at three steps: the load spans two and takes the
++/// multiply into the second at 0.5 + 0.5 = 1 budget exactly, and the add and the store fill a
++/// third at 0.5 + 0.5. A quarter puts it exactly on the boundary, 1 + 4 * 0.25 = 2 budgets with
++/// nothing left for the connection times the chain also pays, which is why a quarter measured the
++/// same schedule as a half rather than one step fewer. Fifteen hundredths is the share: it clears
++/// that boundary by 1 + 4 * 0.15 = 1.6 budgets, 3.6 ns of margin at a nine nanosecond budget, far
++/// more than any connection or correction term in the chain, so the whole multiply-add-store chain
++/// is placed in the step the load finishes in. Nothing lower buys anything more, because three
++/// nodes of this lineage have shown there is no further operation in that block to chain, so this
++/// is the lowest share that changes the schedule and the highest that changes it this much.
++static constexpr double CALL_LAST_STEP_BUDGET_SHARE = 0.15;
+ 
+ namespace
+ {

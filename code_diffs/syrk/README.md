@@ -1,0 +1,143 @@
+# Code diff trace of `syrk`
+
+[final.patch](final.patch) is the final evolved code against stock Bambu (see [../README.md](../README.md)). Its tuned
+hyperparameters:
+
+```json
+{
+  "bram_high_latency": "off",
+  "channels": "MEM_ACC_NN:4",
+  "clock_scale": 2.0,
+  "constdiv_lowering_mode": "btcd",
+  "constmul_enable": true,
+  "constmul_kcm_enable": true,
+  "constmultdiv_score": "weighted",
+  "cprf": 1.0,
+  "distram_threshold": 256,
+  "enable_fsmx": true,
+  "fsm_encoding": "auto",
+  "function_proxy": false,
+  "hls_div": "nr1",
+  "hls_fpdiv": "SRT4",
+  "inline_max_cost": 60,
+  "memory_policy": "ALL_BRAM",
+  "module_binding": "TTT_CLIQUE_COVERING_FAST",
+  "mux_margins": 0.0,
+  "no_async_memories": false,
+  "no_chain_memories": false,
+  "no_chaining": false,
+  "opt_level": "O1",
+  "register_allocation": "CHORDAL_COLORING",
+  "registered_inputs": "no",
+  "rom_duplication": false,
+  "scheduler": "list1",
+  "shared_input_registers": false,
+  "timing_model": "EC"
+}
+```
+
+Each generation file holds the commit message of the generation and its code change against its parent commit.
+[../README.md](../README.md) explains the proposal operators and the terms of the commit messages.
+
+| Generation | Decision | Inherited-trial cost | Operator | Summary | File |
+| ---: | --- | ---: | --- | --- | --- |
+| 1 | reject | 0.895 | `i1` | fun_dominator_allocation leaves a single-caller function out of the wildcard one-resource constraint | [patch](gen-001.patch) |
+| 2 | accept | 0.670 | `i1` | allocation_information credits an operation of a flat datapath function half its characterized delay, so a combinational leaf module is not cut into more states than its logic needs | [patch](gen-002.patch) |
+| 3 | reject | – | `i1` | parametric_list_based treats a chain of characterized delays inside one control step as sub-additive, discounting the in-state part of a chained datapath predecessor by 0.8 | [patch](gen-003.patch) |
+| 4 | reject | 0.730 | `i1` | vertex_coloring_register refines the DSATUR colouring by moving each storage value into the conflict-free register whose occupants it shares the highest compatibility weight with | [patch](gen-004.patch) |
+| 5 | reject | 0.670 | `m1` | the flattening credit of the parent is extended from a flat datapath function to the purely combinational units of every function, because synthesis flattens a state and not a function | [patch](gen-005.patch) |
+| 6 | reject | 0.670 | `m2` | parametric_list_based credits the pre-binding interconnect estimate it adds on top of each unit delay -- the output PHI mux tree and every intra-state chained edge -- half its value, because synthesis flattens the state that interconnect sits in | [patch](gen-006.patch) |
+| 7 | accept | 0.667 | `e2` | vertex_coloring_register moves each storage value into the conflict-free register whose occupants it holds its single strongest compatibility tie with, counting the mux input a shared producer makes redundant instead of summing the scores of a crowded class | [patch](gen-007.patch) |
+| 8 | reject | 0.670 | `s1` | fun_dominator_allocation keeps a wildcard one-resource cap only when the function body is larger than the port multiplexing one shared instance needs, instead of capping every reached function unconditionally | [patch](gen-008.patch) |
+| 9 | accept | 0.579 | `m1` | parametric_list_based charges an operation chained into the control step of a combinational submodule call only the flat-datapath share of that call in-step delay, because chaining the two puts the module cone and this operation inside one state that synthesis flattens | [patch](gen-009.patch) |
+| 10 | reject | 0.697 | `m2` | the strongest-tie register refinement is repeated until a sweep moves nothing instead of running once, so a value whose producer-mate sits at a higher index can still follow it | [patch](gen-010.patch) |
+| 11 | reject | 0.575 | `e2` | fun_dominator_allocation leaves a called leaf function only half the clock period for its own cone, because a leaf has no registers of its own and its cone shares a state of its caller | [patch](gen-011.patch) |
+| 12 | reject | 0.697 | `s1` | compute_normalized_area weighs a combinational unit against the multiplexer sharing it would cost on the share of its characterized area that survives the flattening of its state, because what sharing saves is re-optimized with the rest of that state while the mux cells it adds stay | [patch](gen-012.patch) |
+| 13 | accept | 0.558 | `m1` | vertex_coloring_register counts the read side of a register as well as the write side, one mux input per distinct register feeding a functional-unit input port, and moves a value only when the two sides together save an input | [patch](gen-013.patch) |
+| 14 | reject | 0.575 | `m2` | called_leaf_period_share drops from 0.5 to 0.475, the smallest share that still leaves the called soft-float adder a positive modelled slack, so the caller is charged the callee cone itself instead of a budget rounded up past it | [patch](gen-014.patch) |
+| 15 | reject | – | `e2` | estimate_call_delay reports a register-free callee the credited cone its own scheduler measured instead of the characterized boundary overhead, and CanBeChained refuses two such cones one control step | [patch](gen-015.patch) |
+| 16 | reject | 0.575 | `s1` | parametric_list_based charges an operation chained into the control step of a bounded combinational call the cone the callee own scheduler measured, not the whole period the callee was apportioned | [patch](gen-016.patch) |
+| 17 | reject | 0.575 | `m1` | fun_dominator_allocation apportions the clock period among the called leaf functions, each in proportion to the length of its own chain of dependent operations, so the cheap call is not priced like the dear one | [patch](gen-017.patch) |
+| 18 | reject | 0.575 | `m2` | estimate_call_delay backs the flat datapath credit out of a called function's reported delay only as far as the geometric mean of the credited and the characterized path, instead of all the way to the characterized path | [patch](gen-018.patch) |
+| 19 | reject | 0.575 | `e2` | parametric_list_based charges a combinational submodule call chained after an already credited combinational call only the flat-datapath share of its own characterized delay, because the boundary between the two cones is inside one flattened state and both sides of it are gone | [patch](gen-019.patch) |
+| 20 | reject | 0.575 | `s1` | vertex_coloring_register measures where each value lands inside its control step and clears the write port of the register that closes the longest cone, evicting its early co-tenants to the classes with the most slack; it moved nothing on syrk, and the generation result is the flip, CHORDAL_COLORING at 0.551840 | [patch](gen-020.patch) |
+| 21 | reject | 0.702 | `e1` | allocation_information measures a unit against the interconnect that sharing it builds, one multiplexer of its precision on every data input port, instead of against one multiplexer | [patch](gen-021.patch) |
+| 22 | reject | – | `m1` | parametric_list_based charges a bounded single-step call to a combinational leaf module the cone the callee own scheduler reported, its apportioned budget minus its minimum slack, instead of the whole budget the clamp in estimate_call_delay hands back | [patch](gen-022.patch) |
+| 23 | reject | 0.552 | `m2` | are_storage_value_compatible rounds a value width up to a 16-bit register size class before it asks whether two values are sized alike, so two narrow unsigned values no longer conflict on size alone | [patch](gen-023.patch) |
+| 24 | reject | 0.552 | `e2` | the called-leaf clock period is apportioned per leaf, each leaf claiming the reference node share scaled by its own dataflow depth against the deepest leaf of its caller, so a short call is charged its own cone instead of the long call budget | [patch](gen-024.patch) |
+| 25 | reject | 0.552 | `s1` | when a loop-carried pair fails the pipelining constraint and its consumer is not a PHI, parametric_list_based postpones the consumer to its earliest legal step and retries the II through the tabu table the PHI branch already uses, instead of abandoning the II on the first such pair | [patch](gen-025.patch) |
+| 26 | reject | 0.714 | `e2` | chordal_coloring_register takes the least loaded feasible colour instead of the lowest numbered one, so the storage values spread over the registers rather than packing into the low ones, and keeps that colouring only when it costs no extra register | [patch](gen-026.patch) |
+| 27 | reject | 0.552 | `m1` | the called leaves of one caller are priced as a group: the pair of charges the parent was measured with is conserved and divided among them by each leaf dataflow depth, so a short call is charged its own cone and a deep one the cone it needs | [patch](gen-027.patch) |
+| 28 | reject | 0.556 | `m2` | mux_area_unit_raw credits an added mux its marginal area instead of its characterized area, because a mux the binder adds is one gate cone inside a state and not a cell standing between its own registers | [patch](gen-028.patch) |
+| 29 | reject | 0.583 | `e2` | chordal_coloring_register gives each value the conflict-free register whose marginal cost in flip-flop and multiplexer bits is lowest, free when the value shares its write source with an occupant, instead of the smallest-indexed one | [patch](gen-029.patch) |
+| 30 | reject | 0.552 | `s1` | each called leaf is charged its own cone, its budget set per leaf by the more cautious of two structural proxies of that cone, the longest operation chain and the operation count, with the largest leaf keeping the measured share | [patch](gen-030.patch) |
+| 31 | reject | 0.552 | `e2` | a flat-datapath call is charged the cone its own scheduling measured plus one multiplexer level at its ports, instead of its reported path scaled by 1/share and clamped to its whole clock budget | [patch](gen-031.patch) |
+| 32 | reject | 1.58 | `e1` | parametric_list_based holds back a ready operation that would open a live range and close none, when its own remaining dependence chain is shorter than the longest one left in the block | [patch](gen-032.patch) |
+| 33 | reject | 0.552 | `m1` | a constrained function gets one instance per call point that a single basic block holds of it, capped at two, instead of one instance for every function whatever the caller does with it | [patch](gen-033.patch) |
+| 34 | reject | 0.552 | `m2` | flat_datapath_delay_share rises from 0.5 to 0.65, the largest share whose added charge on every call of a flat-datapath leaf still fits inside the modelled slack the tightest state of the caller holds | [patch](gen-034.patch) |
+| 35 | reject | 0.552 | `e2` | the loop-pipelining infeasibility counters are cleared at the end of any control step in which the list scheduler placed an operation, so the budget measures consecutive dead control steps instead of pushbacks over the whole attempt | [patch](gen-035.patch) |
+| 36 | reject | 0.559 | `s1` | the strongest-tie refinement runs after the chordal colouring too, so the one register-binding mechanism this path was paid for reaches the allocator the incumbent flags actually select | [patch](gen-036.patch) |
+| 37 | reject | 0.552 | `m1` | a bounded combinational leaf called from several sites is admitted a second instance, because what the single instance function allocation shared it down to costs is a control step per call and not area | [patch](gen-037.patch) |
+| 38 | reject | 0.552 | `m2` | resource_ordering_functor offers each control step to the unit type with the longest worst-case path first instead of the shortest, because the operation that fills a step on its own is the one that has to be offered the step while it is still empty | [patch](gen-038.patch) |
+| 39 | reject | 0.552 | `e2` | are_storage_value_compatible classifies a value by register width alone, so the type it was declared with no longer conflicts two values that are the same bit vector | [patch](gen-039.patch) |
+| 40 | reject | 0.797 | `s1` | a blanket wildcard instance cap is not applied to a function reached from exactly one caller, where no replication across callers is possible and the instance count is the decision of module binding | [patch](gen-040.patch) |
+| 41 | reject | 0.660 | `e2` | parametric_list_based gives an operation whose result is read only in a later control step back to the control step of its reader, when that creates no new value crossing a boundary and leaves the state it moves into no longer than it already is | [patch](gen-041.patch) |
+| 42 | reject | 0.552 | `m1` | the register refinement carries an explicit write-port cost of each colour class, counting the distinct source signals written into it, and accepts a move only when the registers in use or the mux inputs strictly drop | [patch](gen-042.patch) |
+| 43 | reject | – | `m2` | a function constraint that names no count grants two instances instead of one, the smallest step away from the blanket single module every reached function is capped at | [patch](gen-043.patch) |
+| 44 | reject | – | `e2` | the register boundary a characterized delay carries is removed as a constant and the flat datapath share is applied to the logic that is left, so a shallow operation is no longer credited half a boundary it does not have | [patch](gen-044.patch) |
+| 45 | reject | 0.569 | `s1` | input_logic orders the leaves of a mux tree by how late each source produces its values, the chain depth of the operation behind it, so the latest source sits closest to the root instead of every register sitting deepest | [patch](gen-045.patch) |
+| 46 | reject | 0.702 | `e1` | fun_dominator_allocation budgets each function one instance per operation kind, the most of that kind any single basic block holds, where sharing removes more unit instances than the multiplexer inputs it adds | [patch](gen-046.patch) |
+| 47 | reject | 0.660 | `e2` | a called function is credited the area its own module binding measured -- the area of each unit type it allocated times the instances bound of it -- instead of the constant 2000 every called function shared | [patch](gen-047.patch) |
+| 48 | reject | 1.35 | `m1` | a ready operation whose delay is within the setup and hold time, on an unconstrained unit, with one producer that still has an unscheduled consumer, is held back one control step so the value it produces is not registered across that step | [patch](gen-048.patch) |
+| 49 | reject | 0.552 | `m2` | called_leaf_period_share falls from 0.5 to 0.475, the smallest share whose budget still holds the deepest leaf cone in one state, because the share is a budget that cone sets and not the complement of the flat datapath credit | [patch](gen-049.patch) |
+| 50 | reject | 0.552 | `e2` | allocation apportions each array memory channel count to the accesses that array has, with the global channels-number kept as the ceiling, instead of giving every array the global channel number | [patch](gen-050.patch) |
+| 51 | reject | – | `s1` | compute_exec_stage_time charges a bounded call to a flat-cone callee the cone that callee own scheduling measured, its budget less its minimum slack, instead of the whole clock budget estimate_call_delay caps every correction back at | [patch](gen-051.patch) |
+| 52 | reject | 0.552 | `m1` | the clique filter does not break a clique on the area of a function of this design, because add_library gives every such function one flat placeholder area instead of a characterization of its datapath | [patch](gen-052.patch) |
+| 53 | reject | 0.797 | `m2` | one level of the modelled multiplexer tree covers four inputs instead of two, so a port of three or four sources is charged one characterized MUX2 cell delay and not two | [patch](gen-053.patch) |
+| 54 | reject | – | `e2` | the chaining predicates round the accumulated time of a chain down to a grid of one quarter of the clock period before comparing it with the end of the control step, so an overrun below that grid no longer splits two operations into two states | [patch](gen-054.patch) |
+| 55 | reject | 0.783 | `s1` | the area gate of the compatibility graph refuses a small unit the sharing only when the multiplexers it costs, net of the ones it removes at the consumers the two operations share, are worth at least the resource it saves | [patch](gen-055.patch) |
+| 56 | reject | – | `e2` | fun_dominator_allocation gives each called leaf the budget its own cone needs, the deepest leaf of a caller claiming the safe share and a shallower one that share scaled by its own longest dataflow chain, with no constant clamping the ratio away from the cone | [patch](gen-056.patch) |
+| 57 | reject | 0.552 | `m1` | an operation chained after an indirect memory read is charged the module side of that read, the control step's start plus one multiplexer, instead of the whole bus transaction, which describes no path inside the synthesized module | [patch](gen-057.patch) |
+| 58 | reject | 0.565 | `m2` | the module binding area filter forgives one multiplexer: a unit cheaper than two multiplexers may now be shared by a pair that needs one new multiplexer, not only by a pair whose operands agree on every port | [patch](gen-058.patch) |
+| 59 | reject | – | `e2` | each called leaf claims a class of the deepest leaf share, rounded up, and what no leaf claims stays with the caller instead of inflating the deepest leaf budget past its own cone | [patch](gen-059.patch) |
+| 60 | reject | 0.552 | `s1` | a call to a module shared among its call sites is charged the multiplexer tree the caller builds at its ports, added after the clamp that pins a call at the callee own apportioned budget | [patch](gen-060.patch) |
+| 61 | reject | 0.694 | `e2` | the mux tree of a port is joined two earliest first, by the time the scheduling says each source is stable inside the control step, so that the latest source crosses the fewest 2:1 levels | [patch](gen-061.patch) |
+| 62 | reject | 0.702 | `e1` | fun_dominator_allocation budgets each of a function's own operation kinds at the most of that kind any single basic block holds, and prices the trade in bits of multiplexer against bits of datapath, exempting only a kind whose sharing would un-fold a constant | [patch](gen-062.patch) |
+| 63 | reject | 0.552 | `m1` | the flattening credit is taken per operation instead of per function, so a combinational, characterized, non-memory unit is credited the share of its cone that survives a state wherever it sits, the top function included | [patch](gen-063.patch) |
+| 64 | reject | 0.727 | `m2` | the chaining tests keep a reserved slice of the scheduler clock budget free at the end of every control step, 0.35 of it, instead of chaining a dependence chain up to the step boundary | [patch](gen-064.patch) |
+| 65 | reject | – | `e2` | a wildcard function constraint reads its instance budget from the call sites of the function, taking the mux-tree class below the one its call-site count needs, instead of giving every function one instance | [patch](gen-065.patch) |
+| 66 | reject | 0.552 | `s1` | a flat-datapath call is charged at least half the clock budget on top of the cone its own scheduling measured, so one call leaves the rest of its control step free while two of them can never chain inside one step | [patch](gen-066.patch) |
+| 67 | reject | 0.713 | `e2` | parametric_list_based does not open a second instance of a shareable functional unit inside one control step, postponing such an operation once, while a flattened leaf whose body is one combinational cone is exempt | [patch](gen-067.patch) |
+| 68 | reject | 0.557 | `e2` | the leaves of a mux tree are ordered by the number of FSM states the selector each leaf feeds has to decode, widest decode next to the port, instead of by one two-valued test on whether the source is a register | [patch](gen-068.patch) |
+| 69 | reject | 0.552 | `m1` | probe only | [patch](gen-069.patch) |
+| 70 | reject | 0.552 | `m2` | parametric_list_based declares a memory variable contended, and so unchainable, only when its static references outnumber its channels by more than a factor of two, instead of by one reference | [patch](gen-070.patch) |
+| 71 | reject | 0.593 | `e2` | chordal_coloring_register picks a value colour by width class -- the tightest open class that already covers the value, at a quantum this function widest value sets -- instead of the lowest colour index, and only a neighbour that already holds a colour blocks a class | [patch](gen-071.patch) |
+| 72 | reject | 0.552 | `s1` | the top function that calls flattened leaves is given the state budget its own calls prove it needs, the sum of its distinct leaf budgets beside the share of a period the apportioning leaves it, instead of one period per state however many combinational cones a state has to chain | [patch](gen-072.patch) |
+| 73 | reject | 0.660 | `e2` | parametric_list_based reads the modulo lower bound of every loop-carried dependence off the non-pipelined schedule it already builds for maxII and gives it to the list loop before placement, instead of testing the dependence after the whole basic block is scheduled and abandoning the II | [patch](gen-073.patch) |
+| 74 | reject | 0.563 | `m1` | the leaves of a mux tree are placed by state decode width against the selector exposure of each queue position, the widest decode into the position no selector decodes, instead of the widest next to the port | [patch](gen-074.patch) |
+| 75 | reject | – | `m2` | the default instance cap that the constraints option puts on every called function, for a pattern given without a count, rises from one to two | [patch](gen-075.patch) |
+| 76 | reject | 0.557 | `e2` | the candidate-unit table is keyed by a 32-bit size class instead of by each operation exact operand width, so a narrow operation carries the class unit in its candidate set and two narrow operations of one kind have a unit the module binding can share | [patch](gen-076.patch) |
+| 77 | reject | 0.575 | `s1` | chordal_coloring_register colours the groups of storage values that one signal writes, collected conflict-free before the colouring and kept only when they cost no register, instead of colouring each value on the conflict graph alone | [patch](gen-077.patch) |
+| 78 | reject | – | `m1` | a called leaf cone is priced in bit positions along its longest chain, and the two operation counts stop bounding that claim from above and put a floor under it instead | [patch](gen-078.patch) |
+| 79 | reject | 0.552 | `m2` | EstimateControllerDelay is scaled to one third, the share of one state decode a single charge of it may claim when several charges share the state it decodes | [patch](gen-079.patch) |
+| 80 | reject | 0.552 | `e2` | the chaining tests of parametric_list_based read the end of the control step at a modelled-time granularity of one sixteenth of the scheduled period, so an operation refused for an overshoot smaller than the resolution of the model itself is chained instead | [patch](gen-080.patch) |
+| 81 | reject | – | `s1` | a called leaf one caller calls more than once is priced so that two of its calls fit one state and given the two instances a chained pair needs, because the price alone cannot place a pair | [patch](gen-081.patch) |
+| 82 | reject | 0.728 | `e1` | allocation_information prices the carry connection in the bits it carries and the multiplexer levels at the port it enters, instead of one flat charge on every carry-chain producer | [patch](gen-082.patch) |
+| 83 | reject | 0.660 | `e2` | parametric_list_based solves the loop-carried floors of a candidate initiation interval to a fixed point over the body before it places anything, and refuses the interval when no fixed point exists, instead of placing the body as soon as possible and failing the feedback test afterwards | [patch](gen-083.patch) |
+| 84 | reject | 0.552 | `m1` | module binding carries the area each function of this design was measured with from the callee own binding to the caller, and prices a called function with it instead of the flat placeholder add_library installs | [patch](gen-084.patch) |
+| 85 | reject | 0.552 | `m2` | time_multiplier, the one parameter that scales every delay this model quotes, falls from 1.0 to 0.9, so a state is charged a tenth less than the characterization says and the scheduler may pack it fuller | [patch](gen-085.patch) |
+| 86 | reject | 1.84 | `e2` | a ready plain-datapath operation whose delay is inside the setup and hold time, and whose readers are all still ahead of it in this block, is held back one control step when the bits its operands would then have to carry over the boundary are fewer than the bits its own result would | [patch](gen-086.patch) |
+| 87 | reject | 0.554 | `s1` | the chordal register colouring is refined on the read side of the register, moving a value into an occupied conflict-free class only when the weighted multiplexer inputs its class feeds strictly drop, each input priced by the delay of the unit behind the port | [patch](gen-087.patch) |
+| 88 | reject | 0.660 | `m1` | a called leaf's apportioned budget is floored by the absolute time its own longest dependence chain needs, one library setup-hold time per level, so a flag-moved period can no longer underfund the cone | [patch](gen-088.patch) |
+| 89 | reject | 0.552 | `m2` | recMII rounds the recurrence length up instead of to the nearest integer, so minII is the smallest initiation interval the feedback recurrence admits and the modulo scheduler no longer spends its one attempt on an II its own feedback check cannot satisfy | [patch](gen-089.patch) |
+| 90 | reject | 0.583 | `e2` | the chordal colouring chooses, among the colours already opened and conflict-free for a value, one that already holds a value of its own write source, instead of always taking the smallest free colour | [patch](gen-090.patch) |
+| 91 | reject | – | `s1` | a called leaf is budgeted by its own cone, its dependence-level count at three eighths of a setup-hold time a level, instead of one share of the clock period, so two leaves of one caller no longer claim the whole period between them | [patch](gen-091.patch) |
+| 92 | reject | – | `e2` | add_library charges the caller the cone a callee scheduling collapsed into one control state actually measured, instead of that cone with the flat-datapath credit scaled back out of it | [patch](gen-092.patch) |
+| 93 | reject | 0.554 | `m1` | the register colouring refinement costs the read side of a colour class too, one mux input per functional-unit input port any of its values is read at, and still accepts a move only when the registers or the total mux inputs strictly drop | [patch](gen-093.patch) |
+| 94 | reject | – | `m2` | the instance budget a function constraint grants when it names no count rises from 1 to 2, so a called soft-float leaf may be instantiated twice instead of once | [patch](gen-094.patch) |
+| 95 | reject | 0.552 | `e2` | the functional unit precision class merges every class below 32 into one outside a flat datapath function, so two operations of the same kind whose widths differ only below that granularity are allocated one unit type and the module binding may cover them with one module | [patch](gen-095.patch) |
+| 96 | reject | 0.552 | `s1` | parametric_list_based defers a ready non-critical datapath operation by one control step when no consumer can follow it in this step, so its result chains into its consumer instead of being registered across the step boundary | [patch](gen-096.patch) |
+| 97 | reject | 0.840 | `e2` | the called-leaf period share becomes the product of the two factors between a characterized cone and what it costs inside a state of its caller, half a state times what survives flattening, instead of one factor complement | [patch](gen-097.patch) |
+| 98 | reject | 0.552 | `e2` | a called leaf that its own flow measured as a register-free single-state bounded flat datapath is published to its callers as a zero-cycle operation, instead of the one-cycle operation its state count reports | [patch](gen-098.patch) |
+| 99 | reject | 0.555 | `m1` | the list scheduler holds back an operation whose unit type already starts one in this control step, when the binder prices that unit above two of its multiplexers and the block can carry the operation later without taking one more control step | [patch](gen-099.patch) |
+| 100 | reject | 0.563 | `m2` | the module binder measures its slacks against 0.40 of the scheduling clock budget instead of 0.97 of it, so a state is believed to hold the chains the scheduler packed into it rather than the budget it was allowed to fill | [patch](gen-100.patch) |

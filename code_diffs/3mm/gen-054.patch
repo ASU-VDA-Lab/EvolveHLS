@@ -1,0 +1,330 @@
+# 3mm, generation 54
+# commit 2f1ca0672682ff48703fdedc7a361f937507558f
+
+experiment: polybench-lane-a__nangate45__3mm
+
+itr-count: 54
+
+summary: once the loop's length is settled, spend the slack the solution left on cutting the longest combinational chain it holds, one control step at a time
+
+hypothesis: the SDC solution is read as if the control steps it takes were the whole of its cost, and they are not: what the netlist contains is the chain of combinational logic each step holds, and on this pair the clock the design closes is that chain, because cycles are pinned at 17900 by three loops at ii 1 and latency is cycles times the period OpenROAD reports. The solver has no preference between two solutions of the same length, so it leaves the longest chain wherever its feasible answer put it, and here the schedule is dependence-bound, not period-bound: the modelled worst chain is 9.947 ns, the real one 3.54 ns, and the budget it was given is twice the nominal clock. That is the parent and the reference node read in this component - the decision taken on the convenient model number instead of the quantity the netlist will really contain. So price the schedule on the chain it really builds: record every constraint as it is added, compute for each operation the longest chain reaching it over the predecessors in its own control step, and push an operation one step later when the chain through it is above 0.7 of the longest, when every recorded constraint still holds with it there, and when it stays inside the step span its own basic block already occupies. The third condition is what makes the move free - no step is added, no cycle is paid, no statement changes basic block - and what it buys is a register boundary across the chain that was longest. The real period should fall from 3.740988 ns with cycles unmoved at 17900; the risk is that the cut values need holding and the register count rises from its lower bound of 17
+
+suite fingerprint: 97baef6aa35c5ace43ad547b8a12e709783f9f374dbbad8ccb2386d94659c873
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: c2a2b4535237ba4524b50f0430109ea42f6ba6cb
+
+parent commit: 79ab5fba8bf4180196d0d23865d3d49d6f88d93d
+
+operator: e2 c2a2b4535237ba4524b50f0430109ea42f6ba6cb
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"as","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O1","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":true,"timing_model":"SIMPLE"}
+
+nangate45: score 0.380964052386; best 0.361794164189
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The attribution trial, the patch under the incumbent flags, scores 0.380964052385834 against 0.361794164189 for the incumbent, 5.30 percent above the bar, so the generation rejects; the tuned score is 0.367557944012, which the flag search reached with proposal 1, enable_fsmx=false, in flags/t003. The patch is inert and the measurement says so exactly: the attribution digest reproduces gen-52 and gen-53, which were themselves byte-identical to the parent, to every digit - area 14253.078, 17900 cycles, 30 control steps, 40 states, 17 registers against a lower bound of 17, 227 modules, 39 HLS muxes, estimated_mux_area 33174, 9257 instances, 10787 nets, effective period 3.740988291698674 ns and scheduler slack 0.053305359148112075 - so the relaxation made no move at all. The build is not the explanation: the object file and the bambu binary are both newer than the edited source. The structure of the pass is. A move is refused unless the operation can go one step later with every recorded constraint satisfied, and a dependence constraint is written add_constraint(src, tgt, 0), which on the control steps reads x_src - x_tgt <= 0; an operation with a successor in its own control step therefore has exactly zero push slack. But an operation with a long chain through it is by definition chained to a same-step successor, so every candidate the chain test selects is refused by the slack test, except the last operation of a chain - which has no same-step successor and is for that reason sitting at the last step its basic block reaches, where the basic-block span test refuses it instead. The two safety conditions close on each other and leave nothing to move. The mechanism is not wrong, the granularity is: what has to move is the whole suffix of a chain from the cut point down, computed and checked as one group, not a single operation whose successors stay behind. That is the next step on this branch and it is now a measured fact rather than a guess. The flag search is the generation result. enable_fsmx=false reproduces its settled value of 0.367557944012 for the sixth consecutive generation. mux_margins had never been measured anywhere in this experiment and is now read at three points: 0.1 in flags/t005 and 0.25 in flags/t006 both return 0.367557944012 to every digit, and 0.25 alone in flags/t004 returns the attribution number 0.380964052385834, so the knob is inert below 0.5; at 0.5, flags/t007, it costs 0.571479439184, 55 percent worse, so its only live setting on this design is a loss. no_chain_memories is also a first measurement and a clean loss at 0.404027929619 in flags/t008, and it is the one place where enable_fsmx=false reverses sign: with memory chaining off, flags/t009 scores 0.412268565829, worse than the same trial with FSMX on. fsm_encoding=one-hot on top of enable_fsmx=false, flags/t010, scores 0.387401851118 and confirms binary. The reference trial, the incumbent high-level values with stock low-level ones, scores 0.660471002314
+
+targeted files: src/HLS/scheduling/sdc_scheduling2.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..ae5d228a1 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -56,10 +56,60 @@
+ #include "string_manipulation.hpp"
+ 
+ #include <boost/range/adaptor/reversed.hpp>
++#include <algorithm>
++#include <limits>
+ #include <list>
++#include <tuple>
++#include <vector>
+ 
+ CONSTREF_FORWARD_DECL(Schedule);
+ 
++namespace
++{
++/**
++ * The SDC solver, keeping a record of every constraint that was added to it.
++ *
++ * The solver itself is a black box once it has been solved: it answers where every operation goes and says nothing
++ * about which constraints held that answer in place. Anything that wants to move an operation afterwards has to know
++ * what the move would break, so keep the constraints as they were written. A constraint added as (i, j, weight) reads
++ * V_j - V_i <= weight on the solver's own variables; the solution is returned negated, so on the control steps the
++ * same constraint reads x_i - x_j <= weight.
++ */
++class recording_sdc_solver
++{
++ public:
++   /// Every constraint as it was added, in the solver's own (i, j, weight) form.
++   std::vector<std::tuple<unsigned int, unsigned int, int>> recorded;
++
++   void add_constraint(unsigned int i, unsigned int j, int weight)
++   {
++      solver.add_constraint(i, j, weight);
++      recorded.emplace_back(i, j, weight);
++   }
++
++   bool solve_SDCNeg(std::map<unsigned int, int>& vals)
++   {
++      return solver.solve_SDCNeg(vals);
++   }
++
++ private:
++   sdc_solver solver;
++};
++
++/**
++ * How much of the loop's longest combinational chain a control step is allowed to keep once the schedule's length is
++ * settled. Every chain above this share of the longest one is a candidate to be cut, and is cut wherever the cut is
++ * free. It is a share of the chain the schedule really built and not of the clock period on purpose: the period the
++ * scheduler is given is the budget it must not exceed, while the number that reaches the netlist is the longest chain
++ * the solution actually contains, and on a schedule whose length is fixed by its dependences that chain can sit far
++ * below the budget with the budget saying nothing about it.
++ */
++constexpr double CHAIN_RELAXATION_TARGET = 0.7;
++
++/// The most operations one loop's relaxation will move, so that the pass costs a bounded amount of compilation time.
++constexpr unsigned int MAX_CHAIN_RELAXATION_MOVES = 512;
++} // namespace
++
+ SDCScheduling2::SDCScheduling2(const ParameterConstRef _parameters, const HLS_managerRef _HLSMgr,
+                                unsigned int _function_id, const DesignFlowManager& _design_flow_manager,
+                                const HLSFlowStepSpecializationConstRef _hls_flow_step_specialization)
+@@ -142,7 +192,9 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                       CustomUnorderedSet<OpGraph::vertex_descriptor>(loop_operations.begin(), loop_operations.end()));
+    /// Create the solver for the scheduling problem.
+    /// In particular, we use the reverse constraint graph to obtain the ALAP version of the SDC scheduling problem.
+-   sdc_solver solver;
++   /// The constraints are kept as they are written, so that the chain relaxation below can tell which of them a move
++   /// would break.
++   recording_sdc_solver solver;
+    /// Map operation-stage to variable index
+    CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned int> operation_to_varindex;
+ 
+@@ -219,8 +271,12 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Adding timing constraints");
+    DAG_SSSP ssspSolver(loop_operations.size());
+    std::map<unsigned int, double> op_timing;
++   /// The delay of every chainable data edge, as the delay graph above prices it: what the netlist puts between the
++   /// register boundary ahead of the source and the input of the target when the two sit in the same control step.
++   std::map<std::pair<unsigned int, unsigned int>, double> chained_edge_delay;
+    std::set<unsigned int> op_multicycles;
+    std::list<OpGraph::vertex_descriptor> unbounded_operations;
++   std::set<unsigned int> unbounded_varindexes;
+    std::set<unsigned int> indirect_ld_st_operations;
+    std::set<unsigned> indirect_rw_ext_operations;
+    auto setupDelay = allocation_information->get_setup_hold_time();
+@@ -253,6 +309,7 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+       if(!allocation_information->is_operation_bounded(filtered_dfg_graph, operation, opFuType))
+       {
+          unbounded_operations.push_back(operation);
++         unbounded_varindexes.insert(op_varindex);
+       }
+       if(is_ld_st && !allocation_information->is_direct_access_memory_unit(opFuType))
+       {
+@@ -297,6 +354,9 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+                            "---DFG dependence delay " + op_info.vertex_name + "-" + tgt_info.vertex_name + " " +
+                                STR(edge_delay));
+             ssspSolver.add_edge(op_varindex, operation_to_varindex.at(tgt), -edge_delay);
++            auto& stored_edge_delay =
++                chained_edge_delay[std::make_pair(op_varindex, operation_to_varindex.at(tgt))];
++            stored_edge_delay = std::max(stored_edge_delay, edge_delay);
+          }
+       }
+    }
+@@ -640,6 +700,186 @@ void SDCScheduling2::sdc_schedule(std::map<OpGraph::vertex_descriptor, int>& val
+       }
+ 
+    } while(restart_sdc_solver);
++
++   /// The solution is read as if the control steps it takes were the whole of what it costs. They are not. What the
++   /// netlist will contain is the chain of combinational logic each control step holds, and the clock the design
++   /// finally closes is the longest of those chains; the step count only says how many times that clock ticks. The
++   /// solver has no preference between two solutions of the same length, so it leaves the longest chain wherever its
++   /// feasible solution happened to put it, and on a schedule whose length is fixed by its dependences rather than by
++   /// the period that chain can be far longer than anything the budget forced.
++   ///
++   /// That is the accounting error the parent priced in the module allocation and the reference node in the function
++   /// allocation, read here: the decision is taken on the convenient model number and not on the quantity the netlist
++   /// will really contain. Price the schedule on the chain it really builds. Once the solution exists the loop's
++   /// length, and so its cycles, are settled, and whatever slack the solution left is free. Spend it: push an
++   /// operation one control step later whenever the chain through it is one of the long ones, whenever every
++   /// constraint of the system still holds with it there, and whenever it stays inside the step span its own basic
++   /// block already occupies. The first condition keeps the move worth making, the second keeps the schedule
++   /// feasible, and the third adds no control step, pays no cycle and leaves no statement to change basic block. What
++   /// the move buys is a register boundary across the chain that was longest.
++   {
++      const auto n_vars = next_var_index;
++      /// The chainable data edges of the delay graph, indexed by their target.
++      std::vector<std::vector<std::pair<unsigned int, double>>> chain_preds(n_vars);
++      for(const auto& chained_edge : chained_edge_delay)
++      {
++         if(chained_edge.first.first < n_vars && chained_edge.first.second < n_vars)
++         {
++            chain_preds[chained_edge.first.second].emplace_back(chained_edge.first.first, chained_edge.second);
++         }
++      }
++
++      /// What each operation is, and the last step its own basic block already reaches.
++      std::vector<unsigned int> var_bb(n_vars, 0);
++      std::vector<unsigned int> var_cycles(n_vars, 1);
++      std::vector<bool> var_movable(n_vars, false);
++      CustomMap<unsigned int, int> bb_last_step;
++      for(const auto operation : loop_operations)
++      {
++         const auto op_varindex = operation_to_varindex.at(operation);
++         if(vals.count(op_varindex) == 0)
++         {
++            continue;
++         }
++         const auto& op_info = filtered_dfg_graph.CGetNodeInfo(operation);
++         const auto op_cycles = allocation_information->GetCycleLatency(operation);
++         var_bb[op_varindex] = op_info.bb_index;
++         var_cycles[op_varindex] = op_cycles;
++         /// Only an ordinary single-cycle operation is moved. The entry and the exit are not operations, a phi
++         /// belongs to the basic block boundary it sits on, and a multi-cycle or unbounded operation carries
++         /// scheduling obligations - its own stages, its handshake - that this pass does not model.
++         var_movable[op_varindex] = op_info.GetNodeId() != ENTRY_ID && op_info.GetNodeId() != EXIT_ID &&
++                                    (op_info.node_type & TYPE_PHI) == 0 && op_cycles == 1 &&
++                                    op_multicycles.count(op_varindex) == 0 &&
++                                    unbounded_varindexes.count(op_varindex) == 0;
++         const auto step_end = vals.at(op_varindex) + static_cast<int>(op_cycles);
++         const auto bb_it = bb_last_step.find(op_info.bb_index);
++         if(bb_it == bb_last_step.end() || bb_it->second < step_end)
++         {
++            bb_last_step[op_info.bb_index] = step_end;
++         }
++      }
++
++      /// The chain the netlist really builds up to the input of each operation: the longest combinational path from
++      /// the register boundary, taken over the predecessors that sit in the operation's own control step. A
++      /// predecessor in an earlier step is behind a register and starts the chain again, which is the whole point of
++      /// the move below.
++      std::vector<double> arrival(n_vars, 0.0);
++      const auto compute_arrival = [&]() {
++         std::fill(arrival.begin(), arrival.end(), 0.0);
++         for(unsigned int pass = 0; pass < n_vars; ++pass)
++         {
++            bool arrival_changed = false;
++            for(unsigned int var = 0; var < n_vars; ++var)
++            {
++               if(vals.count(var) == 0)
++               {
++                  continue;
++               }
++               for(const auto& chain_pred : chain_preds[var])
++               {
++                  if(vals.count(chain_pred.first) == 0 || vals.at(chain_pred.first) != vals.at(var))
++                  {
++                     continue;
++                  }
++                  const auto candidate = arrival[chain_pred.first] + chain_pred.second;
++                  if(candidate > arrival[var] + 1e-12)
++                  {
++                     arrival[var] = candidate;
++                     arrival_changed = true;
++                  }
++               }
++            }
++            if(!arrival_changed)
++            {
++               break;
++            }
++         }
++      };
++      /// The register-to-register delay the netlist pays through one operation, exactly as the timing constraint
++      /// above prices it: the chain reaching the operation, the operation itself, and the setup of the register the
++      /// result lands in.
++      const auto chain_through = [&](unsigned int var) {
++         return arrival[var] + (op_timing.count(var) ? op_timing.at(var) : 0.0) + setupDelay;
++      };
++      /// How far one operation can be pushed back with every constraint of the system still satisfied. On the control
++      /// steps a recorded constraint (i, j, weight) reads x_i - x_j <= weight, so moving x_u later can only break a
++      /// constraint in which u is the first party; one in which u is the second party is relaxed by the move.
++      const auto push_slack = [&](unsigned int u) {
++         auto slack = std::numeric_limits<int>::max();
++         for(const auto& recorded_constraint : solver.recorded)
++         {
++            if(std::get<0>(recorded_constraint) != u)
++            {
++               continue;
++            }
++            const auto other = std::get<1>(recorded_constraint);
++            if(other == u || vals.count(other) == 0)
++            {
++               continue;
++            }
++            slack = std::min(slack, std::get<2>(recorded_constraint) - (vals.at(u) - vals.at(other)));
++         }
++         return slack;
++      };
++
++      compute_arrival();
++      double worst_chain = 0.0;
++      for(unsigned int var = 0; var < n_vars; ++var)
++      {
++         if(vals.count(var))
++         {
++            worst_chain = std::max(worst_chain, chain_through(var));
++         }
++      }
++      const auto target_chain = CHAIN_RELAXATION_TARGET * worst_chain;
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "-->Relaxing the chains of the solution: longest " + STR(worst_chain) + ", target " +
++                         STR(target_chain));
++      unsigned int moves = 0;
++      while(moves < MAX_CHAIN_RELAXATION_MOVES)
++      {
++         compute_arrival();
++         std::vector<unsigned int> candidates;
++         for(unsigned int var = 0; var < n_vars; ++var)
++         {
++            if(vals.count(var) && var_movable[var] && arrival[var] > 0.0 && chain_through(var) > target_chain)
++            {
++               candidates.push_back(var);
++            }
++         }
++         std::sort(candidates.begin(), candidates.end(),
++                   [&](unsigned int a, unsigned int b) { return chain_through(a) > chain_through(b); });
++         bool moved = false;
++         for(const auto candidate : candidates)
++         {
++            const auto bb_it = bb_last_step.find(var_bb[candidate]);
++            if(bb_it == bb_last_step.end() ||
++               vals.at(candidate) + 1 + static_cast<int>(var_cycles[candidate]) > bb_it->second)
++            {
++               continue;
++            }
++            if(push_slack(candidate) < 1)
++            {
++               continue;
++            }
++            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                           "---Cutting the chain of " + STR(chain_through(candidate)) + " through variable " +
++                               STR(candidate) + ": step " + STR(vals.at(candidate)) + " -> " +
++                               STR(vals.at(candidate) + 1));
++            vals.at(candidate) = vals.at(candidate) + 1;
++            ++moves;
++            moved = true;
++            break;
++         }
++         if(!moved)
++         {
++            break;
++         }
++      }
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Relaxed the chains with " + STR(moves) + " moves");
++   }
++
+    for(const auto operation : loop_operations)
+    {
+       auto op_varindex = operation_to_varindex.at(operation);

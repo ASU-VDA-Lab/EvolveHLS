@@ -1,0 +1,62 @@
+# ludcmp, generation 28
+# commit 099ab9c659ddb7af6a15ce3403a397afd750d6fb
+
+experiment: polybench-lane-a__nangate45__ludcmp
+
+itr-count: 28
+
+summary: a bounded call is charged a third of the step budget instead of half, so that a pair of chained calls fits one control step and a triple still does not
+
+hypothesis: the parent heuristic in this component charges a bounded call, in estimate_call_delay, the smaller of the delay already computed and the larger of the hand-over delay and half the clock budget. The hand-over term is worth a few tenths of a nanosecond against a budget of several, so the floor is the whole charge and a call costs exactly half the step. A pair of chained calls then costs the whole budget plus the connection time between them and never fits one step, and because the floor is a fraction of the budget that holds at every budget: gen-15 measured the schedule frozen at 55 control steps and 59051 cycles from clock_scale 1.5 to 2.0 while the scheduler own slack rose from 0.164 to 2.664 ns. The ludcmp inner loops subtract the product of two matrix elements from a third, a __float_mul call feeding a __float_sub call, which is exactly the pair that cannot chain. The threshold is the parameter: one third makes a pair cost two thirds of the budget and leaves a third for the connection charge, while a triple still costs the whole budget and stays blocked. This should remove one control step per call pair and move cycles first, with area second from the extra live values, and it predicts that the schedule now follows a stretched clock where it refused to before.
+
+suite fingerprint: 32ed6bc127d8bc0235a81306b0ec940456e2865e26797def4a5b2cb09941a31d
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 7e09824bfe5273edc3848d2f033ae1e701a6ba12
+
+parent commit: 96fb3e56479586697373d37aba7ea570a098ab24
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.35,"constdiv_lowering_mode":"llvm_magic","constmul_enable":false,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"binary","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":true,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.527661771239; best 0.527661771239
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The tune is inert and its premise is refuted. The attribution trial, the patched compiler under the incumbent flags, costs 0.527661771239 against the incumbent bar of 0.527661771239, the same number to every digit, so the generation rejects with no margin. It is not an approximation of the parent design but the same one: area 20800.668, 59754 cycles over 55 control steps and 87 states, effective period 2.742018 ns with 4.008 ns of slack against the nominal clock, 100 muxes, 20 registers against a lower bound of 20, 125 storage values, 547 flip-flops, 1445 MUX2_X1 cells, 13448 instances, and the four inner loops BB15, BB16, BB18 and BB19 at II 2 with iteration latency 6 and min_ii 2, which is the row gen-25 and gen-27 recorded for the parent compiler under these flags. Taking the charge from one half of the budget to one third frees about 1.1 ns in the step every call sits in, and the scheduler used none of it: its own slack is 0.055326 ns with 0 performance conflicts, so the step is still packed to the budget and no step boundary moved. The flag search refutes the premise outright. Under the one-third floor the scale ladder is frozen exactly where gen-15 found it under the one-half floor: at clock_scale 1.5 the design is 55 control steps, 87 states, 59051 cycles, 100 muxes, 20 registers and 125 storage values with scheduler slack 0.163707 ns, and at 2.0 it is the same design with scheduler slack 2.663707 ns, which are the same two numbers gen-15 reported. Only synthesis follows the budget, and the wrong way: the effective period runs 2.742018 ns at 1.35, 2.908025 at 1.5 and 3.202729 at 2.0, so the ladder costs 0.539892 at 1.5, 0.535387 at 1.6, 0.580470 at 1.7, 0.571623 at 1.85 and 0.571623 at 2.0, where 1.85, 2.0 and timing_model SIMPLE at 1.7 are one design measured three times. The conclusion is that the floor being proportional to the budget is not what froze this schedule: what a bounded call is charged in its last control step does not reach this design at either value, so the parameter should stay where the parent left it. No proposal beat the attribution trial, so the tuned score is the attribution score 0.527661771239 and the winner is the attribution trial itself. timing_model SIMPLE alone cost 0.538268, above the bar, and enable_fsmx true, the one open knob of this stage no trial had ever moved, cost 0.539521 and is refuted on its first measurement. The reference trial at stock low-level values cost 0.792953. All 10 trials passed, none failed and none were dropped. The next step in this component should leave estimate_call_delay alone: gen-12 and gen-15 spent the hop charge, gen-18 spent the sharing break-even, and this generation spends the call charge, so what is left here is which units allocation.cpp admits for an operation and what area they are credited with, not what a delay through them costs.
+
+targeted files: src/HLS/module_allocation/allocation_information.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/module_allocation/allocation_information.cpp b/src/HLS/module_allocation/allocation_information.cpp
+index 695359657..b56fec1f2 100644
+--- a/src/HLS/module_allocation/allocation_information.cpp
++++ b/src/HLS/module_allocation/allocation_information.cpp
+@@ -2791,10 +2791,19 @@ double AllocationInformation::estimate_call_delay() const
+       /// consume the whole budget of the caller's last control step: only the path from those registers through the
+       /// caller's interconnect does. Charging the whole budget closes that step to chaining, so every consumer of a
+       /// call starts a fresh control step and a chain of calls costs one control step per call. Charge the registered
+-      /// hand-over instead, floored at half the budget so that a callee whose last state is nearly full keeps a
+-      /// margin, and never more than the budget already computed above.
++      /// hand-over instead, floored at a fraction of the budget so that a callee whose last state is nearly full
++      /// keeps a margin, and never more than the budget already computed above.
++      ///
++      /// The fraction is the parameter, and it decides how many calls fit one control step: the floor is what the
++      /// charge really is here, since the hand-over path is worth a few tenths of a nanosecond against a budget of
++      /// several, so n chained calls cost n times the fraction of the budget. At one half a pair of calls costs the
++      /// whole budget and never chains, whatever the budget is, because the floor grows with it; that is why the
++      /// schedule of this design does not follow a stretched clock at all. One third lets a pair chain and leaves a
++      /// third of the step for the connection time between the two, while a triple still costs the whole budget and
++      /// stays blocked, so the step holds at most the two calls whose hand-over the comment above describes.
+       const double handover_delay = get_setup_hold_time() + mux_time_unit(32) + EstimateControllerDelay();
+-      call_delay = std::min(call_delay, std::max(handover_delay, 0.5 * clock_budget));
++      const double call_budget_fraction = 1.0 / 3.0;
++      call_delay = std::min(call_delay, std::max(handover_delay, call_budget_fraction * clock_budget));
+    }
+    if(call_delay >= clock_budget - scheduling_mux_margins)
+    {

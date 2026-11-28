@@ -1,0 +1,114 @@
+# mvt, generation 9
+# commit ed10a15b7b9ba4aad8bac51929019a7fb0629464
+
+experiment: polybench-lane-e__nangate45__mvt
+
+itr-count: 09
+
+summary: a load on an arbitrated memory unit may be chained, charged the controller delay, instead of being refused for starting late in its control step
+
+hypothesis: the scheduler holds two separate bans on chaining a memory access, and this patch tests the one named asyncCond. It refuses to chain any load on a one-cycle direct access memory unit whose variable is referenced more often than the unit has channels: the load may start only at the very beginning of its control step, so the operation computing its address is pushed into the previous step and the address crosses a step boundary in a register. That refusal stands in for timing, not function. The arbiter select comes from the FSM state, which is stable for the whole control step, and how many accesses a step may hold is decided by the resource and channel accounting in the caller. What a late address really pays is the delay of the arbiter mux it passes through, which this scheduler already prices as EstimateControllerDelay() in the symmetric case, where an operation is chained after such a unit. So charge the chained load that same delay and let the ordinary chaining tests decide; they are evaluated with the delay included, so a load that no longer fits is postponed exactly as the refusal postponed it. The gradient this pair has measured says the direction is right: gen-06 moved the other way, bought 257 ps of period and paid 1131 of area for a net 0.0131, so period trades against area here at about two to one in area favour. Removing one step boundary and one address register per load should cut registers, flip-flops and MUX2 cells, and the 2.4x pessimism of the EC model, 9.04 ns modelled against 3.79 ns real, leaves the real path room under the 5 ns nominal clock.
+
+suite fingerprint: bbf7feed0ac431bb5b2ec3ecb833a4dee872c72c0874bba82e715a16205d14a3
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: ee65608d0ba7fdf3dd56bdabad56f55ecc57dc95
+
+parent commit: e62fda6d2b1ad6311ac83d1ac85deb68b4f17a56
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":2.0,"constdiv_lowering_mode":"llvm_magic","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"WEIGHTED_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"list1","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.577350829269; best 0.577350829269
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the mechanism never fired and the design is byte for byte the incumbent. The attribution trial reproduces every number gen-01 recorded -- 2999 cycles over 12 control steps and 19 states at II=2 with iteration latency 6, 16289.04 of area, 21 registers, 641 flip-flops, 773 MUX2_X1, 18 muxes, 38 storage values, a 3.8204 ns effective period, scheduler slack 0.9596 ns of the 10 ns it schedules against and 6.18 ns of slack in the netlist -- and rtl_fingerprint bdc55732aba5ba8b, the same string gen-01 and gen-08 recorded. So the attribution score is 0.577350829269 against the bar of 0.577350829269: equal, not strictly below, hence reject. The finding is why, and it names the next lever exactly. asyncCond is reachable only for a unit that is_one_cycle_direct_access_memory_unit accepts, which is MEMORY_TYPE_ASYNCHRONOUS or a DPROXY/DPROXYN controller. kernel_mvt takes its arrays as pointer parameters whose addresses are unknown at compile time, so bambu reports "Spec accesses data having an address unknown at compile time" and binds every access to the one BMEMORY_CTRLN in fu_counts, whose memory_ctrl_type is neither a proxy nor asynchronous. That makes is_indirect_access_memory_unit true and is_one_cycle_direct_access_memory_unit false, so this ban cannot fire on this design whatever the references-to-channels ratio is, and the patch is inert here rather than wrong. Memory chaining itself is not inert and is worth real money: no_chain_memories=true, the ablation proposed on purpose, cost 0.6190068872 against the attribution trial 0.5773508293, so banning it outright is 0.042 of score. The ban that is actually doing that work on mvt is cannotBeChained1, which check_non_direct_operation_chaining raises whenever a load reachable inside the same control step sits on an indirect unit, with REMOVE_DIRECT_TO_INDIRECT at 1 -- that function, not asyncCond, is where a successor in this component should look. No proposal beat the attribution trial, so the tuned score is the attribution score, 0.5773508293. inline_max_cost=200 scored 0.5943214142, matching gen-08 row for row, which is the stock inline behaviour as expected from an inert patch; cprf=0.95 scored 0.5773508293 on identical RTL, so that trim is below the granularity of this schedule; cprf=0.9 cost 0.5885536350 and cprf=0.85 with inline_max_cost=200 cost 0.7010560966, far worse than the 0.569 the same pair scored on gen-06 chaining cap, which confirms that row belonged to gen-06 mechanism and not to the flags. The reference trial, stock low-level values, scored 0.9355752116. Simulation passed and all seven trials completed with no failure.
+
+targeted files: src/HLS/scheduling/parametric_list_based.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/scheduling/parametric_list_based.cpp b/src/HLS/scheduling/parametric_list_based.cpp
+index e0ffe989b..d2a84c6ea 100644
+--- a/src/HLS/scheduling/parametric_list_based.cpp
++++ b/src/HLS/scheduling/parametric_list_based.cpp
+@@ -387,6 +387,40 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    compute_starting_ending_time_asap(operations, current_vertex, fu_type, current_cycle, current_starting_time,
+                                      current_ending_time, current_stage_period, cannotBeChained1, res_binding, schedule,
+                                      phi_extra_time, setup_hold_time);
++   const auto& curr_node = flow_graph.CGetNodeInfo(current_vertex);
++   const auto curr_vertex_type = curr_node.node_type;
++   /// A one-cycle direct access memory unit whose variable is referenced more often than the unit has
++   /// channels is reached through the memory controller's arbiter rather than through a dedicated port. The
++   /// stock asyncCond test refuses to chain any load on such a unit: the load may only start at the very
++   /// beginning of its control step, so the operation computing its address is pushed into the previous step
++   /// and the address crosses a step boundary in a register. What that refusal stands in for is timing, not
++   /// function: the arbiter's select comes from the FSM state, which is stable for the whole control step,
++   /// and the number of accesses a step may hold is decided by the resource and channel accounting in the
++   /// caller, not here. The only thing a late address really pays is the delay of the arbiter mux it passes
++   /// through, which this scheduler already prices as EstimateControllerDelay() in the symmetric case, where
++   /// an operation is chained after such a unit (the fsm_correction of compute_starting_ending_time_asap).
++   /// So charge the chained load that same delay and let the ordinary chaining tests decide: they are
++   /// evaluated below against the whole control step, with the delay included, so a load that does not fit
++   /// is postponed to the next step exactly as the refusal postponed it, while a load that does fit keeps
++   /// its address inside one step and costs neither the step boundary nor the register that held it.
++   const auto arbitrated_chained_load =
++       (current_starting_time > ccst) && (curr_vertex_type & TYPE_LOAD) &&
++       HLS->allocation_information->is_one_cycle_direct_access_memory_unit(fu_type) &&
++       (!HLS->allocation_information->is_readonly_memory_unit(fu_type) ||
++        (!HLS->Param->isOption(OPT_rom_duplication) || !parameters->getOption<bool>(OPT_rom_duplication))) &&
++       ((HLSMgr->Rmem->get_maximum_references(HLS->allocation_information->is_memory_unit(fu_type) ?
++                                                  HLS->allocation_information->get_memory_var(fu_type) :
++                                                  HLS->allocation_information->get_proxy_memory_var(fu_type))) >
++        HLS->allocation_information->get_number_channels(fu_type));
++   if(arbitrated_chained_load)
++   {
++      const auto arbiter_delay = HLS->allocation_information->EstimateControllerDelay();
++      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
++                     "---Chained load on an arbitrated memory unit: charging the controller delay " +
++                         STR(arbiter_delay) + " to " + curr_node.vertex_name);
++      current_starting_time += arbiter_delay;
++      current_ending_time += arbiter_delay;
++   }
+    const auto complex_op = (current_ending_time - current_starting_time) > setup_hold_time;
+    const auto is_pipelined = HLS->allocation_information->get_initiation_time(fu_type, current_vertex) != 0;
+    const auto n_cycles = HLS->allocation_information->get_cycles(fu_type, current_vertex, flow_graph);
+@@ -399,8 +433,6 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    {
+       return;
+    }
+-   const auto& curr_node = flow_graph.CGetNodeInfo(current_vertex);
+-   const auto curr_vertex_type = curr_node.node_type;
+    cannotBeChained0 =
+        (current_starting_time >= current_cycle_ending_time) ||
+        ((!is_pipelined && !(curr_vertex_type & TYPE_RET) && n_cycles == 0 && (current_starting_time > ccst)) &&
+@@ -420,18 +452,11 @@ void parametric_list_based::CheckSchedulabilityConditions(
+    {
+       return;
+    }
+-   asyncCond = (current_starting_time > ccst) && (curr_vertex_type & TYPE_LOAD) &&
+-               HLS->allocation_information->is_one_cycle_direct_access_memory_unit(fu_type) &&
+-               (!HLS->allocation_information->is_readonly_memory_unit(fu_type) ||
+-                (!HLS->Param->isOption(OPT_rom_duplication) || !parameters->getOption<bool>(OPT_rom_duplication))) &&
+-               ((HLSMgr->Rmem->get_maximum_references(HLS->allocation_information->is_memory_unit(fu_type) ?
+-                                                          HLS->allocation_information->get_memory_var(fu_type) :
+-                                                          HLS->allocation_information->get_proxy_memory_var(fu_type))) >
+-                HLS->allocation_information->get_number_channels(fu_type));
+-   if(asyncCond)
+-   {
+-      return;
+-   }
++   /// A chained load on an arbitrated memory unit is no longer refused here. The controller delay its
++   /// address pays has been charged to its starting and ending time above, and the chaining tests that
++   /// bound the control step have already been evaluated with that delay included, so this condition has
++   /// nothing left to decide.
++   asyncCond = false;
+    cannotBeChained2 = (current_starting_time > ccst) && !parameters->getOption<bool>(OPT_chaining);
+    if(cannotBeChained2)
+    {

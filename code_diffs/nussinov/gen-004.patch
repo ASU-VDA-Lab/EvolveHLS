@@ -1,0 +1,111 @@
+# nussinov, generation 4
+# commit 61d90ee696d1d47336d01683dfafb00255c661e3
+
+experiment: polybench-lane-a__nangate45__nussinov
+
+itr-count: 04
+
+summary: let chordal coloring pick the register whose values a storage value is most compatible with, instead of the lowest free colour
+
+hypothesis: chordal_coloring_register fixes the register count with a maximum cardinality search order and a smallest free colour greedy, but it decides which register a value lands in by colour index, which carries no meaning. Two values sharing a register with nothing in common widen the mux in front of it and the mux behind it. Replace the boost sequential colouring with the same greedy that, among the opened colours free for the vertex, takes the one with the highest summed get_compatibility_weight minus one against the values already in it. A new colour still opens exactly when every opened colour conflicts, which is the condition the old greedy used, so the register count cannot move, and a register then collects values written by the same functional unit, feeding the same operand port, or feeding a phi. The move is interconnect only: cycles are fixed by scheduling, so it should cut mux cells and the critical path through them, and so both area and the achieved period.
+
+suite fingerprint: 70d1eea28c1db4ae53fad2811d9a6987801fff65e2b621d9d234855b0ec58d1e
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+parent commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+operator: i1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":0.7253384539244017,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"SRT4","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TS_WEIGHTED_CLIQUE_COVERING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"O2","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.827739247658; best 0.788508703418
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: The mechanism worked and the trade went the wrong way. The attribution trial kept every invariant the hypothesis claimed, 24 registers against a lower bound of 22, 39 storage values, 35 control steps and the same 138765 cycles, and it did narrow the interconnect: 35 muxes against 36 and 953 MUX2_X1 cells against 1011. But area rose from 13926.696 to 14206.794 and the achieved period rose from 1.36 to 1.4955 ns, so the attribution score is 0.827739247658 against a bar of 0.788508703418. Affinity packing concentrates fanout: one register now drives the same operand port of several operations, so the few muxes that remain sit on the hot net into the float adder, which is where all ten reported critical paths start and end, and the saved mux cells come back as buffers and inverters. Area carries weight 0.4 and the period enters latency at 0.6, so a 2 percent area rise with a 6.6 percent longer period cannot be paid for by 58 fewer mux cells. The flag search cut this to a tuned 0.803700427131, still above the bar: the winner was proposal 7, enable_fsmx=false in flags/t009, worth 13941.326 area and a 1.4405 ns period; reference 0.909973129656. The search also settled two questions for later binding generations on this pair. shared_input_registers is inert here, flags/t003 reproduced the attribution score exactly, flags/t006 reproduced the one-hot score and flags/t008 the registered-inputs score, so the 6, 7 and 8 branch of get_compatibility_weight never fires on nussinov, whose fu_counts hold no mul_node and a single ui_ternary_as_node; any binding heuristic that leans on those weights has only the 1 to 5 range to work with. fsm_encoding=binary is what auto already picks, flags/t005 is identical, while one-hot is a genuine 0.819953099585, and registered_inputs=yes is far worse at 0.947855222182. The lesson for the next binding step is that on this kernel the register count is already near its bound and the cost lives in the critical net into the float adder, so a profitable move must shorten that path, not trade mux cells for fanout.
+
+targeted files: src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..07b21451b 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -165,12 +165,65 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+       }
+    }
+ 
+-   /// sequential vertex coloring based on left edge sorting
+-   auto num_colors = boost::sequential_vertex_coloring(
+-       cg,
+-       boost::make_iterator_property_map(vertex_order.begin(), boost::identity_property_map(),
+-                                         boost::graph_traits<conflict_graph>::null_vertex()),
+-       color);
++   /// Affinity driven sequential coloring over the maximum cardinality search order.
++   /// A new color opens exactly when every opened color conflicts with the vertex,
++   /// which is the condition the smallest free color greedy uses, so the number of
++   /// registers does not change. Among the opened colors that are free the vertex
++   /// joins the one whose values it is most compatible with. A register then holds
++   /// values written by the same functional unit, or feeding the same operand port,
++   /// instead of unrelated ones, which narrows the muxes around it.
++   const auto affinity_affordable = cg_num_vertices <= 1024U;
++   const auto NO_COLOR = std::numeric_limits<cg_vertices_size_type>::max();
++   cg_vertices_size_type num_colors = 0;
++   std::vector<cg_vertices_size_type> color_of(cg_num_vertices, NO_COLOR);
++   std::vector<std::vector<unsigned int>> color_members;
++   std::vector<bool> conflicting;
++   for(unsigned int idx = 0; idx < cg_num_vertices; ++idx)
++   {
++      const auto vx = vertex_order[idx];
++      const auto vx_index = static_cast<unsigned int>(get(boost::vertex_index, cg, vx));
++      conflicting.assign(num_colors, false);
++      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      {
++         const auto adj_color = color_of[get(boost::vertex_index, cg, adj)];
++         if(adj_color != NO_COLOR)
++         {
++            conflicting[adj_color] = true;
++         }
++      }
++      auto best_color = NO_COLOR;
++      int best_affinity = 0;
++      for(cg_vertices_size_type c = 0; c < num_colors; ++c)
++      {
++         if(conflicting[c])
++         {
++            continue;
++         }
++         int affinity = 0;
++         if(affinity_affordable)
++         {
++            for(const auto member : color_members[c])
++            {
++               /// a weight of one means no compatibility at all, so it adds nothing
++               affinity += HLS->storage_value_information->get_compatibility_weight(vx_index, member) - 1;
++            }
++         }
++         if(best_color == NO_COLOR || affinity > best_affinity)
++         {
++            best_color = c;
++            best_affinity = affinity;
++         }
++      }
++      if(best_color == NO_COLOR)
++      {
++         best_color = num_colors;
++         ++num_colors;
++         color_members.push_back(std::vector<unsigned int>());
++      }
++      color_of[vx_index] = best_color;
++      color_members[best_color].push_back(vx_index);
++      color[vx] = best_color;
++   }
+ 
+    /// finalize
+    HLS->Rreg = reg_bindingRef(new reg_binding(HLS, HLSMgr));

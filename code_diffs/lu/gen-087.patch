@@ -1,0 +1,64 @@
+# lu, generation 87
+# commit f7b707369fe1ab67b37b455b3870cfb53f5d1201
+
+experiment: polybench-lane-a__nangate45__lu
+
+itr-count: 87
+
+summary: a pair of operations may share a unit only when both keep three multiplexer delays of slack spare, the cost of a whole mux tree level, instead of one multiplexer delay
+
+hypothesis: latency is scored as cycles times the achieved period, 74276 times 2.6925156089035003 in the parent result.json, and module binding runs after scheduling, so cycles are fixed and binding moves latency only through the critical path. The parent timing.rpt shows that path carries six MUX2 cells worth about 0.35 ns of its 2.65 ns, three of them in one series tree, and those multiplexers are the steering logic module sharing builds on a unit operand ports. MODULE_BINDING_MUX_MARGIN is the only constant that sizes the guard against them: it scales estimate_mux_time in the cond1 veto of weight_computation, which drops a pair compatibility edge when either operation slack falls below mux_time, and the veto is skipped whenever the pair costs no multiplexer at all, because total_muxes zero lifts _w above threshold1. At 1.0 the guard budgets one 2-to-1 multiplexer, but mux_connection_binding gives every operand port a balanced tree over its sources, so taking one more operation onto a unit adds one more input to that tree and can add a whole level in front of every source it already had. Raise the margin to 3.0 and the pair is charged for the tree: an operation with less than three multiplexer delays spare keeps its own copy of the unit, an operation with real headroom still shares, and the free shares are untouched. The metric to move is latency through the achieved period, by taking mux levels off the tight-slack ports; the cost is area through extra module instances, at 0.4 weight against latency 0.6. This is the untested direction of the slack gate: gen-71 widened it and the solver took none of the new edges, but removing edges the solver is using must change the cover. The risk is bounded, because the veto only applies where cond1 holds, so the memory channels and the WORK and PROXY library callees that make UNIQUE cost 13.1 percent here are all exempt.
+
+suite fingerprint: 88c58fb5f5dcabe9b103cba29a1865aaf19b7e15a8ea20ba97fdfe8dd50cd651
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: f0c0826465dc3189ca13517c7d3635e977bce779
+
+parent commit: 86f49afaf0200a73ac5a631fdacede91395b86e9
+
+operator: m2
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:4","clock_scale":1.62,"constdiv_lowering_mode":"auto","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":1.0,"distram_threshold":256,"enable_fsmx":true,"fsm_encoding":"auto","function_proxy":true,"hls_div":"nr1","hls_fpdiv":"SRT4","inline_max_cost":160,"memory_policy":"ALL_BRAM","module_binding":"WEIGHTED_COLORING","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"no","rom_duplication":false,"scheduler":"list0","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.530709203208; best 0.530709203208
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the attribution trial scores 0.530709203208 against a bar of 0.530709203208, equal to the last digit, so the compiler change does not clear it and the generation rejects. The tuned score is the same number, because the winner is the attribution trial itself and none of the eight proposals beat it. The patch is inert bit for bit: rtl.sha is 94118ecd0476e722, the parent own fingerprint, with 416 modules, 48 multiplexers, 657 flip-flops, 31 registers against a bound of 29, 68 performance conflicts, 74276 cycles, 24 control steps, 23 states, 15936.857 area and a 2.6925156089035003 ns path at 5.407484391096499 ns of slack, every number the parent measured. Taken with gen-71, which widened the same gate from the other side by setting CLOCK_MARGIN to 1.35 and also left 416 modules, 48 multiplexers and 657 flip-flops, the slack-based edge gate in cdfc_module_binding is now bracketed: neither opening it nor closing it moves the cover WEIGHTED_COLORING finds on this design, so the whole cond1 and execution-frame machinery is not what shapes binding here and this component should stop tuning it. The lesson about where the multiplexers do come from is in the critical path itself: it runs from kernel_lu reg_1 into p_float_sube8m23b_127nih_212 reg_9, and the proxy callee and the four BRAM channels both set disabling_slack_based_binding, so their partitions never see cond1 or cond2 at all and their operand trees are built by mux_connection_binding on a forced cover. That is where the 0.35 ns of mux delay sits and what the next node in this component should read. The flag search adds nothing and corrects an earlier reading: shared_input_registers=True, which scored 0.529498054548 under gen-71 compiler, costs 0.557192334511 here, lengthening the path to 2.9490308696410503 ns and area to 16050.439 at unchanged cycles, so that flag value is compiler-dependent and not a standing win on this pair. fsm_encoding has never been probed on this pair before: binary reproduces rtl.sha 94118ecd0476e722 exactly, which proves auto already resolves to binary here, and one-hot costs 0.554799313538; enable_fsmx=False costs 0.558087773523. The fine clock_scale window either side of 1.62 is now closed too, 1.61 at 0.530709203739 and 1.63 at 0.560330787701, and the two shared_input_registers combinations are worse again at 0.542146625918 with one-hot and 0.572297801737 at 1.63. The reference trial is 0.737472235039. Co-simulation passes 1 of 1 and the run closes its 5.0 ns nominal clock.
+
+targeted files: src/HLS/binding/module/cdfc_module_binding.cpp
+
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/module/cdfc_module_binding.cpp b/src/HLS/binding/module/cdfc_module_binding.cpp
+index 1db4454d5..618f14ced 100644
+--- a/src/HLS/binding/module/cdfc_module_binding.cpp
++++ b/src/HLS/binding/module/cdfc_module_binding.cpp
+@@ -85,7 +85,22 @@ struct spec_hierarchical_clustering : public hierarchical_clustering<>
+ #endif
+ 
+ #define DEFAULT_SMALL_NORMALIZED_RESOURCE_AREA 2.0
+-#define MODULE_BINDING_MUX_MARGIN 1.0
++/// How much slack a pair of operations must keep spare before they are allowed to share a unit, measured in
++/// multiplexer delays at the unit's own width.
++///
++/// It scales estimate_mux_time in one place that decides anything: the cond1 veto in weight_computation, which drops
++/// the pair's compatibility edge when either operation's slack falls below mux_time. The veto is skipped entirely when
++/// the pair costs no multiplexer at all (total_muxes == 0 lifts _w above threshold1), so this margin only ever prices
++/// shares that really do build steering logic on an operand port.
++///
++/// At 1.0 the guard budgets one 2-to-1 multiplexer, but that is not what a share adds. Connection binding gives every
++/// operand port a balanced tree over the sources that drive it, so taking one more operation onto a unit adds one more
++/// input to that tree and can add a whole level in front of every source it already had. A guard sized for one
++/// multiplexer therefore lets the binder spend a level it never charged for, and the level lands on the operations
++/// with the least slack, which are the ones on the critical path. Charge the pair for the tree instead of for one
++/// multiplexer: an operation that cannot pay keeps its own copy of the unit, and an operation with real headroom
++/// still shares.
++#define MODULE_BINDING_MUX_MARGIN 3.0
+ #define DSP_MARGIN 1.0
+ #define CLOCK_MARGIN 0.97
+ #define OP_THRESHOLD 1000

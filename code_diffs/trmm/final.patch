@@ -1,0 +1,167 @@
+diff --git a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+index 0cd55d22b..fb84f3b38 100644
+--- a/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
++++ b/src/HLS/binding/register/algorithms/chordal_coloring_register.cpp
+@@ -115,55 +115,98 @@ DesignFlowStep_Status chordal_coloring_register::RegisterBinding()
+    std::vector<std::vector<unsigned int>> label(cg_num_vertices);
+    std::vector<unsigned int> seq(cg_num_vertices, NO_ORDER);
+ 
+-   for(unsigned int irev = 0; irev < cg_num_vertices; ++irev)
++   /// The conflict graph carries two kinds of edge. A liveness edge states that two storage values are live at
++   /// the same time; a compatibility edge states that two storage values can never share a register at all,
++   /// because they differ in type or size or because one of them is a parameter on its first stage. The second
++   /// kind is added between every such pair, so the vertices fall into classes that are pairwise completely
++   /// joined, every colouring already gives the classes disjoint colours, and the register count is the sum of
++   /// the colours each class needs. Ordering the vertices with a maximum cardinality search over both kinds of
++   /// edge loses that: each vertex is adjacent to every vertex of every other class, so each label is dominated
++   /// by cross-class entries that say nothing about liveness, the lexicographic comparison interleaves the
++   /// classes, and the elimination order of each class' liveness graph, the chordal part on which the first-fit
++   /// colouring below is exact, is destroyed. Order one class at a time, over its liveness edges only, and
++   /// concatenate the classes: the colouring stays a single first-fit pass over the whole graph and the classes
++   /// keep their disjoint colours, but each class is now entered in its own elimination order.
++   std::vector<std::vector<unsigned int>> classes;
++   std::vector<unsigned int> class_of(cg_num_vertices, 0);
++   for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
+    {
+-      unsigned int i = cg_num_vertices - irev - 1;
+-      /// search vertex vx with maximum label on unnumbered vertex
+-      unsigned int vx_index = 0;
+-      bool found;
+-      found = false;
+-      for(unsigned int vindex = 0; vindex < cg_num_vertices; ++vindex)
++      bool placed = false;
++      for(unsigned int c = 0; c < classes.size() && !placed; ++c)
+       {
+-         if(seq[vindex] == NO_ORDER)
++         /// a representative is compatible with the whole class, so one test per class is enough; a value that
++         /// shares a register with nobody, a parameter on its first stage, matches no representative and gets a
++         /// class of its own, which is what it needs
++         if(HLS->storage_value_information->are_storage_value_compatible(classes[c].front(), vindex))
+          {
+-            if(!found)
+-            {
+-               vx_index = vindex;
+-               found = true;
+-            }
+-            else if(lex_compare_gt(label[vindex], label[vx_index]))
+-            {
+-               vx_index = vindex;
+-            }
++            classes[c].push_back(vindex);
++            class_of[vindex] = c;
++            placed = true;
+          }
+       }
+-      THROW_ASSERT(found, "maximal not found");
+-      seq[vx_index] = i;
+-      auto vx = boost::vertex(vx_index, cg);
+-      vertex_order[i] = vx;
+-      // for each unnumbered vertex v adjacent to vx
+-      // label(v)=label(v) + i
+-      for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++      if(!placed)
++      {
++         class_of[vindex] = static_cast<unsigned int>(classes.size());
++         classes.push_back(std::vector<unsigned int>(1, vindex));
++      }
++   }
++
++   unsigned int ordered = 0;
++   for(const auto& cg_class : classes)
++   {
++      const auto class_size = static_cast<unsigned int>(cg_class.size());
++      for(unsigned int irev = 0; irev < class_size; ++irev)
+       {
+-         long unsigned int vindex = get(boost::vertex_index, cg, adj);
+-         if(seq[vindex] == NO_ORDER)
++         unsigned int i = class_size - irev - 1;
++         /// search vertex vx with maximum label on unnumbered vertex of this class
++         unsigned int vx_index = 0;
++         bool found;
++         found = false;
++         for(const auto vindex : cg_class)
+          {
+-            bool add = true;
+-            for(auto it : label[vindex])
++            if(seq[vindex] == NO_ORDER)
+             {
+-               if(it == i)
++               if(!found)
+                {
+-                  add = false;
+-                  break;
++                  vx_index = vindex;
++                  found = true;
++               }
++               else if(lex_compare_gt(label[vindex], label[vx_index]))
++               {
++                  vx_index = vindex;
+                }
+             }
+-            if(add)
++         }
++         THROW_ASSERT(found, "maximal not found");
++         seq[vx_index] = i;
++         auto vx = boost::vertex(vx_index, cg);
++         vertex_order[ordered + i] = vx;
++         // for each unnumbered vertex v of this class adjacent to vx
++         // label(v)=label(v) + i
++         for(const auto adj : boost::make_iterator_range(boost::adjacent_vertices(vx, cg)))
++         {
++            long unsigned int vindex = get(boost::vertex_index, cg, adj);
++            if(seq[vindex] == NO_ORDER && class_of[vindex] == class_of[vx_index])
+             {
+-               label[vindex].push_back(i); // append the label
++               bool add = true;
++               for(auto it : label[vindex])
++               {
++                  if(it == i)
++                  {
++                     add = false;
++                     break;
++                  }
++               }
++               if(add)
++               {
++                  label[vindex].push_back(i); // append the label
++               }
+             }
+          }
+       }
++      ordered += class_size;
+    }
++   THROW_ASSERT(ordered == cg_num_vertices, "every storage value must be ordered exactly once");
+ 
+    /// sequential vertex coloring based on left edge sorting
+    auto num_colors = boost::sequential_vertex_coloring(
+diff --git a/src/HLS/scheduling/sdc_scheduling2.cpp b/src/HLS/scheduling/sdc_scheduling2.cpp
+index afd5d8046..49bcb20f8 100644
+--- a/src/HLS/scheduling/sdc_scheduling2.cpp
++++ b/src/HLS/scheduling/sdc_scheduling2.cpp
+@@ -816,6 +816,17 @@ DesignFlowStep_Status SDCScheduling2::InternalExec()
+ 
+             const auto operation_step = HLS->Rsch->get_cstep(loop_operation).second +
+                                         (allocation_information->GetCycleLatency(loop_operation) - 1u);
++            /// Tolerance of the hoisting admission test below, in control steps. The test asks whether the
++            /// candidate destination basic block already occupies a control step at or after the end step of
++            /// the operation being hoisted: if it does, the operation lands inside the steps that block already
++            /// spans and the hoist costs no extra step, which is the only case admitted. That is stricter than
++            /// the cycle count requires. Every basic block of one loop is executed exactly once per iteration,
++            /// so a control step added to the destination and a control step removed from the source are worth
++            /// the same number of cycles, while the operation leaving the source also shortens the source's
++            /// dependence chain and can collapse one of its states altogether. Give the test one step of
++            /// tolerance, so a hoist that extends the destination by at most one control step is admitted.
++            const auto hoist_tolerance = 1u;
++            const auto hoist_bound = operation_step > hoist_tolerance ? operation_step - hoist_tolerance : 0u;
+             const auto operation_bb = basic_block_graph.CGetGraphInfo().bb_index_map.at(loop_op_info.bb_index);
+             auto current_bb_dominator = operation_bb;
+             THROW_ASSERT(dominators.in_degree(current_bb_dominator) == 1,
+@@ -841,7 +852,7 @@ DesignFlowStep_Status SDCScheduling2::InternalExec()
+                                      STR(operation_step) + " " +
+                                      filtered_op_graph.CGetNodeInfo(loop_operation).vertex_name);
+                   if((HLS->Rsch->get_cstep(dominator_op).second +
+-                      (allocation_information->GetCycleLatency(dominator_op) - 1u)) >= operation_step)
++                      (allocation_information->GetCycleLatency(dominator_op) - 1u)) >= hoist_bound)
+                   {
+                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                     "---" + filtered_op_graph.CGetNodeInfo(dominator_op).vertex_name + " ends at " +

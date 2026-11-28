@@ -1,0 +1,129 @@
+# syr2k, generation 13
+# commit 2034173fb5d432912be10f12c503d2a9106e2087
+
+experiment: polybench-lane-e__nangate45__syr2k
+
+itr-count: 13
+
+summary: binding isolates a chain critical storage value from the other chain critical ones only when its variable is also read no more often than the average storage value, instead of isolating the whole chain critical band
+
+hypothesis: the parent made the whole top quarter of chain height a clique in the register conflict graph, and its measurement says half of that worked: the write path multiplexers in front of the critical registers narrowed, MUX2 932 to 743 and the effective period 3.528 to 3.492 ns at an unchanged 64822 cycles, but the band members co-tenants were pushed onto the registers that were left, whose deeper multiplexer trees synthesis flattened into AND, NAND, INV, AOI and XNOR glue for 7.2 percent more area, which is why it rejected. Escaping a shared register input multiplexer is the whole delay of a value whose register output is lightly loaded, and almost none of the delay of a value that many operations read, because that output load is there whether the value shares or not; meanwhile every separation costs a sharing slot that the values left behind must absorb. This patch keeps the parent idea and adds one mechanism to it, a fan out gate: it counts, over the DFG, how many operations use each scalar ssa variable, maps that count onto every storage value through get_variable, and admits a value into the chain critical set only when it is also read no more often than the mean storage value of the function. The expectation was most of the parent multiplexer saving at a fraction of its regrouping cost, so area back near the incumbent 14401.8 with the period gain kept.
+
+suite fingerprint: a53491eb0e96632d251d63f41ce99dd5978b53659b3a46724ea13aac2f21e66f
+
+origin commit: f3077dad8b07d000a69789178e269e709d0381d2
+
+best commit: 9ccff91323fba137d66b77d6cdb0e5ed415bba1f
+
+parent commit: bb44e04314df9dc7f6098d7e92a96b1cdcd9884e
+
+operator: m1
+
+tuned config: {"bram_high_latency":"off","channels":"MEM_ACC_NN:2","clock_scale":1.75,"constdiv_lowering_mode":"btcd","constmul_enable":true,"constmul_kcm_enable":true,"constmultdiv_score":"weighted","cprf":0.9,"distram_threshold":256,"enable_fsmx":false,"fsm_encoding":"auto","function_proxy":false,"hls_div":"NR","hls_fpdiv":"G","inline_max_cost":60,"memory_policy":"ALL_BRAM","module_binding":"TTT_CLIQUE_COVERING2","mux_margins":0.0,"no_async_memories":false,"no_chain_memories":false,"no_chaining":false,"opt_level":"Os","register_allocation":"CHORDAL_COLORING","registered_inputs":"auto","rom_duplication":false,"scheduler":"sdc","shared_input_registers":false,"timing_model":"EC"}
+
+nangate45: score 0.557475290167; best 0.557475290167
+
+verification: PASS 1/1
+
+decision: reject
+
+reason: the gate is inert on syr2k and the attribution trial reproduced the incumbent bit for bit, 0.557475290167 against a bar of 0.557475290167, an exact tie to fifteen digits and so not strictly better. It is the same netlist, not a coincidence of the cost model: area 14401.772, 64822 cycles, 3.1713067791663088 ns effective period, 919 MUX2_X1, 619 DFF_X1, 8668 instances, 21 registers against a lower bound of 20 and 25802 estimated mux area, every number identical to the incumbent adopted run measured on the incumbent compiler during gen-07, and the evaluator wrote no rtl.diff for this generation while every live generation of this pair from gen-01 to gen-12 has one. Inert does not mean the parent mechanism stopped firing but that the gate emptied its clique: the chain heights are computed as before, and with fewer than two values passing both tests the extra edges vanish and the graph falls back to stock liveness and bit size, which with the incumbent own patch on top is exactly the incumbent compiler. The lesson is a real one about this design and it contradicts the parent proposed next step: on syr2k long chain and few readers do not co-occur, because a value chain is long partly by having several successors to feed, so at most one of the 34 storage values is both in the top quarter of chain height and at or below the mean fan out. Isolating by chain height alone, as the parent did, already selects the high fan out values; what is left for this direction is to narrow the three quarters band itself, an m2 tune, or to replace fan out with a measure of what the co-tenants left behind actually cost, not to gate on few readers. The flag search added nothing on top: the attribution trial won, tuned 0.557475290167 equals the attribution score, and no proposal beat it. Its one useful finding is that clock_scale 1.75 is a local optimum on the incumbent compiler and that the gen-12 result at 1.6, rel 0.972 on its own compiler, does not carry across a compiler change: here 1.6 crosses a control step boundary, 23 steps and 72130 cycles at a worse 3.4823 ns period for 0.619465, and the scale keeps getting worse below it, 1.5 at 0.622047, 1.4 at 0.686241, 1.25 at 0.770239. shared_input_registers True with 1.6 was the best of that group at 0.614422 and still far behind; registered_inputs yes, never tried before, cost 0.708604; constmultdiv_score delay, the last untried value of that knob, scored 0.619465, bit identical to plain 1.6, so it has no effect here; inline_max_cost 200, the one open knob no generation had moved off 60, cost 0.682853. The reference trial with stock low level values was 0.814746, which measures how much of this pair standing is flag configuration rather than compiler change.
+
+targeted files: src/HLS/binding/register/algorithms/conflict_based_register.cpp, src/HLS/binding/register/algorithms/conflict_based_register.hpp
+
+# Code change against the parent commit
+
+diff --git a/src/HLS/binding/register/algorithms/conflict_based_register.cpp b/src/HLS/binding/register/algorithms/conflict_based_register.cpp
+index 8199a1507..fc905bee9 100644
+--- a/src/HLS/binding/register/algorithms/conflict_based_register.cpp
++++ b/src/HLS/binding/register/algorithms/conflict_based_register.cpp
+@@ -52,6 +52,36 @@ conflict_based_register::conflict_based_register(const ParameterConstRef _Param,
+ {
+ }
+ 
++unsigned int conflict_based_register::ComputeStorageValueReaderCounts(const unsigned int cg_num_vertices)
++{
++   sv_reader_count.assign(cg_num_vertices, 0u);
++   const auto dfg = HLSMgr->CGetFunctionBehavior(funId)->GetOpGraph(FunctionBehavior::DFG);
++
++   /// How many operations read each scalar ssa variable. This is the read side load a register carries: the
++   /// variable's own readers when it keeps a register to itself, and the union of its co-tenants' readers when it
++   /// shares one.
++   CustomUnorderedMap<unsigned int, unsigned int> var_reader_count;
++   for(const auto op : dfg.vertices())
++   {
++      for(const auto var : getVariablesScalarUse(dfg, op))
++      {
++         ++var_reader_count[var];
++      }
++   }
++
++   unsigned int total_readers = 0u;
++   for(unsigned int sv = 0; sv < cg_num_vertices; ++sv)
++   {
++      const auto readers = var_reader_count.find(HLS->storage_value_information->get_variable(sv).first);
++      if(readers != var_reader_count.end())
++      {
++         sv_reader_count[sv] = readers->second;
++      }
++      total_readers += sv_reader_count[sv];
++   }
++   return total_readers;
++}
++
+ unsigned int conflict_based_register::ComputeStorageValueChainHeights(const unsigned int cg_num_vertices)
+ {
+    sv_chain_height.assign(cg_num_vertices, 0u);
+@@ -185,11 +215,22 @@ void conflict_based_register::create_conflict_graph(conflict_graph& cg)
+    /// each keeps a register of its own, while the values whose chain is nearly over keep sharing and pay the
+    /// multiplexing instead. The stock graph carries only liveness and bit size, so it lets the colouring clump the
+    /// critical values together; this moves the multiplexers off the long chains and onto the slack rich values.
++   ///
++   /// A long chain alone is not enough to be worth a register of its own. Escaping the shared input multiplexer
++   /// shortens the write path, and the write path is what dominates only for a value whose register output is
++   /// lightly loaded; a value that many operations read carries that load in any case, so its own register buys it
++   /// little while the sharing slot it refuses still has to be absorbed by the values left behind, whose deeper
++   /// multiplexer trees are what the separation really costs. The chain critical set is therefore gated by fan out:
++   /// a value is forced apart only when it is also read no more often than the average storage value of this
++   /// function, which keeps the separations that pay for themselves and drops the ones that only move the
++   /// multiplexing around.
+    const auto max_chain_height = ComputeStorageValueChainHeights(cg_num_vertices);
+-   if(max_chain_height > 0u)
++   const auto total_readers = ComputeStorageValueReaderCounts(cg_num_vertices);
++   if(max_chain_height > 0u && cg_num_vertices > 0u)
+    {
+       const auto chain_critical = [&](const unsigned int sv) {
+-         return sv_chain_height[sv] * CHAIN_CRITICAL_DEN >= max_chain_height * CHAIN_CRITICAL_NUM;
++         return sv_chain_height[sv] * CHAIN_CRITICAL_DEN >= max_chain_height * CHAIN_CRITICAL_NUM &&
++                sv_reader_count[sv] * cg_num_vertices <= total_readers;
+       };
+       for(unsigned int vj = 1; vj < cg_num_vertices; ++vj)
+       {
+diff --git a/src/HLS/binding/register/algorithms/conflict_based_register.hpp b/src/HLS/binding/register/algorithms/conflict_based_register.hpp
+index f1c573722..59bafd43a 100644
+--- a/src/HLS/binding/register/algorithms/conflict_based_register.hpp
++++ b/src/HLS/binding/register/algorithms/conflict_based_register.hpp
+@@ -51,6 +51,9 @@ class conflict_based_register : public reg_binding_creator
+    /// defines it; 0 when the defining operation is unknown
+    std::vector<unsigned int> sv_chain_height;
+ 
++   /// For each storage value, the number of operations that read its variable; 0 when no operation reads it
++   std::vector<unsigned int> sv_reader_count;
++
+    /**
+     * Fill sv_chain_height for every storage value
+     * @param cg_num_vertices is the number of storage values
+@@ -58,6 +61,13 @@ class conflict_based_register : public reg_binding_creator
+     */
+    unsigned int ComputeStorageValueChainHeights(unsigned int cg_num_vertices);
+ 
++   /**
++    * Fill sv_reader_count for every storage value
++    * @param cg_num_vertices is the number of storage values
++    * @return the sum of the reader counts over the storage values
++    */
++   unsigned int ComputeStorageValueReaderCounts(unsigned int cg_num_vertices);
++
+  public:
+    /**
+     * Constructor of the class.
