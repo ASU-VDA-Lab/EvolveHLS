@@ -1,6 +1,9 @@
 # EvolveHLS: Supplementary material
 
-This repository holds the supplementary material of the EvolveHLS paper.
+This repository holds the supplementary material of the EvolveHLS paper. All costs are the weighted latency-area cost
+$C = 0.6\,L/L_0 + 0.4\,A/A_0$. $L$ is latency, $A$ is area, and $L_0$ and $A_0$ are the latency and area of stock
+Bambu with default hyperparameters. Stock Bambu has cost 1.00, and a lower cost is better. Values have three
+significant digits.
 
 Contents:
 
@@ -428,7 +431,7 @@ F3. For family identification, a run that fails C/RTL co-simulation or timing ha
 stays as measured. [heatmaps/heatmaps.pdf](heatmaps/heatmaps.pdf) has the six heat maps as vector graphics.
 
 The label above each family gives its **family mean cost**: the mean cost of the designs of the family under the tuned
-hyperparameters of the other designs of that family. It leaves out the diagonal. Paper Figure 2 prints the block
+hyperparameters of the other designs of that family. It leaves out the diagonal. Paper Figure 4 prints the block
 means, which include the self results. The title of each heat map gives the
 average over the families of the 30 designs. The paper gives this average as a mean over the 30 folds. Each fold
 clusters the 29 designs that remain when one design is removed:
@@ -448,4 +451,3 @@ clusters the 29 designs that remain when one design is removed:
 ![Family clusters for k = 5](heatmaps/k5.png)
 
 ![Family clusters for k = 6](heatmaps/k6.png)
-
