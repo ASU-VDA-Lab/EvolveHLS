@@ -1,9 +1,6 @@
 # EvolveHLS: Supplementary material
 
-This repository holds the supplementary material of the EvolveHLS paper. All costs are the weighted latency-area cost
-$C = 0.6\,L/L_0 + 0.4\,A/A_0$. $L$ is latency, $A$ is area, and $L_0$ and $A_0$ are the latency and area of stock
-Bambu with default hyperparameters. Stock Bambu has cost 1.00, and a lower cost is better. Values have three
-significant digits.
+This repository holds the supplementary material of the EvolveHLS paper.
 
 Contents:
 
