@@ -301,8 +301,13 @@ The paper prints the values of the table below in two ways:
 
 - **Rows of paper Table II**: a value above 1.00 is printed as 1.00. These values are the cost of `floyd-warshall`
   (1.03) and the $L/L_0$ of `floyd-warshall` (1.09), `deriche` (1.16), and `nussinov` (1.05).
-- **Mean row of paper Table II and costs of paper Table III**: they use the measured values. `floyd-warshall` counts
-  with the cost 1.03 and the $L/L_0$ 1.09 there.
+- **Mean row of paper Table II and costs of paper Table III**: they use the measured values, without the fallback.
+  `floyd-warshall` counts with the cost 1.03 and the $L/L_0$ 1.09 there.
+
+The means do not use the fallback value, because a mean measures the transfers themselves. A failed transfer gives no
+valid hardware and has no measured cost, so it takes the stock cost 1.00. A valid transfer has a measured cost, and the
+mean keeps this cost, also when it is above 1.00. Thus the mean shows each transfer that is worse than stock Bambu, and
+the fallback does not hide it.
 
 | Unseen design | Predicted family | Representative used | Cost | $L/L_0$ | $A/A_0$ | Best of four: cost | Best of four: representative |
 | --- | :-: | --- | ---: | ---: | ---: | ---: | --- |
@@ -341,7 +346,8 @@ The paper prints the values of the table below in two ways:
 ### Other ways to select the library entry
 
 Paper: Results, alternatives to the family rule (Table III(b)). All selections use the same 30 folds. A failed transfer
-has the cost 1.00, and every other transfer has its measured cost, also when this cost is above 1.00.
+has the cost 1.00, and every other transfer has its measured cost, also when this cost is above 1.00. The mean cost
+does not use the fallback value, for the reason given above.
 
 | Selection of the library entry | HLS runs per unseen design | Failed transfers | Failed (%) | Mean cost |
 | --- | ---: | ---: | ---: | ---: |
