@@ -11,9 +11,10 @@ Contents:
 5. [Cost reduction from code and from hyperparameters](#cost-reduction-from-code-and-from-hyperparameters)
 6. [Code diff trace](#code-diff-trace)
 7. [Optimization runtime and tokens](#optimization-runtime-and-tokens)
-8. [Time of the family rule on one unseen design](#time-of-the-family-rule-on-one-unseen-design)
-9. [Stage profiles](#stage-profiles)
-10. [Number of families: heat maps for k = 1 to 6](#number-of-families-heat-maps-for-k--1-to-6)
+8. [Transfer to unseen designs: family rule and best of four](#transfer-to-unseen-designs-family-rule-and-best-of-four)
+9. [Time of the family rule on one unseen design](#time-of-the-family-rule-on-one-unseen-design)
+10. [Stage profiles](#stage-profiles)
+11. [Number of families: heat maps for k = 1 to 6](#number-of-families-heat-maps-for-k--1-to-6)
 
 ## Tool revisions
 
@@ -279,6 +280,84 @@ folds use 8 different sets of four representatives, whose runs take
 For one unseen design, family-specific EvolveHLS needs 23.3 min and no tokens (next section). Design-specific
 EvolveHLS needs 39.3 h and 817 M tokens.
 
+## Transfer to unseen designs: family rule and best of four
+
+Paper: Results, transfer to unseen designs (Table II, columns EH-FS; Table III, family rule and best of four).
+
+Each of the 30 benchmarks is the unseen design of one fold. The other 29 benchmarks give the four families, the family
+rule, and the four representatives of the fold (paper Section III). The unseen design takes the evolved code and the
+tuned hyperparameters of the representative of its predicted family, with no further evolution or tuning.
+
+- **Measured cost**: the weighted latency-area cost of the transfer, relative to stock Bambu (1.00).
+- **Failed transfer**: the build fails, C/RTL co-simulation fails, or the hardware does not meet the 5 ns timing
+  requirement. A cost above 1.00 is not a failure. The family rule has no failed transfer.
+- **Effective cost**: the unseen design falls back to the stock result when its transfer fails or has a cost above
+  1.00. Then the cost, $L/L_0$, and $A/A_0$ are all 1.00 (paper Section III). Only `floyd-warshall` falls back: it
+  has a valid transfer with the measured cost 1.03 ($L/L_0$ 1.09, $A/A_0$ 0.932).
+- **Best of four**: the four representatives of the fold run once each, and the lowest effective cost is kept. The
+  last two columns give that cost and its representative.
+
+The mean of the measured cost is 0.701. The Mean row gives the means of the effective values: cost 0.700 (30.0% below
+stock Bambu), $L/L_0$ 0.666, $A/A_0$ 0.751. These are the EH-FS values of paper Table II and the family-rule cost of
+paper Table III(a). The best-of-four cost 0.602 is the value of Table III(a).
+
+| Unseen design | Predicted family | Representative used | Measured cost | Effective cost | $L/L_0$ | $A/A_0$ | Best of four: effective cost | Best of four: representative |
+| --- | :-: | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `2mm` | F0 | `syr2k` | 0.595 | 0.595 | 0.468 | 0.784 | 0.485 | `gramschmidt` |
+| `3mm` | F0 | `syr2k` | 0.559 | 0.559 | 0.538 | 0.589 | 0.346 | `gramschmidt` |
+| `adi` | F1 | `deriche` | 0.924 | 0.924 | 0.994 | 0.818 | 0.878 | `syrk` |
+| `atax` | F2 | `syrk` | 0.538 | 0.538 | 0.417 | 0.719 | 0.497 | `gramschmidt` |
+| `bicg` | F2 | `syrk` | 0.581 | 0.581 | 0.436 | 0.799 | 0.547 | `gramschmidt` |
+| `cholesky` | F3 | `gramschmidt` | 0.699 | 0.699 | 0.650 | 0.773 | 0.640 | `syrk` |
+| `correlation` | F1 | `adi` | 0.889 | 0.889 | 0.945 | 0.806 | 0.655 | `syrk` |
+| `covariance` | F3 | `gramschmidt` | 0.544 | 0.544 | 0.497 | 0.616 | 0.544 | `gramschmidt` |
+| `deriche` | F3 | `cholesky` | 0.971 | 0.971 | 1.16 | 0.688 | 0.745 | `adi` |
+| `doitgen` | F2 | `syrk` | 0.653 | 0.653 | 0.565 | 0.786 | 0.638 | `gramschmidt` |
+| `durbin` | F3 | `gramschmidt` | 0.798 | 0.798 | 0.801 | 0.793 | 0.776 | `syrk` |
+| `fdtd-2d` | F0 | `syr2k` | 0.682 | 0.682 | 0.671 | 0.699 | 0.573 | `gramschmidt` |
+| `floyd-warshall` | F2 | `bicg` | 1.03 | 1.00 | 1.00 | 1.00 | 0.647 | `jacobi-2d` |
+| `gemm` | F0 | `syr2k` | 0.633 | 0.633 | 0.558 | 0.746 | 0.560 | `gramschmidt` |
+| `gemver` | F0 | `syr2k` | 0.650 | 0.650 | 0.629 | 0.681 | 0.504 | `syrk` |
+| `gesummv` | F2 | `bicg` | 0.641 | 0.641 | 0.561 | 0.762 | 0.504 | `gramschmidt` |
+| `gramschmidt` | F3 | `cholesky` | 0.761 | 0.761 | 0.767 | 0.751 | 0.570 | `syrk` |
+| `heat-3d` | F0 | `gemver` | 0.546 | 0.546 | 0.436 | 0.710 | 0.546 | `gemver` |
+| `jacobi-1d` | F0 | `syr2k` | 0.751 | 0.751 | 0.697 | 0.833 | 0.751 | `syr2k` |
+| `jacobi-2d` | F0 | `syr2k` | 0.689 | 0.689 | 0.708 | 0.660 | 0.419 | `syrk` |
+| `lu` | F3 | `gramschmidt` | 0.562 | 0.562 | 0.504 | 0.650 | 0.562 | `gramschmidt` |
+| `ludcmp` | F1 | `adi` | 0.789 | 0.789 | 0.841 | 0.710 | 0.437 | `gramschmidt` |
+| `mvt` | F2 | `syrk` | 0.457 | 0.457 | 0.329 | 0.650 | 0.446 | `gramschmidt` |
+| `nussinov` | F0 | `syr2k` | 0.965 | 0.965 | 1.05 | 0.843 | 0.928 | `adi` |
+| `seidel-2d` | F3 | `gramschmidt` | 0.826 | 0.826 | 0.944 | 0.647 | 0.800 | `syrk` |
+| `symm` | F0 | `syr2k` | 0.662 | 0.662 | 0.564 | 0.810 | 0.579 | `gramschmidt` |
+| `syr2k` | F2 | `syrk` | 0.562 | 0.562 | 0.446 | 0.737 | 0.543 | `gramschmidt` |
+| `syrk` | F2 | `bicg` | 0.666 | 0.666 | 0.558 | 0.828 | 0.558 | `gramschmidt` |
+| `trisolv` | F3 | `gramschmidt` | 0.723 | 0.723 | 0.658 | 0.822 | 0.703 | `syrk` |
+| `trmm` | F2 | `bicg` | 0.682 | 0.682 | 0.595 | 0.813 | 0.672 | `syr2k` |
+| **Mean** | | | 0.701 | 0.700 | 0.666 | 0.751 | 0.602 | |
+
+$L/L_0$ and $A/A_0$ are those of the effective result.
+
+### Other ways to select the library entry
+
+Paper: Results, alternatives to the family rule (Table III(b)). All selections use the same 30 folds and the effective
+cost above. A failed transfer is one of the three failures listed above; a cost above 1.00 is not counted.
+
+| Selection of the library entry | HLS runs per unseen design | Failed transfers | Failed (%) | Mean effective cost |
+| --- | ---: | ---: | ---: | ---: |
+| Family rule | 1 | 0 of 30 | 0.00 | 0.700 |
+| Best of four | 4 | 0 of 30 | 0.00 | 0.602 |
+| Random library entry | 1 | 131 of 870 | 15.1 | 0.779 |
+| Random representative | 1 | 13 of 120 | 10.8 | 0.750 |
+| One family | 1 | 5 of 30 | 16.7 | 0.675 |
+
+- **Random library entry**: the mean over the 29 library entries of the other designs, each used alone on the unseen
+  design (30 × 29 = 870 transfers).
+- **Random representative**: the mean over the four representatives of the fold (30 × 4 = 120 transfers).
+- **One family**: all designs share one family. The representative is the design whose tuned hyperparameters give the
+  lowest mean cost on the other 29 designs. It is `gramschmidt` in 28 folds, `syr2k` in one, and `bicg` in one. Its
+  transfers fail on `adi`, `correlation`, `deriche`, `jacobi-1d`, and `nussinov`.
+- **Best of four** has a failed transfer only if all four representatives fail on the unseen design.
+
 ## Time of the family rule on one unseen design
 
 Paper: Results, optimization time and tokens (the family rule is 101× faster than design-specific EvolveHLS).
@@ -429,8 +508,8 @@ F3. For family identification, a run that fails C/RTL co-simulation or timing ha
 stays as measured. [heatmaps/heatmaps.pdf](heatmaps/heatmaps.pdf) has the six heat maps as vector graphics.
 
 The label above each family gives its **family mean cost**: the mean cost of the designs of the family under the tuned
-hyperparameters of the other designs of that family. It leaves out the diagonal. Paper Figure 4 prints the block
-means, which include the self results. The title of each heat map gives the
+hyperparameters of the other designs of that family. It leaves out the diagonal. Paper Figure 4 prints the same
+labels for k = 2, 3, and 4. The title of each heat map gives the
 average over the families of the 30 designs. The paper gives this average as a mean over the 30 folds. Each fold
 clusters the 29 designs that remain when one design is removed:
 
