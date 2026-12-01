@@ -297,9 +297,12 @@ tuned hyperparameters of the representative of its predicted family, with no fur
 The Mean row gives the Mean row of paper Table II (columns EH-FS): cost 0.701 (29.9% below stock Bambu), $L/L_0$
 0.669, and $A/A_0$ 0.749. The cost 0.701 and the best-of-four cost 0.602 are the costs of paper Table III(a).
 
-In the rows of paper Table II, a value above 1.00 is printed as 1.00. These values are the cost of `floyd-warshall`
-(1.03) and the $L/L_0$ of `floyd-warshall` (1.09), `deriche` (1.16), and `nussinov` (1.05). The means of paper
-Table II and paper Table III use the measured values of the table below.
+The paper prints the values of the table below in two ways:
+
+- **Rows of paper Table II**: a value above 1.00 is printed as 1.00. These values are the cost of `floyd-warshall`
+  (1.03) and the $L/L_0$ of `floyd-warshall` (1.09), `deriche` (1.16), and `nussinov` (1.05).
+- **Mean row of paper Table II and costs of paper Table III**: they use the measured values. `floyd-warshall` counts
+  with the cost 1.03 and the $L/L_0$ 1.09 there.
 
 | Unseen design | Predicted family | Representative used | Cost | $L/L_0$ | $A/A_0$ | Best of four: cost | Best of four: representative |
 | --- | :-: | --- | ---: | ---: | ---: | ---: | --- |
@@ -338,7 +341,7 @@ Table II and paper Table III use the measured values of the table below.
 ### Other ways to select the library entry
 
 Paper: Results, alternatives to the family rule (Table III(b)). All selections use the same 30 folds. A failed transfer
-has the cost 1.00, and every other transfer has its measured cost.
+has the cost 1.00, and every other transfer has its measured cost, also when this cost is above 1.00.
 
 | Selection of the library entry | HLS runs per unseen design | Failed transfers | Failed (%) | Mean cost |
 | --- | ---: | ---: | ---: | ---: |
