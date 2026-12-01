@@ -292,13 +292,14 @@ The family rule classifies the unseen design from one run of stock Bambu. It the
   family.
 - **Validation**: C/RTL co-simulation, synthesis, and the timing check of the transfer. The transfer column includes
   it.
-- **Fallback**: a transfer fails on a C/RTL co-simulation failure, a timing failure, or a cost above 1.00 (paper
-  Section III). The design then falls back to the stock result with the cost 1.00, so a fallback adds no run.
+- **Fallback**: a transfer fails on a C/RTL co-simulation failure or a timing failure. A cost above 1.00 is not a
+  failure. A design falls back to the stock result with the cost 1.00 when its transfer fails or has a cost above
+  1.00 (paper Section III), so a fallback adds no run.
 
 With the family rule, every transfer is valid: the build succeeds, C/RTL co-simulation passes, and the hardware meets
-the timing requirement. The transfer to `floyd-warshall` has the cost 1.03, above 1.00, so it
-falls back to the stock result. The Failed row of paper Table III counts invalid transfers only: a failed build, a
-failed C/RTL co-simulation, or a missed timing requirement.
+the timing requirement. The transfer to `floyd-warshall` has a cost above 1.00, so it falls back to the stock result
+and has the cost 1.00 (paper Table II). The Failed row of paper Table III counts invalid transfers only: a failed
+build, a failed C/RTL co-simulation, or a missed timing requirement.
 
 The feature extraction and the rule lookup read the outputs of the stock run and have no time record of their own.
 The design-specific column is the elapsed time of the full EvolveHLS run on the same benchmark (previous section). The
